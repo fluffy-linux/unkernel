@@ -270,7 +270,7 @@ fn spill(e: *Emit, u: Use) void {
 /// Load every register local of the module again (after `generic`).
 fn reload(e: *Emit) void {
     const u = e.use.?.*;
-    prologue(e, u);
+    loadRegs(e, u, .{});
 }
 
 // ---- the core's hooks (jitcore.zig, `Jit`) ----------------------------------------
@@ -414,8 +414,40 @@ fn store(e: *Emit, opc: u8, alignment: u8, slot: u8, l: u32) void {
     e.mem(opc, alignment, cm.off(slot));
 }
 
-pub fn prologue(e: *Emit, use: Use) void {
-    const live = use.read | use.write;
+const EntryKills = struct {
+    x: u32 = 0,
+    flags: bool = false,
+};
+
+/// Registers / NZCV unconditionally written by the non-exiting prefix of `o`
+/// before any read or possible exit, hand-back, or generic spill.
+fn memberKills(o: []const Op) EntryKills {
+    var read_x: u32 = 0;
+    var kill_x: u32 = 0;
+    var read_flags = false;
+    var kill_flags = false;
+    for (o) |op| {
+        const fam = family(op.h);
+        if (fam == .alu or fam == .bits) {
+            const u = usage(op);
+            read_x |= u.read;
+            kill_x |= u.write & ~read_x;
+            if (u.flags_read) read_flags = true;
+            if (u.flags_write and !read_flags) kill_flags = true;
+        } else if (fam == .branch and (op.h == .b_f or op.h == .bl_f)) {
+            const u = usage(op);
+            read_x |= u.read;
+            kill_x |= u.write & ~read_x;
+        } else {
+            if (fam == .branch and op.h == .bl) kill_x |= (@as(u32, 1) << 30) & ~read_x;
+            break;
+        }
+    }
+    return .{ .x = kill_x, .flags = kill_flags };
+}
+
+fn loadRegs(e: *Emit, use: Use, kill: EntryKills) void {
+    const live = (use.read | use.write) & ~kill.x;
     for (0..32) |s| {
         if (live & (@as(u32, 1) << @intCast(s)) != 0) load(e, W.i64_load, 3, @intCast(s), cm.local(@intCast(s)));
     }
@@ -425,7 +457,28 @@ pub fn prologue(e: *Emit, use: Use) void {
     }
     if (use.tpidr_read or use.tpidr_write) load(e, W.i64_load, 3, O.tpidr_slot, cm.local(O.tpidr_slot));
     // regs.nzcv is the low half of its slot (fpcr the high half).
-    if (use.flags_read or use.flags_write) load(e, W.i64_load32_u, 2, O.nzcv_slot, cm.l_nzcv);
+    if ((use.flags_read or use.flags_write) and !kill.flags) load(e, W.i64_load32_u, 2, O.nzcv_slot, cm.l_nzcv);
+}
+
+pub fn prologue(e: *Emit, use: Use) void {
+    var kill: EntryKills = .{};
+    if (!e.v2) {
+        if (e.rg) |rg| {
+            kill = .{ .x = std.math.maxInt(u32), .flags = true };
+            for (0..rg.n) |m| {
+                const all = ops(rg.cpu, rg.block(m));
+                var u: usize = 0;
+                while (u < all.len and supported(all[u])) u += 1;
+                const mk = memberKills(all[0..u]);
+                kill.x &= mk.x;
+                kill.flags = kill.flags and mk.flags;
+                if (kill.x == 0 and !kill.flags) break;
+            }
+        } else {
+            kill = memberKills(e.x.member);
+        }
+    }
+    loadRegs(e, use, kill);
 }
 
 pub fn epilogue(e: *Emit, use: Use) void {
