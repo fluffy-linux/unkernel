@@ -747,6 +747,7 @@ pub const W = struct {
     pub const local_tee = 0x22;
     pub const i32_load = 0x28;
     pub const i64_load = 0x29;
+    pub const i32_load16_u = 0x2f;
     pub const i64_store = 0x37;
     pub const i32_const = 0x41;
     pub const i64_const = 0x42;
@@ -1132,6 +1133,8 @@ pub fn Jit(comptime I: type) type {
             tail: bool = false,
             /// cap_chain usable (State.chain): `chainOut` at every exit.
             chain: bool = false,
+            /// Base index in `__indirect_function_table` (constant for this CPU instance).
+            slot_base: u32 = 0,
 
             fn init(st: *State, region: ?*Region) Emit {
                 return .{
@@ -1143,6 +1146,7 @@ pub fn Jit(comptime I: type) type {
                     .wide_mul = st.caps & cap_wide_mul != 0,
                     .rg = region,
                     .chain = st.chain,
+                    .slot_base = st.slot_base,
                 };
             }
 
@@ -1592,7 +1596,7 @@ pub fn Jit(comptime I: type) type {
             /// one block, whose side exits return code_side + k: refund the
             /// rest of the block here first (as `run` would), as a region's
             /// side exits do.
-            pub fn chainOut(e: *Emit, side_ninsn: ?u64) void {
+            pub fn chainOut(e: *Emit, side_ninsn: ?u64, can_grow: bool) void {
                 if (!e.chain) return;
                 if (side_ninsn) |ni| {
                     e.get(I.l_code);
@@ -1633,99 +1637,105 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_eqz);
                 e.op(W.br_if);
                 e.uleb(0);
-                // Growth along exits (`noteExit`), counted here: an exit from
-                // an open region (pool entry cur_slot) towards a block of
-                // another module counts towards that block's `hits`; the
-                // exit that would reach the region's threshold goes to `run`,
-                // whose noteExit counts it and grows the region.
-                const own = l_next;
-                const h = l_cur;
-                const hits_off = blocks_off + @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
-                e.get(l_cpu);
-                e.addr();
-                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
-                e.set(own);
+                // Growth along exits (`noteExit`), omitted for closed/full/self-loop
+                // modules that can never grow.
+                const tslot = l_next;
                 e.get(lt);
                 e.k64(slot_mask);
                 e.op(W.i64_and);
-                e.get(own);
-                e.op(W.i64_ne);
-                e.open(W.@"if", W.void_t);
-                e.get(l_cpu);
-                e.get(own);
-                e.k64(3);
-                e.op(W.i64_shl);
-                e.op(W.i64_add);
-                e.addr();
-                e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "page"));
-                e.k64(page_closed);
-                e.op(W.i64_and);
-                e.op(W.i64_eqz);
-                e.open(W.@"if", W.void_t);
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load32_u, 2, hits_off);
-                e.k64(1);
-                e.op(W.i64_add);
-                e.set(h);
-                e.get(h);
-                e.get(l_cpu);
-                e.addr();
-                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
-                // max(1, size >> 10)
-                e.get(l_cpu);
-                e.get(own);
-                e.k64(1);
-                e.op(W.i64_shl);
-                e.op(W.i64_add);
-                e.addr();
-                e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "size"));
-                e.k64(10);
-                e.op(W.i64_shr_u);
-                e.set(I.l_va);
-                e.k64(1);
-                e.get(I.l_va);
-                e.get(I.l_va);
-                e.op(W.i64_eqz);
-                e.op(W.select); // size >> 10 == 0 ? 1 : size >> 10
-                e.op(W.i64_mul);
-                if (chain_grow_shift != 0) {
-                    e.k64(chain_grow_shift);
+                e.set(tslot);
+                if (can_grow) {
+                    const own = I.l_va;
+                    const h = l_cur;
+                    const hits_off = blocks_off + @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
+                    e.get(l_cpu);
+                    e.addr();
+                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
+                    e.tee(own);
+                    e.get(tslot);
+                    e.op(W.i64_ne);
+                    e.open(W.@"if", W.void_t);
+                    e.get(l_cpu);
+                    e.get(own);
+                    e.k64(3);
                     e.op(W.i64_shl);
+                    e.op(W.i64_add);
+                    e.addr();
+                    e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "page"));
+                    e.k64(page_closed);
+                    e.op(W.i64_and);
+                    e.op(W.i64_eqz);
+                    e.open(W.@"if", W.void_t);
+                    e.get(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load32_u, 2, hits_off);
+                    e.k64(1);
+                    e.op(W.i64_add);
+                    e.set(h);
+                    e.get(h);
+                    e.get(l_cpu);
+                    e.addr();
+                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
+                    // max(1, size >> 10)
+                    e.get(l_cpu);
+                    e.get(own);
+                    e.k64(1);
+                    e.op(W.i64_shl);
+                    e.op(W.i64_add);
+                    e.addr();
+                    e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "size"));
+                    e.k64(10);
+                    e.op(W.i64_shr_u);
+                    e.set(own);
+                    e.k64(1);
+                    e.get(own);
+                    e.get(own);
+                    e.op(W.i64_eqz);
+                    e.op(W.select); // size >> 10 == 0 ? 1 : size >> 10
+                    e.op(W.i64_mul);
+                    if (chain_grow_shift != 0) {
+                        e.k64(chain_grow_shift);
+                        e.op(W.i64_shl);
+                    }
+                    e.op(W.i64_ge_u);
+                    e.op(W.br_if);
+                    e.uleb(2); // leave
+                    e.get(I.l_e);
+                    e.addr();
+                    e.get(h);
+                    e.mem(W.i64_store32, 2, hits_off);
+                    e.close();
+                    e.close();
                 }
-                e.op(W.i64_ge_u);
-                e.op(W.br_if);
-                e.uleb(2); // leave
-                e.get(I.l_e);
-                e.addr();
-                e.get(h);
-                e.mem(W.i64_store32, 2, hits_off);
-                e.close();
-                e.close();
-                // the budget covers it, nothing stops it
+                // the budget covers it, nothing stops it (load ninsn once into l_cur)
                 e.get(l_jl);
                 e.get(I.l_e);
                 e.addr();
                 e.mem(W.i64_load16_u, 1, blocks_off + @offsetOf(Block, "ninsn"));
+                e.tee(l_cur);
                 e.op(W.i64_lt_u);
                 e.op(W.br_if);
                 e.uleb(0);
                 I.poll(e);
                 e.op(W.br_if);
                 e.uleb(0);
-                // charge, referenced, cur
+                // charge, referenced (only write on 0->1 to avoid dirtying hot cache lines), cur
                 e.get(l_jl);
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load16_u, 1, blocks_off + @offsetOf(Block, "ninsn"));
+                e.get(l_cur);
                 e.op(W.i64_sub);
                 e.set(l_jl);
+                e.get(lt);
+                e.k64(ref_bit);
+                e.op(W.i64_and);
+                e.op(W.i64_eqz);
+                e.open(W.@"if", W.void_t);
                 e.get(I.l_e);
                 e.addr();
                 e.get(lt);
                 e.k64(ref_bit);
                 e.op(W.i64_or);
                 e.mem(W.i64_store32, 2, blocks_off + jst_off);
+                e.close();
                 e.get(l_cpu);
                 e.addr();
                 e.get(I.l_e);
@@ -1734,30 +1744,33 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
                 e.get(l_cpu);
                 e.addr();
-                e.get(lt);
-                e.k64(slot_mask);
-                e.op(W.i64_and);
+                e.get(tslot);
                 e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
                 e.statCx(Cx.chained);
                 e.get(l_x);
                 e.get(l_cpu);
                 e.get(l_irq);
                 e.get(l_jl);
-                // table index: slot_base + slot_off[st & slot_mask]
+                // table index: slot_base (constant for this instance) + slot_off[tslot]
                 e.get(l_cpu);
-                e.addr();
-                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "slot_base"));
-                e.get(l_cpu);
-                e.get(lt);
-                e.k64(slot_mask);
-                e.op(W.i64_and);
+                e.get(tslot);
                 e.k64(1);
                 e.op(W.i64_shl);
                 e.op(W.i64_add);
                 e.addr();
-                e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "slot_off"));
-                e.op(W.i64_add);
-                if (e.mem32) e.op(W.i32_wrap);
+                if (e.mem32) {
+                    e.mem(W.i32_load16_u, 1, jit_off + @offsetOf(State, "slot_off"));
+                    if (e.slot_base != 0) {
+                        e.k32(@bitCast(e.slot_base));
+                        e.op(W.i32_add);
+                    }
+                } else {
+                    e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "slot_off"));
+                    if (e.slot_base != 0) {
+                        e.k64(e.slot_base);
+                        e.op(W.i64_add);
+                    }
+                }
                 e.op(0x13); // return_call_indirect
                 e.uleb(0); // type 0
                 e.uleb(0); // table 0
@@ -1946,7 +1959,7 @@ pub fn Jit(comptime I: type) type {
                 var work_rg = rg.*;
                 if (work_rg.n > 1) orderRegionRpo(cpu, &work_rg);
                 const b0 = if (work_rg.n > 1) work_rg.block(0) else b;
-                if (emitModule(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit)) |n| {
+                if (emitModuleClosed(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit, closed)) |n| {
                     if (work_rg.n > 1) rg.idx = work_rg.idx;
                     break n;
                 } else |e| switch (e) {
@@ -2156,17 +2169,23 @@ pub fn Jit(comptime I: type) type {
         /// returns its length. On error.Overflow, `limit.*` is the number of ops of
         /// b that were emitted.
         pub fn emitModule(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize) Error!usize {
+            return emitModuleClosed(cpu, b, rg, limit, false);
+        }
+
+        fn emitModuleClosed(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize, closed: bool) Error!usize {
             const all = I.ops(cpu, b);
             var u: usize = 0;
             const lim = if (rg != null) all.len else limit.*;
             while (u < all.len and u < lim and I.supported(all[u])) u += 1;
             if (u == 0) return error.Unsupported;
             limit.* = u;
+            const max_m = @min(cpu.priv.jit.region_max, max_members);
             if (rg) |r| if (cpu.priv.jit.caps & cap_v2 != 0) {
-                if (try emitRegionV2(cpu, r)) |len| return len;
+                if (try emitRegionV2(cpu, r, closed or r.n >= max_m)) |len| return len;
             };
             const full = u == all.len;
             const self_loop = rg == null and full and I.selfLoop(all[all.len - 1], b);
+            const can_grow = !closed and !self_loop and (if (rg) |r| r.n < max_m else max_m > 1);
 
             var e = Emit.init(&cpu.priv.jit, rg);
             // b's per-member state (a region's members set their own).
@@ -2253,7 +2272,7 @@ pub fn Jit(comptime I: type) type {
             e.get(I.l_npc);
             e.mem(W.i64_store, 3, 32 * 8);
             if (rg != null) regionExit(&e);
-            e.chainOut(if (rg == null) b.ninsn else null);
+            e.chainOut(if (rg == null) b.ninsn else null, can_grow);
             e.get(l_jl);
             e.k64(8);
             e.op(W.i64_shl);
@@ -2281,7 +2300,7 @@ pub fn Jit(comptime I: type) type {
         /// function (`transferV2`), which enters the member through its
         /// checked entry; jl carries the member's position (`v2_pos_shift`).
         /// A region that is a single cluster is emitted as v1 (null).
-        fn emitRegionV2(cpu: *Cpu, rg: *Region) Error!?usize {
+        fn emitRegionV2(cpu: *Cpu, rg: *Region, closed: bool) Error!?usize {
             const n = rg.n;
             // Edges and their transitive closure (n <= max_members bits).
             var reach: [max_members]u32 = undefined;
@@ -2486,7 +2505,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_npc);
                 e.mem(W.i64_store, 3, 32 * 8);
                 regionExit(&e);
-                e.chainOut(null);
+                e.chainOut(null, !closed);
                 e.get(l_jl);
                 e.k64(8);
                 e.op(W.i64_shl);
@@ -2673,32 +2692,26 @@ pub fn Jit(comptime I: type) type {
         /// a checked entry falls through into its member, and a member never falls
         /// through (every path of it ends in a branch).
         fn emitMembers(e: *Emit, cpu: *Cpu, rg: *Region) void {
-            // l_cur = cpu.jit.cur (the entered member), l_g = the members
-            // checked so far (`checkedEntry`): the entered one, l_next = 2 *
-            // its index + 1
+            // l_cur = cpu.jit.cur (the entered member), l_g = 1 << m (entered
+            // member is checked), l_next = 2 * m + 1. Load cur->jx.st once.
             e.get(l_cpu);
             e.addr();
             e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-            e.set(l_cur);
-            e.get(l_cur);
+            e.tee(l_cur);
             e.addr();
             e.mem(W.i64_load32_u, 2, jst_off);
             e.k64(member_shift);
             e.op(W.i64_shr_u);
             e.k64(0xff);
             e.op(W.i64_and);
-            e.set(l_g);
+            e.set(l_next);
             e.k64(1);
-            e.get(l_g);
+            e.get(l_next);
             e.op(W.i64_shl);
-            e.set(l_g); // the entered member is checked (run looked it up)
-            e.get(l_cur);
-            e.addr();
-            e.mem(W.i64_load32_u, 2, jst_off);
-            e.k64(member_shift - 1);
-            e.op(W.i64_shr_u);
-            e.k64(0x1fe);
-            e.op(W.i64_and);
+            e.set(l_g);
+            e.get(l_next);
+            e.k64(1);
+            e.op(W.i64_shl);
             e.k64(1);
             e.op(W.i64_or);
             e.set(l_next);
