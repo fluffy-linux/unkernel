@@ -1908,7 +1908,7 @@ pub fn Jit(comptime I: type) type {
             }
             var rg: Region = .{ .cpu = cpu };
             gatherRegion(cpu, b, &rg);
-            install(cpu, &rg, b.pc >> 12, null);
+            install(cpu, &rg, b.pc >> 12, null, 0);
             // Making room in the tenured ring may have dropped b's ops.
             return windowClose(cpu) or b.op == kwemu.op_gone;
         }
@@ -1923,7 +1923,7 @@ pub fn Jit(comptime I: type) type {
         /// they get hot again. Otherwise member 0 is the block that got hot, which
         /// is never compiled again if this fails. Called inside the window
         /// (`windowOpen`).
-        fn install(cpu: *Cpu, rg: *Region, page: u64, grow: ?u32) void {
+        fn install(cpu: *Cpu, rg: *Region, page: u64, grow: ?u32, min_grow_n: usize) void {
             const st = &cpu.priv.jit;
             const b: *Block = &cpu.priv.blocks[rg.idx[0]];
             const hot = grow == null;
@@ -1971,6 +1971,10 @@ pub fn Jit(comptime I: type) type {
                     error.Overflow => {
                         closed = true;
                         if (grow) |g| {
+                            if (rg.n > min_grow_n) {
+                                rg.n = @max(min_grow_n, rg.n - 1);
+                                continue;
+                            }
                             st.page[g] |= page_closed;
                             return;
                         }
@@ -2047,6 +2051,18 @@ pub fn Jit(comptime I: type) type {
         /// self-loops entered from the region (their module stays their home)
         /// then stay inside one module. Closed or full regions are left alone
         /// (`noteExit` tests closed ones before the call).
+        /// Compiled, valid, usable block at pc `t` that can join a growing region
+        /// as a guest member (excluding self-loops so their own module stays hot).
+        fn hotGuest(cpu: *Cpu, t: u64) ?u32 {
+            const set = kwemu.blockSet(t);
+            for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
+                if (c.pc != t) continue;
+                if (c.jx.st < compiled or !usable(cpu, c) or !current(cpu, c) or selfLoop(cpu, c)) return null;
+                return @intCast(i);
+            }
+            return null;
+        }
+
         noinline fn noteHot(cpu: *Cpu, s: u32, b: *Block) bool {
             const st = &cpu.priv.jit;
             // Called on every such exit: only the cheap tests before counting.
@@ -2054,7 +2070,8 @@ pub fn Jit(comptime I: type) type {
             b.jx.hits += 1;
             // A grow recompiles the whole region: the bigger it is, the more exits
             // it takes (grow_threshold per KiB of module).
-            if (b.jx.hits < st.grow_threshold *| @max(1, st.size[s] >> 10)) return false;
+            const need = st.grow_threshold *| @max(1, st.size[s] >> 10);
+            if (b.jx.hits < need) return false;
             b.jx.hits = 0;
             // Already a member with this decode: the region stopped before it
             // (budget, interrupt, a page revalidated since).
@@ -2071,9 +2088,45 @@ pub fn Jit(comptime I: type) type {
                 st.page[s] |= page_closed; // full: stop counting its exits
                 return false;
             }
+            const orig_n = rg.n;
             addMember(&rg, blockIndex(cpu, b));
+            const min_grow_n = rg.n;
+            const batch_cap = @min(limit, min_grow_n + 4);
+            // Batched grow: also pull other warm compiled targets already climbing
+            // toward grow from existing members, plus compiled 1-hop direct targets
+            // of the newly added guest `b`, collapsing multi-step grows into one.
+            const warm_hits = @max(1, need >> 2);
+            for (0..orig_n) |mi| {
+                if (rg.n >= batch_cap) break;
+                const m = rg.block(mi);
+                for (I.ops(cpu, m)) |o| {
+                    for (I.targets(o, m)) |t| {
+                        if (rg.n >= batch_cap) break;
+                        if (t) |pc| if (hotGuest(cpu, pc)) |ci| {
+                            const c = &cpu.priv.blocks[ci];
+                            if (c.jx.hits >= warm_hits) {
+                                c.jx.hits = 0;
+                                addMember(&rg, ci);
+                            }
+                        };
+                    }
+                }
+            }
+            var q: usize = orig_n;
+            while (q < rg.n and rg.n < batch_cap) : (q += 1) {
+                const m = rg.block(q);
+                for (I.ops(cpu, m)) |o| {
+                    for (I.targets(o, m)) |t| {
+                        if (rg.n >= batch_cap) break;
+                        if (t) |pc| if (hotGuest(cpu, pc)) |ci| {
+                            cpu.priv.blocks[ci].jx.hits = 0;
+                            addMember(&rg, ci);
+                        };
+                    }
+                }
+            }
             windowOpen(cpu);
-            install(cpu, &rg, st.page[s], s);
+            install(cpu, &rg, st.page[s], s, min_grow_n);
             // Making room in the tenured ring may have dropped b's ops.
             return windowClose(cpu) or b.op == kwemu.op_gone;
         }
