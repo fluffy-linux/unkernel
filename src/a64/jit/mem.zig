@@ -359,6 +359,16 @@ fn storeOp(size: u64) u8 {
         else => W.i64_store,
     };
 }
+fn storeSlot(e: *Emit, slot: u8, size: u64, off: u64) void {
+    if (e.simd and cm.isV(slot) and ((slot - ops.v0_slot) & 1) == 0 and (size == 4 or size == 8)) {
+        cm.getV(e, vreg(slot));
+        vmem(e, if (size == 8) cm.S.v128_store64_lane else cm.S.v128_store32_lane, off);
+        e.op(0);
+    } else {
+        cm.get(e, slot);
+        e.mem(storeOp(size), 0, off);
+    }
+}
 
 // ---- emission -----------------------------------------------------------------
 
@@ -405,8 +415,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 else => false,
             };
             const a = emitAddr(e, o, at, w_off, size, is_reg, wb, o.f);
-            cm.get(e, o.a);
-            e.mem(storeOp(size), 0, a.off);
+            storeSlot(e, o.a, size, a.off);
             if (wb) writeback(e, o);
         },
         .ldp32, .ldp64, .ldp32_w, .ldp64_w => {
@@ -425,11 +434,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const wb = o.h == .stp32_w or o.h == .stp64_w;
             const a = emitAddr(e, o, at, w_off, 2 * size, false, wb, o.e);
             if (a.base == l_host) keepHost(e);
-            cm.get(e, o.a);
-            e.mem(storeOp(size), 0, a.off);
+            storeSlot(e, o.a, size, a.off);
             hostOf(e, a.base);
-            cm.get(e, o.c);
-            e.mem(storeOp(size), 0, a.off + size);
+            storeSlot(e, o.c, size, a.off + size);
             if (wb) writeback(e, o);
         },
         .ldr_v => {

@@ -1454,8 +1454,8 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
 /// clear inexactness would need the FMA's error (ErrFma, about 20 more
 /// ops), and the state is brief (IXC is sticky). The operands are looked
 /// at only for a zero result (extracting them for every cold pass cost
-/// the IXC-clear case about 3%). Locals: t0 the result, t1 "an exact
-/// zero", t4..t6 the operands on the cold path.
+/// the IXC-clear case about 3%). Locals: t0 the result, l_q the double hot-path
+/// v128 result, t1 "an exact zero", t4..t6 the operands on the cold path.
 fn fmaFused(e: *Emit, f: Fast, at: At) void {
     const dbl = f.h == 1;
     const t0 = cm.l_t;
@@ -1468,7 +1468,10 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     e.vop(if (dbl)
         (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
     else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
-    if (dbl) e.vlane(cm.S.i64x2_extract_lane, 0) else {
+    if (dbl) {
+        e.tee(cm.l_q);
+        e.vlane(cm.S.i64x2_extract_lane, 0);
+    } else {
         e.vlane(cm.S.i32x4_extract_lane, 0);
         e.op(W.i64_ext_u);
     }
@@ -1479,8 +1482,13 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     fzOk(e, &.{ f.n, f.m, f.a }, dbl, t7, .registers);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
-    e.get(t0);
-    cm.setScalar(e, vlo(f.d));
+    if (dbl) {
+        e.get(cm.l_q);
+        cm.setV64(e, f.d);
+    } else {
+        e.get(t0);
+        cm.setScalar(e, vlo(f.d));
+    }
     e.op(W.@"else");
     // t1 = "an exact zero", the operands looked at only for a zero result
     e.k64(0);

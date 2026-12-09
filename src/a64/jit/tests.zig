@@ -1058,3 +1058,67 @@ test "a64 jit: scalar FP loads zero upper lanes and FMADD ignores upper lanes" {
         }
     }
 }
+
+test "a64 jit: scalar FP lane stores and double fmaFused zero high lane" {
+    {
+        const store_prog = [_]u32{
+            0x2d01_0400, // stp s0, s1, [x0, #8]
+            0xbd00_1001, // str s1, [x0, #16]
+            0xfd00_0c02, // str d2, [x0, #24]
+            0xbc22_6800, // str s0, [x0, x2]
+            0xfc22_7802, // str d2, [x0, x2, lsl #3]
+            0xfc01_0423, // str d3, [x1], #16
+            0xbc1f_cc21, // str s1, [x1, #-4]!
+            0x6d81_0c22, // stp d2, d3, [x1, #16]!
+            svc,
+        };
+        var sms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&sms) |*m| m.deinit();
+        for (&sms) |*m| {
+            m.mapData(0x20000, 1);
+            m.code(0x10000, &store_prog);
+            m.regs.x[0] = 0x20000;
+            m.regs.x[1] = 0x20040;
+            m.regs.x[2] = 4;
+            m.regs.v[0] = (@as(u128, 0xaaaa_bbbb_cccc_dddd) << 64) | 0x1111_2222_3f80_0000;
+            m.regs.v[1] = (@as(u128, 0x5555_6666_7777_8888) << 64) | 0x3333_4444_4000_0000;
+            m.regs.v[2] = (@as(u128, 0xdead_beef_cafe_babe) << 64) | 0x4009_21fb_5444_2d18;
+            m.regs.v[3] = (@as(u128, 0x9999_0000_1111_2222) << 64) | 0xc014_0000_0000_0000;
+        }
+        try t.expectEqual(sms[1].runRef(100), sms[0].run(100));
+        try t.expectEqualSlices(u8, sms[1].at(0x20000)[0..0x80], sms[0].at(0x20000)[0..0x80]);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&sms[1].regs), std.mem.asBytes(&sms[0].regs));
+    }
+
+    const fma_prog = [_]u32{
+        0x1f42_0c20, // fmadd  d0, d1, d2, d3
+        0x1f42_8c24, // fmsub  d4, d1, d2, d3
+        0x1f62_0c25, // fnmadd d5, d1, d2, d3
+        0x1f62_8c26, // fnmsub d6, d1, d2, d3
+        svc,
+    };
+    const FmaCase = struct { d1: u64, d2: u64, d3: u64, fpsr: u32, fpcr: u32 };
+    const cases = [_]FmaCase{
+        .{ .d1 = @bitCast(@as(f64, 1.5)), .d2 = @bitCast(@as(f64, 2.25)), .d3 = @bitCast(@as(f64, -0.5)), .fpsr = c.FPSR_IXC, .fpcr = 0 },
+        .{ .d1 = @bitCast(@as(f64, 0.0)), .d2 = @bitCast(@as(f64, 3.5)), .d3 = @bitCast(@as(f64, -0.0)), .fpsr = c.FPSR_IXC, .fpcr = 0 },
+        .{ .d1 = @bitCast(@as(f64, 1.0 + 1e-16)), .d2 = @bitCast(@as(f64, 1.0 - 1e-16)), .d3 = @bitCast(@as(f64, 0.25)), .fpsr = 0, .fpcr = c.FPCR_FZ },
+        .{ .d1 = 0x7ff8_0000_0000_0001, .d2 = @bitCast(@as(f64, 2.0)), .d3 = @bitCast(@as(f64, 1.0)), .fpsr = c.FPSR_IXC, .fpcr = 0 },
+    };
+    for (cases) |fc| {
+        var fms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&fms) |*m| m.deinit();
+        const hi: u128 = @as(u128, 0xfeed_face_caf0_beef) << 64;
+        for (&fms) |*m| {
+            m.code(0x10000, &fma_prog);
+            m.regs.fpsr = fc.fpsr;
+            m.regs.fpcr = fc.fpcr;
+            m.regs.v[1] = hi | fc.d1;
+            m.regs.v[2] = hi | fc.d2;
+            m.regs.v[3] = hi | fc.d3;
+            for ([_]usize{ 0, 4, 5, 6 }) |r| m.regs.v[r] = hi | 0x3ff0_0000_0000_0000;
+        }
+        try t.expectEqual(fms[1].runRef(100), fms[0].run(100));
+        try t.expectEqual(fms[1].regs.fpsr, fms[0].regs.fpsr);
+        try t.expectEqualSlices(u128, fms[1].regs.v[0..8], fms[0].regs.v[0..8]);
+    }
+}
