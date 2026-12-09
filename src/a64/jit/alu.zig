@@ -54,6 +54,9 @@ const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const jit = @import("emit.zig");
 const cm = @import("common.zig");
+const gen = @import("generic.zig");
+const vec = @import("vec.zig");
+const crc = @import("crc.zig");
 const Op = ops.Op;
 const Use = jit.Use;
 const Emit = jit.Emit;
@@ -144,7 +147,26 @@ const Fx = enum {
     use,
 };
 
-fn effect(o: Op) Fx {
+fn vecPure(e: *Emit, raw: u32) bool {
+    if (!e.simd) return false;
+    const v = vec.decode(raw) orelse return false;
+    if (!vec.enabled(e, v)) return false;
+    return switch (v.k) {
+        .ld1, .st1, .ldn, .stn, .ld1s, .st1s, .ld1r, .ldpv, .stpv => false,
+        .fp_bin, .fp_addp, .fp_minmax, .fp_mla, .fp_sqrt, .fp_cmp, .fp_cmp0, .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => e.table,
+        else => true,
+    };
+}
+
+fn genPure(raw: u32) bool {
+    const f = gen.decode(raw) orelse return false;
+    return switch (f.kind) {
+        .to_x, .from_x, .ins64, .movi, .logic, .dup, .mrs_fp, .mrs_k, .fmov1, .fimm => true,
+        else => false,
+    };
+}
+
+fn effect(e: *Emit, o: Op) Fx {
     return switch (jit.family(o.h)) {
         .bits => .none,
         .alu => switch (o.h) {
@@ -156,6 +178,7 @@ fn effect(o: Op) Fx {
         },
         // followed branches: no flags, no exit (ops.zig)
         .branch => if (o.h == .b_f or o.h == .bl_f) .none else .use,
+        .none => if (genPure(o.aux()) or vecPure(e, o.aux()) or (if (crc.decode(o.aux())) |x| crc.enabled(e, x) else false)) .none else .use,
         else => .use,
     };
 }
@@ -275,7 +298,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     var k = o.len;
     while (k > 0) {
         k -= 1;
-        const fx = effect(o[k]);
+        const fx = effect(e, o[k]);
         if (fx == .none) continue;
         if (fx == .use or k >= 64) {
             live = true;
@@ -296,7 +319,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
         };
     }
     // Forward: the first op that touches NZCV (or may leave) writes it.
-    for (o) |op| switch (effect(op)) {
+    for (o) |op| switch (effect(e, op)) {
         .none => {},
         .write => {
             x.head_dead = true;
@@ -428,21 +451,34 @@ fn pushB(e: *Emit) void {
 /// Push V in bit 63: (A ^ B) & (A ^ R) for A - B, (A ^ R) & (B ^ R) for
 /// A + B.
 fn overflow(e: *Emit) void {
-    if (e.x.alu.kind == .sub) {
-        e.get(l_fa);
-        pushB(e);
-        e.op(W.i64_xor);
+    const x = &e.x.alu;
+    if (x.kind == .sub) {
+        if (x.bk) |k| {
+            e.get(l_fa);
+            if (k >> 63 != 0) not(e);
+        } else {
+            e.get(l_fa);
+            e.get(l_fb);
+            e.op(W.i64_xor);
+        }
         e.get(l_fa);
         e.get(l_fr);
+        e.op(W.i64_xor);
+        e.op(W.i64_and);
     } else {
         e.get(l_fa);
         e.get(l_fr);
         e.op(W.i64_xor);
-        pushB(e);
-        e.get(l_fr);
+        if (x.bk) |k| {
+            e.get(l_fr);
+            if (k >> 63 != 0) not(e);
+        } else {
+            e.get(l_fb);
+            e.get(l_fr);
+            e.op(W.i64_xor);
+        }
+        e.op(W.i64_and);
     }
-    e.op(W.i64_xor);
-    e.op(W.i64_and);
 }
 
 /// Push an i32: the sign bit of the i64 on the stack is set (`set`) or
@@ -476,51 +512,70 @@ fn inner(e: *Emit, c: u4) void {
         e.get(l_fr);
         return sign(e, pos);
     }
+    const bk_zero = e.x.alu.bk != null and e.x.alu.bk.? == 0;
     switch (e.x.alu.kind) {
         .exact => unreachable,
         .sub => switch (c >> 1) {
-            3 => { // VS / VC
+            1 => if (bk_zero) e.k32(@intFromBool(pos)) else { // CS / CC
+                e.get(l_fa);
+                pushB(e);
+                e.op(if (pos) W.i64_ge_u else W.i64_lt_u);
+            },
+            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
                 overflow(e);
                 sign(e, pos);
             },
             else => { // compares of A and B
-                e.get(l_fa);
-                pushB(e);
-                e.op(switch (c) {
-                    0 => W.i64_eq,
-                    1 => W.i64_ne,
-                    2 => W.i64_ge_u, // CS: no borrow
-                    3 => W.i64_lt_u,
-                    8 => W.i64_gt_u, // HI: C & !Z
-                    9 => W.i64_le_u,
-                    10 => W.i64_ge_s, // GE: N == V
-                    11 => W.i64_lt_s,
-                    12 => W.i64_gt_s,
-                    13 => W.i64_le_s,
-                    else => unreachable,
-                });
+                if (bk_zero and (c == 0 or c == 9)) {
+                    e.get(l_fa);
+                    e.op(W.i64_eqz);
+                } else {
+                    e.get(l_fa);
+                    pushB(e);
+                    e.op(switch (c) {
+                        0 => W.i64_eq,
+                        1 => W.i64_ne,
+                        8 => W.i64_gt_u, // HI: C & !Z
+                        9 => W.i64_le_u,
+                        10 => W.i64_ge_s, // GE: N == V
+                        11 => W.i64_lt_s,
+                        12 => W.i64_gt_s,
+                        13 => W.i64_le_s,
+                        else => unreachable,
+                    });
+                }
             },
         },
         .add => switch (c >> 1) {
             0 => zero(e, !pos), // EQ / NE
-            1 => carryAdd(e, pos), // CS / CC
-            3 => { // VS / VC
+            1 => if (bk_zero) e.k32(@intFromBool(!pos)) else carryAdd(e, pos), // CS / CC
+            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
                 overflow(e);
                 sign(e, pos);
             },
-            4 => { // HI: C & !Z; LS: !C | Z
+            4 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // HI: C & !Z; LS: !C | Z
                 carryAdd(e, pos);
                 zero(e, pos);
                 e.op(if (pos) W.i32_and else W.i32_or);
             },
             5, 6 => { // GE: N == V; LT; GT: GE & !Z; LE: LT | Z
-                e.get(l_fr);
-                overflow(e);
-                e.op(W.i64_xor);
-                sign(e, !pos);
-                if (c >> 1 == 6) {
-                    zero(e, pos);
-                    e.op(if (pos) W.i32_and else W.i32_or);
+                if (bk_zero) {
+                    e.get(l_fr);
+                    if (c >> 1 == 5) {
+                        sign(e, !pos);
+                    } else {
+                        e.k64(0);
+                        e.op(if (pos) W.i64_gt_s else W.i64_le_s);
+                    }
+                } else {
+                    e.get(l_fr);
+                    overflow(e);
+                    e.op(W.i64_xor);
+                    sign(e, !pos);
+                    if (c >> 1 == 6) {
+                        zero(e, pos);
+                        e.op(if (pos) W.i32_and else W.i32_or);
+                    }
                 }
             },
             else => unreachable,
@@ -600,23 +655,30 @@ fn materialise(e: *Emit) void {
     e.op(W.i64_shl);
     e.op(W.i64_or);
     if (x.kind != .logic) {
-        // C
-        if (x.kind == .sub) {
-            e.get(l_fa);
-            pushB(e);
-            e.op(W.i64_ge_u);
-        } else carryAdd(e, true);
-        e.op(W.i64_ext_u);
-        e.k64(29);
-        e.op(W.i64_shl);
-        e.op(W.i64_or);
-        // V
-        overflow(e);
-        e.k64(63);
-        e.op(W.i64_shr_u);
-        e.k64(28);
-        e.op(W.i64_shl);
-        e.op(W.i64_or);
+        if (x.bk != null and x.bk.? == 0) {
+            if (x.kind == .sub) {
+                e.k64(1 << 29);
+                e.op(W.i64_or);
+            }
+        } else {
+            // C
+            if (x.kind == .sub) {
+                e.get(l_fa);
+                pushB(e);
+                e.op(W.i64_ge_u);
+            } else carryAdd(e, true);
+            e.op(W.i64_ext_u);
+            e.k64(29);
+            e.op(W.i64_shl);
+            e.op(W.i64_or);
+            // V
+            overflow(e);
+            e.k64(63);
+            e.op(W.i64_shr_u);
+            e.k64(28);
+            e.op(W.i64_shl);
+            e.op(W.i64_or);
+        }
     }
     if (x.ccmp) {
         e.k64(@as(u64, x.def) << 28);
