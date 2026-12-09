@@ -377,7 +377,7 @@ near 0.5 ULP. An exact zero result takes the path with any FPSR (single: a
 zero sum in f64; double: non-zero operands with the result and both errors
 zero, so +0). Where the host's multiply-adds are fused (`jc.fma_ok`), the
 four forms are instead lane 0 of `f64x2`/`f32x4.relaxed_madd` or
-`relaxed_nmadd` over the operands broadcast to every lane (`fmaFused`):
+`relaxed_nmadd` over the operand vectors directly (`fmaFused`):
 FPCR, FPSR.IXC and a result in range (which rules out NaN and infinite
 operands), or an exact zero (zero addend and a zero factor, or factors
 whose biased exponents add up to at least 151 or 1076, so that a zero result

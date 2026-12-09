@@ -993,3 +993,68 @@ test "a64 jit: checkedEntry stop must not inherit previous member's pending AES 
     try t.expectEqual(@as(u64, 0x20000), m.regs.pc);
     try t.expectEqual(sentinel, m.regs.v[0]);
 }
+
+test "a64 jit: scalar FP loads zero upper lanes and FMADD ignores upper lanes" {
+    const ldr_s0_x0: u32 = 0xbd40_0000;
+    const ldr_d0_x0: u32 = 0xfd40_0000;
+    for ([_]u32{ ldr_s0_x0, ldr_d0_x0 }) |word| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, 1);
+            @memcpy(m.at(0x40000)[0..8], &std.mem.toBytes(@as(f64, -3.25)));
+            m.code(0x10000, &.{ word, svc });
+            m.regs.x[0] = 0x40000;
+            m.regs.v[0] = ~@as(u128, 0);
+            m.cpu.probe(0x40000, .read) catch unreachable;
+        }
+        try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+        try t.expectEqual(ms[1].regs.v[0], ms[0].regs.v[0]);
+        if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles >= 1);
+    }
+
+    const fmadd_s0: u32 = 0x1f02_0c20;
+    const fmsub_s0: u32 = 0x1f02_8c20;
+    const fnmadd_s0: u32 = 0x1f22_0c20;
+    const fnmsub_s0: u32 = 0x1f22_8c20;
+    const fmadd_d0: u32 = 0x1f42_0c20;
+    const fmsub_d0: u32 = 0x1f42_8c20;
+    const fnmadd_d0: u32 = 0x1f62_0c20;
+    const fnmsub_d0: u32 = 0x1f62_8c20;
+    const fma_cases = [_]struct { word: u32, dbl: bool }{
+        .{ .word = fmadd_s0, .dbl = false },
+        .{ .word = fmsub_s0, .dbl = false },
+        .{ .word = fnmadd_s0, .dbl = false },
+        .{ .word = fnmsub_s0, .dbl = false },
+        .{ .word = fmadd_d0, .dbl = true },
+        .{ .word = fmsub_d0, .dbl = true },
+        .{ .word = fnmadd_d0, .dbl = true },
+        .{ .word = fnmsub_d0, .dbl = true },
+    };
+    for (fma_cases) |case| {
+        for ([_]u32{ 0, c.FPSR_IXC }) |fpsr| {
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.code(0x10000, &.{ case.word, svc });
+            m.regs.fpsr = fpsr;
+            if (case.dbl) {
+                const sNaN: u128 = 0x7ff0_0000_0000_0001;
+                m.regs.v[1] = (sNaN << 64) | @as(u64, @bitCast(@as(f64, 1.5)));
+                m.regs.v[2] = (@as(u128, 1) << 64) | @as(u64, @bitCast(@as(f64, -2.25)));
+                m.regs.v[3] = (@as(u128, 0xfff8_0000_0000_0001) << 64) | @as(u64, @bitCast(@as(f64, 0.75)));
+            } else {
+                m.regs.v[1] = (@as(u128, 0x7f80_0001) << 96) | (@as(u128, 1) << 32) | @as(u32, @bitCast(@as(f32, 1.5)));
+                m.regs.v[2] = (@as(u128, 0xffc0_0001) << 96) | @as(u32, @bitCast(@as(f32, -2.25)));
+                m.regs.v[3] = (@as(u128, 0x7fff_ffff) << 64) | @as(u32, @bitCast(@as(f32, 0.75)));
+            }
+            const saved = m.regs;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+            const expected = m.regs;
+            m.regs = saved;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            try t.expectEqual(expected.v[0], m.regs.v[0]);
+            try t.expectEqual(expected.fpsr, m.regs.fpsr);
+            if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        }
+    }
+}
