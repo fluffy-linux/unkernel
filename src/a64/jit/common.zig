@@ -30,8 +30,8 @@ const W = jc.W;
 //   13..20   l_t + 0..7: scratch of one op's code (any family; never live
 //            from one op to the next)
 //   21..28   l_alu + 0..7: alu.zig's (lazy flags)
-//   29..32   l_br + 0..3: branch.zig's
-//   33..36   l_mem + 0..3: mem.zig's
+//   29..30   l_br + 0..1: branch.zig's
+//   31..36   l_mem + 0..5: mem.zig's (l_host + 5 cached base host pointers)
 //   37..68   X0..X30, SP (slot s: 37 + s)
 //   69       TPIDR_EL0
 //   70       l_vtmp: with SIMD, the lane value `set` puts into a V register
@@ -59,9 +59,9 @@ pub const n_t = 8;
 pub const l_alu: u32 = 21;
 pub const n_alu = 8;
 pub const l_br: u32 = 29;
-pub const n_br = 4;
-pub const l_mem: u32 = 33;
-pub const n_mem = 4;
+pub const n_br = 2;
+pub const l_mem: u32 = 31;
+pub const n_mem = 6;
 const l_xbase: u32 = 37;
 const l_tpidr: u32 = 69;
 pub const l_vtmp: u32 = 70;
