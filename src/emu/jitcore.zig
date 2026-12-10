@@ -73,6 +73,17 @@ pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
 
 /// Table slots (stub functions) owned by kwemu.
 pub const npool = 1024;
+/// 2-way set-associative transfer cache for chained inter-module exits (`chainOut`).
+pub const xfer_sets = 1024;
+pub const xfer_ways = 2;
+pub const xfer_n = xfer_sets * xfer_ways;
+const xfer_log_cap = 256;
+pub const Xfer = extern struct {
+    pc: u64,
+    /// bits 0..23: target Block offset from cpu; bits 24..31: ninsn;
+    /// bits 32..47: pool slot index; bits 48..63: wasm table index.
+    info: u64,
+};
 /// Module emit buffer.
 pub const buf_size = 32 * 1024;
 /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
@@ -215,10 +226,19 @@ pub const State = if (enabled) extern struct {
     /// Pool entry of the module that runs (or ran last): set by `enter` and
     /// by chained entries (`chainOut`), read by `noteExit`.
     cur_slot: u32,
+    /// Dirty set count in `xfer` (0 = empty, <= xfer_log_cap = listed in `xfer_log`, > = full clear).
+    xfer_log_n: u32,
     /// cap_chain is usable: compiled code enters other modules itself.
     chain: bool,
     /// Per pool entry: its table index - slot_base.
     slot_off: [npool]u16,
+    /// Sets written into `xfer` since the last `clearXfer`.
+    xfer_log: [xfer_log_cap]u16,
+    /// 2-way MRU transfer cache for chained exits (keyed by target pc).
+    xfer: [xfer_sets][xfer_ways]Xfer,
+    /// 1024-bit VPN Bloom filter of pages present in `xfer` (lets `flushRange`
+    /// skip `clearXfer` for data/heap/stack pages).
+    xfer_pages: [16]u64,
     /// Set by `enter`: the entered block; on return, the block the result
     /// code refers to (a region stores the member it left from).
     cur: u64,
@@ -377,12 +397,65 @@ pub fn forgetHost(cpu: *Cpu) void {
         bs[i].jx.hits = 0;
     }
     askHost(st);
+    st.xfer_log_n = xfer_log_cap + 1;
+    clearXfer(cpu);
+}
+
+pub inline fn xferSet(pc: u64) usize {
+    return @intCast(((pc >> 2) ^ (pc >> 13)) & (xfer_sets - 1));
+}
+
+/// Sentinel pc for empty `xfer[s][*]`: guaranteed to hash to a different set,
+/// so no 64-bit target pc (even an unaligned/non-canonical `BR Xn`) can match.
+inline fn emptyXferPc(s: usize) u64 {
+    return if (s == 0) std.math.maxInt(u64) ^ 4 else std.math.maxInt(u64);
+}
+
+pub inline fn xferHasPage(cpu: *const Cpu, vpn: u64) bool {
+    const st = &cpu.priv.jit;
+    if (st.xfer_log_n == 0) return false;
+    return (st.xfer_pages[@intCast((vpn >> 6) & 15)] & (@as(u64, 1) << @intCast(vpn & 63))) != 0;
+}
+
+pub fn clearXfer(cpu: *Cpu) void {
+    const st = &cpu.priv.jit;
+    const n = st.xfer_log_n;
+    if (n == 0) return;
+    const xs: [*]volatile [xfer_ways]Xfer = &st.xfer;
+    if (n <= xfer_log_cap) {
+        for (st.xfer_log[0..n]) |s| {
+            const epc = emptyXferPc(s);
+            xs[s][0].pc = epc;
+            xs[s][1].pc = epc;
+        }
+    } else {
+        for (0..xfer_sets) |s| {
+            const epc = emptyXferPc(s);
+            xs[s][0].pc = epc;
+            xs[s][1].pc = epc;
+        }
+    }
+    const xp: [*]volatile u64 = &st.xfer_pages;
+    for (0..16) |i| xp[i] = 0;
+    st.xfer_log_n = 0;
+}
+
+inline fn dropXfer(cpu: *Cpu, pc: u64) void {
+    if (pc != std.math.maxInt(u64)) {
+        const s = xferSet(pc);
+        const epc = emptyXferPc(s);
+        const set = &cpu.priv.jit.xfer[s];
+        if (set[0].pc == pc) set[0].pc = epc;
+        if (set[1].pc == pc) set[1].pc = epc;
+    }
 }
 
 /// Called by kw_cpu_init after the block has been zeroed.
 pub fn init(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
     askHost(st);
+    st.xfer_log_n = xfer_log_cap + 1;
+    clearXfer(cpu);
     st.region_max = max_members;
     // 0: never (no member counts that many exits)
     st.grow_threshold = if (options.jit_grow == 0) std.math.maxInt(u32) else options.jit_grow;
@@ -494,7 +567,10 @@ fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
     for (&st.members[i]) |*m| {
         if (m.* == 0) continue;
         const b = &cpu.priv.blocks[m.* - 1];
-        if (slotOf(b) == i + 1) b.jx.st = st.threshold; // recompiled when hot again
+        if (slotOf(b) == i + 1) {
+            dropXfer(cpu, b.pc);
+            b.jx.st = st.threshold; // recompiled when hot again
+        }
         m.* = 0;
     }
     st.owner[i] = 0;
@@ -520,6 +596,7 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
 }
 
 noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
+    dropXfer(cpu, b.pc);
     const i = b.jx.st & slot_mask;
     const me: u16 = @intCast(blockIndex(cpu, b) + 1);
     b.jx.st = never;
@@ -622,11 +699,35 @@ pub inline fn loopDone(b: *Block, n: u64) void {
 pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     const s = b.jx.st;
     b.jx.st = s | ref_bit; // referenced (clock)
-    cpu.priv.jit.entries += 1;
-    cpu.priv.jit.cur = @intFromPtr(b);
-    cpu.priv.jit.cur_slot = s & slot_mask;
-    const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&cpu.priv.jit.zero);
-    return pool[s & slot_mask](@intFromPtr(x), @intFromPtr(cpu), irqp, jl);
+    const slot = s & slot_mask;
+    const st = &cpu.priv.jit;
+    const tidx: u64 = @as(u64, st.slot_base) + st.slot_off[slot];
+    const boff: u64 = @intFromPtr(b) - @intFromPtr(cpu);
+    if (tidx < (1 << 16) and boff < (1 << 24) and b.ninsn < 256) {
+        const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, slot) << 32) | (tidx << 48);
+        const xs = xferSet(b.pc);
+        const set = &st.xfer[xs];
+        if (set[0].pc == b.pc) {
+            set[0].info = info;
+        } else {
+            set[1] = set[0];
+            set[0] = .{ .pc = b.pc, .info = info };
+        }
+        const vpn = b.pc >> 12;
+        st.xfer_pages[@intCast((vpn >> 6) & 15)] |= @as(u64, 1) << @intCast(vpn & 63);
+        const n = st.xfer_log_n;
+        if (n < xfer_log_cap) {
+            st.xfer_log[n] = @intCast(xs);
+            st.xfer_log_n = n + 1;
+        } else {
+            st.xfer_log_n = xfer_log_cap + 1;
+        }
+    }
+    st.entries += 1;
+    st.cur = @intFromPtr(b);
+    st.cur_slot = slot;
+    const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
+    return pool[slot](@intFromPtr(x), @intFromPtr(cpu), irqp, jl);
 }
 
 /// Pool entry of the module whose code returned from `enter` (the entered
@@ -1644,6 +1745,8 @@ pub fn Jit(comptime I: type) type {
                     e.close();
                 }
                 const lt = l_tg; // a region local of the core, free at the exit
+                const xfer_off = jit_off + @offsetOf(State, "xfer");
+                const xfer_mask: u64 = (xfer_sets - 1) << 5;
                 // done, but not code_syscall (`run` raises the event)
                 e.get(I.l_code);
                 e.k64(code_done);
@@ -1652,37 +1755,69 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_lt_u);
                 e.open(W.@"if", W.void_t);
                 e.open(W.block, W.void_t); // leave: return to run
-                e.open(W.block, W.void_t); // hit: l_e + blocks_off is the block
-                e.lookupFast(lt);
-                e.op(W.br);
-                e.uleb(1); // leave
-                e.close(); // hit
-                // compiled?
+                // 2-way MRU transfer cache probe (populated by `enter`,
+                // invalidated on TLB flush / slot free / code invalidation):
+                // l_e = cpu + (((l_npc << 3) ^ (l_npc >> 8)) & ((xfer_sets - 1) << 5))
+                e.get(l_cpu);
+                e.get(I.l_npc);
+                e.k64(3);
+                e.op(W.i64_shl);
+                e.get(I.l_npc);
+                e.k64(8);
+                e.op(W.i64_shr_u);
+                e.op(W.i64_xor);
+                e.k64(xfer_mask);
+                e.op(W.i64_and);
+                e.op(W.i64_add);
+                e.set(I.l_e);
+                e.open(W.block, W.void_t); // hit
                 e.get(I.l_e);
                 e.addr();
-                e.mem(W.i64_load32_u, 2, blocks_off + jst_off);
-                e.tee(lt);
-                e.k64(compiled);
-                e.op(W.i64_and);
-                e.op(W.i64_eqz);
+                e.mem(W.i64_load, 3, xfer_off);
+                e.get(I.l_npc);
+                e.op(W.i64_eq);
+                e.open(W.@"if", W.void_t);
+                e.get(I.l_e);
+                e.addr();
+                e.mem(W.i64_load, 3, xfer_off + 8);
+                e.set(lt);
+                e.op(W.br);
+                e.uleb(1); // hit
+                e.close();
+                e.get(I.l_e);
+                e.addr();
+                e.mem(W.i64_load, 3, xfer_off + 16);
+                e.get(I.l_npc);
+                e.op(W.i64_ne);
                 e.op(W.br_if);
-                e.uleb(0);
-                // Growth along exits (`noteExit`), omitted for closed/full/self-loop
-                // modules that can never grow.
-                const tslot = l_next;
+                e.uleb(1); // miss -> leave (return to run, populates xfer)
+                e.get(I.l_e);
+                e.addr();
+                e.mem(W.i64_load, 3, xfer_off + 24);
+                e.set(lt);
+                e.close(); // hit
+                // Hit: lt holds packed target info (boff:24 | ninsn:8 | slot:16 | tidx:16)
                 e.get(lt);
-                e.k64(slot_mask);
+                e.k64(24);
+                e.op(W.i64_shr_u);
+                e.k64(0xff);
                 e.op(W.i64_and);
-                e.set(tslot);
+                e.set(I.l_va); // target ninsn
+                // Open regions count exit-growth hits on targets of another slot.
                 if (can_grow) {
-                    const own = I.l_va;
+                    const own = l_next;
                     const h = l_cur;
-                    const hits_off = blocks_off + @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
+                    const hits_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
                     e.get(l_cpu);
                     e.addr();
                     e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
-                    e.tee(own);
-                    e.get(tslot);
+                    e.set(own);
+                    e.get(lt);
+                    e.k64(32);
+                    e.op(W.i64_shr_u);
+                    e.k64(0xffff);
+                    e.op(W.i64_and);
+                    e.get(own);
                     e.op(W.i64_ne);
                     e.open(W.@"if", W.void_t);
                     e.get(l_cpu);
@@ -1696,7 +1831,12 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_and);
                     e.op(W.i64_eqz);
                     e.open(W.@"if", W.void_t);
-                    e.get(I.l_e);
+                    e.get(l_cpu);
+                    e.get(lt);
+                    e.k64(0xffffff);
+                    e.op(W.i64_and);
+                    e.op(W.i64_add);
+                    e.tee(I.l_e);
                     e.addr();
                     e.mem(W.i64_load32_u, 2, hits_off);
                     e.k64(1);
@@ -1737,152 +1877,51 @@ pub fn Jit(comptime I: type) type {
                     e.close();
                     e.close();
                 }
-                // the budget covers it, nothing stops it (load ninsn once into l_cur)
+                // the budget covers it, nothing stops it
                 e.get(l_jl);
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load16_u, 1, blocks_off + @offsetOf(Block, "ninsn"));
-                e.tee(l_cur);
+                e.get(I.l_va);
                 e.op(W.i64_lt_u);
                 e.op(W.br_if);
                 e.uleb(0);
                 I.poll(e);
                 e.op(W.br_if);
                 e.uleb(0);
-                // charge, referenced (only write on 0->1 to avoid dirtying hot cache lines), cur
+                // charge, cur, cur_slot, tail-call target table slot
                 e.get(l_jl);
-                e.get(l_cur);
+                e.get(I.l_va);
                 e.op(W.i64_sub);
                 e.set(l_jl);
-                e.get(lt);
-                e.k64(ref_bit);
-                e.op(W.i64_and);
-                e.op(W.i64_eqz);
-                e.open(W.@"if", W.void_t);
-                e.get(I.l_e);
-                e.addr();
-                e.get(lt);
-                e.k64(ref_bit);
-                e.op(W.i64_or);
-                e.mem(W.i64_store32, 2, blocks_off + jst_off);
-                e.close();
                 e.get(l_cpu);
                 e.addr();
-                e.get(I.l_e);
-                e.k64(blocks_off);
+                e.get(l_cpu);
+                e.get(lt);
+                e.k64(0xffffff);
+                e.op(W.i64_and);
                 e.op(W.i64_add);
                 e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
                 e.get(l_cpu);
                 e.addr();
-                e.get(tslot);
+                e.get(lt);
+                e.k64(32);
+                e.op(W.i64_shr_u);
+                e.k64(0xffff);
+                e.op(W.i64_and);
                 e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
                 e.statCx(Cx.chained);
                 e.get(l_x);
                 e.get(l_cpu);
                 e.get(l_irq);
                 e.get(l_jl);
-                // table index: slot_base (constant for this instance) + slot_off[tslot]
-                e.get(l_cpu);
-                e.get(tslot);
-                e.k64(1);
-                e.op(W.i64_shl);
-                e.op(W.i64_add);
-                e.addr();
-                if (e.mem32) {
-                    e.mem(W.i32_load16_u, 1, jit_off + @offsetOf(State, "slot_off"));
-                    if (e.slot_base != 0) {
-                        e.k32(@bitCast(e.slot_base));
-                        e.op(W.i32_add);
-                    }
-                } else {
-                    e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "slot_off"));
-                    if (e.slot_base != 0) {
-                        e.k64(e.slot_base);
-                        e.op(W.i64_add);
-                    }
-                }
+                e.get(lt);
+                e.k64(48);
+                e.op(W.i64_shr_u);
+                if (e.mem32) e.op(W.i32_wrap);
                 e.op(0x13); // return_call_indirect
                 e.uleb(0); // type 0
                 e.uleb(0); // table 0
                 e.close(); // leave
                 e.statCx(Cx.chain_left);
                 e.close(); // if done
-            }
-
-            /// THE COPY OF `run`'S BLOCK LOOKUP IN COMPILED CODE (`chainOut`;
-            /// keep it in step with kwemu.Cpu.lookupIn and kwemu.blockSet).
-            /// For the pc in I.l_npc: l_va = cpu + byte offset of pc's
-            /// exec-TLB set (`tlb_x`, 2 ways of XTlb, set (pc >> 12) &
-            /// (sets - 1)); l_e = cpu + byte offset of pc's block-table set
-            /// (`blocks`, `block_ways` ways of Block, set ((pc >> block_pc_shift) ^
-            /// (pc >> block_pc_hi_shift)) & (nsets - 1)); match pc across ways, then
-            /// check once that Block.tgen equals the `gen` of either exec-TLB way of
-            /// the set and branch to depth 0 (hit), or to depth 1 (leave) on miss.
-            fn lookupFast(e: *Emit, lt: u32) void {
-                const ways = kwemu.block_ways;
-                const nsets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "blocks")).array.len / ways;
-                const gen_off = tlb_x_off + @offsetOf(XTlb, "gen");
-                const bs = @sizeOf(Block);
-                // l_va = cpu + exec-TLB set offset, l_e = cpu + block set offset
-                e.get(l_cpu);
-                e.get(I.l_npc);
-                e.k64(12);
-                e.op(W.i64_shr_u);
-                e.k64(xtlb_sets - 1);
-                e.op(W.i64_and);
-                e.k64(2 * @sizeOf(XTlb));
-                e.op(W.i64_mul);
-                e.op(W.i64_add);
-                e.set(I.l_va);
-                e.get(l_cpu);
-                e.get(I.l_npc);
-                e.k64(kwemu.block_pc_shift);
-                e.op(W.i64_shr_u);
-                e.get(I.l_npc);
-                e.k64(kwemu.block_pc_hi_shift);
-                e.op(W.i64_shr_u);
-                e.op(W.i64_xor);
-                e.k64(nsets - 1);
-                e.op(W.i64_and);
-                e.k64(ways * bs);
-                e.op(W.i64_mul);
-                e.op(W.i64_add);
-                e.set(I.l_e);
-                e.open(W.block, W.void_t); // found: l_e has matching pc
-                for (0..ways) |way| {
-                    if (way != 0) {
-                        e.get(I.l_e);
-                        e.k64(bs);
-                        e.op(W.i64_add);
-                        e.set(I.l_e);
-                    }
-                    e.get(I.l_e);
-                    e.addr();
-                    e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "pc"));
-                    e.get(I.l_npc);
-                    e.op(W.i64_eq);
-                    e.op(W.br_if);
-                    e.uleb(0); // found
-                }
-                e.op(W.br);
-                e.uleb(2); // leave (enclosing block depth 1)
-                e.close(); // found
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "tgen"));
-                e.tee(lt);
-                e.get(I.l_va);
-                e.addr();
-                e.mem(W.i64_load, 3, gen_off);
-                e.op(W.i64_eq);
-                e.get(lt);
-                e.get(I.l_va);
-                e.addr();
-                e.mem(W.i64_load, 3, gen_off + @sizeOf(XTlb));
-                e.op(W.i64_eq);
-                e.op(W.i32_or);
-                e.op(W.br_if);
-                e.uleb(0); // hit
             }
 
             /// -Dkwemu-stats: count JitStats.hb[Cx.base + i] (`Cx`).

@@ -141,7 +141,10 @@ const nblocks = block_ways * nsets;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops = 448 * 1024 - dtlb_extra_ops;
+const nops = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops;
+/// Ops given up for the JIT transfer cache (`jc.xfer_n` 16-byte entries + log + page filter)
+/// so `KW_CPU_SIZE` stays unchanged.
+const xfer_extra_ops = if (jc.enabled) jc.xfer_n + 64 else 0;
 /// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
 /// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
 /// KW_CPU_SIZE stays. The nursery shrinks by as much.
@@ -436,6 +439,7 @@ pub const Cpu = extern struct {
             x[i].tag = invalid_tag;
             x[i].gen = 0;
         }
+        if (jc.enabled) jc.clearXfer(self);
         if (rmap_check) self.rmapCheck();
     }
 
@@ -445,6 +449,7 @@ pub const Cpu = extern struct {
         const last = (end - 1) >> page_shift;
         if (last - first >= tlb_n) return self.flushAll();
         var vpn = first;
+        var xhit = false;
         while (true) : (vpn += 1) {
             const i: usize = @intCast(vpn & (tlb_n - 1));
             const d: usize = @intCast(vpn & (dtlb_n - 1));
@@ -457,10 +462,13 @@ pub const Cpu = extern struct {
                 if (x.tag == vpn) {
                     x.tag = invalid_tag;
                     x.gen = 0;
+                    xhit = true;
                 }
             }
+            if (jc.enabled and !xhit and jc.xferHasPage(self, vpn)) xhit = true;
             if (vpn == last) break;
         }
+        if (xhit and jc.enabled) jc.clearXfer(self);
         if (rmap_check) self.rmapCheck();
     }
 
@@ -473,6 +481,7 @@ pub const Cpu = extern struct {
         for (&self.priv.tlb_x) |*e| {
             if (e.gen != 0) e.gen = self.newGen();
         }
+        if (jc.enabled) jc.clearXfer(self);
     }
 
     /// A64 IC IVAU (by VA, to the point of unification; the I-cache is PIPT
@@ -486,16 +495,22 @@ pub const Cpu = extern struct {
     pub fn icInvalidate(self: *Cpu, va: u64) void {
         gx(self, Gx.ic_inval, 1);
         const vpn = va >> page_shift;
+        var xhit = false;
         for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
-            if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
+            if (e.tag == vpn and e.gen != 0) {
+                e.gen = self.newGen();
+                xhit = true;
+            }
         }
         if (self.hostPageOf(va)) |page| {
             if (self.isMarked(page)) {
+                xhit = true;
                 for (&self.priv.tlb_x) |*e| {
                     if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
                 }
             }
         }
+        if (xhit and jc.enabled) jc.clearXfer(self);
         self.priv.smc = 1;
     }
 
@@ -805,12 +820,15 @@ pub const Cpu = extern struct {
     /// Retire the exec-TLB generations of every mapping of host `page`: its
     /// blocks are revalidated (same raw words) before they run again.
     fn unmarkPage(self: *Cpu, page: u64) void {
+        var any = false;
         for (&self.priv.tlb_x) |*e| {
             if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
                 gx(self, Gx.cs_retired, 1);
                 e.gen = self.newGen();
+                any = true;
             }
         }
+        if (jc.enabled) jc.clearXfer(self);
     }
 
     /// A store of `len` bytes at host address `host` (in a code-flagged
@@ -862,6 +880,7 @@ pub const Cpu = extern struct {
         }
         gx(self, Gx.mark_drops, 1);
         m.* = .{ .key = 0, .mask = 0 };
+        if (jc.enabled) jc.clearXfer(self);
     }
 
     /// Drop every decoded block and all compiled code (kw_cpu_init,
@@ -869,7 +888,10 @@ pub const Cpu = extern struct {
     pub fn resetCache(self: *Cpu) void {
         count(self, "resets", 1);
         if (stats_on) for (&self.priv.blocks) |*b| a64_tier.axLost(self, b, true);
-        if (jc.enabled) jc.releaseAll(self);
+        if (jc.enabled) {
+            jc.releaseAll(self);
+            jc.clearXfer(self);
+        }
         // Volatile stores: no memset import in the wasm object.
         const bs: [*]volatile Block = &self.priv.blocks;
         for (0..nblocks) |i| {
@@ -928,6 +950,7 @@ pub const Cpu = extern struct {
             if (m.mask != 0) self.rmapFlag(m.key & ~page_mask);
         }
         if (rmap_check) self.rmapCheck();
+        if (jc.enabled) jc.clearXfer(self);
         self.priv.ops_used = 0;
     }
 
@@ -937,7 +960,10 @@ pub const Cpu = extern struct {
     /// until the next nursery reset (marks may cover more than decoded code).
     pub fn resetTenured(self: *Cpu) void {
         if (stats_on) a64_tier.axTenReset(self);
-        if (jc.enabled) jc.releaseAll(self);
+        if (jc.enabled) {
+            jc.releaseAll(self);
+            jc.clearXfer(self);
+        }
         const bs: [*]volatile Block = &self.priv.blocks;
         for (0..nblocks) |i| {
             if (bs[i].pc == std.math.maxInt(u64) or bs[i].op == op_gone) continue;
