@@ -997,6 +997,9 @@ pub const Region = struct {
     /// cluster holds it) and its position in that function's `br_table`.
     cl: [max_members]u8 = undefined,
     pos: [max_members]u8 = undefined,
+    /// Byte offset in `State.buf` of each member's 5-byte padded `b.op`
+    /// i32.const in `checkedEntry`, patched after `tenure` succeeds.
+    op_patch: [max_members]usize = undefined,
 
     pub fn block(rg: *const Region, m: usize) *const Block {
         return &rg.cpu.priv.blocks[rg.idx[m]];
@@ -1193,6 +1196,15 @@ pub fn Jit(comptime I: type) type {
                     v >>= 7;
                     if ((v == 0 and b & 0x40 == 0) or (v == -1 and b & 0x40 != 0)) return e.op(b);
                     e.op(b | 0x80);
+                }
+            }
+            /// Patch a 5-byte padded signed LEB128 i32 at `at`.
+            pub fn patchSleb32(buf: *[buf_size]u8, at: usize, v0: i32) void {
+                var v: i64 = v0;
+                for (0..5) |i| {
+                    const b: u8 = @truncate(@as(u64, @bitCast(v)) & 0x7f);
+                    v >>= 7;
+                    buf[at + i] = if (i < 4) b | 0x80 else b;
                 }
             }
             /// A 5-byte (padded) u32 LEB placeholder; returns its position.
@@ -1955,64 +1967,77 @@ pub fn Jit(comptime I: type) type {
             // emits strictly less, so this ends; a module that did not fit is never
             // handed to the host. The code does not depend on the pool entry, so it
             // is emitted before one is taken.
-            // Members' code is checked against their op number (`checkedEntry`),
-            // which must outlive nursery resets: their ops move to the tenured
-            // ring first. Making room there drops its oldest blocks, which may
-            // be members (tenured before): those are left out, and nothing is
-            // compiled if b is one.
-            for (rg.idx[0..rg.n]) |x| {
-                const m = &cpu.priv.blocks[x];
-                cpu.tenure(m, I.slots(m));
-            }
-            if (b.op == kwemu.op_gone) return;
-            var kept: usize = 0;
-            for (rg.idx[0..rg.n]) |x| {
-                if (cpu.priv.blocks[x].op == kwemu.op_gone) continue;
-                rg.idx[kept] = x;
-                kept += 1;
-            }
-            rg.n = kept;
-            const saved_idx = rg.idx;
+            // Emit first, and tenure only the members that actually fit in the
+            // emit buffer: avoids evicting live tenured blocks for members that
+            // overflow and are dropped. Each member's `checkedEntry` reserves a
+            // 5-byte i32.const for its op number, patched once tenured.
             var closed = false;
             var limit: usize = b.n;
-            const len = while (true) {
-                var work_rg = rg.*;
-                if (work_rg.n > 1) orderRegionRpo(cpu, &work_rg);
-                const b0 = if (work_rg.n > 1) work_rg.block(0) else b;
-                if (emitModuleClosed(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit, closed)) |n| {
-                    if (work_rg.n > 1) rg.idx = work_rg.idx;
-                    break n;
-                } else |e| switch (e) {
-                    error.Unsupported => {
-                        if (hot) b.jx.st = never;
-                        st.skips += 1;
-                        return;
-                    },
-                    error.Overflow => {
-                        closed = true;
-                        if (grow) |g| {
-                            if (rg.n > min_grow_n) {
-                                rg.n = @max(min_grow_n, rg.n - 1);
-                                continue;
+            var len: usize = 0;
+            while (true) {
+                const saved_idx = rg.idx;
+                len = while (true) {
+                    var work_rg = rg.*;
+                    if (work_rg.n > 1) orderRegionRpo(cpu, &work_rg);
+                    const b0 = if (work_rg.n > 1) work_rg.block(0) else b;
+                    if (emitModuleClosed(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit, closed)) |n| {
+                        if (work_rg.n > 1) {
+                            rg.idx = work_rg.idx;
+                            rg.op_patch = work_rg.op_patch;
+                        }
+                        break n;
+                    } else |e| switch (e) {
+                        error.Unsupported => {
+                            if (hot) b.jx.st = never;
+                            st.skips += 1;
+                            return;
+                        },
+                        error.Overflow => {
+                            closed = true;
+                            rg.idx = saved_idx;
+                            if (grow) |g| {
+                                if (rg.n > min_grow_n) {
+                                    rg.n = @max(min_grow_n, rg.n - 1);
+                                    continue;
+                                }
+                                st.page[g] |= page_closed;
+                                return;
                             }
-                            st.page[g] |= page_closed;
-                            return;
-                        }
-                        rg.idx = saved_idx;
-                        if (rg.n > 1) {
-                            rg.n = if (rg.n > 4) rg.n * 3 / 4 else rg.n - 1;
-                            st.shortened += 1;
-                        } else if (limit > 1) {
-                            limit = limit * 3 / 4;
-                            st.shortened += 1;
-                        } else {
-                            b.jx.st = never;
-                            st.fails += 1;
-                            return;
-                        }
-                    },
+                            if (rg.n > 1) {
+                                rg.n = if (rg.n > 4) rg.n * 3 / 4 else rg.n - 1;
+                                st.shortened += 1;
+                            } else if (limit > 1) {
+                                limit = limit * 3 / 4;
+                                st.shortened += 1;
+                            } else {
+                                b.jx.st = never;
+                                st.fails += 1;
+                                return;
+                            }
+                        },
+                    }
+                };
+                for (rg.idx[0..rg.n]) |x| {
+                    const m = &cpu.priv.blocks[x];
+                    cpu.tenure(m, I.slots(m));
                 }
-            };
+                if (b.op == kwemu.op_gone) return;
+                var kept: usize = 0;
+                for (rg.idx[0..rg.n]) |x| {
+                    if (cpu.priv.blocks[x].op == kwemu.op_gone) continue;
+                    rg.idx[kept] = x;
+                    kept += 1;
+                }
+                if (kept == rg.n) break;
+                // Rare: tenuring a new member evicted an already-tenured member
+                // of this region; re-emit once with the surviving members.
+                rg.n = kept;
+            }
+            if (rg.n > 1) {
+                for (0..rg.n) |m| {
+                    Emit.patchSleb32(&st.buf, rg.op_patch[m], @bitCast(cpu.priv.blocks[rg.idx[m]].op));
+                }
+            }
             if (grow) |g| {
                 // (Making room in the tenured ring may have freed it already.)
                 if (st.owner[g] != 0) freeSlot(cpu, g, .exit_grow);
@@ -2777,12 +2802,11 @@ pub fn Jit(comptime I: type) type {
             e.op(W.i64_shr_u);
             e.k64(0xff);
             e.op(W.i64_and);
-            e.set(l_next);
+            e.tee(l_next);
             e.k64(1);
             e.get(l_next);
             e.op(W.i64_shl);
-            e.set(l_g);
-            e.get(l_next);
+            e.set(l_g); // the entered member is checked (run looked it up)
             e.k64(1);
             e.op(W.i64_shl);
             e.k64(1);
@@ -2886,7 +2910,9 @@ pub fn Jit(comptime I: type) type {
             e.get(l_cpu);
             e.addr();
             e.mem(W.i32_load, 2, at + @offsetOf(Block, "op"));
-            e.k32(@bitCast(b.op));
+            e.op(W.i32_const);
+            rg.op_patch[m] = e.reserve();
+            if (e.ok) Emit.patchSleb32(e.buf, rg.op_patch[m], @bitCast(b.op));
             e.op(W.i32_ne);
             const set: u64 = tlb_x_off + 2 * ((b.pc >> 12) % xtlb_sets) * @sizeOf(XTlb) + @offsetOf(XTlb, "gen");
             e.get(l_cpu);

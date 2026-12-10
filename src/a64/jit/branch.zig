@@ -288,9 +288,18 @@ pub fn clusterEdges(o: Op, b: *const Block) Edges {
     };
 }
 
+/// Whether block `tb` starts immediately after a BL or BLR (a plausible RET
+/// return site). Page-start blocks (offset 0) return true conservatively.
+fn isCallReturnSite(tb: *const Block) bool {
+    if (tb.pc & 0xfff == 0) return true;
+    const prev = kwemu.Cpu.hostRead(u32, tb.host - 4);
+    return (prev & 0xfc00_0000 == 0x9400_0000) or (prev & 0xffff_fc1f == 0xd63f_0000);
+}
+
 /// After member b's terminator `last`: handle indirect jumps (comparing l_npc
-/// with every member) and report whether `branch.emit` already left on every path
-/// (so `emitMember` can omit the trailing `region_out` + `brExit`).
+/// with every member; RET only compares with call return sites) and report
+/// whether `branch.emit` already left on every path (so `emitMember` can omit
+/// the trailing `region_out` + `brExit`).
 pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
     switch (last.h) {
         .b, .bl, .goto => return last.imm == b.pc or rg.memberAt(last.imm) != null,
@@ -298,7 +307,15 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
             if (last.imm == b.pc) return rg.memberAt(b.end_pc) != null;
             return rg.memberAt(last.imm) != null and rg.memberAt(b.end_pc) != null;
         },
-        .br, .blr => {
+        .br => {
+            if (last.d != 0) {
+                for (0..rg.n) |t| if (isCallReturnSite(rg.block(t))) e.targetIf(rg, t);
+            } else {
+                for (0..rg.n) |t| e.targetIf(rg, t);
+            }
+            return false;
+        },
+        .blr => {
             for (0..rg.n) |t| e.targetIf(rg, t);
             return false;
         },
