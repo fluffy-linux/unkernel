@@ -416,29 +416,47 @@ pub inline fn newBlock(cpu: *Cpu) BlockState {
     return .{ .st = cpu.priv.jit.threshold };
 }
 
-/// Block-table replacement (kwemu lookupSlow): of a set's two ways, the one
-/// with less to lose: an empty way, else the one with less countdown
-/// progress (compiled counts as more than any); `alt` decides a tie. The
-/// way that stays loses half its progress, so a block that stopped running
+/// Block-table replacement (kwemu lookupSlow): of a set's ways, the one
+/// with less to lose: an empty way, else the one with least countdown
+/// progress (compiled counts as more than any); `alt` breaks ties by rotating
+/// through the ways. On a real eviction (all ways occupied), surviving
+/// counting ways lose half their progress, so a block that stopped running
 /// does not keep its way for ever.
-pub fn victim(cpu: *Cpu, ways: *[2]Block, alt: u8) usize {
-    const h0 = heatOf(cpu, &ways[0]);
-    const h1 = heatOf(cpu, &ways[1]);
-    if (h0 == h1) {
-        if (kwemu.stats_on and h0 == std.math.maxInt(u32)) kwemu.gx(cpu, kwemu.Gx.v_both_compiled, 1);
-        return alt;
+pub fn victim(cpu: *Cpu, ways: *[kwemu.block_ways]Block, alt: u8) usize {
+    const start: usize = alt & (kwemu.block_ways - 1);
+    var w: usize = start;
+    var min_h: u32 = std.math.maxInt(u32);
+    var any_compiled = false;
+    for (0..kwemu.block_ways) |k| {
+        const i = (start + k) & (kwemu.block_ways - 1);
+        const h = heatOf(cpu, &ways[i]);
+        if (h == std.math.maxInt(u32)) any_compiled = true;
+        if (h < min_h) {
+            min_h = h;
+            w = i;
+        }
     }
-    const w: usize = @intFromBool(h1 < h0);
-    const keep = &ways[1 - w];
-    const s = keep.jx.st;
-    if (kwemu.stats_on and s >= compiled and @min(h0, h1) != 0) {
+    if (min_h == std.math.maxInt(u32)) {
+        if (kwemu.stats_on) kwemu.gx(cpu, kwemu.Gx.v_both_compiled, 1);
+        return start;
+    }
+    if (ways[w].pc == std.math.maxInt(u64)) return w; // empty way: not an eviction
+    if (kwemu.stats_on and any_compiled and min_h != 0) {
         kwemu.gx(cpu, kwemu.Gx.v_by_compiled, 1);
-        kwemu.gx(cpu, kwemu.Gx.v_by_compiled_lost, @min(h0, h1));
+        kwemu.gx(cpu, kwemu.Gx.v_by_compiled_lost, min_h);
     }
-    if (s != never and s < compiled) {
-        kwemu.gx(cpu, kwemu.Gx.v_halved, 1);
-        kwemu.gx(cpu, kwemu.Gx.v_halved_lost, (cpu.priv.jit.threshold -| s) / 2);
-        keep.jx.st = s + (cpu.priv.jit.threshold -| s) / 2;
+    const thresh = cpu.priv.jit.threshold;
+    // Halve only one surviving counting way (matching 2-way's 1-block decay
+    // rate so abandoned blocks still age out without starving active ones).
+    for (1..kwemu.block_ways) |k| {
+        const keep = &ways[(w + k) & (kwemu.block_ways - 1)];
+        const s = keep.jx.st;
+        if (s != never and s < compiled) {
+            kwemu.gx(cpu, kwemu.Gx.v_halved, 1);
+            kwemu.gx(cpu, kwemu.Gx.v_halved_lost, (thresh -| s) / 2);
+            keep.jx.st = s + (thresh -| s) / 2;
+            break;
+        }
     }
     return w;
 }
@@ -1784,16 +1802,13 @@ pub fn Jit(comptime I: type) type {
             /// For the pc in I.l_npc: l_va = cpu + byte offset of pc's
             /// exec-TLB set (`tlb_x`, 2 ways of XTlb, set (pc >> 12) &
             /// (sets - 1)); l_e = cpu + byte offset of pc's block-table set
-            /// (`blocks`, 2 ways of Block, set ((pc >> 1) ^ (pc >> 15)) &
-            /// (nsets - 1)); then for way 0, way 1 (l_e advanced by one
-            /// Block): branch to the enclosing block (depth 0) with l_e at
-            /// the way if Block.pc == pc and Block.tgen equals the `gen` of
-            /// either exec-TLB way of the set; else fall through. Assumes:
-            /// blocks are keyed by virtual pc alone, a generation is unique to
-            /// one exec-TLB fill (so tgen == gen means valid under the live
-            /// fill), no host addresses. `lt` is a scratch local.
+            /// (`blocks`, `block_ways` ways of Block, set ((pc >> block_pc_shift) ^
+            /// (pc >> block_pc_hi_shift)) & (nsets - 1)); match pc across ways, then
+            /// check once that Block.tgen equals the `gen` of either exec-TLB way of
+            /// the set and branch to depth 0 (hit), or to depth 1 (leave) on miss.
             fn lookupFast(e: *Emit, lt: u32) void {
-                const nsets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "blocks")).array.len / 2;
+                const ways = kwemu.block_ways;
+                const nsets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "blocks")).array.len / ways;
                 const gen_off = tlb_x_off + @offsetOf(XTlb, "gen");
                 const bs = @sizeOf(Block);
                 // l_va = cpu + exec-TLB set offset, l_e = cpu + block set offset
@@ -1809,20 +1824,21 @@ pub fn Jit(comptime I: type) type {
                 e.set(I.l_va);
                 e.get(l_cpu);
                 e.get(I.l_npc);
-                e.k64(1);
+                e.k64(kwemu.block_pc_shift);
                 e.op(W.i64_shr_u);
                 e.get(I.l_npc);
-                e.k64(15);
+                e.k64(kwemu.block_pc_hi_shift);
                 e.op(W.i64_shr_u);
                 e.op(W.i64_xor);
                 e.k64(nsets - 1);
                 e.op(W.i64_and);
-                e.k64(2 * bs);
+                e.k64(ways * bs);
                 e.op(W.i64_mul);
                 e.op(W.i64_add);
                 e.set(I.l_e);
-                for (0..2) |way| {
-                    if (way == 1) {
+                e.open(W.block, W.void_t); // found: l_e has matching pc
+                for (0..ways) |way| {
+                    if (way != 0) {
                         e.get(I.l_e);
                         e.k64(bs);
                         e.op(W.i64_add);
@@ -1833,24 +1849,28 @@ pub fn Jit(comptime I: type) type {
                     e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "pc"));
                     e.get(I.l_npc);
                     e.op(W.i64_eq);
-                    e.get(I.l_e);
-                    e.addr();
-                    e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "tgen"));
-                    e.tee(lt);
-                    e.get(I.l_va);
-                    e.addr();
-                    e.mem(W.i64_load, 3, gen_off);
-                    e.op(W.i64_eq);
-                    e.get(lt);
-                    e.get(I.l_va);
-                    e.addr();
-                    e.mem(W.i64_load, 3, gen_off + @sizeOf(XTlb));
-                    e.op(W.i64_eq);
-                    e.op(W.i32_or);
-                    e.op(W.i32_and);
                     e.op(W.br_if);
-                    e.uleb(0); // hit
+                    e.uleb(0); // found
                 }
+                e.op(W.br);
+                e.uleb(2); // leave (enclosing block depth 1)
+                e.close(); // found
+                e.get(I.l_e);
+                e.addr();
+                e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "tgen"));
+                e.tee(lt);
+                e.get(I.l_va);
+                e.addr();
+                e.mem(W.i64_load, 3, gen_off);
+                e.op(W.i64_eq);
+                e.get(lt);
+                e.get(I.l_va);
+                e.addr();
+                e.mem(W.i64_load, 3, gen_off + @sizeOf(XTlb));
+                e.op(W.i64_eq);
+                e.op(W.i32_or);
+                e.op(W.br_if);
+                e.uleb(0); // hit
             }
 
             /// -Dkwemu-stats: count JitStats.hb[Cx.base + i] (`Cx`).
@@ -2578,7 +2598,7 @@ pub fn Jit(comptime I: type) type {
         /// compiled, compilable, no self-loop.
         fn candidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
             const set = kwemu.blockSet(t);
-            for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
+            for (cpu.priv.blocks[set..][0..kwemu.block_ways], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if ((t ^ b.pc) >> 12 == 0) {
                     if (c.tgen != b.tgen or c.host >> 12 != b.host >> 12) continue;

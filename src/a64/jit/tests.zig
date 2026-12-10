@@ -557,7 +557,7 @@ test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     // after a reset: 5 passes charged in all, not just the last pass.
     const pc: u64 = 0x40000;
     const set = kwemu.blockSet(pc);
-    const blk = for (m.cpu.priv.blocks[set..][0..2]) |*x| {
+    const blk = for (m.cpu.priv.blocks[set..][0..kwemu.block_ways]) |*x| {
         if (x.pc == pc) break x;
     } else return error.TestUnexpectedResult;
     try t.expectEqual(@as(u32, 1000 - 5 * (chain_adds + 1)), blk.jx.st);
