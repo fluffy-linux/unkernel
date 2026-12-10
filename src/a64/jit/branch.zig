@@ -131,7 +131,61 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.open(W.@"if", W.void_t);
                 e.backEdge(at.b);
                 e.close();
-                e.exit(at.b.end_pc, jc.code_done);
+                if (e.rg) |rg| {
+                    if (rg.memberAt(at.b.end_pc)) |t| {
+                        e.toMember(rg, t);
+                    } else {
+                        e.exit(at.b.end_pc, jc.code_done);
+                    }
+                } else {
+                    e.exit(at.b.end_pc, jc.code_done);
+                }
+            } else if (e.rg) |rg| {
+                const t_taken = rg.memberAt(o.imm);
+                const t_fall = rg.memberAt(at.b.end_pc);
+                if (t_taken == null and t_fall == null) {
+                    jit.sync(e);
+                    e.k64(o.imm);
+                    e.k64(at.b.end_pc);
+                    taken(e, o);
+                    e.op(W.select);
+                    e.set(cm.l_npc);
+                    e.k64(jc.code_done);
+                    e.set(cm.l_code);
+                } else if (t_taken != null and t_fall != null) {
+                    // Put the immediately-next member (cur + 1) on the fall-through
+                    // arm so V8 lowers its forward `br` to a zero-instruction fall-through.
+                    const pos_cur: usize = if (e.v2) rg.pos[rg.cur] else rg.cur;
+                    const pos_tk: usize = if (e.v2) rg.pos[t_taken.?] else t_taken.?;
+                    const same_cl_tk = !e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
+                    if (same_cl_tk and pos_tk == pos_cur + 1) {
+                        taken(e, o);
+                        e.op(W.i32_eqz);
+                        e.open(W.@"if", W.void_t);
+                        e.toMember(rg, t_fall.?);
+                        e.close();
+                        e.toMember(rg, t_taken.?);
+                    } else {
+                        taken(e, o);
+                        e.open(W.@"if", W.void_t);
+                        e.toMember(rg, t_taken.?);
+                        e.close();
+                        e.toMember(rg, t_fall.?);
+                    }
+                } else if (t_taken) |t| {
+                    taken(e, o);
+                    e.open(W.@"if", W.void_t);
+                    e.toMember(rg, t);
+                    e.close();
+                    e.exit(at.b.end_pc, jc.code_done);
+                } else {
+                    taken(e, o);
+                    e.op(W.i32_eqz);
+                    e.open(W.@"if", W.void_t);
+                    e.toMember(rg, t_fall.?);
+                    e.close();
+                    e.exit(o.imm, jc.code_done);
+                }
             } else {
                 jit.sync(e);
                 e.k64(o.imm);
@@ -153,7 +207,13 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.k64(at.b.end_pc);
                 cm.set(e, 30);
             }
-            if (at.self_loop) e.backEdge(at.b) else e.exit(o.imm, jc.code_done);
+            if (at.self_loop) {
+                e.backEdge(at.b);
+            } else if (e.rg) |rg| {
+                if (rg.memberAt(o.imm)) |t| e.toMember(rg, t) else e.exit(o.imm, jc.code_done);
+            } else {
+                e.exit(o.imm, jc.code_done);
+            }
         },
         .br, .blr => {
             jit.sync(e);
@@ -228,18 +288,21 @@ pub fn clusterEdges(o: Op, b: *const Block) Edges {
     };
 }
 
-/// After member b's terminator `last` (which set l_npc): continue at the
-/// members it may reach (an indirect one compares with every member).
-pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {
+/// After member b's terminator `last`: handle indirect jumps (comparing l_npc
+/// with every member) and report whether `branch.emit` already left on every path
+/// (so `emitMember` can omit the trailing `region_out` + `brExit`).
+pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
     switch (last.h) {
-        .b, .bl, .goto => if (rg.memberAt(last.imm)) |t| e.toMember(rg, t),
+        .b, .bl, .goto => return last.imm == b.pc or rg.memberAt(last.imm) != null,
         .bcond, .cbz, .tbz => {
-            for ([_]u64{ last.imm, b.end_pc }) |pt| {
-                if (rg.memberAt(pt)) |t| e.targetIf(rg, t);
-            }
+            if (last.imm == b.pc) return rg.memberAt(b.end_pc) != null;
+            return rg.memberAt(last.imm) != null and rg.memberAt(b.end_pc) != null;
         },
-        .br, .blr => for (0..rg.n) |t| e.targetIf(rg, t),
-        else => {},
+        .br, .blr => {
+            for (0..rg.n) |t| e.targetIf(rg, t);
+            return false;
+        },
+        else => return false,
     }
 }
 

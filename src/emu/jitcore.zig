@@ -968,8 +968,9 @@ pub const Region = struct {
     cpu: *Cpu,
     n: usize = 0,
     idx: [max_members]u32 = undefined,
-    /// Member being emitted.
+    /// Member being emitted, and number of members in the current `emitMembersOf` list.
     cur: usize = 0,
+    k: usize = 0,
     /// Nesting levels of the dispatch loop and of the current member's loop.
     top: u32 = 0,
     self: u32 = 0,
@@ -1461,12 +1462,22 @@ pub fn Jit(comptime I: type) type {
                 }
                 if ((rg.block(t).pc ^ rg.block(rg.cur).pc) >> 12 != 0) e.statInc(Jx.region_cross);
                 if (e.v2 and rg.cl[t] != rg.cl[rg.cur]) return e.transferV2(rg, t);
-                e.k64(2 * @as(u64, if (e.v2) rg.pos[t] else t));
-                e.set(l_next);
+                const pos_cur: usize = if (e.v2) rg.pos[rg.cur] else rg.cur;
+                const pos_t: usize = if (e.v2) rg.pos[t] else t;
                 e.site = 2;
                 I.sync(e);
-                e.op(W.br);
-                e.uleb(e.nest - rg.top);
+                if (pos_t > pos_cur) {
+                    // Structured forward branch directly to member t's checked entry,
+                    // bypassing the dispatch loop and br_table indirect jump.
+                    const nest_target = rg.top + 2 * @as(u32, @intCast(rg.k)) - 2 * @as(u32, @intCast(pos_t));
+                    e.op(W.br);
+                    e.uleb(e.nest - nest_target);
+                } else {
+                    e.k64(2 * @as(u64, pos_t));
+                    e.set(l_next);
+                    e.op(W.br);
+                    e.uleb(e.nest - rg.top);
+                }
             }
 
             /// Code ran that may have changed blocks or exec-TLB entries (an
@@ -1561,7 +1572,7 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_add);
                     e.set(l_jl);
                 }
-                if (rg.memberAt(pc)) |t| e.toMember(rg, t);
+                if (rg.memberAt(pc)) |t| return e.toMember(rg, t);
                 e.statInc(Jx.region_out);
                 e.exit(pc, code_done_side);
                 e.brExit();
@@ -2598,6 +2609,7 @@ pub fn Jit(comptime I: type) type {
         /// one v2 cluster, where member list[i] has position i), from l_next.
         fn emitMembersOf(e: *Emit, cpu: *Cpu, rg: *Region, list: []const u8) void {
             const k = list.len;
+            rg.k = k;
             e.open(W.loop, W.void_t);
             rg.top = e.nest;
             for (0..2 * k) |_| e.open(W.block, W.void_t);
@@ -2641,10 +2653,12 @@ pub fn Jit(comptime I: type) type {
             if (u < all.len) {
                 e.handBack(u, pc);
             } else {
-                // The terminator set l_npc (and l_code = done): continue at a member.
-                I.memberTail(e, rg, b, all[all.len - 1]);
-                e.statInc(Jx.region_out);
-                e.brExit();
+                // Direct region terminators already branched on every path; indirect
+                // and leaving terminators finish through memberTail + region_out.
+                if (!I.memberTail(e, rg, b, all[all.len - 1])) {
+                    e.statInc(Jx.region_out);
+                    e.brExit();
+                }
             }
             e.close();
         }
