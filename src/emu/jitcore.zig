@@ -1465,7 +1465,7 @@ pub fn Jit(comptime I: type) type {
                 const pos_cur: usize = if (e.v2) rg.pos[rg.cur] else rg.cur;
                 const pos_t: usize = if (e.v2) rg.pos[t] else t;
                 e.site = 2;
-                I.sync(e);
+                if (@hasDecl(I, "syncToMember")) I.syncToMember(e, t) else I.sync(e);
                 if (pos_t > pos_cur) {
                     // Structured forward branch directly to member t's checked entry,
                     // bypassing the dispatch loop and br_table indirect jump.
@@ -1939,10 +1939,17 @@ pub fn Jit(comptime I: type) type {
                 kept += 1;
             }
             rg.n = kept;
+            const saved_idx = rg.idx;
             var closed = false;
             var limit: usize = b.n;
             const len = while (true) {
-                if (emitModule(cpu, b, if (rg.n > 1) rg else null, &limit)) |n| break n else |e| switch (e) {
+                var work_rg = rg.*;
+                if (work_rg.n > 1) orderRegionRpo(cpu, &work_rg);
+                const b0 = if (work_rg.n > 1) work_rg.block(0) else b;
+                if (emitModule(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit)) |n| {
+                    if (work_rg.n > 1) rg.idx = work_rg.idx;
+                    break n;
+                } else |e| switch (e) {
                     error.Unsupported => {
                         if (hot) b.jx.st = never;
                         st.skips += 1;
@@ -1954,6 +1961,7 @@ pub fn Jit(comptime I: type) type {
                             st.page[g] |= page_closed;
                             return;
                         }
+                        rg.idx = saved_idx;
                         if (rg.n > 1) {
                             rg.n = if (rg.n > 4) rg.n * 3 / 4 else rg.n - 1;
                             st.shortened += 1;
@@ -2150,7 +2158,8 @@ pub fn Jit(comptime I: type) type {
         pub fn emitModule(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize) Error!usize {
             const all = I.ops(cpu, b);
             var u: usize = 0;
-            while (u < all.len and u < limit.* and I.supported(all[u])) u += 1;
+            const lim = if (rg != null) all.len else limit.*;
+            while (u < all.len and u < lim and I.supported(all[u])) u += 1;
             if (u == 0) return error.Unsupported;
             limit.* = u;
             if (rg) |r| if (cpu.priv.jit.caps & cap_v2 != 0) {
@@ -2560,6 +2569,93 @@ pub fn Jit(comptime I: type) type {
             }
         }
 
+        /// Reorder `rg.idx[0..rg.n]` in reverse post-order (RPO) over static edges so
+        /// non-back-edges go forward (`pos_t > pos_cur` -> direct structured `br`) and
+        /// fall-through successors land immediately after their predecessor (`pos + 1` ->
+        /// zero-instruction fall-through).
+        fn orderRegionRpo(cpu: *Cpu, rg: *Region) void {
+            const n = rg.n;
+            if (n < 2) return;
+            var edges: [max_members][8]u8 = undefined;
+            var n_ed: [max_members]u8 = @splat(0);
+            var in_deg: [max_members]u8 = @splat(0);
+            for (0..n) |m| {
+                const blk = rg.block(m);
+                const all = I.ops(cpu, blk);
+                var u: usize = 0;
+                while (u < all.len and I.supported(all[u])) u += 1;
+                var seen: u32 = @as(u32, 1) << @intCast(m);
+                var fall_m: ?u8 = null;
+                for (all[0..u]) |o| {
+                    const ts = I.targets(o, blk);
+                    for (ts, 0..) |t_opt, ti| {
+                        const pc = t_opt orelse continue;
+                        const t = rg.memberAt(pc) orelse continue;
+                        const tb = @as(u32, 1) << @intCast(t);
+                        if (seen & tb != 0) continue;
+                        seen |= tb;
+                        in_deg[t] +|= 1;
+                        // Visit branch targets first and fall-through last in DFS so
+                        // fall-through lands at pos + 1 in reverse post-order.
+                        if (ti == 1 and pc == blk.end_pc) {
+                            fall_m = @intCast(t);
+                        } else if (n_ed[m] < 7) {
+                            edges[m][n_ed[m]] = @intCast(t);
+                            n_ed[m] += 1;
+                        }
+                    }
+                }
+                if (fall_m) |fm| {
+                    edges[m][n_ed[m]] = fm;
+                    n_ed[m] += 1;
+                }
+            }
+            var visited: u32 = 0;
+            var post: [max_members]u8 = undefined;
+            var n_post: usize = 0;
+            var stack_m: [max_members]u8 = undefined;
+            var stack_i: [max_members]u8 = undefined;
+            const dfs = struct {
+                fn run(start: usize, vis: *u32, ed: *const [max_members][8]u8, ned: *const [max_members]u8, po: *[max_members]u8, npo: *usize, sm: *[max_members]u8, si: *[max_members]u8) void {
+                    const sb = @as(u32, 1) << @intCast(start);
+                    if (vis.* & sb != 0) return;
+                    vis.* |= sb;
+                    var sp: usize = 1;
+                    sm[0] = @intCast(start);
+                    si[0] = 0;
+                    while (sp > 0) {
+                        const cur = sm[sp - 1];
+                        const ei = si[sp - 1];
+                        if (ei < ned[cur]) {
+                            si[sp - 1] = ei + 1;
+                            const nxt = ed[cur][ei];
+                            const nb = @as(u32, 1) << @intCast(nxt);
+                            if (vis.* & nb == 0) {
+                                vis.* |= nb;
+                                sm[sp] = nxt;
+                                si[sp] = 0;
+                                sp += 1;
+                            }
+                        } else {
+                            po[npo.*] = cur;
+                            npo.* += 1;
+                            sp -= 1;
+                        }
+                    }
+                }
+            };
+            if (in_deg[0] == 0) dfs.run(0, &visited, &edges, &n_ed, &post, &n_post, &stack_m, &stack_i);
+            for (1..n) |m| {
+                if (in_deg[m] == 0) dfs.run(m, &visited, &edges, &n_ed, &post, &n_post, &stack_m, &stack_i);
+            }
+            for (0..n) |m| {
+                dfs.run(m, &visited, &edges, &n_ed, &post, &n_post, &stack_m, &stack_i);
+            }
+            var new_idx: [max_members]u32 = undefined;
+            for (0..n) |i| new_idx[i] = rg.idx[post[n - 1 - i]];
+            for (0..n) |i| rg.idx[i] = new_idx[i];
+        }
+
         /// OR the register usage of members 1.. into `use` (member 0 is the block
         /// emitModule was called for).
         fn regionUse(cpu: *Cpu, rg: *const Region, use: *Use) void {
@@ -2673,6 +2769,7 @@ pub fn Jit(comptime I: type) type {
         /// Member m's checked entry (see above): checks, charge, then fall through
         /// into m; or return to `run` with pc = m's start.
         fn checkedEntry(e: *Emit, rg: *Region, m: usize) void {
+            if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
             const b = rg.block(m);
             const at = blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block);
             const bit = @as(u64, 1) << @intCast(if (e.v2) rg.pos[m] else m);

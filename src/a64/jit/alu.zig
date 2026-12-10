@@ -50,6 +50,7 @@
 
 const std = @import("std");
 const ops = @import("../ops.zig");
+const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const jit = @import("emit.zig");
 const cm = @import("common.zig");
@@ -159,11 +160,118 @@ fn effect(o: Op) Fx {
     };
 }
 
+/// Snapshot of the emit-time lazy flag state transferred across a single-site
+/// forward edge into a `head_dead` member's `checkedEntry` stop paths.
+pub const LazyState = struct {
+    kind: Kind = .exact,
+    bk: ?u64 = null,
+    ccmp: bool = false,
+    def: u4 = 0,
+    synced: bool = true,
+};
+
+/// Region-wide NZCV liveness state (computed once in `beginRegion`, preserved
+/// across `beginMember` calls).
+pub const RgExt = struct {
+    /// Bit t = 1 iff member t is `head_dead` and has exactly one incoming
+    /// branch site in the region, from a strictly earlier member `src < t`
+    /// (with no indirect jumps or generic calls in the region).
+    single_dead: u16 = 0,
+    saved: [jc.max_members]LazyState = @splat(.{}),
+};
+
+pub fn saveState(e: *const Emit) LazyState {
+    const x = &e.x.alu;
+    return .{
+        .kind = x.kind,
+        .bk = x.bk,
+        .ccmp = x.ccmp,
+        .def = x.def,
+        .synced = x.synced,
+    };
+}
+
+pub fn restoreState(e: *Emit, s: LazyState) void {
+    e.x.alu.kind = s.kind;
+    e.x.alu.bk = s.bk;
+    e.x.alu.ccmp = s.ccmp;
+    e.x.alu.def = s.def;
+    e.x.alu.synced = s.synced;
+}
+
+/// Region-wide analysis of `single_dead` targets (v1 regions only).
+pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
+    e.x.alu_rg = .{};
+    if (e.v2 or rg.n < 2 or rg.n > jc.max_members) return;
+    const n = rg.n;
+
+    var head_dead: [jc.max_members]bool = @splat(false);
+    var sites: [jc.max_members]u8 = @splat(0);
+    var src_of: [jc.max_members]u8 = @splat(0xff);
+
+    for (0..n) |m| {
+        const blk = rg.block(m);
+        const all = jit.ops(cpu, blk);
+        var u: usize = 0;
+        while (u < all.len and jit.supported(all[u])) u += 1;
+        const o = all[0..u];
+
+        // Same forward scan as `beginMember`: first op touching NZCV or leaving writes it.
+        for (o) |op| switch (effect(op)) {
+            .none => {},
+            .write => {
+                head_dead[m] = true;
+                break;
+            },
+            else => break,
+        };
+
+        // Count every incoming branch site to every member t != m.
+        for (o) |op| {
+            // Any indirect branch targets all members; any generic op may leave via regionSide.
+            if (op.h == .br or op.h == .blr or jit.family(op.h) == .none) {
+                if (op.h == .br or op.h == .blr) return;
+                if (jit.mem.isGenericCall(e, op)) return;
+            }
+            switch (op.h) {
+                .bcond_x, .cbz_x, .tbz_x, .b, .bl, .goto => {
+                    if (rg.memberAt(op.imm)) |t| if (t != m) {
+                        sites[t] +|= 1;
+                        src_of[t] = @intCast(m);
+                    };
+                },
+                .bcond, .cbz, .tbz => {
+                    if (op.imm != blk.pc) {
+                        if (rg.memberAt(op.imm)) |t| if (t != m) {
+                            sites[t] +|= 1;
+                            src_of[t] = @intCast(m);
+                        };
+                    }
+                    if (rg.memberAt(blk.end_pc)) |t| if (t != m) {
+                        sites[t] +|= 1;
+                        src_of[t] = @intCast(m);
+                    };
+                },
+                else => {},
+            }
+        }
+    }
+
+    var mask: u16 = 0;
+    for (1..n) |t| {
+        if (head_dead[t] and sites[t] == 1 and src_of[t] < t) {
+            mask |= @as(u16, 1) << @intCast(t);
+        }
+    }
+    e.x.alu_rg.single_dead = mask;
+}
+
 pub fn beginMember(e: *Emit, o: []const Op) void {
     var x: Ext = .{};
     // Backward: is NZCV live after op k?
     var live = true; // the member ends in an exit or a hand-back
     var written = false;
+    var last_k: ?usize = null;
     var k = o.len;
     while (k > 0) {
         k -= 1;
@@ -175,7 +283,10 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
         }
         const bit = @as(u64, 1) << @intCast(k);
         if (!live) x.dead |= bit;
-        if (!written) x.last |= bit;
+        if (!written) {
+            x.last |= bit;
+            last_k = k;
+        }
         written = true;
         live = switch (fx) {
             .write => false,
@@ -193,6 +304,61 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
         },
         else => break,
     };
+    // Skip eager NZCV materialisation on the hot main path when no op after
+    // `last_k` can hand back (zero extra sync copies) and at least one branch
+    // target of the terminator is a `single_dead` member (which needs no sync).
+    if (last_k) |lk| {
+        if (e.rg) |rg| {
+            const sd = e.x.alu_rg.single_dead;
+            const blk = rg.block(rg.cur);
+            if (!e.v2 and sd != 0 and o.len == blk.n and o.len > 0) {
+                var ok = true;
+                for (o[lk + 1 .. o.len - 1]) |op| {
+                    switch (jit.family(op.h)) {
+                        .alu, .bits => {},
+                        .branch => switch (op.h) {
+                            .b_f, .bl_f => {},
+                            .bcond_x, .cbz_x, .tbz_x => {
+                                const t = rg.memberAt(op.imm) orelse {
+                                    ok = false;
+                                    break;
+                                };
+                                if (sd & (@as(u16, 1) << @intCast(t)) == 0) {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            else => {
+                                ok = false;
+                                break;
+                            },
+                        },
+                        else => {
+                            ok = false;
+                            break;
+                        },
+                    }
+                }
+                if (ok) {
+                    const term = o[o.len - 1];
+                    const has_dead_target = switch (term.h) {
+                        .b, .bl, .goto => term.imm != blk.pc and blk_t: {
+                            const t = rg.memberAt(term.imm) orelse break :blk_t false;
+                            break :blk_t (sd & (@as(u16, 1) << @intCast(t))) != 0;
+                        },
+                        .bcond, .cbz, .tbz => term.imm != blk.pc and blk_t: {
+                            var any = false;
+                            if (rg.memberAt(term.imm)) |t| any = any or (sd & (@as(u16, 1) << @intCast(t)) != 0);
+                            if (rg.memberAt(blk.end_pc)) |t| any = any or (sd & (@as(u16, 1) << @intCast(t)) != 0);
+                            break :blk_t any;
+                        },
+                        else => false,
+                    };
+                    if (has_dead_target) x.last = 0;
+                }
+            }
+        }
+    }
     e.x.alu = x;
 }
 

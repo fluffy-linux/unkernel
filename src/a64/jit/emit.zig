@@ -118,6 +118,7 @@ pub const EmitExt = struct {
     member: []const Op = &.{},
     scalar_end: usize = 0,
     alu: alu.Ext = .{},
+    alu_rg: alu.RgExt = .{},
     bits: bits.Ext = .{},
     mem: mem.Ext = .{},
     branch: branch.Ext = .{},
@@ -299,6 +300,29 @@ pub fn blockUse(o: []const Op) Use {
 
 pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
     mem.beginRegion(e, cpu, rg, use);
+    alu.beginRegion(e, cpu, rg);
+}
+
+pub fn beginCheckedEntry(e: *Emit, m: usize) void {
+    e.x.stale = false;
+    if (!e.v2 and m < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(m))) != 0) {
+        alu.restoreState(e, e.x.alu_rg.saved[m]);
+    } else {
+        alu.exactNow(e);
+    }
+}
+
+pub fn syncToMember(e: *Emit, t: usize) void {
+    vec.sync(e);
+    if (e.x.stale) reload(e);
+    if (!e.v2 and t < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(t))) != 0) {
+        e.x.alu_rg.saved[t] = alu.saveState(e);
+    } else {
+        alu.sync(e);
+    }
+    bits.sync(e);
+    mem.sync(e);
+    branch.sync(e);
 }
 
 pub fn loopPreheader(e: *Emit, b: *const Block, o: []const Op) void {
