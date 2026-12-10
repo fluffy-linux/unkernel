@@ -297,6 +297,14 @@ pub fn blockUse(o: []const Op) Use {
     return u;
 }
 
+pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
+    mem.beginRegion(e, cpu, rg, use);
+}
+
+pub fn loopPreheader(e: *Emit, b: *const Block, o: []const Op) void {
+    mem.loopPreheader(e, b, o);
+}
+
 pub fn beginMember(e: *Emit, o: []const Op) void {
     e.x.member = o;
     e.x.scalar_end = 0;

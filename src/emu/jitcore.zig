@@ -2219,8 +2219,14 @@ pub fn Jit(comptime I: type) type {
             e.use = &use;
             I.prologue(&e, use);
             e.open(W.block, W.void_t); // exit
-            if (rg) |r| emitMembers(&e, cpu, r) else {
-                if (self_loop) e.open(W.loop, W.void_t);
+            if (rg) |r| {
+                if (@hasDecl(I, "beginRegion")) I.beginRegion(&e, cpu, r, use);
+                emitMembers(&e, cpu, r);
+            } else {
+                if (self_loop) {
+                    if (@hasDecl(I, "loopPreheader")) I.loopPreheader(&e, b, all[0..u]);
+                    e.open(W.loop, W.void_t);
+                }
                 var pc = b.pc;
                 for (all[0..u], 0..) |o, k| {
                     I.emitOp(&e, o, k, pc, b, self_loop);
@@ -2640,11 +2646,12 @@ pub fn Jit(comptime I: type) type {
             e.k64(blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block));
             e.op(W.i64_add);
             e.set(l_cur);
-            e.open(W.loop, W.void_t);
-            rg.self = e.nest;
             // A self-loop (a guest: its home is a module of its own) branches
             // back to its start through `backEdge`, as in that module.
             const self_loop = u == all.len and I.selfLoop(all[all.len - 1], b);
+            if (self_loop and @hasDecl(I, "loopPreheader")) I.loopPreheader(e, b, all[0..u]);
+            e.open(W.loop, W.void_t);
+            rg.self = e.nest;
             var pc = b.pc;
             for (all[0..u], 0..) |o, k| {
                 I.emitOp(e, o, k, pc, b, self_loop);
