@@ -952,3 +952,44 @@ test "a64 jit: vector loads across a page end run on in compiled code, a fault s
         }
     }
 }
+
+test "a64 jit: checkedEntry stop must not inherit previous member's pending AES state" {
+    if (!jc.enabled or !jc.simd_ok) return error.SkipZigTest;
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const saved_table = jc.table_ok;
+    jc.table_ok = false;
+    defer jc.table_ok = saved_table;
+    m.cpu.priv.jit.caps &= ~(jc.cap_table | jc.cap_v2 | jc.cap_chain);
+    m.cpu.priv.jit.chain = false;
+
+    const aese_v0_v1: u32 = 0x4e28_4820; // aese v0.16b, v1.16b
+    const msr_fpsr_x0: u32 = 0xd51b_4420; // generic, unsupported without cap_table
+    const add_x0_1: u32 = 0x9100_0400; // add x0, x0, #1
+    const add_x1_1: u32 = 0x9100_0421; // add x1, x1, #1
+    m.code(0x10000, &.{ aese_v0_v1, msr_fpsr_x0, b(0x10008, 0x20000) });
+    m.code(0x20000, &.{ add_x0_1, b(0x20004, 0x30000) });
+    m.code(0x30000, &.{ add_x1_1, b(0x30004, 0x20000) });
+
+    // Pre-decode targets so 0x10000 compiles all three blocks into one region:
+    // member 0 ends in a hand-back right after AESE (leaving vec.pend = 0),
+    // immediately followed by member 1's checkedEntry.
+    _ = try m.cpu.lookupIn(tier.Blocks, 0x20000);
+    _ = try m.cpu.lookupIn(tier.Blocks, 0x30000);
+    m.regs.pc = 0x10000;
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(3));
+    const st = jitStats(&m);
+    try t.expectEqual(@as(u64, 1), st.compiles);
+    try t.expectEqual(@as(u64, 3), st.members_total);
+
+    // Enter member 2 with exact budget 2: it retires its 2 ops and transfers
+    // to member 1's checkedEntry, which stops on jl == 0. Member 0 never ran
+    // in this call, so V0 must be untouched.
+    const sentinel: u128 = 0x11223344_55667788_99aabbcc_ddeeff00;
+    m.regs.pc = 0x30000;
+    m.regs.v[0] = sentinel;
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(2));
+    try t.expectEqual(@as(u64, 0x20000), m.regs.pc);
+    try t.expectEqual(sentinel, m.regs.v[0]);
+}

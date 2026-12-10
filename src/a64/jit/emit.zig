@@ -305,6 +305,7 @@ pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
 
 pub fn beginCheckedEntry(e: *Emit, m: usize) void {
     e.x.stale = false;
+    vec.beginMember(e);
     if (!e.v2 and m < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(m))) != 0) {
         alu.restoreState(e, e.x.alu_rg.saved[m]);
     } else {

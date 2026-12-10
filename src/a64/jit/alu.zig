@@ -240,7 +240,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
         const o = all[0..u];
 
         // Same forward scan as `beginMember`: first op touching NZCV or leaving writes it.
-        for (o) |op| switch (effect(op)) {
+        for (o) |op| switch (effect(e, op)) {
             .none => {},
             .write => {
                 head_dead[m] = true;
