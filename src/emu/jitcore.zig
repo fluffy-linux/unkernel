@@ -2139,7 +2139,7 @@ pub fn Jit(comptime I: type) type {
         /// as a guest member (excluding self-loops so their own module stays hot).
         fn hotGuest(cpu: *Cpu, t: u64) ?u32 {
             const set = kwemu.blockSet(t);
-            for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
+            for (cpu.priv.blocks[set..][0..kwemu.block_ways], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if (c.jx.st < compiled or !usable(cpu, c) or !current(cpu, c) or selfLoop(cpu, c)) return null;
                 return @intCast(i);
