@@ -666,7 +666,7 @@ fn genGeneric(r: std.Random, out: []u32, pc: u64) usize {
         0 => 0x9e67_0000 | (n << 5) | vd, // fmov dN, xN
         1 => 0x9e66_0000 | (vn << 5) | d, // fmov xD, dN
         2 => 0x1e27_0000 | (n << 5) | vd, // fmov sD, wN
-        3 => 0x1e60_2800 | (vm << 16) | (vn << 5) | vd, // fadd d
+        3 => @as(u32, if (r.boolean()) 0x1e60_2800 else 0x1ee0_2800) | (vm << 16) | (vn << 5) | vd, // fadd d, fadd h (FP16: an interpreter call)
         4 => 0x1e20_0800 | (vm << 16) | (vn << 5) | vd, // fmul s
         5 => 0x1e60_2010 | (vm << 16) | (vn << 5), // fcmpe d
         6 => 0x9e62_0000 | (n << 5) | vd, // scvtf dD, xN
@@ -685,7 +685,7 @@ fn genGeneric(r: std.Random, out: []u32, pc: u64) usize {
         19 => 0xc85f_fc00 | (ex << 5) | d, // ldaxr xD, [xEX]
         20 => 0xc800_fc00 | (r.uintLessThan(u32, 19) << 16) | (ex << 5) | kt.anyReg(r) & 30, // stlxr wS, xT, [xEX]
         21 => 0x885f_7c00 | ((20 + r.uintLessThan(u32, 3)) << 5) | d, // ldxr wD, [x20..22]
-        22 => 0x1ee0_2800 | (vm << 16) | (vn << 5) | vd, // fadd h: ILLEGAL (FEAT_FP16)
+        22 => 0x1ea0_2800 | (vm << 16) | (vn << 5) | vd, // fadd, ftype 10: ILLEGAL
         else => 0xd50b_7420 | 19, // dc zva, x19 (the code page)
     };
     var i: usize = 1;
@@ -1154,8 +1154,8 @@ test "a64 jit: generic" {
 
 /// Scalar FRINTN/P/M/Z/A/X/I, FCVTNS/NU/PS/PU/MS/MU/AS/AU (S/D to W/X),
 /// FNMUL and the fixed-point SCVTF/UCVTF/FCVTZS/FCVTZU (#fbits), with their
-/// reserved neighbours (FRINT opcode 001101, FCVTA with rmode != 0, FP16,
-/// dp2 opcode 1001, a W form with scale < 32), on V0..V7 between
+/// neighbours (FRINT opcode 001101, FCVTA with rmode != 0, FP16 as
+/// interpreter calls, dp2 opcode 1001, a W form with scale < 32), on V0..V7 between
 /// `genFp`'s words, over values that round differently by mode: FMOV
 /// immediates (ties such as 0.5, 2.5, -1.5), values next to 2^23, 2^24,
 /// 2^31, 2^32, 2^52, 2^53, 2^63 and 2^64 with a half or other fraction,

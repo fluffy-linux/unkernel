@@ -176,11 +176,12 @@ static int failures;
  * instruction only this feature defines, on x0, x1, d0/v0, v1 and the
  * stack; it must raise SIGILL exactly when the feature is not listed. Any
  * other HWCAP bit (SVE, PAC, ...) must never be set, and AT_HWCAP2 and
- * AT_HWCAP3 are 0. kw.isa= also takes "lse" for "atomics" and "dotprod"
- * for "asimddp". lrcpc and ilrcpc are one KW_ISA_* feature (LDAPUR and
- * STLUR, ID_AA64ISAR1_EL1.LRCPC = 2): listed together, and either name in
- * kw.isa= turns both on or off. LDAPR (lrcpc alone on arm64) runs either
- * way, so both probe with LDAPUR.
+ * AT_HWCAP3 are 0. kw.isa= also takes "lse" for "atomics", "dotprod"
+ * for "asimddp" and "fp16" for "fphp". lrcpc and ilrcpc are one KW_ISA_*
+ * feature (LDAPUR and STLUR, ID_AA64ISAR1_EL1.LRCPC = 2): listed together,
+ * and either name in kw.isa= turns both on or off. LDAPR (lrcpc alone on
+ * arm64) runs either way, so both probe with LDAPUR. fphp and asimdhp are
+ * one kwemu feature (KW_ISA_FP16) in the same way.
  */
 static const struct a64_feat {
 	const char *name;
@@ -196,6 +197,8 @@ static const struct a64_feat {
 	{ "sha2",  1UL << 6,  1, 0x5e282820 },	/* sha256su0 v0.4s, v1.4s */
 	{ "crc32", 1UL << 7,  1, 0x1ac14000 },	/* crc32b w0, w0, w1 */
 	{ "atomics", 1UL << 8, 1, 0xf8ff03e0 },	/* ldaddal xzr, x0, [sp] */
+	{ "fphp",  1UL << 9,  1, 0x1ee02800 },	/* fadd h0, h0, h0 */
+	{ "asimdhp", 1UL << 10, 1, 0x0e401400 },	/* fadd v0.4h, v0.4h, v0.4h */
 	{ "cpuid", 1UL << 11, 0, 0xd5380600 },	/* mrs x0, id_aa64isar0_el1 */
 	{ "jscvt", 1UL << 13, 1, 0x1e7e0000 },	/* fjcvtzs w0, d0 */
 	{ "lrcpc", 1UL << 15, 1, 0xd94003e0 },	/* ldapur x0, [sp] */
@@ -213,6 +216,8 @@ static int feat_find(const char *name, size_t len)
 		name = "atomics", len = 7;
 	if (len == 7 && !strncmp(name, "dotprod", 7))
 		name = "asimddp", len = 7;
+	if (len == 4 && !strncmp(name, "fp16", 4))
+		name = "fphp", len = 4;
 	for (int i = 0; i < NFEAT; i++)
 		if (strlen(a64_feats[i].name) == len && !strncmp(a64_feats[i].name, name, len))
 			return i;
@@ -389,6 +394,10 @@ static void isa_checks(void)
 				want[i] = on ? -1 : 0;
 				if (!strcmp(a64_feats[i].name, "lrcpc") || !strcmp(a64_feats[i].name, "ilrcpc"))
 					want[feat_find("lrcpc", 5)] = want[feat_find("ilrcpc", 6)] = want[i];
+				if (a64_feats[i].hwcap & (3UL << 9)) /* fphp, asimdhp: one feature */
+					for (int j = 0; j < NFEAT; j++)
+						if (a64_feats[j].hwcap & (3UL << 9))
+							want[j] = want[i];
 			}
 		}
 	}
@@ -450,6 +459,17 @@ static void isa_checks(void)
 			want_isar0 |= 1UL << 44;
 		CHECK(isar0 == want_isar0 && (!(hwcap & (1UL << 21)) || (hwcap & (1UL << 6))),
 		      "ID_AA64ISAR0_EL1 %#lx matches AT_HWCAP (want %#lx); SHA512 only with SHA2", isar0, want_isar0);
+	}
+	/*
+	 * FP16 (fphp and asimdhp, always together): ID_AA64PFR0_EL1.FP and
+	 * .AdvSIMD are 1 (half precision) with it, 0 without.
+	 */
+	CHECK(!(hwcap & (1UL << 9)) == !(hwcap & (1UL << 10)), "AT_HWCAP: fphp and asimdhp together");
+	if (hwcap & (1UL << 11)) {
+		unsigned long pfr0 = MRS(id_aa64pfr0_el1);
+		unsigned long want_pfr0 = hwcap & (1UL << 9) ? 0x110011UL : 0x11UL;
+
+		CHECK(pfr0 == want_pfr0, "ID_AA64PFR0_EL1 %#lx matches AT_HWCAP (want %#lx)", pfr0, want_pfr0);
 	}
 	CHECK(getauxval(AT_HWCAP2) == 0 && getauxval(29 /* AT_HWCAP3 */) == 0 && !getauxval(AT_SYSINFO_EHDR) &&
 	      getauxval(AT_PLATFORM) && !strcmp((char *)getauxval(AT_PLATFORM), "aarch64") &&
