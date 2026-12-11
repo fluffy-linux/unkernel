@@ -386,7 +386,8 @@ test "a64 system: ID registers, read-only registers, FPCR/FPSR masks" {
     try t.expectEqual(branch.midr, m.regs.x[0]);
     try t.expectEqual(@as(u64, 0x8000_0000), m.regs.x[1]);
     try t.expectEqual(@as(u64, 0), m.regs.x[2]);
-    try t.expectEqual(@as(u64, 0x11), m.regs.x[3]);
+    // PFR0: FP = AdvSIMD = 1 (half precision) while FP16 is on
+    try t.expectEqual(@as(u64, if (m.cpu.priv.a64.isa & c.featureBit(.fp16) != 0) 0x11_0011 else 0x11), m.regs.x[3]);
     // ISAR0 follows the enabled features, like AT_HWCAP
     var isar0: u64 = 0;
     const isa = m.cpu.priv.a64.isa;
@@ -403,17 +404,20 @@ test "a64 system: ID registers, read-only registers, FPCR/FPSR masks" {
     try t.expectEqual(@as(u64, 6), m.regs.x[6]);
     try t.expectEqual(@as(u64, 0), m.regs.x[7]);
     try t.expectEqual(@as(u64, 0), m.regs.x[8]);
-    try t.expectEqual(@as(u64, 0x07c0_0000), m.regs.x[10]); // AHP, DN, FZ, RMode
+    // AHP, DN, FZ, RMode, and FZ16 while FP16 is on
+    try t.expectEqual(@as(u64, if (m.cpu.priv.a64.isa & c.featureBit(.fp16) != 0) 0x07c8_0000 else 0x07c0_0000), m.regs.x[10]);
     try t.expectEqual(@as(u64, 0x0800_009f), m.regs.x[11]); // QC, IDC, IXC..IOC
     try t.expectEqual(@as(u64, 0xf000_0000), m.regs.x[12]);
     try t.expectEqual(@as(u64, 0), m.regs.x[13]);
     try t.expectEqual(branch.ctr, m.regs.x[14]);
     try t.expectEqual(@as(u64, 4), m.regs.x[15]);
-    // with every optional feature disabled ISAR0 is 0
+    // with every optional feature disabled ISAR0 is 0, PFR0 0x11 and FZ16 RES0
     _ = run.setIsa(m.cpu, 0);
-    m.code(0x11000, &.{ mrs(3, 0, 0, 6, 0, 4), svc0 });
+    m.code(0x11000, &.{ mrs(3, 0, 0, 6, 0, 4), mrs(3, 0, 0, 4, 0, 3), msr(3, 3, 4, 4, 0, 9), mrs(3, 3, 4, 4, 0, 10), svc0 });
     try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
     try t.expectEqual(@as(u64, 0), m.regs.x[4]);
+    try t.expectEqual(@as(u64, 0x11), m.regs.x[3]);
+    try t.expectEqual(@as(u64, 0x07c0_0000), m.regs.x[10]);
 }
 
 test "a64 system: hints and barriers are NOPs, IC IVAU and DC by VA" {

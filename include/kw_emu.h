@@ -10,10 +10,10 @@
  * Guest ISA: AArch64, A64 instruction set, ARMv8.0-A user mode (EL0),
  * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
  * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
- * extensions, LSE atomics, SHA-512, SHA-3, JSCVT, the dot product and
- * the RCpc loads and stores with an immediate offset are optional
- * features (KW_ISA_*, below), enabled only when this build implements
- * them.
+ * extensions, LSE atomics, SHA-512, SHA-3, JSCVT, the dot product, the
+ * RCpc loads and stores with an immediate offset and half-precision
+ * arithmetic are optional features (KW_ISA_*, below), enabled only when
+ * this build implements them.
  * .agents/a64.md lists which instructions are implemented; every other
  * encoding raises KW_EV_ILLEGAL.
  *
@@ -197,7 +197,7 @@ uint32_t kw_abi_version(void);
 
 /*
  * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
- * (they map to the AT_HWCAP bits the kernel reports). Bits 11..63 are
+ * (they map to the AT_HWCAP bits the kernel reports). Bits 12..63 are
  * reserved. An instruction of a feature that is not implemented, or not
  * enabled, raises KW_EV_ILLEGAL like any other unknown encoding.
  * kw_isa_supported() says which ones this build implements.
@@ -216,6 +216,8 @@ uint32_t kw_abi_version(void);
 #define KW_ISA_DOTPROD	(1ULL << 9)	/* SDOT, UDOT, vector and by element (HWCAP_ASIMDDP) */
 #define KW_ISA_LRCPC	(1ULL << 10)	/* LDAPUR*, STLUR* (FEAT_LRCPC2; HWCAP_LRCPC and
 					   HWCAP_ILRCPC). LDAPR (FEAT_LRCPC) runs without it */
+#define KW_ISA_FP16	(1ULL << 11)	/* half-precision FP and AdvSIMD arithmetic, FPCR.FZ16
+					   (HWCAP_FPHP, HWCAP_ASIMDHP) */
 
 /* The KW_ISA_* features this kwemu build implements. */
 uint64_t kw_isa_supported(void);

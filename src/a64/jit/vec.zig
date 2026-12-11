@@ -731,7 +731,7 @@ fn scalarByElemFp(raw: u32) ?V {
 /// simd_fp.scalarPairwise: FADDP, FMAXP, FMINP, FMAXNMP, FMINNMP (scalar, S
 /// from 2S, D from 2D) as fp_bin / fp_minmax of lane 0 and lane 1 of Vn.
 fn scalarPairFp(raw: u32) ?V {
-    if (!bit(raw, 29)) return null; // U = 0: FEAT_FP16
+    if (!bit(raw, 29)) return null; // U = 0: half precision (FEAT_FP16), an interpreter call
     const a = bit(raw, 23);
     const dbl = bit(raw, 22);
     var v = regs3(raw, .fp_minmax);
@@ -5494,7 +5494,7 @@ fn genFmaVec(r: std.Random, out: []u32, pc: u64) usize {
 /// FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP (vector and scalar), FMAXV/FMINV/
 /// FMAXNMV/FMINNMV, FRINT*, FCVT{N,M,P,Z,A}{S,U}, SCVTF/UCVTF (D lanes),
 /// FCVTN(2), FCVTL(2) (also from half edge values), with random Q, sz, U and neighbouring opcodes
-/// (reserved, half-precision, FCVTXN: calls or ILLEGAL), between
+/// (reserved, half precision, FCVTXN: calls or ILLEGAL), between
 /// `genFpVec`'s words and values at rounding ties, at the integral limit
 /// (2^23, 2^52), at the integer limits, at single precision's ends (for
 /// FCVTN, also exact ties of its rounding) and 64-bit integers around 2^53;

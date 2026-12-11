@@ -11,8 +11,9 @@ answers everything an arm64 kernel would let through or emulate, so the
 kernel never decodes an MRS.
 
 - **Read and write**: TPIDR_EL0, NZCV (bits 31..28), FPCR (`FPCR_MASK`:
-  AHP, DN, FZ, RMode; FZ16, trap enables, Len and Stride are RES0 without
-  FP16 and trapping), FPSR (`FPSR_MASK`: QC, IDC, IXC..IOC).
+  AHP, DN, FZ, RMode, and FZ16 while FP16 is on (`fpcrMask`); trap
+  enables, Len and Stride are RES0 without trapping), FPSR (`FPSR_MASK`:
+  QC, IDC, IXC..IOC).
 - **Read only** (MSR ILLEGAL): TPIDRRO_EL0 (0), DCZID_EL0 (4: DC ZVA
   allowed, 64-byte blocks), CTR_EL0 (0x8444c004: 64-byte lines, IDC = DIC
   = 0, so software issues DC CVAU and IC IVAU for new code), CNTFRQ_EL0
@@ -27,8 +28,9 @@ kernel never decodes an MRS.
   (0x000f0000, implementer 0, so nothing picks core-specific code),
   MPIDR_EL1 (0x80000000), REVIDR_EL1 (0), and op0 = 3, op1 = 0, CRn = 0,
   CRm = 2..7, any op2 (`idReg`): visible fields describe kwemu, hidden
-  ones show Linux's safe values. ID_AA64PFR0_EL1 = 0x11 (FP and AdvSIMD
-  without FP16), ID_AA64DFR0_EL1 = 6, ID_AA64MMFR0_EL1 =
+  ones show Linux's safe values. ID_AA64PFR0_EL1 = 0x110011 (FP and
+  AdvSIMD = 1: with half precision) while FP16 is on, else 0x11,
+  ID_AA64DFR0_EL1 = 6, ID_AA64MMFR0_EL1 =
   0x00000111ff000000, ID_AA64ISAR0_EL1 and ID_AA64ISAR1_EL1 (JSCVT, LRCPC) from the enabled features (below),
   every other register 0 (no RDM, PAuth, SB, LSE2, ...; AArch32 registers
   read 0). CRm = 1 and the rest of CRm = 0 are ILLEGAL (Linux sends
@@ -72,6 +74,12 @@ ID_AA64ISAR1_EL1.JSCVT (1 when enabled). LRCPC adds LDAPUR and STLUR
 (FEAT_LRCPC2, below); its HWCAPs are LRCPC (bit 15) and ILRCPC (bit 26),
 both from the one bit, and its ID field ID_AA64ISAR1_EL1.LRCPC (2 when
 enabled). LDAPR (FEAT_LRCPC) runs whether or not it is enabled.
+
+FP16 (`KW_ISA_FP16`, bit 11) is the half-precision
+arithmetic of FEAT_FP16, scalar and AdvSIMD (Half precision, below). It
+is one feature with two HWCAPs, FPHP (bit 9) and ASIMDHP (bit 10), and its
+ID fields are ID_AA64PFR0_EL1.FP and .AdvSIMD (1 when enabled). While it
+is off FPCR.FZ16 is RES0 and every FP16 encoding ILLEGAL.
 
 The architecture has no SHA-512 without SHA-256, so `kw_set_isa` keeps
 SHA512 only with SHA2: `kw.isa=-sha2` turns both off, `kw.isa=-sha512`
@@ -235,12 +243,13 @@ decode matches llvm-mc (`-mattr=+sha3`) over all of bits 23..10 of the
 ## AdvSIMD arithmetic
 
 Every ARMv8.0 instruction of the arithmetic classes, integer and FP,
-vector and scalar, and SDOT/UDOT behind DOTPROD; the rest of v8.1+
-(SQRDMLAH, I8MM's USDOT/SUDOT, FP16, FHM, FCMA, FRINTTS, BF16) is
-ILLEGAL, and FP16 FMOV in simd_move too. Each class decodes its integer
-part and hands its FP part to one function in `simd_fp.zig` (the doc
-comment of each lists its instructions), which decodes the rest strictly
-(single and double; FCVTN/FCVTL also convert halves, with AHP).
+vector and scalar, SDOT/UDOT behind DOTPROD and the half-precision forms
+behind FP16 (Half precision, below); the rest of v8.1+ (SQRDMLAH, I8MM's
+USDOT/SUDOT, FHM, FCMA, FRINTTS, BF16, FAMINMAX, FP8, FPRCVT) is ILLEGAL.
+Each class decodes its integer part and hands its FP part to one function
+in `simd_fp.zig` (the doc comment of each lists its instructions), which
+decodes the rest strictly (single, double and half; FCVTN/FCVTL also
+convert halves, with AHP).
 
 - Integer ops with one element size are `simd_int.Op2` over lanes
   (`map2`; a by-element op is the same op with the element broadcast as
@@ -252,6 +261,7 @@ comment of each lists its instructions), which decodes the rest strictly
   with Vn negated, FABD `abs(sub)`, FACGE/FACGT compare absolute values)
   and `simd_fp.Un` (FRINT*, FCVT*, SCVTF/UCVTF with `fbits`, estimates,
   compares with zero).
+- **Half precision** (FEAT_FP16): its own section below.
 - **Dot product** (ARMv8.2 FEAT_DotProd, `simd_int.dot`): SDOT and UDOT
   vector (three same extra, `0 Q U 01110 10 0 Rm 1 0010 1 Rn Rd`) and by
   element (`0 Q U 01111 10 L M Rm 1110 H 0 Rn Rd`: index H:L, Vm = M:Rm in
@@ -291,6 +301,64 @@ against qemu, all identical. The SDOT/UDOT decode matches llvm-mc
 (`-mattr=+v8a,+neon,+dotprod`) over 10752 words of three same extra and
 by element, vector and scalar: every Q, U, size, opcode, L, M and H, with
 Rd, Rn and Rm at 0, 31 and between (2026-11-30).
+
+## Half precision (FEAT_FP16)
+
+Behind FP16, every encoding of FEAT_FP16, all through `fparith.zig` with
+`B = u16`:
+
+- **Scalar** (`fp.zig`, ftype 11; `ftOf` maps ftype to S, D or H): FMOV
+  (register, immediate, to and from W/X: zero-extended, the rest of the V
+  register zeroed), FABS, FNEG, FSQRT, FRINT{N,P,M,Z,A,X,I}, FADD, FSUB,
+  FMUL, FDIV, FMAX, FMIN, FMAXNM, FMINNM, FNMUL, FMADD, FMSUB, FNMADD,
+  FNMSUB, FCMP, FCMPE, FCCMP, FCCMPE, FCSEL, SCVTF/UCVTF and
+  FCVT{N,P,M,Z,A}{S,U} to and from W and X, and the fixed-point
+  SCVTF/UCVTF/FCVTZS/FCVTZU. FCVT to and from half was ARMv8.0 already.
+- **AdvSIMD** (`simd_fp.zig`): the FP16 three same class (`0 Q U 01110 a
+  10 Rm 00 opcode 1`, vector and scalar: FMAXNM, FMLA, FADD, FMULX, FCMEQ,
+  FMAX, FRECPS, FMINNM, FMLS, FSUB, FMIN, FRSQRTS, FMAXNMP, FADDP, FMUL,
+  FCMGE, FACGE, FMAXP, FDIV, FMINNMP, FABD, FCMGT, FACGT, FMINP;
+  `threeSameHalf`), the FP16 two-register misc class (`0 Q U 01110 a
+  111100 opcode 10`: FRINT*, FCVT{N,M,A,P,Z}{S,U}, SCVTF, UCVTF, FCMGT,
+  FCMEQ, FCMLT, FCMGE, FCMLE with zero, FABS, FNEG, FRECPE, FRSQRTE,
+  FRECPX, FSQRT; `twoRegMiscHalf`), across lanes and scalar pairwise with
+  U = 0 (FMAXNMV, FMAXV, FMINNMV, FMINV on 4H/8H; FADDP, FMAXP, FMINP,
+  FMAXNMP, FMINNMP from 2H), shift by immediate with immh = 001x
+  (SCVTF/UCVTF/FCVTZS/FCVTZU, fbits = 32 - immh:immb), by element with
+  size 00 (FMLA, FMLS, FMUL, FMULX, vector and scalar; index H:L:M, Vm in
+  V0..V15; `indexedHalf`) and FMOV (vector, immediate) (`simd_move`, o2 =
+  1, op 0, cmode 1111). The integer results of FCVT* on half lanes
+  saturate to 16 bits.
+- **Rules** (Arm pseudocode, FPUnpack/FPRound against FPUnpackCV/
+  FPRoundCV): half arithmetic and the conversions between half and
+  integer or fixed point flush by FPCR.FZ16 (not FZ) and ignore AHP; an
+  input flush raises no IDC, an output flush raises UFC. FCVT between FP
+  formats ignores FZ16 (a half denormal converts exactly) and observes AHP.
+  FRECPE on half overflows for |x| < 2^-16 and with FZ16 flushes results
+  for |x| >= 2^14. Underneath, `fpu.zig` keeps halves off the host float
+  paths: add, mul and div take the integer slow path, sqrt rounds the
+  exact f64 root once more (`sqrt16`; double rounding is innocuous here),
+  so kwemu.o still imports nothing (no f16 compiler-rt helpers on wasm).
+- **Tiers**: every FP16 word is a `generic` op; compiled code calls the
+  interpreter for it (the JIT's FP decoders reject ftype 11, the FP16
+  classes and U = 0 scalar pairwise), so the tier and JIT need nothing
+  else. Programs that pick half-precision paths from HWCAP_FPHP/ASIMDHP
+  (llama.cpp's and ggml's fp16 kernels, OpenCV, XNNPACK) then run them as
+  interpreter calls; `kw.isa=-fp16` keeps the armv8.0 behaviour.
+
+Tests: `fparith.zig` (add, sub, mul, div, sqrt and fused multiply-add on
+halves against an exact f128 reference under every rounding mode, FZ16
+and DN, 200k cases; FZ16 and AHP rules, estimates), `fp.zig` and
+`simd_fp.zig` (gating and reserved neighbours), `tests_excl.zig` (PFR0,
+FZ16 readback and RES0 with FP16 off), `fp16test.c` against qemu-aarch64
+(every FP16 word, 1692, identical hashes) and the simd fuzz's `--fp16`
+mode (the FP16 classes and their neighbours, random fields; legality and
+results under qemu's default cpu, which has FP16). 2026-12-11, qemu 11.1:
+fp16test identical; `--fp16` over 20000 + 3 x 50000 words, no unexpected
+difference (later extensions sharing the classes, FPRCVT, FAMINMAX, FP8,
+I8MM, counted as expected); the default and `--fp` modes (20000 words
+each) also clean, with FP16 words counted as expected differences from
+cortex-a53 and compared under the default cpu.
 
 ## Coverage tool
 

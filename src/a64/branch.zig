@@ -138,7 +138,7 @@ fn system(s: c.St, inst: u32) c.Error!c.Exit {
         switch (v) {
             .tpidr_el0 => s.r.tpidr_el0 = x,
             .nzcv => s.r.nzcv = @as(u32, @truncate(x)) & 0xf000_0000,
-            .fpcr => s.r.fpcr = @as(u32, @truncate(x)) & c.FPCR_MASK,
+            .fpcr => s.r.fpcr = @as(u32, @truncate(x)) & c.fpcrMask(s),
             .fpsr => s.r.fpsr = @as(u32, @truncate(x)) & c.FPSR_MASK,
             else => return c.ill(s, inst), // read-only from EL0
         }
@@ -174,9 +174,11 @@ pub const midr: u64 = 0x000f_0000;
 pub const mpidr: u64 = 0x8000_0000;
 
 /// ID_AA64PFR0_EL1: EL0 and EL1 AArch64 only (Linux's safe values for the
-/// hidden fields), FP and AdvSIMD implemented without half precision (0),
-/// no SVE, no CSV2/CSV3, no DIT.
-pub const id_aa64pfr0: u64 = 0x11;
+/// hidden fields), FP and AdvSIMD implemented (0) or, while FP16 is on,
+/// with half precision (FP = AdvSIMD = 1), no SVE, no CSV2/CSV3, no DIT.
+pub fn idAa64pfr0(s: c.St) u64 {
+    return if (c.has(s, .fp16)) 0x11_0011 else 0x11;
+}
 /// ID_AA64DFR0_EL1: only the hidden DebugVer field at Linux's safe value 6.
 pub const id_aa64dfr0: u64 = 0x6;
 /// ID_AA64MMFR0_EL1: Linux's safe values for its hidden fields (TGRAN4_2,
@@ -219,7 +221,7 @@ pub fn idAa64isar1(s: c.St) u64 {
 /// MMFR1, MMFR2, ZFR0 are 0 in ARMv8.0 without the optional features.
 pub fn idReg(s: c.St, crm: u32, op2: u32) u64 {
     return switch ((crm << 3) | op2) {
-        (4 << 3) | 0 => id_aa64pfr0,
+        (4 << 3) | 0 => idAa64pfr0(s),
         (5 << 3) | 0 => id_aa64dfr0,
         (6 << 3) | 0 => idAa64isar0(s),
         (6 << 3) | 1 => idAa64isar1(s),
