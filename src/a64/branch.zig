@@ -200,6 +200,17 @@ pub fn idAa64isar0(s: c.St) u64 {
     return v;
 }
 
+/// ID_AA64ISAR1_EL1 for the enabled optional features: JSCVT 1, LRCPC 2
+/// (LDAPR and LDAPUR/STLUR; LDAPR runs also while it reads 0). DPB, APA,
+/// API, FCMA, GPA, GPI, FRINTTS, SB, SPECRES, BF16, DGH, I8MM, XS, LS64
+/// are 0.
+pub fn idAa64isar1(s: c.St) u64 {
+    var v: u64 = 0;
+    if (c.has(s, .jscvt)) v |= 1 << 12;
+    if (c.has(s, .lrcpc)) v |= 2 << 20;
+    return v;
+}
+
 /// An ID register of the space Linux emulates for EL0 (cpufeature.c,
 /// emulate_sys_reg): op0 = 3, op1 = 0, CRn = 0, CRm = 2..7, any op2. Its
 /// user view: visible fields describe kwemu, hidden fields show Linux's
@@ -211,7 +222,7 @@ pub fn idReg(s: c.St, crm: u32, op2: u32) u64 {
         (4 << 3) | 0 => id_aa64pfr0,
         (5 << 3) | 0 => id_aa64dfr0,
         (6 << 3) | 0 => idAa64isar0(s),
-        (6 << 3) | 1 => if (c.has(s, .jscvt)) 1 << 12 else 0, // ID_AA64ISAR1_EL1.JSCVT
+        (6 << 3) | 1 => idAa64isar1(s),
         (7 << 3) | 0 => id_aa64mmfr0,
         else => 0,
     };
