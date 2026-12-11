@@ -177,7 +177,10 @@ static int failures;
  * stack; it must raise SIGILL exactly when the feature is not listed. Any
  * other HWCAP bit (SVE, PAC, ...) must never be set, and AT_HWCAP2 and
  * AT_HWCAP3 are 0. kw.isa= also takes "lse" for "atomics" and "dotprod"
- * for "asimddp".
+ * for "asimddp". lrcpc and ilrcpc are one KW_ISA_* feature (LDAPUR and
+ * STLUR, ID_AA64ISAR1_EL1.LRCPC = 2): listed together, and either name in
+ * kw.isa= turns both on or off. LDAPR (lrcpc alone on arm64) runs either
+ * way, so both probe with LDAPUR.
  */
 static const struct a64_feat {
 	const char *name;
@@ -195,9 +198,11 @@ static const struct a64_feat {
 	{ "atomics", 1UL << 8, 1, 0xf8ff03e0 },	/* ldaddal xzr, x0, [sp] */
 	{ "cpuid", 1UL << 11, 0, 0xd5380600 },	/* mrs x0, id_aa64isar0_el1 */
 	{ "jscvt", 1UL << 13, 1, 0x1e7e0000 },	/* fjcvtzs w0, d0 */
+	{ "lrcpc", 1UL << 15, 1, 0xd94003e0 },	/* ldapur x0, [sp] */
 	{ "sha3",  1UL << 17, 1, 0xce618c00 },	/* rax1 v0.2d, v0.2d, v1.2d */
 	{ "asimddp", 1UL << 20, 1, 0x4e819420 },	/* sdot v0.4s, v1.16b, v1.16b */
 	{ "sha512", 1UL << 21, 1, 0xcec08020 },	/* sha512su0 v0.2d, v1.2d */
+	{ "ilrcpc", 1UL << 26, 1, 0xd94003e0 },	/* ldapur x0, [sp] */
 };
 #define NFEAT (int)(sizeof(a64_feats) / sizeof(a64_feats[0]))
 #define A64_RET 0xd65f03c0u
@@ -380,8 +385,11 @@ static void isa_checks(void)
 			if (*tok == '-' || *tok == '+')
 				tok++;
 			i = feat_find(tok, end - tok);
-			if (i >= 0 && a64_feats[i].kind == 1)
+			if (i >= 0 && a64_feats[i].kind == 1) {
 				want[i] = on ? -1 : 0;
+				if (!strcmp(a64_feats[i].name, "lrcpc") || !strcmp(a64_feats[i].name, "ilrcpc"))
+					want[feat_find("lrcpc", 5)] = want[feat_find("ilrcpc", 6)] = want[i];
+			}
 		}
 	}
 
@@ -414,12 +422,18 @@ static void isa_checks(void)
 	 * ID_AA64ISAR0_EL1 (kwemu's answer) says what AT_HWCAP says: AES (2 with
 	 * PMULL), SHA1, SHA2 (2 with SHA512), CRC32, Atomic (2), SHA3, DP
 	 * (asimddp); SHA512 only together with SHA2 (kw.isa=-sha2 drops both).
+	 * ID_AA64ISAR1_EL1: JSCVT, LRCPC (2 with ilrcpc, which kwemu lists only
+	 * together with lrcpc).
 	 */
 	if (hwcap & (1UL << 11)) {
 		unsigned long isar0 = MRS(id_aa64isar0_el1), want_isar0 = 0;
+		unsigned long isar1 = MRS(id_aa64isar1_el1), want_isar1 = (hwcap & (1UL << 13)) >> 1;
 
-		CHECK(MRS(id_aa64isar1_el1) == ((hwcap & (1UL << 13)) >> 1),
-		      "ID_AA64ISAR1_EL1.JSCVT matches AT_HWCAP");
+		if (hwcap & (1UL << 15))
+			want_isar1 |= (hwcap & (1UL << 26) ? 2UL : 1UL) << 20;
+		CHECK(isar1 == want_isar1 && !(hwcap & (1UL << 15)) == !(hwcap & (1UL << 26)),
+		      "ID_AA64ISAR1_EL1 %#lx matches AT_HWCAP (want %#lx: JSCVT, LRCPC); lrcpc and ilrcpc together",
+		      isar1, want_isar1);
 		if (hwcap & (1UL << 3))
 			want_isar0 |= (hwcap & (1UL << 4) ? 2UL : 1UL) << 4;
 		if (hwcap & (1UL << 5))
@@ -1287,6 +1301,41 @@ static int kat_dotprod(void)
 	return ok;
 }
 
+/*
+ * LDAPUR and STLUR (FEAT_LRCPC2): every size and extension at an offset
+ * of Xn, both ways. LLVM has no .arch_extension for them.
+ */
+#define RCPC2_LD(insn, reg, p, off) ({ uint64_t _v; __asm__ volatile(".arch armv8.4-a\n\t" insn " %" reg "0, [%1, #" #off "]" \
+								     : "=&r"(_v) : "r"(p) : "memory"); _v; })
+#define RCPC2_ST(insn, reg, p, off, v) __asm__ volatile(".arch armv8.4-a\n\t" insn " %" reg "1, [%0, #" #off "]" \
+							: : "r"(p), "r"((uint64_t)(v)) : "memory")
+
+static int kat_lrcpc2(void)
+{
+	static uint64_t m[64] __attribute__((aligned(16)));
+	uint8_t *p = (uint8_t *)m + 256;
+	int ok = 1;
+
+	m[31] = 0xf1e2d3c4b5a69788UL;
+	m[32] = 0x1122334455667788UL;
+	ok &= RCPC2_LD("ldapur", "x", p, -8) == 0xf1e2d3c4b5a69788UL;
+	ok &= RCPC2_LD("ldapur", "w", p, 0) == 0x55667788UL;
+	ok &= RCPC2_LD("ldapurb", "w", p, -1) == 0xf1;
+	ok &= RCPC2_LD("ldapursb", "x", p, -1) == 0xfffffffffffffff1UL;
+	ok &= RCPC2_LD("ldapursb", "w", p, -1) == 0xfffffff1UL;
+	ok &= RCPC2_LD("ldapurh", "w", p, 2) == 0x5566;
+	ok &= RCPC2_LD("ldapursh", "x", p, -2) == 0xfffffffffffff1e2UL;
+	ok &= RCPC2_LD("ldapursh", "w", p, -2) == 0xfffff1e2UL;
+	ok &= RCPC2_LD("ldapursw", "x", p, -4) == 0xfffffffff1e2d3c4UL;
+	RCPC2_ST("stlur", "x", p, -256, 0x0102030405060708UL);
+	RCPC2_ST("stlur", "w", p, 252, 0x1aabbccddUL);
+	RCPC2_ST("stlurh", "w", p, 8, 0x2eeff);
+	RCPC2_ST("stlurb", "w", p, 255, 0x199);
+	ok &= m[0] == 0x0102030405060708UL && m[63] == 0x99bbccdd00000000UL && m[33] == 0xeeff;
+	ok &= RCPC2_LD("ldapur", "x", p, 248) == m[63];
+	return ok;
+}
+
 /* fn() (1 = right, 0 = wrong), or minus the signal it raised. */
 static int guarded(int (*fn)(void))
 {
@@ -1321,6 +1370,7 @@ static void crypto_checks(void)
 		{ "sha3", "SHA3-256 of \"\" and \"abc\", SHAKE128 of \"\" (Keccak-f[1600] on EOR3, RAX1, XAR, BCAX)", 1UL << 17, kat_sha3 },
 		{ "asimddp", "SDOT, UDOT (vector, by element) against a C model, extremes and wrapping", 1UL << 20, kat_dotprod },
 		{ "sha512", "SHA-512 of FIPS 180 \"abc\" and the 2-block message", 1UL << 21, kat_sha512 },
+		{ "ilrcpc", "LDAPUR, STLUR (FEAT_LRCPC2): every size and extension, offsets both ways", 1UL << 26, kat_lrcpc2 },
 	};
 	unsigned long hwcap = getauxval(AT_HWCAP);
 

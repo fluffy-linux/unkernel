@@ -519,13 +519,14 @@ padding register so (`ldp xzr, x30, [sp], #16`).
 
 ## Atomics in compiled code (`atomic.zig`)
 
-Inline: LDAR, LDAPR (as LDAR), STLR, LDXR, LDAXR, STXR, STLXR (B, H, W,
-X), LD<op> and SWP (every size and operation), CAS (every size), CLREX,
+Inline: LDAR, LDAPR (as LDAR), STLR, LDAPUR and STLUR (as LDAR and STLR
+at Xn|SP + imm9, the LDAPURS* forms sign-extending the loaded value),
+LDXR, LDAXR, STXR, STLXR (B, H, W, X), LD<op> and SWP (every size and operation), CAS (every size), CLREX,
 DMB and DSB (SMP: `c.barrier`'s seq_cst RMW of Hart.fence_word; on one
 CPU the tier makes them `nop`), ISB (nothing: the block ends after it
 and `run` checks the epoch) and DC ZVA. Pairs (LDXP, STXP, LDAXP, STLXP) and CASP stay calls
 (no measured workload runs them). LSE forms are translated only while the
-compiling CPU has LSE enabled.
+compiling CPU has LSE enabled, LDAPUR and STLUR only while it has LRCPC.
 
 - **Semantics** are excl.zig's and lse.zig's field for field: LDXR opens
   the monitor in `struct kw_cpu` (Hart.resv, Hart.resv_val,

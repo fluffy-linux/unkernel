@@ -29,7 +29,7 @@ kernel never decodes an MRS.
   CRm = 2..7, any op2 (`idReg`): visible fields describe kwemu, hidden
   ones show Linux's safe values. ID_AA64PFR0_EL1 = 0x11 (FP and AdvSIMD
   without FP16), ID_AA64DFR0_EL1 = 6, ID_AA64MMFR0_EL1 =
-  0x00000111ff000000, ID_AA64ISAR0_EL1 and ID_AA64ISAR1_EL1 from the enabled features (below),
+  0x00000111ff000000, ID_AA64ISAR0_EL1 and ID_AA64ISAR1_EL1 (JSCVT, LRCPC) from the enabled features (below),
   every other register 0 (no RDM, PAuth, SB, LSE2, ...; AArch32 registers
   read 0). CRm = 1 and the rest of CRm = 0 are ILLEGAL (Linux sends
   SIGILL).
@@ -65,9 +65,13 @@ kernel never decodes an MRS.
 | LSE | ATOMICS | Atomic = 2 | LD<op>, SWP, CAS, CASP |
 | SHA3 | SHA3 | SHA3 = 1 | EOR3, BCAX, RAX1, XAR |
 | DOTPROD | ASIMDDP | DP = 1 | SDOT, UDOT (vector, by element) |
+| LRCPC | LRCPC, ILRCPC | (ISAR1) LRCPC = 2 | LDAPUR*, STLUR* |
 
 JSCVT adds FJCVTZS. Its HWCAP is JSCVT (bit 13) and its ID field is
-ID_AA64ISAR1_EL1.JSCVT (1 when enabled).
+ID_AA64ISAR1_EL1.JSCVT (1 when enabled). LRCPC adds LDAPUR and STLUR
+(FEAT_LRCPC2, below); its HWCAPs are LRCPC (bit 15) and ILRCPC (bit 26),
+both from the one bit, and its ID field ID_AA64ISAR1_EL1.LRCPC (2 when
+enabled). LDAPR (FEAT_LRCPC) runs whether or not it is enabled.
 
 The architecture has no SHA-512 without SHA-256, so `kw_set_isa` keeps
 SHA512 only with SHA2: `kw.isa=-sha2` turns both off, `kw.isa=-sha512`
@@ -111,9 +115,27 @@ switch and exception return), kw_set_pgd and CLREX close it.
   racing plain or 64-bit atomic store to one half during a 128-bit STXP or
   CASP (QEMU stops all other CPUs for this instead).
 
+- **RCpc with an offset** (FEAT_LRCPC2, `excl.unscaled`, routed from
+  ldst.zig: `size 011001 opc 0 imm9 00 Rn Rt`): STLUR (opc 00), LDAPUR (01,
+  zero-extended), LDAPURS* to X (10: SB, SH, SW) and to W (11: SB, SH; the
+  upper half zero), B, H, W and X, at Xn|SP + SignExtend(imm9). They run
+  as LDAR and STLR do (RCsc is stronger than RCpc; on SMP seq_cst wasm
+  atomics), aligned to the access or KW_EV_MISALIGNED (no FEAT_LSE2), a
+  load into XZR still loads. ILLEGAL: everything while `.lrcpc` is off;
+  size 10 with opc 11 and size 11 with opc 1x; bit 21 = 1, bits 11..10 !=
+  00 and V = 1 (the FEAT_LRCPC3 forms: LDIAPP/STILP, LDAPR/STLR with
+  writeback, LDAPUR/STLUR of SIMD&FP registers). Which words are legal
+  matches llvm-mc (`-mattr=+v8.4a`) over 4096 words of the class: every
+  size, V, opc, bit 21 and bits 11..10, imm9, Rn and Rt at their edges
+  (2026-12-11).
+
 Tests: `tests_excl.zig` (monitor rules, alignment, precise faults, ILLEGAL
 neighbours, the 128-bit scheme on host threads, counter, ID registers,
-masks, the ILLEGAL system space), `atomictest.c` against qemu.
+masks, the ILLEGAL system space), `tests_lse.zig` (LDAPR, and LDAPUR/
+STLUR: every size and extension against hand-computed values, the offset
+extremes, SP base, XZR, Rt == Rn, alignment, a read-only page, the
+unallocated neighbours, the feature switch with ID_AA64ISAR1_EL1),
+`atomictest.c` against qemu, the JIT kind test.
 
 ## LSE atomics (`lse.zig`)
 
@@ -123,7 +145,9 @@ LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN and SWP
 CASP (o2 = 0, o1 = 1, size 0x), every size and A/L variant; ST<op> is
 LD<op> with Rt = XZR. LDAPR, LDAPRB and LDAPRH (FEAT_LRCPC: o3 = 1, opc
 = 100, A = 1, R = 0, Rs = 11111) run as LDAR, whose ordering is stronger,
-also while `.lse` is off; ID_AA64ISAR1_EL1.LRCPC stays 0. ILLEGAL: the
+also while `.lse` and `.lrcpc` are off (ID_AA64ISAR1_EL1.LRCPC is 2 with
+`.lrcpc`, else 0: binaries built for ARMv8.3 use LDAPR without checking).
+ILLEGAL: the
 rest while `.lse` is off; V = 1 (FEAT_LSFE); o3 = 1 with any other opc !=
 000 (ST64B, LD64B, RCW); CAS/CASP with Rt2 != 11111; CASP with an odd Rs
 or Rt. Rs = 30 in CASP pairs x30 with XZR.

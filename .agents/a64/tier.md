@@ -78,7 +78,7 @@ table.
 - **`generic`** runs `decode.exec` (the reference) on the raw word with pc
   set. It is what has no op: system instructions (MRS/MSR other than
   TPIDR_EL0, DMB/DSB on SMP (on one CPU they are `nop`), CLREX, DC, IC,
-  ISB), exclusives, LDAR/STLR, LSE, all FP and AdvSIMD data processing,
+  ISB), exclusives, LDAR/STLR, LDAPUR/STLUR, LSE, all FP and AdvSIMD data processing,
   structure loads and stores, LDP of S/D, crypto, CRC32, and every
   reserved or unallocated encoding (the reference raises ILLEGAL). In
   qemu traces of ash, sort, gzip and apk, 0.6% of executed instructions

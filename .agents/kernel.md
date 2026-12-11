@@ -115,7 +115,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 7. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 8. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -410,9 +410,11 @@ MTE, PAC, BTI, GCS or POE.
 - Features (cpu.c): AT_HWCAP is FP | ASIMD | CPUID (kwemu answers the ID
   registers; `KW_HWCAP_CPUID`) | the KW_ISA_* features `kw_set_isa()`
   enabled: AES, PMULL, SHA1, SHA2, CRC32 (HWCAP bits 3 to 7), LSE
-  (HWCAP_ATOMICS, bit 8, listed as `atomics`), JSCVT (bit 13), SHA3 (bit
-  17), DOTPROD (HWCAP_ASIMDDP, bit 20, listed as `asimddp`; `dotprod` also
-  names it in `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
+  (HWCAP_ATOMICS, bit 8, listed as `atomics`), JSCVT (bit 13), LRCPC
+  (HWCAP_LRCPC, bit 15, and HWCAP_ILRCPC, bit 26, listed as `lrcpc` and
+  `ilrcpc`: one KW_ISA_* bit for LDAPUR/STLUR, ID_AA64ISAR1_EL1.LRCPC = 2),
+  SHA3 (bit 17), DOTPROD (HWCAP_ASIMDDP, bit 20, listed as `asimddp`;
+  `dotprod` also names it in `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
   the same names in HWCAP order, with arm64's other fields for kwemu's
   MIDR_EL1 (implementer 0x00, architecture 8, variant 0x0, part 0x000,
   revision 0) and BogoMIPS from `loops_per_jiffy` (2000.00). User space
@@ -423,7 +425,8 @@ MTE, PAC, BTI, GCS or POE.
   list applied left to right; `armv8` turns every optional feature off,
   `-aes` one off, `+aes` (or `aes`) one back on; the names are the
   Features line's (`lse` also names `atomics`, `dotprod` names `asimddp`).
-  kwemu keeps SHA512 only with SHA2, so `-sha2` turns both off. A masked
+  kwemu keeps SHA512 only with SHA2, so `-sha2` turns both off; `lrcpc`
+  and `ilrcpc` are one feature, so either turns both off. A masked
   feature raises SIGILL like an unimplemented instruction. Every feature
   kwemu implements starts on.
 - Address space: user page tables keep the Sv48 format, and TASK_SIZE is
