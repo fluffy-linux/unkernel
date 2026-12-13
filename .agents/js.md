@@ -1044,7 +1044,12 @@ parts that are easy to get wrong.
   `moduleCache`, least recently used first; the newest stays even when
   larger), and START's identity of the file (size, dev, ino, mtime and
   ctime, from kwwasi's fstat of the file it opened) maps to one of them
-  (256 identities at most). The host answers MODULE 0 (it has it) or 1:
+  (256 identities at most). Each `serveWasiPrograms()` has its own
+  cache, cleared when its machine stops; machines served on one thread
+  share a module through a weak index (`sharedModules`): one that is sent
+  bytes another live machine keeps takes that one's compiled module
+  instead of compiling, and the last machine to drop it frees it (nothing
+  outlives the machines; a host-wide cache would). The host answers MODULE 0 (it has it) or 1:
   kwwasi then sends the file in 256 KiB DATA frames, reading it as it goes
   (it never holds it whole), and END with the identity after reading; the
   host maps the identity only if END's is START's. A START whose identity

@@ -13,7 +13,8 @@
 // kernel's thread inline, on the owner's thread in worker mode and with
 // several CPUs. It reads the START frame, gets the module (ModuleCache:
 // compiled once per SHA-256 of its bytes, so a program run again is not
-// sent or compiled again and runs the code V8 tiered up), checks its
+// sent or compiled again and runs the code V8 tiered up; another machine
+// served on this thread that still keeps it shares it), checks its
 // imports and gives the program a worker of its own (spawned by the
 // platform's binding, js/node/wasi.ts or
 // js/web/wasi.ts; WorkerPool), posting it the compiled module. kwwasi sends
@@ -82,7 +83,9 @@ export interface WasiExecOptions {
 	/**
 	 * Compiled modules kept, least recently used dropped first: at most
 	 * `count` (default 16) and `bytes` of module files (default 512 MiB; the
-	 * newest is kept even when larger).
+	 * newest is kept even when larger). Another machine served on this
+	 * thread that compiles the same bytes while this one keeps them gets
+	 * this one's module; a stopped machine keeps none.
 	 */
 	moduleCache?: { count?: number; bytes?: number };
 	/**
@@ -241,6 +244,7 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 	const close = () => {
 		listener.close();
 		pool.close();
+		cache.clear();
 	};
 	// With a handler, accept() resolves only with null: once the listener is closed or the kernel
 	// exited. Then end the idle workers, so that a stopped machine leaves no thread behind.
@@ -386,11 +390,26 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
 	return undefined;
 }
 
+type CacheEntry = { module: Promise<Compiled>; bytes: number };
+
+/**
+ * Every machine's compiled modules on this thread, by key, held weakly: a
+ * ModuleCache that compiles bytes another one keeps takes that one's entry
+ * (one compile for several machines), and the last ModuleCache to drop an
+ * entry frees it (a stopped machine's cache is cleared), so nothing is kept
+ * for machines that are gone.
+ */
+const sharedModules = new Map<string, WeakRef<CacheEntry>>();
+const sharedGone = new FinalizationRegistry<string>((key) => {
+	if (!sharedModules.get(key)?.deref()) sharedModules.delete(key);
+});
+
 /**
  * Compiled modules, by the SHA-256 of their bytes (a counter where there is
- * no crypto.subtle), and the identities kwwasi gave for those bytes (size,
- * dev, ino, mtime, ctime of the file it opened; only settled ones, whose
- * ctime was 2 s old, kwwasi.c). Identities are this
+ * no crypto.subtle; ones another machine keeps come from sharedModules),
+ * and the identities kwwasi gave for those bytes (size, dev, ino, mtime,
+ * ctime of the file it opened; only settled ones, whose ctime was 2 s old,
+ * kwwasi.c). Identities are this
  * machine's: one ModuleCache belongs to one serveWasiPrograms(), that is
  * one VsockHost, and a machine restored from a snapshot is another
  * VsockHost with its own (inode numbers mean nothing across machines).
@@ -398,7 +417,7 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
  * ID_LIMIT identities.
  */
 class ModuleCache {
-	#modules = new Map<string, { module: Promise<Compiled>; bytes: number }>();
+	#modules = new Map<string, CacheEntry>();
 	#bytes = 0;
 	#ids = new Map<string, Promise<string | undefined>>();
 	#count: number;
@@ -463,7 +482,7 @@ class ModuleCache {
 		const key = subtle
 			? Array.from(new Uint8Array(await subtle.digest("SHA-256", bytes as BufferSource)), (b) => b.toString(16).padStart(2, "0")).join("")
 			: `#${++this.#serial}`;
-		const had = this.#touch(key);
+		const had = this.#touch(key) ?? this.#adopt(key);
 		if (had) return { key, module: had.module };
 		let memory: MemoryImport | undefined;
 		try {
@@ -471,7 +490,26 @@ class ModuleCache {
 		} catch {
 			// not a valid module: compile() says why
 		}
-		const e = { module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => ({ module, memory })), bytes: bytes.length };
+		const e: CacheEntry = { module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => ({ module, memory })), bytes: bytes.length };
+		e.module.catch(() => {
+			if (sharedModules.get(key)?.deref() === e) sharedModules.delete(key);
+		});
+		if (!key.startsWith("#")) {
+			sharedModules.set(key, new WeakRef(e));
+			sharedGone.register(e, key);
+		}
+		this.#add(key, e);
+		return { key, module: e.module };
+	}
+
+	/** Another machine's entry for `key`, kept here too. */
+	#adopt(key: string): CacheEntry | undefined {
+		const e = sharedModules.get(key)?.deref();
+		if (e) this.#add(key, e);
+		return e;
+	}
+
+	#add(key: string, e: CacheEntry): void {
 		e.module.catch(() => {
 			if (this.#modules.get(key) === e) this.#drop(key);
 		});
@@ -479,7 +517,14 @@ class ModuleCache {
 		this.#bytes += e.bytes;
 		while (this.#modules.size > 1 && (this.#modules.size > this.#count || this.#bytes > this.#limit)) this.#drop(this.#modules.keys().next().value!);
 		this.#stats.cached = this.#modules.size;
-		return { key, module: e.module };
+	}
+
+	/** Drop every module and identity (the machine stopped). */
+	clear(): void {
+		this.#modules.clear();
+		this.#ids.clear();
+		this.#bytes = 0;
+		this.#stats.cached = 0;
 	}
 
 	#drop(key: string): void {
