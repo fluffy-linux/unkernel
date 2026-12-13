@@ -370,6 +370,9 @@ const Priv = extern struct {
     jit: jc.State,
     /// A64 (src/a64): exclusive-monitor extras, enabled features.
     a64: a64_state.Priv,
+    /// The JIT's emission state while it emits a module (-Dkwemu-jit; empty
+    /// otherwise): off the kernel stack.
+    emit: jc.EmitArea,
 };
 
 inline fn hostLoad(comptime T: type, addr: u64) T {

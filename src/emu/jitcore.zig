@@ -86,6 +86,10 @@ pub const Xfer = extern struct {
 };
 /// Module emit buffer.
 pub const buf_size = 32 * 1024;
+/// Room for the emission state (`Jit(I).Emit`, the ISA's `EmitExt` with its
+/// planner scratch included), which lives in the CPU rather than on the
+/// kernel stack (16 KiB, no guard).
+pub const emit_size = 8 * 1024;
 /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
 pub const max_jl: u64 = (1 << 55) - 1;
 /// Result codes (low 8 bits of `enter`'s result): below code_done, op k
@@ -282,6 +286,13 @@ pub const State = if (enabled) extern struct {
     /// (`CrcTab`; A64's CRC32B/H/W/X, CRC32CB/CH/CW/CX).
     crc: CrcTab,
     buf: [buf_size]u8,
+} else extern struct {};
+
+/// Room for the `Emit` of the module being emitted (`newEmit`), the last
+/// field of struct kw_cpu's private part (kwemu.zig `Priv.emit`), so that no
+/// field compiled code addresses moves.
+pub const EmitArea = if (enabled) extern struct {
+    w: [emit_size / 8]u64,
 } else extern struct {};
 
 /// Tables for the compiled AES ops, filled by `init` from core.aes
@@ -2309,6 +2320,16 @@ pub fn Jit(comptime I: type) type {
             return emitModuleClosed(cpu, b, rg, limit, false);
         }
 
+        /// A fresh Emit in cpu.priv.emit: the emission state (with the
+        /// ISA's planner scratch) stays off the kernel stack. One module is
+        /// emitted at a time per CPU, as in `buf`.
+        fn newEmit(cpu: *Cpu, rg: ?*Region) *Emit {
+            comptime std.debug.assert(@sizeOf(Emit) <= emit_size and @alignOf(Emit) <= 8);
+            const e: *Emit = @ptrCast(&cpu.priv.emit);
+            e.* = Emit.init(&cpu.priv.jit, rg);
+            return e;
+        }
+
         fn emitModuleClosed(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize, closed: bool) Error!usize {
             const all = I.ops(cpu, b);
             var u: usize = 0;
@@ -2324,16 +2345,16 @@ pub fn Jit(comptime I: type) type {
             const self_loop = rg == null and full and I.selfLoop(all[all.len - 1], b);
             const can_grow = !closed and !self_loop and (if (rg) |r| r.n < max_m else max_m > 1);
 
-            var e = Emit.init(&cpu.priv.jit, rg);
+            const e = newEmit(cpu, rg);
             // b's per-member state (a region's members set their own).
-            I.beginMember(&e, all[0..u]);
+            I.beginMember(e, all[0..u]);
             // A region's prologue and epilogue cover the union over its members:
             // one member may enter another without returning. Every register the
             // code writes is loaded as well: a hand-back writes all of them back,
             // including those the executed part did not reach.
             var use = I.blockUse(all[0..u]);
             if (rg) |r| regionUse(cpu, r, &use);
-            const nfn: u32 = 1 + I.helperCount(&e, use);
+            const nfn: u32 = 1 + I.helperCount(e, use);
 
             e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
             // type 0: (i64 i64 i64 i64) -> i64 (f); type 1: (i64 i64 i64) -> i64 (the helpers)
@@ -2368,7 +2389,7 @@ pub fn Jit(comptime I: type) type {
             const code_sec = e.reserve();
             e.uleb(nfn);
             const body = e.reserve();
-            I.locals(&e, rg != null);
+            I.locals(e, rg != null);
 
             // cpu == 0 (never from `run`): return at once. The host calls f so
             // inside kw_host_jit_compile, so that an engine that compiles a
@@ -2382,19 +2403,19 @@ pub fn Jit(comptime I: type) type {
             e.close();
 
             e.use = &use;
-            I.prologue(&e, use);
+            I.prologue(e, use);
             e.open(W.block, W.void_t); // exit
             if (rg) |r| {
-                if (@hasDecl(I, "beginRegion")) I.beginRegion(&e, cpu, r, use);
-                emitMembers(&e, cpu, r);
+                if (@hasDecl(I, "beginRegion")) I.beginRegion(e, cpu, r, use);
+                emitMembers(e, cpu, r);
             } else {
                 if (self_loop) {
-                    if (@hasDecl(I, "loopPreheader")) I.loopPreheader(&e, b, all[0..u]);
+                    if (@hasDecl(I, "loopPreheader")) I.loopPreheader(e, b, all[0..u]);
                     e.open(W.loop, W.void_t);
                 }
                 var pc = b.pc;
                 for (all[0..u], 0..) |o, k| {
-                    I.emitOp(&e, o, k, pc, b, self_loop);
+                    I.emitOp(e, o, k, pc, b, self_loop);
                     pc = I.nextPc(o, pc);
                 }
                 if (!full) e.handBack(u, pc);
@@ -2403,12 +2424,12 @@ pub fn Jit(comptime I: type) type {
             e.close();
 
             // epilogue: write back, pc, return (jl << 8) | code
-            I.epilogue(&e, use);
+            I.epilogue(e, use);
             e.get(l_x);
             e.addr();
             e.get(I.l_npc);
             e.mem(W.i64_store, 3, 32 * 8);
-            if (rg != null) regionExit(&e);
+            if (rg != null) regionExit(e);
             e.chainOut(if (rg == null) b.ninsn else null, can_grow);
             e.get(l_jl);
             e.k64(8);
@@ -2417,7 +2438,7 @@ pub fn Jit(comptime I: type) type {
             e.op(W.i64_or);
             e.op(W.end);
             e.patch(body);
-            I.emitHelpers(&e);
+            I.emitHelpers(e);
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
             return e.pos;
@@ -2483,7 +2504,7 @@ pub fn Jit(comptime I: type) type {
             }
             if (nc == 1) return null;
 
-            var e = Emit.init(&cpu.priv.jit, rg);
+            const e = newEmit(cpu, rg);
             e.v2 = true;
             e.tail = cpu.priv.jit.caps & cap_tail != 0;
 
@@ -2589,7 +2610,7 @@ pub fn Jit(comptime I: type) type {
                 e.top = 0;
                 e.nest = 0;
                 const body = e.reserve();
-                I.locals(&e, true);
+                I.locals(e, true);
                 e.get(l_cpu);
                 e.op(W.i64_eqz);
                 e.open(W.@"if", W.void_t);
@@ -2632,16 +2653,16 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_and);
                 e.set(l_jl);
                 e.use = &use;
-                I.prologue(&e, use);
+                I.prologue(e, use);
                 e.open(W.block, W.void_t); // exit
-                emitMembersOf(&e, cpu, rg, list[0..k]);
+                emitMembersOf(e, cpu, rg, list[0..k]);
                 e.close();
-                I.epilogue(&e, use);
+                I.epilogue(e, use);
                 e.get(l_x);
                 e.addr();
                 e.get(I.l_npc);
                 e.mem(W.i64_store, 3, 32 * 8);
-                regionExit(&e);
+                regionExit(e);
                 e.chainOut(null, !closed);
                 e.get(l_jl);
                 e.k64(8);
@@ -2649,7 +2670,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_code);
                 e.op(W.i64_or);
                 e.op(W.end);
-                I.emitHelpers(&e); // patches this function's local counts
+                I.emitHelpers(e); // patches this function's local counts
                 e.patch(body);
             }
             e.patch(code_sec);

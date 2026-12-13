@@ -132,8 +132,9 @@ a patch re-export.
   `kw_host_jit_free`, asks `kw_host_jit_caps` again and drops all decoded
   code.
 - `KW_CPU_SIZE` is 9 MiB, reserved statically (`kw_cpu_storage`), so it
-  comes out of guest RAM; about 28 KiB of it is spare with the JIT
-  (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
+  comes out of guest RAM; about 9 KiB of it is spare with the JIT, whose
+  emission state (8 KiB, jitcore.zig `EmitArea`) lives there rather than
+  on the 16 KiB kernel stack (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
   time through translate-c.
 - kwemu has no allocator and no globals: all state is in `struct kw_cpu`
   and `struct kw_regs`, which the kernel owns. The atomics build (SMP

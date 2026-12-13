@@ -87,6 +87,9 @@ pub const Ext = struct {
     rg_hoist: [n_hoist_slots]RgHoist = @splat(.{}),
     n_rg_hoist: u8 = 0,
     rg_in_loop: u16 = 0, // bit m = member m is in a region CFG loop
+    // The planners' scratch, here rather than on the kernel stack (the Emit
+    // lives in the CPU, jitcore.zig `newEmit`).
+    tmp: Tmp = undefined,
 };
 
 /// The host address of a pair or Q access (i64), kept for its other parts.
@@ -722,6 +725,50 @@ const Cluster = struct {
     slot: u8 = 0xff,
 };
 
+/// A region-invariant base register's accesses (`beginRegion`).
+const Cand = struct {
+    valid: bool = false,
+    is_write: bool = false,
+    reg: u8 = 0,
+    min_off: i64 = 0,
+    max_off: i64 = 0,
+    hits: u16 = 0,
+};
+
+/// A self-loop-invariant base's accesses (`loopPreheader`).
+const HoistCand = struct {
+    valid: bool = false,
+    is_const: bool = false,
+    is_write: bool = false,
+    reg: u8 = 0,
+    const_page: u64 = 0,
+    min_off: i64 = 0,
+    max_off: i64 = 0,
+    count: u8 = 0,
+    slot: u8 = 0xff,
+};
+
+/// Each planner's scratch (`Ext.tmp`), a part of its own: `loopPreheader`
+/// calls `planMember` while it still needs its own.
+const Tmp = struct {
+    member: struct {
+        syms: [32]SymVal,
+        nodes: [max_plan_ops]Node,
+        clusters: [max_clusters]Cluster,
+    },
+    pre: struct {
+        syms: [32]SymVal,
+        cands: [8]HoistCand,
+        op_cand: [max_plan_ops]u8,
+        op_off: [max_plan_ops]i64,
+        op_const_off: [max_plan_ops]u16,
+    },
+    region: struct {
+        syms: [32]SymVal,
+        cands: [16]Cand,
+    },
+};
+
 /// Region-level loop-invariant TLB hoisting planner (called once before
 /// `emitMembers` for v1 regions). Finds up to 4 region-invariant base registers
 /// (never written anywhere in the region, with no generic calls in the region)
@@ -775,15 +822,8 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
 
     // Step 2: Scan loop members for accesses via region-invariant registers (never written in region).
     // Keep R and W separate so a read never suffers a spurious write-TLB miss.
-    const Cand = struct {
-        valid: bool = false,
-        is_write: bool = false,
-        reg: u8 = 0,
-        min_off: i64 = 0,
-        max_off: i64 = 0,
-        hits: u16 = 0,
-    };
-    var cands: [16]Cand = @splat(.{});
+    const cands = &e.x.mem.tmp.region.cands;
+    cands.* = @splat(.{});
     var n_cand: usize = 0;
 
     for (0..n_m) |m| {
@@ -794,7 +834,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         while (u < all.len and jit.supported(all[u])) u += 1;
         const lim = @min(u, max_plan_ops);
 
-        var syms: [32]SymVal = undefined;
+        const syms = &e.x.mem.tmp.region.syms;
         for (0..32) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
         var next_id: u16 = 32;
         for (all[0..lim]) |op| {
@@ -836,7 +876,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                     }
                 }
             }
-            stepSym(&syms, op, &next_id);
+            stepSym(syms, op, &next_id);
         }
     }
 
@@ -881,27 +921,21 @@ pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     }
 
     // Forward symbolic pass
-    var syms: [32]SymVal = undefined;
+    const t = &e.x.mem.tmp.pre;
+    const syms = &t.syms;
     for (0..32) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
     var next_id: u16 = 32;
     var seg: u8 = 0;
 
-    const HoistCand = struct {
-        valid: bool = false,
-        is_const: bool = false,
-        is_write: bool = false,
-        reg: u8 = 0,
-        const_page: u64 = 0,
-        min_off: i64 = 0,
-        max_off: i64 = 0,
-        count: u8 = 0,
-        slot: u8 = 0xff,
-    };
-    var cands: [8]HoistCand = @splat(.{});
+    const cands = &t.cands;
+    cands.* = @splat(.{});
     var n_cand: usize = 0;
-    var op_cand: [max_plan_ops]u8 = @splat(0xff);
-    var op_off: [max_plan_ops]i64 = @splat(0);
-    var op_const_off: [max_plan_ops]u16 = @splat(0);
+    const op_cand = &t.op_cand;
+    op_cand.* = @splat(0xff);
+    const op_off = &t.op_off;
+    op_off.* = @splat(0);
+    const op_const_off = &t.op_const_off;
+    op_const_off.* = @splat(0);
 
     for (o[0..n], 0..) |op, k| {
         if (memDesc(op)) |mi| {
@@ -967,7 +1001,7 @@ pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
                 }
             }
         }
-        stepSym(&syms, op, &next_id);
+        stepSym(syms, op, &next_id);
         if (op.h == .bcond_x or op.h == .cbz_x or op.h == .tbz_x) seg +|= 1;
     }
     if (n_cand == 0) return;
@@ -1041,13 +1075,15 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
     var rg_hoist_seen: u8 = 0; // bit s = slot s already emitted rg_hoist_head in this member
     var eff_skip: u64 = skip_mask;
 
-    var syms: [32]SymVal = undefined;
+    const t = &ext.tmp.member;
+    const syms = &t.syms;
     for (0..32) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
     var next_id: u16 = 32;
     var seg: u8 = 0;
     var epoch: u8 = 0;
 
-    var nodes: [max_plan_ops]Node = @splat(.{});
+    const nodes = &t.nodes;
+    nodes.* = @splat(.{});
     var mem_count: usize = 0;
 
     for (o[0..n], 0..) |op, k| {
@@ -1141,13 +1177,13 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                 }
             }
         }
-        stepSym(&syms, op, &next_id);
+        stepSym(syms, op, &next_id);
         if (op.h == .bcond_x or op.h == .cbz_x or op.h == .tbz_x) seg +|= 1;
     }
     if (mem_count == 0 or n < 2) return;
 
     // Form clusters greedily
-    var clusters: [max_clusters]Cluster = undefined;
+    const clusters = &t.clusters;
     var n_cl: usize = 0;
 
     for (0..n) |k| {
