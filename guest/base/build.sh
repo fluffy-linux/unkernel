@@ -12,7 +12,10 @@
 # the boot sequence and the state on /data.
 #
 #   /init, /bin/busybox     initramfs/init; Alpine's static busybox
-#                           (busybox-static, pinned in pins.sh) and its applets
+#                           (busybox-static, pinned in pins.sh), or the
+#                           static busybox at $BUSYBOX_STATIC (a build of
+#                           one's own, for example from source), and its
+#                           applets
 #   /kw/lib/sysinit          sysinit of the base shell (etc/inittab)
 #   /kw/layer/              rootfs/: the top lower layer of the root, so
 #                           every distro has it (RAM-resident: keep it
@@ -61,15 +64,23 @@ out="$base_out"
 src="$guest/base"
 mkdir -p "$out" "$dl"
 
-fetch_verified "$BUSYBOX_STATIC_URL" "$dl/$BUSYBOX_STATIC_APK" "$BUSYBOX_STATIC_SHA256"
 stage="$out/base-root"
 rm -rf "$stage" "$out/base-apk"
-mkdir -p "$stage/bin" "$out/base-apk"
-# An apk is gzipped tar segments (signature, control, data); tar reads them
-# as one archive and warns about apk's own pax headers.
-tar -xzf "$dl/$BUSYBOX_STATIC_APK" -C "$out/base-apk" bin/busybox.static 2>/dev/null
-install -m 755 "$out/base-apk/bin/busybox.static" "$stage/bin/busybox"
-rm -rf "$out/base-apk"
+mkdir -p "$stage/bin"
+if [ -n "${BUSYBOX_STATIC:-}" ]; then
+	# A static busybox of one's own (an armv8-a aarch64 binary, as Alpine's
+	# is), in place of the download; the applet checks below hold for it
+	# as for Alpine's.
+	install -m 755 "$BUSYBOX_STATIC" "$stage/bin/busybox"
+else
+	fetch_verified "$BUSYBOX_STATIC_URL" "$dl/$BUSYBOX_STATIC_APK" "$BUSYBOX_STATIC_SHA256"
+	mkdir -p "$out/base-apk"
+	# An apk is gzipped tar segments (signature, control, data); tar reads
+	# them as one archive and warns about apk's own pax headers.
+	tar -xzf "$dl/$BUSYBOX_STATIC_APK" -C "$out/base-apk" bin/busybox.static 2>/dev/null
+	install -m 755 "$out/base-apk/bin/busybox.static" "$stage/bin/busybox"
+	rm -rf "$out/base-apk"
+fi
 # Every applet as a relative link in /bin, so /run/kw-lower/bin works after
 # the switch whatever the distro has in /bin. The names come from busybox's
 # applet name table (sorted, NUL-separated, starting "[", "[["), so the
