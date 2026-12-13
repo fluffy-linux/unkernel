@@ -820,14 +820,14 @@ pub const Cpu = extern struct {
     /// Retire the exec-TLB generations of every mapping of host `page`: its
     /// blocks are revalidated (same raw words) before they run again.
     fn unmarkPage(self: *Cpu, page: u64) void {
-        var any = false;
         for (&self.priv.tlb_x) |*e| {
             if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
                 gx(self, Gx.cs_retired, 1);
                 e.gen = self.newGen();
-                any = true;
             }
         }
+        // Unconditional: the transfer cache may name blocks of this page
+        // whose exec-TLB entry was already evicted.
         if (jc.enabled) jc.clearXfer(self);
     }
 
