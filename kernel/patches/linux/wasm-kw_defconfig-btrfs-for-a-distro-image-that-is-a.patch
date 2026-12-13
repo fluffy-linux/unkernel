@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toushun <toushun@hare.here>
+Date: Sat, 12 Dec 2026 14:41:11 -0500
+Subject: [PATCH] wasm: kw_defconfig: btrfs, for a distro image that is a btrfs
+ seed
+
+A distro image may be a btrfs seed (btrfstune -S 1): the base's /init
+adds a writable device to it, its sprout, and mounts it read-write as
+the root, without an overlay, so a distro whose tools need btrfs (its
+snapshots: Fluffy's swctl) runs as it does on a machine.
+---
+ arch/wasm/configs/kw_defconfig | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
+--- a/arch/wasm/configs/kw_defconfig
++++ b/arch/wasm/configs/kw_defconfig
+@@ -215,6 +215,12 @@ CONFIG_DRM_VIRTIO_GPU_KMS=y
+ CONFIG_EXT4_FS=y
+ CONFIG_EXT4_FS_POSIX_ACL=y
+ CONFIG_EXT4_FS_SECURITY=y
++# btrfs: a distro image may be a btrfs seed (btrfstune -S 1), the root the
++# seed with a writable device added, its sprout (the base's /init); so a
++# distro whose tools need btrfs (snapshots: Fluffy's swctl) runs as it does
++# on a machine
++CONFIG_BTRFS_FS=y
++CONFIG_BTRFS_FS_POSIX_ACL=y
+ # fs-verity on ext4: read-only files whose contents are checked against a
+ # Merkle tree on every read; such files (composefs's object stores, Android)
+ # do not open without it
