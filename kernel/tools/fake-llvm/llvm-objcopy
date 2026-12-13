@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/sw/python/bin/python3
 # SPDX-License-Identifier: GPL-2.0-only
 # Kbuild toolchain shim for the wasm kernel (unkernel). Derived from
 # linux-wasm's tools/fake-llvm/llvm-wrapper.py (joelseverin/linux-wasm, whose

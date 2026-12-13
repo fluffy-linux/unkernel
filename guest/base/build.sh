@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/sw/bash/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # The base initramfs, base.cpio: what the distroless bundle
