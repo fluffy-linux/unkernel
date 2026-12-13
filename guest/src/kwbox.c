@@ -26,6 +26,12 @@
  *                         already fills DEV. The base's /init runs it on
  *                         /data, whose disk the host may have made larger
  *                         (the page's Disk size setting)
+ *   kwbox btrfs-add DEV DIR  add DEV to the btrfs file system mounted at
+ *                         DIR (BTRFS_IOC_ADD_DEV): with DIR a seed,
+ *                         mounted read-only, DEV becomes its writable
+ *                         device, the sprout. The base's /init runs it at
+ *                         the first boot of a btrfs distro image (busybox
+ *                         has no btrfs applet)
  *   any other name        kwcmd's host command of that name: the links
  *                         /run/kw/bin/NAME -> /usr/bin/kwbox that
  *                         `kwbox cmd sync` makes (kwcmd.c)
@@ -43,6 +49,15 @@
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+
+#ifndef BTRFS_IOC_ADD_DEV
+/* linux/btrfs.h: struct btrfs_ioctl_vol_args { __s64 fd; char name[4088]; } */
+#define BTRFS_IOC_ADD_DEV _IOW(0x94, 10, struct btrfs_ioctl_vol_args)
+#endif
+struct btrfs_ioctl_vol_args {
+	int64_t fd;
+	char name[4088];
+};
 
 #ifndef EXT4_IOC_RESIZE_FS
 #define EXT4_IOC_RESIZE_FS _IOW('f', 16, uint64_t)
@@ -104,6 +119,30 @@ static int growfs_main(int argc, char **argv)
 	return 0;
 }
 
+/* kwbox btrfs-add DEV DIR: DEV added to the btrfs at DIR. */
+static int btrfs_add_main(int argc, char **argv)
+{
+	struct btrfs_ioctl_vol_args args = { 0 };
+	int dir;
+
+	if (argc != 3) {
+		fprintf(stderr, "usage: kwbox btrfs-add DEV DIR\n");
+		return 2;
+	}
+	if (strlen(argv[1]) >= sizeof(args.name)) {
+		fprintf(stderr, "btrfs-add: %s: name too long\n", argv[1]);
+		return 2;
+	}
+	strcpy(args.name, argv[1]);
+	dir = open(argv[2], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dir < 0 || ioctl(dir, BTRFS_IOC_ADD_DEV, &args) < 0) {
+		fprintf(stderr, "btrfs-add: %s to %s: %s\n", argv[1], argv[2], strerror(errno));
+		return 1;
+	}
+	close(dir);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *base = argc ? strrchr(argv[0], '/') : NULL;
@@ -123,6 +162,8 @@ int main(int argc, char **argv)
 	}
 	if (argc >= 2 && !strcmp(argv[1], "growfs"))
 		return growfs_main(argc - 1, argv + 1);
-	fprintf(stderr, "usage: kwbox TOOL [ARG...], TOOL one of tty 9p vsock shm wasi cmd vtest growfs\n");
+	if (argc >= 2 && !strcmp(argv[1], "btrfs-add"))
+		return btrfs_add_main(argc - 1, argv + 1);
+	fprintf(stderr, "usage: kwbox TOOL [ARG...], TOOL one of tty 9p vsock shm wasi cmd vtest growfs btrfs-add\n");
 	return 2;
 }
