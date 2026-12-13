@@ -72,13 +72,16 @@ block is shaped is the ISA's (a64/tier.md).
   page are followed. A branch back to the block's start ends it, and such
   a self-loop re-enters without a lookup. A block never depends on a
   second page.
-- **Lookup.** A 2-way table of 32K blocks keyed by virtual pc, set
-  `((pc >> 1) ^ (pc >> 15)) & 16383`. The fast path is two compares: pc,
-  and `tgen` against the generation of either entry of pc's exec-TLB set.
+- **Lookup.** A 4-way table of 32K blocks keyed by virtual pc, set
+  `((pc >> 2) ^ (pc >> 15)) & 8191` (`blockSet`; `pc >> 2` because A64
+  instructions are 4-byte aligned: `pc >> 1` left half the sets unused).
+  A pc is in at most one way of its set. The fast path compares pc in
+  each way, then `tgen` against the generation of either entry of pc's
+  exec-TLB set.
   The exec TLB is 2-way (256 sets), and every fill gets a fresh 64-bit
   generation. Both the 2-way exec TLB and that hash are needed: a 1-way
   exec TLB or a `pc >> 16` hash made an ash loop vary between 3 and 5 s
-  (riscv64 guest). Three hot blocks in one set still thrash (Numbers,
+  (riscv64 guest). Five hot blocks in one set still thrash (Numbers,
   Variance between runs).
 - **Coherence.** A block is trusted only under the generation it was
   validated with. Flushes, `kw_set_pgd` and instruction-cache invalidation
@@ -121,9 +124,12 @@ block is shaped is the ISA's (a64/tier.md).
   loop otherwise never got compiled.
 - **Cache.** 32K block slots, 413K op slots (6.45 MiB of the 9 MiB
   `KW_CPU_SIZE`; the data TLBs past 1024 entries each, their fill log
-  and the reverse map take 35K). The op arena has a nursery (285K slots)
-  where blocks are decoded and a tenured ring (128K, `ten_default`) where a block's ops
-  are copied when it is compiled. When the nursery fills, only its ops
+  and the reverse map take 35K, the JIT's transfer cache about 2K). The op
+  arena has a nursery (about 283K slots) where blocks are decoded and a
+  tenured ring (128K, `ten_default`) where a block's ops are copied when
+  it is compiled (after its module is emitted and fits, so members cut
+  from an overflowing module evict nothing; the checked entries' op
+  numbers are patched in then). When the nursery fills, only its ops
   are discarded: blocks keep their table entry with pc, host and compile
   countdown (`op_gone`), a re-decode of the same pc and host goes on
   counting, and compiled code keeps running. The ring makes room by
@@ -221,8 +227,13 @@ entry, which falls through into the member, and the member itself (only
 for the member `run` entered). A member that leaves towards a member
 (terminator, side exit, or an indirect branch whose target matches a
 member's pc) sets the index and branches to the loop; other exits return
-to `run`, or enter the next module themselves (Chaining). `cpu.jit.cur`
-names the member a region left from.
+to `run`, or enter the next module themselves (Chaining). Members are
+emitted in reverse post-order of their static edges, so a branch to a
+later member is a structured `br` straight to its checked entry and only
+backward and indirect ones go through the `br_table`. An indirect branch
+compares against every member in turn, a RET only against members that
+follow a BL or BLR (or start a page). `cpu.jit.cur` names the member a
+region left from.
 
 - **Home and guest members.** A block's state word names one region, its
   home (`compiled | member << 16 | pool entry`), and `run` enters it only
@@ -256,7 +267,10 @@ names the member a region left from.
   replaces the old module (if it does not fit, the old one stays,
   closed). Calls into libc and PLT stubs, functions spanning pages,
   blocks of the page compiled into other modules and self-loops entered
-  from the region then stay in one module. `noteExit` tests the closed
+  from the region then stay in one module. A grow also takes up to 4
+  more compiled blocks: targets of the region's members that have
+  counted a quarter of their threshold, and the new guest's compiled
+  one-hop targets (if the module then overflows, those go first). `noteExit` tests the closed
   bit inline: on app workloads most exits leave closed or full regions
   (Numbers, Transfers between modules). A grow recompiles the
   whole region (a few hundred µs), so the threshold is high and per KiB
@@ -294,19 +308,30 @@ names the member a region left from.
 - **Chaining** (caps bit 9, `Emit.chainOut`). At the single exit of every
   function (registers stored, pc and `cpu.jit.cur` written), code that is
   "done" (a region's side exits refunded; a one-block module refunds its
-  own) does `run`'s fast path itself: the block-table lookup of pc against
-  the generations of its page's exec-TLB set, compiled, the budget covers
-  it, `I.poll` says nothing stops it; then it charges the block, sets its
-  clock bit, names it in `cpu.jit.cur` and tail-calls its slot
-  (`return_call_indirect`; the pool's table indices are
-  `State.slot_base + slot_off[i]`, the linker places the stubs in no
-  order). Anything else returns to `run`. Tail calls keep the wasm stack
+  own) probes the transfer cache `State.xfer` (1024 sets of 2 ways, MRU
+  first, keyed by target pc; each entry packs the block's offset, its
+  instruction count, its pool entry and its table index). `enter` fills
+  it, so a target first reached by a chained exit returns to `run` once.
+  On a hit where the budget covers the block and `I.poll` says nothing
+  stops it, the code charges the block, names it in `cpu.jit.cur` and
+  `cur_slot` and tail-calls its table index (`return_call_indirect`; the
+  table index is `State.slot_base + slot_off[i]`, the linker places the
+  stubs in no order; an index past 16 bits is not cached). Anything else
+  returns to `run`. A hit does not check the exec TLB: every event that
+  could make an entry wrong clears it instead (`clearXfer`: `flushAll`
+  and so every `kw_set_pgd`, `retireAll`, `flushRange` of a page in the
+  exec TLB or in the cache's 1024-bit page filter, IC IVAU of a code
+  page, `unmarkPage`, a dropped mark, every cache reset, `forgetHost`;
+  `freeSlot` and `dropMember` drop their blocks' entries). Chained
+  entries do not set the clock bit: only entries through `run` count as
+  references. Tail calls keep the wasm stack
   flat, so the host stack does not grow with the guest's call depth;
   where tail calls do not pay (JavaScriptCore on a phone or in Bun:
   `jitTail()`) there is no chaining. Growth
   along exits goes on: `State.cur_slot` names the module that runs (set by
   `enter` and by every chained entry), `chainOut` counts an exit from an
-  open region to another module's block in that block's `hits`, and the
+  open region to another module's block in that block's `hits` (emitted
+  only in modules that can still grow), and the
   exit that reaches the threshold returns to `run`, whose `noteExit`
   (with `cur_slot`) grows the region.
 - **Module format v2** (caps bit 8, `emitRegionV2`, off by default). A
@@ -678,14 +703,17 @@ below). What a transfer carries:
 - *The lookup's instructions are nearly free.* Running the block-table
   lookup twice in the chained exit changed neither instructions nor
   cycles beyond noise (21.42 against 21.40); its profile share is data
-  misses on the block table and exec-TLB lines, or sample skid. This is
-  why a transfer cache gains little.
+  misses on the block table and exec-TLB lines, or sample skid. A
+  transfer cache that replaces the lookup and drops the compiled test
+  and the reloads around it did pay (`chainOut`; Numbers, the JIT series
+  of 2026-12-13).
 - *Everything else in the one exit path:* the compiled test, growth
   counting, budget, poll, charge, the `cur` stores, the tail call, then
   the callee's frame and its dispatch to the entered member.
 
 **Indirect jumps inside a region** compare the target against every
-member in turn (`memberTail`, the ISA's region hook): the final module
+member in turn (`memberTail`, the ISA's region hook; measured before
+RETs were limited to call return sites): the final module
 of the dispatch loop above holds 260 `i64.eq`. Emitting each compare
 twice added 1.15 host instructions and about 0.5 cycles per guest
 instruction at 180 member hops per 1000 (22.5 against 21.4, four
@@ -693,6 +721,19 @@ rounds), so the chain costs on that order there. On real workloads
 (2026-12-04, stats build) most indirect hops leave the region: 6-62% of
 them land on a member, and the chain walks about 7-11 compares per hop.
 Replacing the chain did not pass (Rejected designs).
+
+**The JIT series of 2026-12-13** (PR #323: SoftTLB check coalescing and
+hoisting, members in reverse post-order with structured forward `br`,
+finer NZCV liveness, pruned prologue loads, batched growth, the 4-way
+block table, RET compared only against call return sites, the transfer
+cache; i7-10700K VM, Node 24.22, 1 CPU, the 20 rows of
+`test/work-bench.sh`, 4 rotated rounds of 3 runs, main-thread cycles
+paired per round). Against the tree before it: -17.8% geomean (wall
+time -18.2%), lower in 4 of 4 rounds and on every row: Perl -20% to
+-32%, python -13% to -23%, the C build, dpkg and the shell loop -13% to
+-16%, node and bun -8% to -20%, npm -7%, `claude --version` -3%. The
+transfer cache alone, against the series without it: -3.0% (4 of 4
+rounds), with `npm --version` (first run) +2.1% and the shell loop +1.7%.
 
 **Register traffic by path** (2026-12-04, a census in a stats build:
 at every exit of a module function, the registers the path taken since
@@ -934,8 +975,9 @@ measured again at 16384 entries, where fewer pages share an index:
   with more than 50K conflict fills (node +22%, bun +9%); dpkg has
   about 2.2 M hand-backs in every run, spread over many sets (capacity,
   not one pair).
-- *Block-table thrash.* A third hot block in a full 2-way block-table
-  set replaces a region member; the member is decoded again with a new
+- *Block-table thrash* (measured with the 2-way table that the 4-way one
+  replaced; not measured again). A third hot block in a full 2-way set
+  replaced a region member; the member is decoded again with a new
   op number, so the region's checked entry fails on every branch into
   it (1 M+ stops) while the block is interpreted and counts down again,
   is compiled into another region, and is dropped again. A failed
@@ -1008,18 +1050,11 @@ The evidence is in Numbers (2026-12-02 to 12-04, one x64 host, V8).
    code, a transfer is about 190 host instructions, and nothing that
    bought fewer transfers with more code has paid. In progress,
    unmeasured:
-   - forward member-to-member edges as structured `br` instead of the
-     `loop` + `br_table` hop (54-79 hops per 1000 guest instructions on
-     Perl; 0.4 against 0.8 ns in the synthetic model on an M4). First a
-     census of the hops that are static, single-target and forward in
-     member order: not worth building if under a third are;
-   - a shorter path through the one shared chained exit when the target
-     is compiled and unchanged since the last transfer from that exit:
-     an estimated 130 of the 190 instructions are protocol (validation,
-     growth counting, budget and bookkeeping, the `cur` stores, the
-     callee's dispatch), not register traffic. One exit per module
-     stays; one inline indirect call per exit site cost more front end
-     than it saved.
+   - done in the JIT series of 2026-12-13: forward member-to-member
+     edges as structured `br` (members in reverse post-order), and a
+     shorter chained exit (the transfer cache, no growth counting in
+     modules that cannot grow). One exit per module stays; one inline
+     indirect call per exit site cost more front end than it saved.
 
    After those, and only if at least half of the chained transfers go
    to a target that is static and already compiled when the source
@@ -1043,20 +1078,13 @@ The evidence is in Numbers (2026-12-02 to 12-04, one x64 host, V8).
    and hosts): a possible 2.5x per transfer there if TurboFan code can
    be moved off the page boundary; needs a device timing of real
    modules first.
-3. **A transfer cache** in the chained exit (measured, not in the tree):
-   1024 direct-mapped entries keyed by target pc, each with its own
-   epoch (an entry is valid while the CPU's generation has not moved
-   since its fill; every event that can change what it names skips a
-   generation), a miss falling back to the inline lookup. It hits on
-   86-100% of chained transfers. Pooled over 10-18 rounds, cycles: the
-   Perl kernels -2.4% to -5.5% (k4 0.0%), dpkg -5.9%, node -3.9%, python
-   start -2.6%, bun -2.1%, but the three rows with few transfers lean
-   slower at equal instructions (the shell loop +2.2%, claude +1.3%, npm
-   +0.7%), inside what a build shows against itself; unexplained (not
-   the nursery it takes room from). A cache per exit site hits 69-100%,
-   one per module 24-62%; one global epoch would flush too often on npm
-   (10 invalidating events per 1000 transfers). One run of it under Node
-   took 3x as long in every Perl kernel, once, unexplained.
+3. **A transfer cache** in the chained exit: in the tree since the JIT
+   series of 2026-12-13, in place of the inline lookup (Regions,
+   Chaining; Numbers). An earlier form kept the lookup behind a
+   direct-mapped cache with an epoch per entry and leaned slower on the
+   rows with few transfers (Rejected designs); the form in the tree
+   still leans that way on npm and the shell loop (+1-2%), and is -3%
+   overall.
 4. **The two variance mechanisms** (Numbers, Variance between runs) are
    a steady cost on node and bun (stale checked entries an estimated
    7-8% of cycles) and were on dpkg at 1024 data-TLB entries (hand-backs

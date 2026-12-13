@@ -8,7 +8,7 @@ decoder), `opexec.zig` (semantics, `runOps`), `tier.zig` (block hooks,
 `run`, coherence), `tier_tests.zig`.
 
 The block cache is ISA-neutral (`src/emu/kwemu.zig`, kwemu.md,
-Interpreter): `Cpu.lookupIn(D, pc)` with the 2-way block table, exec-TLB
+Interpreter): `Cpu.lookupIn(D, pc)` with the 4-way block table, exec-TLB
 generations, revalidation, the code-page filter and the op arena. `D` is
 the tier's hook type (`tier.Blocks`: `decode`, `validate`, `check` (pc
 alignment), `max_slots`). Everything that reads a block's ops goes
@@ -184,8 +184,9 @@ countdowns and compiled code across resets:
   ops `op_gone`), and a re-decode of the same pc and host goes on
   counting. Compiled blocks' ops are in the tenured ring, so their code
   survives.
-- The block table replaces the way with less countdown progress
-  (`jitcore.victim`); the survivor loses half its progress. Without this
+- The block table replaces an empty way, else the way with least
+  countdown progress (`jitcore.victim`; ties rotate); one surviving
+  counting way loses half its progress. Without this
   conflict evictions lost 420M instructions of progress per npm command,
   and evicted region members failed their checked entry 1.16M times.
 - The tenured part is a ring: a plain area that freed every module when

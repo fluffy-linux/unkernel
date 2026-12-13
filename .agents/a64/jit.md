@@ -78,8 +78,10 @@ but SVC, UDF and unallocated space) are handed back without a call.
 
 i64 locals: 0..3 the parameters (x, cpu, irqp, jl), 4..7 the core's (next
 pc, result code, data address, TLB entry), 8..11 region state, 12 NZCV,
-13..20 `l_t` (scratch of one op, any family), 21..28 `l_alu`, 29..32
-`l_br`, 33..36 `l_mem` (each family's own), 37..68 X0..X30 and SP (slot
+13..20 `l_t` (scratch of one op, any family), 21..24 `l_alu`, 25..28
+`l_hoist` (mem.zig's hoisted host addresses), 29..30 `l_br`, 31..36
+`l_mem` (`l_host` and 5 cached host bases; each family's own), 37..68
+X0..X30 and SP (slot
 s: 37 + s), 69 TPIDR_EL0, 70 `l_vtmp`, 71..78 `l_u` (vec.zig scratch).
 Without SIMD the V halves follow as i64 (79..142, slot 36 + j: 79 + j);
 with SIMD a v128 group (79..110 V0..V31, 111..118 `l_q`) and an i32 group
@@ -90,7 +92,13 @@ ones are last.
 
 The prologue loads every slot the module's members read or write (a
 hand-back writes every written slot back, also those the executed part
-did not reach); the single epilogue stores the written ones. V registers
+did not reach); the single epilogue stores the written ones. A slot (or
+NZCV) that every member overwrites before reading it, in a prefix of
+alu/bits ops that cannot leave, is not loaded (`emit.zig` prologue; not
+in v2). A hand-back before that prefix ran (a hoisted TLB check's miss
+in a self-loop preheader) then stores stale values, which is harmless
+only because `run` restarts the block at op 0 and the prefix rewrites
+them. V registers
 go by whole register. NZCV is `i64.load32_u`/`i64.store32` at regs offset
 264 (FPCR, the high half, is never touched). `cm.get(e, slot)` pushes a
 slot's value (XZR: `i64.const 0`; a V half with SIMD:
@@ -137,7 +145,9 @@ What `emit` may do, with the core's `Emit` (jitcore.zig):
   instead: the same check, but an access that crosses a page end runs on
   (Memory, below).
 - Leave: `e.exit(target, jc.code_done)` (a terminator; in a region it
-  continues at a member through `memberTail`), side exits
+  continues at a member through `memberTail`; a static terminator whose
+  targets are members branches to them itself, as `if` + `toMember`),
+  side exits
   `e.exit(target, jc.code_side + at.k)` + `e.brExit()` or, in a region
   (`e.rg`), `e.regionSide(rg, target, at.k, at.b)`; a self-loop's
   terminator `e.backEdge(at.b)` (poll, budget, charge, loop; in a region,
@@ -207,7 +217,13 @@ the first.
 - `sync` emits code only for the path it is called on and must not change
   the emit-time state of the path that continues.
 - `alu.beginMember` starts every block and member with nothing known but
-  l_nzcv.
+  l_nzcv. In a v1 region, a member that writes NZCV before reading it
+  (`head_dead`) and has exactly one incoming site, from an earlier
+  member, is `single_dead`: that site leaves the flags lazy, and the
+  member's checked entry restores the lazy state saved at that site and
+  syncs it on its stop paths (`alu.beginRegion`, `Ext.alu_rg`).
+- `CMP`/`CMN #0` and a constant B fold their overflow term; `.none`
+  effects (ops that leave NZCV alone) keep lazy flags alive.
 - Before a branch back to the start of the block or member being emitted
   the core calls `syncHead` instead (vec's sync, alu's `syncHead`, the
   others' `sync`). alu.zig skips NZCV there when the block writes it
@@ -264,6 +280,23 @@ memory changes nothing: the tier's fast path uses plain accesses too.
   writeback (`STR Xn, [Xn], #8` stores the old base).
 - About 70 module bytes per single access (address 8, `tlbCheck` 55 with
   its hand-back, the access 5), about 12 more per further element.
+
+**Fewer checks** (`planMember`, `beginRegion`, `loopPreheader`). A
+forward pass tracks each register as a symbolic root plus a constant
+(MOVZ/MOVK/MOV, ADD/SUB #imm, writebacks; anything else starts a new
+root). Accesses off the same root within a span (512 bytes in a
+straight segment, 256 across one side exit) form a cluster: its first
+access does one `tlbCheck` over the whole span and keeps the host
+address in one of 5 `l_mem` locals, and the rest use it at an offset.
+Reads may join a write cluster (an EL0 write permission implies read;
+`translate` rejects write-only PTEs); a generic call ends every
+cluster. A single access at a constant address (ADRP + LDR) folds its
+address. Loop-invariant bases (never written in the loop, no generic
+call in it) are checked once outside the loop into `l_hoist`: before a
+self-loop's `loop` (`loopPreheader`, 128-byte span) and, in a v1
+region, on the first pass through a region loop (`beginRegion`, a bit
+in `l_g` per slot). A cluster or hoisted span that crosses a page end
+misses on every pass, also when each access alone would not.
 
 ## Generic ops in compiled code (emit.zig, `generic`)
 
