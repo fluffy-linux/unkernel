@@ -34,19 +34,28 @@ real_bin() {
 }
 
 # use_real_host_tools: put symlinks to the real binaries of the host tools the
-# builds run (see real_bin) first on PATH, in vendor/toolchain/host-bin. On a
-# host without wrappers this changes nothing.
+# builds run (see real_bin) first on PATH, in vendor/toolchain/host-bin, for
+# each tool a wrapper shadows (the first on PATH is not the real binary). On a
+# host without wrappers this changes nothing: no tool is linked, and each runs
+# from where it is installed (a compiler run through a link elsewhere may not
+# find its own tools: gcc's collect2 then finds no ld).
 use_real_host_tools() {
-	local dir="$vendor/toolchain/host-bin" t p
+	local dir="$vendor/toolchain/host-bin" t p first path
 	mkdir -p "$dir"
+	path="${PATH//"$dir:"/}"
 	for t in m4 bc flex bison gcc g++ cc c++ clang clang++ ld.lld cmake ninja make perl python3; do
-		p="$(real_bin "$t")"
-		if [ -n "$p" ] && [ "$p" != "$dir/$t" ]; then
+		p="$(PATH="$path" real_bin "$t")"
+		first="$(PATH="$path" type -P "$t" || true)"
+		if [ -n "$p" ] && [ "$p" != "$first" ]; then
 			ln -sfn "$p" "$dir/$t"
+		else
+			rm -f "$dir/$t"
 		fi
 	done
 	case ":$PATH:" in *":$dir:"*) ;; *) export PATH="$dir:$PATH" ;; esac
-	export M4="${M4:-$dir/m4}"
+	if [ -e "$dir/m4" ]; then
+		export M4="${M4:-$dir/m4}"
+	fi
 }
 
 # fetch_verified URL FILE SHA256: download URL to FILE unless FILE already
