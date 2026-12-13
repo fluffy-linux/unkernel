@@ -18,8 +18,8 @@
 #   2. /data: the data disk (ext4 labelled kwdata), if the host attached one,
 #      its file system grown to the device (kwbox growfs); with
 #      kw.swapfile=, swap on /data/swapfile (swap_file below);
-#   3. the distro: the block device labelled kwroot (erofs or ext4), mounted
-#      read-only at /kw/distro; /usr/lib/kw-distro names it. None, one that
+#   3. the distro: the block device labelled kwroot (erofs, ext4 or a btrfs
+#      seed), mounted read-only at /kw/distro; /usr/lib/kw-distro names it. None, one that
 #      does not mount or boot, or kw.root=base: the base shell (busybox
 #      init with /etc/inittab, kw/lib/sysinit);
 #   4. the upper layer: /data/distros/NAME/{upper,work} with a data disk,
@@ -29,6 +29,10 @@
 #      its init is executable and is not one from before kwbox), then
 #      pivot_root with this root at /run/kw-lower, /dev /proc /sys /run
 #      /data moved along and a tmpfs on /tmp.
+#      A btrfs image is a seed (btrfstune -S 1) and gets no overlay: the
+#      root is the seed with a writable device added, its sprout (sprout
+#      below), mounted read-write; the image brings the kw layer's files
+#      itself, as links into /run/kw-lower/kw/layer.
 #
 # State of a distro on the data disk, in /data/distros/NAME/:
 #   upper, work          the overlay's upper and work directories
@@ -134,8 +138,8 @@ swap_file() {
 	mkswap "$f" > /dev/null && swapon -p 10 "$f" || say "kw-swap: cannot swap on $f (kw.swapfile=$1)"
 }
 
-# bylabel LABEL: the block device whose ext4 or erofs volume label is LABEL,
-# in $found, and which of the two in $ft. Not findfs or blkid: busybox tries
+# bylabel LABEL: the block device whose ext4, erofs or btrfs volume label is
+# LABEL, in $found, and which of the three in $ft. Not findfs or blkid: busybox tries
 # every format it knows, one of them (a RAID superblock) near the end of the
 # device, and on a distro image read over HTTP that is a request of its own.
 # Only kwblk's disks and their partitions (wd*): the host attaches no other
@@ -147,6 +151,10 @@ bylabel() {
 		b=/dev/${b##*/}
 		[ "$(dd if="$b" bs=8 skip=143 count=2 2>/dev/null | tr -d '\0')" = "$1" ] && { found=$b ft=ext4; return 0; }
 		[ "$(dd if="$b" bs=8 skip=136 count=2 2>/dev/null | tr -d '\0')" = "$1" ] && { found=$b ft=erofs; return 0; }
+		# btrfs: the superblock at 64 KiB, its magic at 0x40, its label at 0x12b.
+		[ "$(dd if="$b" bs=8 skip=8200 count=1 2>/dev/null)" = _BHRfS_M ] &&
+			[ "$(dd if="$b" bs=4096 skip=16 count=1 2>/dev/null | dd bs=1 skip=299 count=16 2>/dev/null | tr -d '\0')" = "$1" ] &&
+			{ found=$b ft=btrfs; return 0; }
 	done
 	return 1
 }
@@ -177,7 +185,7 @@ dev=$found
 for t in $ft erofs ext4; do
 	mount -t "$t" -o ro "$dev" /kw/distro 2>/dev/null && { fstype=$t; break; }
 done
-[ -n "$fstype" ] || base_shell "the distro image $dev (LABEL=kwroot) does not mount as erofs or ext4"
+[ -n "$fstype" ] || base_shell "the distro image $dev (LABEL=kwroot) does not mount as $ft, erofs or ext4"
 IFS= read -r name 2>/dev/null < /kw/distro/usr/lib/kw-distro
 case $name in
 '' | *[!a-z0-9]*)
@@ -248,7 +256,93 @@ check() {
 	return 1
 }
 
-if [ -z "$data" ]; then
+# sprout: the root of a btrfs seed: the seed $dev with a writable device
+# added, its sprout, mounted read-write at /mnt. The sprout is a disk of its
+# own (the host's, e.g. the page's persistent disk): the first one, the
+# seed's aside, that says it is the sprout of a seed (the marker below),
+# else the first that is blank (no ext4, erofs or btrfs superblock, no
+# marker); a disk with a file system of its own is never touched. Without
+# one (no such disk, kw.root=initramfs), a sparse file on a tmpfs: the
+# changes stay in memory. At the first boot the seed is mounted read-only,
+# the disk added (kwbox btrfs-add) and the whole remounted read-write; the
+# marker, "KWSPROUT <the seed's fsid>" at offset 0 (btrfs leaves a device's
+# first 64 KiB unused), then names the seed. After that both devices are
+# named to mount. A sprout of another seed (a new image) cannot mount
+# without it: it is wiped, its superblocks zeroed, and the disk sprouts the
+# new seed, which says so; its changes are gone with the old image.
+#
+# btrfs_fsid DEV: the fsid (hex) of the btrfs superblock on DEV.
+btrfs_fsid() {
+	dd if="$1" bs=4096 skip=16 count=1 2>/dev/null | dd bs=1 skip=32 count=16 2>/dev/null | od -An -tx1 | tr -d ' \n'
+}
+# marker DEV: what DEV's first 64 bytes say, NULs dropped.
+marker() {
+	dd if="$1" bs=64 count=1 2>/dev/null | tr -d '\0'
+}
+# blank DEV: no marker and no ext4 (0xef53 at 1080), erofs (0xe0f5e1e2 at
+# 1024) or btrfs ("_BHRfS_M" at 64 KiB + 0x40) superblock.
+blank() {
+	[ -z "$(marker "$1")" ] &&
+		[ "$(dd if="$1" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')" != 53ef ] &&
+		[ "$(dd if="$1" bs=4 skip=256 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')" != e2e1f5e0 ] &&
+		[ "$(dd if="$1" bs=8 skip=8200 count=1 2>/dev/null)" != _BHRfS_M ]
+}
+# sprout_disk: the sprout's disk, in $found, or none.
+sprout_disk() {
+	local b n pass
+	found=
+	for pass in marked blank; do
+		for b in /sys/class/block/wd*; do
+			[ -e "$b" ] && [ ! -e "$b/partition" ] && [ "$(cat "$b/ro")" = 0 ] || continue
+			b=/dev/${b##*/}
+			[ "$b" != "$dev" ] || continue
+			case $pass in
+			marked) case $(marker "$b") in KWSPROUT\ *) found=$b; return ;; esac ;;
+			blank) blank "$b" && { found=$b; return; } ;;
+			esac
+		done
+	done
+}
+sprout() {
+	local seed d m sz
+	seed=$(btrfs_fsid "$dev")
+	[ -n "$seed" ] || base_shell "the $name image $dev has no btrfs fsid"
+	[ "$mode" = initramfs ] || sprout_disk
+	if [ -n "$found" ]; then
+		d=$found ut=data
+	else
+		[ "$mode" != initramfs ] && why="no disk for the $name image's sprout" || why="kw.root=initramfs"
+		mount -t tmpfs -o mode=755 tmpfs /kw/tmp && truncate -s 64G /kw/tmp/sprout.btrfs &&
+			d=$(losetup -f) && losetup "$d" /kw/tmp/sprout.btrfs || base_shell "no sprout for the $name image in memory"
+		ut=tmpfs
+	fi
+	m=$(marker "$d")
+	if [ "$m" = "KWSPROUT $seed" ]; then
+		mount -t btrfs -o "device=$dev,device=$d" "$d" /mnt ||
+			base_shell "the $name image and its sprout $d do not mount (see dmesg)"
+	else
+		if [ -n "$m" ]; then
+			# Another seed's sprout: its superblocks (64 KiB, 64 MiB, 256 GiB)
+			# and the marker zeroed.
+			sz=$(cat "/sys/class/block/${d#/dev/}/size")
+			dd if=/dev/zero of="$d" bs=1M count=1 conv=notrunc 2>/dev/null
+			[ "$sz" -le $((65 << 11)) ] || dd if=/dev/zero of="$d" bs=1M seek=64 count=1 conv=notrunc 2>/dev/null
+			[ "$sz" -le $((257 << 21)) ] || dd if=/dev/zero of="$d" bs=1M seek=262144 count=1 conv=notrunc 2>/dev/null
+			sync
+			say "kw-overlay: $name image updated: its sprout $d started over (a sprout needs the image it grew from)"
+		fi
+		mount -t btrfs -o ro "$dev" /mnt && /usr/bin/kwbox btrfs-add "$d" /mnt && mount -o remount,rw /mnt ||
+			base_shell "the $name seed did not take its sprout $d (see dmesg)"
+		printf 'KWSPROUT %s' "$seed" | dd of="$d" conv=notrunc 2>/dev/null && sync ||
+			base_shell "the $name image's sprout $d took no marker"
+	fi
+	check || base_shell "the $name image cannot boot: $bad"
+}
+
+if [ "$fstype" = btrfs ]; then
+	umount /kw/distro
+	sprout
+elif [ -z "$data" ]; then
 	why="no data disk"
 elif [ -z "$name" ]; then
 	why="the image names no distro"
@@ -259,7 +353,9 @@ else
 	st=/data/distros/$name
 	data_upper
 fi
-if [ -n "$upper" ]; then
+if [ "$fstype" = btrfs ]; then
+	true
+elif [ -n "$upper" ]; then
 	if ! root "$upper" "$work"; then
 		safe "the overlay could not be mounted (see dmesg)"
 	elif ! check; then
@@ -269,7 +365,7 @@ if [ -n "$upper" ]; then
 		ut=data
 	fi
 fi
-if [ -z "$ut" ]; then
+if [ -z "$ut" ] && [ "$fstype" != btrfs ]; then
 	ut=tmpfs
 	mount -t tmpfs -o mode=755 tmpfs /kw/tmp && mkdir /kw/tmp/upper /kw/tmp/work &&
 		root /kw/tmp/upper /kw/tmp/work || base_shell "the overlay of the $name image could not be mounted (see dmesg)"
