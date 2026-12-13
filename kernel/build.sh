@@ -98,7 +98,13 @@
 #   KWEMU_STATS=1  build the UP library with -Dkwemu-stats into vendor/build/kwemu-stats
 #                  (what `stats` sets; ignored with KWEMU=)
 #   JOBS=n         parallelism (default: nproc)
-#   KSRC=dir       kernel source tree, e.g. a git worktree (default: vendor/src/linux-wasm-kernel)
+#   KSRC=dir       kernel source tree, e.g. a git worktree (default: vendor/src/linux-wasm-kernel).
+#                  A KSRC that is no git checkout is a tree its maker prepared (Linux at
+#                  $LINUX_BASE with kernel/patches/linux applied, from a source archive),
+#                  built as it is; its builds need KBUILD_BUILD_VERSION and
+#                  KBUILD_BUILD_TIMESTAMP (the stamps come from git otherwise), and
+#                  LOCALVERSION=+ for the release a checkout's build has (7.3.8+:
+#                  setlocalversion's + for a git tree past its tag)
 #   KOUT=dir       UP kernel build output (default: vendor/build/kernel)
 #   KOUT_SMP=dir   SMP kernel build output (default: vendor/build/kernel-smp)
 #   LINUX_REPO=url where a fresh kernel tree fetches $LINUX_BASE from (default: kernel.org)
@@ -207,6 +213,15 @@ llvm_patches_sum() {
 }
 
 prepare_kernel_tree() {
+	if [ -n "${KSRC:-}" ] && [ -d "$ksrc" ] && [ ! -e "$ksrc/.git" ]; then
+		# A prepared tree, no checkout (see KSRC above): built as it is.
+		if [ -z "${KBUILD_BUILD_VERSION:-}" ] || [ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]; then
+			echo "$ksrc is no git checkout: set KBUILD_BUILD_VERSION and KBUILD_BUILD_TIMESTAMP" >&2
+			exit 1
+		fi
+		check_kw_emu_h
+		return 0
+	fi
 	if [ ! -e "$ksrc/.git" ]; then  # -e: a worktree has a .git file
 		# Only the base commit (shallow); `git fetch --deepen N` adds history.
 		rm -rf "$ksrc.tmp"
@@ -232,9 +247,13 @@ prepare_kernel_tree() {
 		echo "warning: $ksrc has $ncommit commits on $LINUX_BASE, kernel/patches/linux has $npatch patches;" >&2
 		echo "  export your commits (kernel/build.sh patches), or rename the branch (git -C $ksrc branch -m kw-arm64-user old) to re-apply the series" >&2
 	fi
-	# The emulator contract (include/kw_emu.h) is the source of truth; the
-	# kernel tree has a copy (arch/wasm/include/asm/kw_emu.h). Keep the build consistent if they
-	# drift, and say so: the kernel patch needs updating.
+	check_kw_emu_h
+}
+
+# The emulator contract (include/kw_emu.h) is the source of truth; the
+# kernel tree has a copy (arch/wasm/include/asm/kw_emu.h). Keep the build consistent if they
+# drift, and say so: the kernel patch needs updating.
+check_kw_emu_h() {
 	if ! cmp -s "$root/include/kw_emu.h" "$ksrc/arch/wasm/include/asm/kw_emu.h"; then
 		echo "warning: include/kw_emu.h differs from the kernel tree's arch/wasm/include/asm/kw_emu.h;" >&2
 		echo "  copying it (commit it on kw-arm64-user and run kernel/build.sh patches)" >&2
@@ -301,8 +320,10 @@ digest_files() {
 kernel_stamps() {
 	[ -z "${stamps_done:-}" ] || return 0
 	stamps_done=1
-	local id when
-	id="$(
+	local id= when=
+	# Each computed only when the environment doesn't give it (a prepared
+	# tree's builds must: no git to compute it from).
+	[ -n "${KBUILD_BUILD_VERSION:-}" ] || id="$(
 		{
 			echo "tree $(git -C "$ksrc" rev-parse 'HEAD^{tree}')"
 			git -C "$ksrc" --no-optional-locks diff --binary HEAD
@@ -311,7 +332,7 @@ kernel_stamps() {
 			echo "zig $("${zig:-zig}" version 2>/dev/null) jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
 		} | sha256sum | cut -c1-12
 	)"
-	when="$({
+	[ -n "${KBUILD_BUILD_TIMESTAMP:-}" ] || when="$({
 		git -C "$ksrc" log -1 --format=%at "$LINUX_BASE"
 		git -C "$ksrc" log --format=%at "$LINUX_BASE..HEAD"
 	} | sort -n | tail -1)"
