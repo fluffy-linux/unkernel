@@ -420,7 +420,7 @@ Open:
   off it a call that stores only the V registers read), LD1/ST1, LDP/STP
   of V registers, AES, PMULL, SHA1, SHA256 and SHA512 (vec.zig); the
   other generic ops (among them the scalar AdvSIMD FP forms, pairwise and
-  across-lanes FP, FMULX, FABD, FACGE/FACGT, the reciprocal estimates and
+  across-lanes FP, FABD, FACGE/FACGT, the reciprocal estimates and
   steps, vector FRINT*, the other vector FCVT* and, without fused multiply-adds, the 2D
   FMLA/FMLS, and conversions)
   are calls of the reference interpreter through the kernel's function

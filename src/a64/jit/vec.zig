@@ -416,7 +416,7 @@ fn byElem(raw: u32) ?V {
     const h: u8 = @intFromBool(bit(raw, 11));
     const l: u8 = @intFromBool(bit(raw, 21));
     if (opcode == 0b0001 or opcode == 0b0101 or opcode == 0b1001) {
-        if (u or !bit(raw, 23)) return null;
+        if ((u and opcode != 0b1001) or !bit(raw, 23)) return null;
         const dbl = bit(raw, 22);
         if (dbl and (l != 0 or !v.q)) return null;
         const index: u8 = if (dbl) h else (h << 1) | l;
@@ -586,7 +586,7 @@ fn threeSameFp(raw: u32) ?V {
             v.x = 1;
             v.code = if (dbl) cm.S.f64x2_sub else cm.S.f32x4_sub;
         },
-        0b1_0_11011 => {
+        0b0_0_11011, 0b1_0_11011 => {
             v.x = 2;
             v.code = if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul;
         },
@@ -634,7 +634,7 @@ fn threeSameFp(raw: u32) ?V {
 }
 
 /// The scalar forms (sh 1, q false) of simd_fp.scalarThreeSame that have a
-/// vector fast path: FCMEQ, FCMGE, FCMGT, FACGE, FACGT, FABD (S, D).
+/// vector fast path: FCMEQ, FCMGE, FCMGT, FACGE, FACGT, FABD, FMULX (S, D).
 fn scalarThreeSameFp(raw: u32) ?V {
     var v = regs3(raw, .fp_cmp);
     const u = bit(raw, 29);
@@ -646,6 +646,11 @@ fn scalarThreeSameFp(raw: u32) ?V {
     v.size = if (dbl) 3 else 2;
     const k = (@as(u32, @intFromBool(u)) << 6) | (@as(u32, @intFromBool(a)) << 5) | bits(raw, 15, 11);
     switch (k) {
+        0b0_0_11011 => {
+            v.k = .fp_bin;
+            v.x = 2;
+            v.code = if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul;
+        },
         0b0_0_11100 => v.code = if (dbl) cm.S.f64x2_eq else cm.S.f32x4_eq,
         0b1_0_11100 => v.code = if (dbl) cm.S.f64x2_ge else cm.S.f32x4_ge,
         0b1_1_11100 => v.code = if (dbl) cm.S.f64x2_gt else cm.S.f32x4_gt,
@@ -684,11 +689,11 @@ fn scalarMiscFp(raw: u32) ?V {
     return v;
 }
 
-/// simd_fp.indexed, scalar: FMUL, FMLA, FMLS (S, D; FMULX stays a call),
+/// simd_fp.indexed, scalar: FMUL, FMULX, FMLA, FMLS (S, D),
 /// with Vm's element broadcast as the vector forms.
 fn scalarByElemFp(raw: u32) ?V {
     const opcode = bits(raw, 15, 12);
-    if (bit(raw, 29) or !bit(raw, 23)) return null;
+    if ((bit(raw, 29) and opcode != 0b1001) or !bit(raw, 23)) return null;
     if (opcode != 0b0001 and opcode != 0b0101 and opcode != 0b1001) return null;
     const dbl = bit(raw, 22);
     const h: u8 = @intFromBool(bit(raw, 11));
@@ -5465,7 +5470,7 @@ fn genFmaVec(r: std.Random, out: []u32, pc: u64) usize {
 /// FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP (vector and scalar), FMAXV/FMINV/
 /// FMAXNMV/FMINNMV, FRINT*, FCVT{N,M,P,Z,A}{S,U}, SCVTF/UCVTF (D lanes),
 /// FCVTN(2), FCVTL(2) (also from half edge values), with random Q, sz, U and neighbouring opcodes
-/// (reserved, half-precision, FMULX, FCVTXN: calls or ILLEGAL), between
+/// (reserved, half-precision, FCVTXN: calls or ILLEGAL), between
 /// `genFpVec`'s words and values at rounding ties, at the integral limit
 /// (2^23, 2^52), at the integer limits, at single precision's ends (for
 /// FCVTN, also exact ties of its rounding) and 64-bit integers around 2^53;

@@ -534,7 +534,7 @@ exactly that meaning.
   (H to S) every lane a zero or normal half (as scalar FCVT from half); FCVTN(2)
   (D to S) needs RMode nearest and every result a normal single with
   biased exponent 2..253 or a zero from a zero, and ORs in IXC unless the
-  round trip is exact. FCVTN to half, FCVTXN, FMULX, the
+  round trip is exact. FCVTN to half, FCVTXN, the
   estimates and steps and the fixed-point conversions are calls.
   Off the fast path, `vecFpSlow`
   stores only the V registers read and calls `opexec.jitFp` without
