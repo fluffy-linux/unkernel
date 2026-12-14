@@ -106,6 +106,16 @@ if (fpMode && count >= 50000) {
   targets.set("FMULX.2S.elem", 0x2f829000);
   targets.set("FMULX.4S.elem", 0x6f829000);
   targets.set("FMULX.2D.elem", 0x6fc29000);
+  targets.set("FRECPS.S", 0x5e22fc00);
+  targets.set("FRECPS.D", 0x5e62fc00);
+  targets.set("FRECPS.2S", 0xe22fc00);
+  targets.set("FRECPS.4S", 0x4e22fc00);
+  targets.set("FRECPS.2D", 0x4e62fc00);
+  targets.set("FRSQRTS.S", 0x5ea2fc00);
+  targets.set("FRSQRTS.D", 0x5ee2fc00);
+  targets.set("FRSQRTS.2S", 0xea2fc00);
+  targets.set("FRSQRTS.4S", 0x4ea2fc00);
+  targets.set("FRSQRTS.2D", 0x4ee2fc00);
   for (const base of targets.values()) {
     const start = rand32();
     for (let i = 0; i < 256; i++) words.add(hex(base | ((start + 73 * i) & 1023)));

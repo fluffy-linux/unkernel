@@ -141,7 +141,7 @@ pub const Kind = enum(u8) {
     sha512su0,
     sha512su1,
     /// FP binary ops (FADD, FSUB, FMUL, FDIV, vector & by-element FMUL): x
-    /// 0 add, 1 sub, 2 mul, 3 div; size 2 S, 3 D
+    /// 0 add, 1 sub, 2 mul, 3 div, 4 abd, 5 recps, 6 rsqrts; size 2 S, 3 D
     fp_bin,
     /// FADDP (vector): size 2 S, 3 D
     fp_addp,
@@ -574,6 +574,11 @@ fn threeSameFp(raw: u32) ?V {
     v.size = if (dbl) 3 else 2;
     const k = (@as(u32, @intFromBool(u)) << 6) | (@as(u32, @intFromBool(a)) << 5) | bits(raw, 15, 11);
     switch (k) {
+        0b0_0_11111, 0b0_1_11111 => {
+            if (!jc.fma_ok) return null;
+            v.k = .fp_bin;
+            v.x = if (a) 6 else 5;
+        },
         0b0_0_11010 => {
             v.x = 0;
             v.code = if (dbl) cm.S.f64x2_add else cm.S.f32x4_add;
@@ -646,6 +651,11 @@ fn scalarThreeSameFp(raw: u32) ?V {
     v.size = if (dbl) 3 else 2;
     const k = (@as(u32, @intFromBool(u)) << 6) | (@as(u32, @intFromBool(a)) << 5) | bits(raw, 15, 11);
     switch (k) {
+        0b0_0_11111, 0b0_1_11111 => {
+            if (!jc.fma_ok) return null;
+            v.k = .fp_bin;
+            v.x = if (a) 6 else 5;
+        },
         0b0_0_11011 => {
             v.k = .fp_bin;
             v.x = 2;
@@ -3074,20 +3084,34 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
     e.set(b_loc);
     e.get(a_loc);
     e.get(b_loc);
-    vop(e, v.code);
-    e.set(r_loc);
-    inRangeMask(e, r_loc, dbl);
-    isZeroMask(e, r_loc, dbl);
-    if (v.x == 2) {
-        isZeroMask(e, a_loc, dbl);
-        isZeroMask(e, b_loc, dbl);
+    if (v.x >= 5) {
+        const half = v.x == 6;
+        if (dbl) k64x2(e, if (half) 0x4008_0000_0000_0000 else 0x4000_0000_0000_0000) else k32x4(e, if (half) 0x4040_0000 else 0x4000_0000);
+        e.vop(if (dbl) cm.S.f64x2_relaxed_nmadd else cm.S.f32x4_relaxed_nmadd);
+        if (half) {
+            if (dbl) k64x2(e, 0x3fe0_0000_0000_0000) else k32x4(e, 0x3f00_0000);
+            e.vop(if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul);
+        }
+        e.set(r_loc);
+        // A finite normal result excludes nonfinite factors. The exponent
+        // margin keeps the halving exact and excludes intermediate overflow.
+        inRangeMask(e, r_loc, dbl);
+    } else {
+        vop(e, v.code);
+        e.set(r_loc);
+        inRangeMask(e, r_loc, dbl);
+        isZeroMask(e, r_loc, dbl);
+        if (v.x == 2) {
+            isZeroMask(e, a_loc, dbl);
+            isZeroMask(e, b_loc, dbl);
+            e.vop(v128_or);
+            e.vop(v128_and);
+        } else if (v.x == 3) {
+            isZeroMask(e, a_loc, dbl);
+            e.vop(v128_and);
+        }
         e.vop(v128_or);
-        e.vop(v128_and);
-    } else if (v.x == 3) {
-        isZeroMask(e, a_loc, dbl);
-        e.vop(v128_and);
     }
-    e.vop(v128_or);
     e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
     fpcrFast(e);
     e.op(W.i32_and);

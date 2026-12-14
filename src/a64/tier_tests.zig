@@ -1342,3 +1342,8 @@ test "a64 tier: FMULX including zero times infinity results and status" {
     try checkFpWords(u32, &.{ 0x5e22dc20, 0xe22dc20, 0x4e22dc20, 0x7f829020, 0x2f829020, 0x6f829020 }, &edgeS);
     try checkFpWords(u64, &.{ 0x5e62dc20, 0x4e62dc20, 0x7fc29020, 0x6fc29020 }, &edgeD);
 }
+
+test "a64 tier: FRECPS and FRSQRTS results and status" {
+    try checkFpWords(u32, &.{ 0x5e22fc20, 0xe22fc20, 0x4e22fc20, 0x5ea2fc20, 0xea2fc20, 0x4ea2fc20 }, &edgeS);
+    try checkFpWords(u64, &.{ 0x5e62fc20, 0x4e62fc20, 0x5ee2fc20, 0x4ee2fc20 }, &edgeD);
+}

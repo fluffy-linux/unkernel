@@ -535,7 +535,8 @@ exactly that meaning.
   (D to S) needs RMode nearest and every result a normal single with
   biased exponent 2..253 or a zero from a zero, and ORs in IXC unless the
   round trip is exact. FCVTN to half, FCVTXN, the
-  estimates and steps and the fixed-point conversions are calls.
+  estimates and the fixed-point conversions are calls. FRECPS and FRSQRTS
+  use fused negative multiply-add when available and otherwise call out.
   Off the fast path, `vecFpSlow`
   stores only the V registers read and calls `opexec.jitFp` without
   spilling unrelated locals.
