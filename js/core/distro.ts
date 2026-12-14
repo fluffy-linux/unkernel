@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The distro image (createKernel({ distro })): a read-only file system
-// labelled kwroot (erofs, ext4 or a btrfs seed) that the base initramfs of a distroless
+// labelled kwroot (erofs or ext4) that the base initramfs of a distroless
 // kernel bundle (unkernel.wasm) mounts as the lower layer of the root
 // overlay. The host attaches it as the first disk (/dev/wda), before the
 // `disks` option's, and never writes it.
@@ -84,7 +84,7 @@ export interface DistroInfo {
 	/** Its path or URL (for messages). */
 	name: string;
 	/** The file system, from its superblock. */
-	fs: "erofs" | "ext4" | "btrfs";
+	fs: "erofs" | "ext4";
 	/** The volume label (the base looks for "kwroot"). */
 	label: string;
 	/** The file system UUID, hex. */
@@ -103,9 +103,6 @@ export interface DistroInfo {
 
 const SB = 1024, HEAD = 65536;
 const EROFS_MAGIC = 0xe0f5e1e2, EXT4_MAGIC = 0xef53;
-// btrfs: its superblock at 64 KiB, past the HEAD a snapshot's identity
-// hashes (so erofs and ext4 images keep theirs), read with it.
-const BTRFS_SB = 65536, BTRFS_SB_LEN = 4096, BTRFS_MAGIC = "_BHRfS_M";
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 const label = (b: Uint8Array) => new TextDecoder().decode(b.subarray(0, b.indexOf(0) < 0 ? b.length : b.indexOf(0)));
@@ -133,17 +130,14 @@ export function probeDistro(head: Uint8Array): { fs: DistroInfo["fs"]; label: st
 	// struct ext4_super_block: s_magic @0x38, s_uuid[16] @0x68, s_volume_name[16] @0x78.
 	if (dv.getUint16(SB + 0x38, true) === EXT4_MAGIC)
 		return { fs: "ext4", uuid: hex(head.subarray(SB + 0x68, SB + 0x78)), label: label(head.subarray(SB + 0x78, SB + 0x88)) };
-	// struct btrfs_super_block: fsid[16] @0x20, magic @0x40, label[256] @0x12b.
-	if (head.length >= BTRFS_SB + BTRFS_SB_LEN && new TextDecoder().decode(head.subarray(BTRFS_SB + 0x40, BTRFS_SB + 0x48)) === BTRFS_MAGIC)
-		return { fs: "btrfs", uuid: hex(head.subarray(BTRFS_SB + 0x20, BTRFS_SB + 0x30)), label: label(head.subarray(BTRFS_SB + 0x12b, BTRFS_SB + 0x22b)) };
 	return null;
 }
 
 /**
  * The distro image as a disk: read-only whatever the underlying disk
  * allows, with a content identity for snapshots (see the file comment).
- * open() reads its first 68 KiB (btrfs's superblock is at 64 KiB) and
- * rejects an image that is not erofs, ext4 or btrfs.
+ * open() reads its first 64 KiB and rejects an image that is neither erofs
+ * nor ext4.
  */
 export class DistroDisk implements BlockDevice {
 	readonly inner: BlockDevice;
@@ -169,12 +163,11 @@ export class DistroDisk implements BlockDevice {
 	static async open(inner: BlockDevice, { name, log, sha256 }: { name?: string; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
 		if (inner instanceof DistroDisk) return inner;
 		name ??= stampOf(inner)?.name ?? "the distro image";
-		const all = new Uint8Array(Math.min(BTRFS_SB + BTRFS_SB_LEN, inner.size));
-		const r = inner.read(0, [all]);
+		const head = new Uint8Array(Math.min(HEAD, inner.size));
+		const r = inner.read(0, [head]);
 		if (r instanceof Promise) await r;
-		const head = all.subarray(0, Math.min(HEAD, all.length));
-		const fs = probeDistro(all);
-		if (!fs) throw new Error(`${name} is not an erofs, ext4 or btrfs image`);
+		const fs = probeDistro(head);
+		if (!fs) throw new Error(`${name} is neither an erofs nor an ext4 image`);
 		if (sha256 !== undefined && !/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`${name}: sha256 must be 64 lowercase hex digits`);
 		if (fs.label !== "kwroot")
 			(log ?? ((m: string) => console.warn(m)))(`[host] distro: ${name} is labelled "${fs.label}", not "kwroot": the base initramfs will not find it`);
