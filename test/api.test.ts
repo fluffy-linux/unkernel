@@ -2459,8 +2459,8 @@ console.log(stdout.trim());
 		const sh = (script: string) => k.vm.exec("sh", ["-c", script]);
 
 		test("exec() waits for createKernel's commands: arguments, environment, cwd, stdout and the exit status; a link per command, first on PATH", async () => {
-			const r = await sh("cd /tmp && FOO=bar hello a 'b c'; echo rc=$?; command -v hello; readlink /run/kw/bin/hello; ls /run/kw/bin | tr '\\n' ' '");
-			assert.equal(r.stdout, "hello a,b c\nrc=0\n/run/kw/bin/hello\n/usr/bin/kwbox\nask big boom die first hang hello noawait upper ");
+			const r = await sh("cd /tmp && FOO=bar hello a 'b c'; echo rc=$?; command -v hello; test \"$(readlink /run/kw/bin/hello)\" = \"$(readlink -f /usr/bin/kwbox)\" && echo '-> kwbox'; ls /run/kw/bin | tr '\\n' ' '");
+			assert.equal(r.stdout, "hello a,b c\nrc=0\n/run/kw/bin/hello\n-> kwbox\nask big boom die first hang hello noawait upper ");
 			const call = seen.pop() as Record<string, unknown>;
 			assert.ok((call.pid as number) > 1);
 			assert.deepEqual({ ...call, pid: 0 }, { args: ["a", "b c"], cwd: "/tmp", uid: 0, tty: { stdin: false, stdout: false, stderr: false }, foo: "bar", pid: 0 });

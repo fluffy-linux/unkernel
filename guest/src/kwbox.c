@@ -29,8 +29,8 @@
  *                         /data, whose disk the host may have made larger
  *                         (the page's Disk size setting)
  *   any other name        kwcmd's host command of that name: the links
- *                         /run/kw/bin/NAME -> /usr/bin/kwbox that
- *                         `kwbox cmd sync` makes (kwcmd.c)
+ *                         /run/kw/bin/NAME -> kwbox (this one, wherever
+ *                         it is) that `kwbox cmd sync` makes (kwcmd.c)
  *
  * So a host command may have any name but kwbox and kwcmd
  * (js/core/commands.ts checkCommandName(), kwcmd.c valid_name()), the

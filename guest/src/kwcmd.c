@@ -7,7 +7,8 @@
  * a guest program, here a guest process stands for a function of the host
  * (js/core/commands.ts: createKernel({ commands }), vm.addCommand()).
  *
- *   NAME [ARG...]            through a link /run/kw/bin/NAME -> /usr/bin/kwbox
+ *   NAME [ARG...]            through a link /run/kw/bin/NAME -> kwbox (the
+ *                            kwbox that made it, wherever it is)
  *                            (the directory is first on PATH: kw-path.sh,
  *                            kwtty.c): the host's command NAME
  *   kwbox cmd run NAME [ARG...]
@@ -66,6 +67,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -83,8 +85,14 @@
 /* The host's port; js/core/commands.ts has it as CMD_PORT. */
 #define KWCMD_PORT	1020
 #define KWCMD_VERSION	1
-#define KWCMD_PATH	"/usr/bin/kwbox"	/* the links' target: kwbox.c */
-#define KWCMD_DIR	"/run/kw/bin"
+/* Where the links are: the directory first on PATH, in KWCMD_RUN (a
+ * build may put them elsewhere, as test/kwbox.test.ts does). */
+#ifndef KWCMD_RUN
+#define KWCMD_RUN	"/run/kw"
+#endif
+#ifndef KWCMD_DIR
+#define KWCMD_DIR	KWCMD_RUN "/bin"
+#endif
 #define NAME_MAX_LEN	64
 
 #define T_START		1
@@ -141,12 +149,16 @@ static int valid_name(const char *n)
 	return 1;
 }
 
+/* The links' target: this kwbox itself, wherever the guest has it
+ * (/usr/bin/kwbox in the base's kw layer, a distribution's own path). */
+static char self[PATH_MAX];
+
 static int is_link(const char *path)
 {
-	char t[sizeof(KWCMD_PATH) + 1];
+	char t[PATH_MAX];
 	ssize_t n = readlink(path, t, sizeof(t));
 
-	return n == (ssize_t)sizeof(KWCMD_PATH) - 1 && !memcmp(t, KWCMD_PATH, n);
+	return n >= 0 && (size_t)n == strlen(self) && !memcmp(t, self, n);
 }
 
 /* sync: errors as "kwcmd: what: text (errno N)", which the SDK reads. */
@@ -162,7 +174,12 @@ static int do_sync(int n, char **names)
 			die(1, "%s: not a command name (errno %d)", names[i], errno);
 		}
 	}
-	if ((mkdir("/run/kw", 0755) && errno != EEXIST) || (mkdir(KWCMD_DIR, 0755) && errno != EEXIST))
+	ssize_t len = readlink("/proc/self/exe", self, sizeof(self) - 1);
+
+	if (len < 0)
+		die(1, "/proc/self/exe: %s (errno %d)", strerror(errno), errno);
+	self[len] = 0;
+	if ((mkdir(KWCMD_RUN, 0755) && errno != EEXIST) || (mkdir(KWCMD_DIR, 0755) && errno != EEXIST))
 		die(1, "mkdir %s: %s (errno %d)", KWCMD_DIR, strerror(errno), errno);
 	d = opendir(KWCMD_DIR);
 	if (!d)
@@ -182,7 +199,7 @@ static int do_sync(int n, char **names)
 		if (is_link(path))
 			continue;
 		unlink(path);
-		if (symlink(KWCMD_PATH, path))
+		if (symlink(self, path))
 			die(1, "link %s: %s (errno %d)", path, strerror(errno), errno);
 	}
 	return 0;
