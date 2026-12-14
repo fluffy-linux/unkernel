@@ -87,6 +87,20 @@ const pool = fpMode ? fpTemplates : templates;
 
 const hex = (w) => w.toString(16).padStart(8, "0");
 const words = new Set();
+const targets = new Map();
+if (fpMode && count >= 50000) {
+  for (const [name, base] of Object.entries({
+    FADDP: 0x7e30d800, FMAXNMP: 0x7e30c800, FMINNMP: 0x7eb0c800,
+    FMAXP: 0x7e30f800, FMINP: 0x7eb0f800,
+  })) {
+    targets.set(name + ".S", base);
+    targets.set(name + ".D", base | 0x400000);
+  }
+  for (const base of targets.values()) {
+    const start = rand32();
+    for (let i = 0; i < 256; i++) words.add(hex(base | ((start + 73 * i) & 1023)));
+  }
+}
 while (words.size < count) {
   const [m, v] = pool[rand32() % pool.length];
   words.add(hex(((rand32() & ~m) | v) >>> 0));
@@ -163,6 +177,11 @@ for (const w of diff) {
 
 // 3. results of the words both run
 const both = list.filter((w) => kw.get(w) && !qemuIll(w));
+for (const [name, base] of targets) {
+  const hits = both.filter(w => (parseInt(w, 16) & ~1023) === base).length;
+  console.log("hits", name, hits);
+  if (hits < 200) throw new Error("insufficient coverage: " + name);
+}
 // same batches on both sides (simdfptest seeds its states per batch)
 const qr = fpMode ? runBatches(qemu, ["-cpu", "cortex-a53"], "w", both, BATCH) : qm;
 const km = runBatches(join(prefix, "bin", "kwemu-harness"), [], "w", both, BATCH);

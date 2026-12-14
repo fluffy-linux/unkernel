@@ -1292,3 +1292,48 @@ test "a64 tier fuzz: random instruction soups, tier (wasm64 unit tests: the JIT)
         n, jit_totals.compiles, jit_totals.grows, jit_totals.entries, jit_totals.handbacks, jit_totals.flushes,
     });
 }
+
+fn checkFpWords(comptime T: type, words: []const u32, edges: []const T) !void {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for (words, 0..) |word, i| {
+        const pc = 0x10000 + i * 4096;
+        m.code(pc, &.{ word, A.svc });
+        ref.code(pc, &.{ word, A.svc });
+        for (edges, 0..) |a, j| {
+            const b = edges[(j + 1) % edges.len];
+            try checkFpModes(T, &m, &ref, pc, a, b);
+        }
+    }
+}
+
+fn checkFpModes(comptime T: type, m: *Machine, ref: *Machine, pc: u64, a: T, b: T) !void {
+    const lanes = 128 / @bitSizeOf(T);
+    var n = [_]T{a} ** lanes;
+    n[1] = b;
+    for ([_]u32{ 0, 1 << 24, 1 << 25, 3 << 24, 3 << 22 }) |fc| {
+        for ([_]u32{ 0, 16 }) |fs| {
+            m.regs.pc = pc;
+            m.regs.fpcr = fc;
+            m.regs.fpsr = fs;
+            m.regs.v[0] = ~@as(u128, 0);
+            m.regs.v[1] = @bitCast(n);
+            m.regs.v[2] = @bitCast([_]T{b} ** lanes);
+            ref.regs = m.regs;
+            try expectEv(ref, mach.EV_SYSCALL, ref.runRef(8));
+            try expectEv(m, mach.EV_SYSCALL, m.run(8));
+            try t.expectEqual(ref.regs.v[0], m.regs.v[0]);
+            try t.expectEqual(ref.regs.fpsr, m.regs.fpsr);
+        }
+    }
+}
+
+const edgeS = [_]u32{ 0, 0x7f800000, 0xff800000, 0x80000000, 0, 1, 0x007fffff, 0x00800000, 0x7f7fffff, 0x7fc00001, 0x7f800001, 0x3fc00000, 0x40000000 };
+const edgeD = [_]u64{ 0, 0x7ff0000000000000, 0xfff0000000000000, 0x8000000000000000, 0, 1, 0x000fffffffffffff, 0x0010000000000000, 0x7fefffffffffffff, 0x7ff8000000000001, 0x7ff0000000000001, 0x3ff8000000000000, 0x4000000000000000 };
+
+test "a64 tier: scalar pairwise FP results and status" {
+    try checkFpWords(u32, &.{ 0x7e30d820, 0x7e30c820, 0x7eb0c820, 0x7e30f820, 0x7eb0f820 }, &edgeS);
+    try checkFpWords(u64, &.{ 0x7e70d820, 0x7e70c820, 0x7ef0c820, 0x7e70f820, 0x7ef0f820 }, &edgeD);
+}
