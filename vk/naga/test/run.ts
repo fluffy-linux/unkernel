@@ -100,6 +100,17 @@ for (const f of ["debuglines.g.frag.spv", "debuglines.g.frag.opt.spv"]) {
 	const r = run(f, f, { stage: "fragment", entryPoint: "main" });
 	check(`${f}: translates with OpLine among the globals`, r?.bindings.length === 3, JSON.stringify(r?.bindings));
 }
+// DXC (Unreal Engine): SPV_GOOGLE_hlsl_functionality1, _user_type and
+// _decorate_string with an HLSL semantic, user types and a UAV counter
+// buffer, dropped (spirv.rs strip_google_hlsl).
+for (const f of ["hlsl.comp.spv", "hlsl.comp.opt.spv"]) {
+	const w = new Uint32Array(Uint8Array.from(readFileSync(new URL(f, here))).buffer);
+	const ops = new Set<number>();
+	for (let i = 5; i < w.length; i += w[i]! >>> 16) ops.add(w[i]! & 0xffff);
+	const r = run(f, f, { stage: "compute", entryPoint: "main" });
+	const b = r?.bindings.map((x) => `${x.set}.${x.binding}:${x.kind}`).sort().join();
+	check(`${f}: translates with OpDecorateString, OpMemberDecorateString and OpDecorateId of SPV_GOOGLE`, [5632, 5633, 332].every((o) => ops.has(o)) && b === "0.0:storage,0.1:storage" && has(r, /atomicAdd/), `ops ${[...ops].join()} bindings ${b}`);
+}
 // OpSpecConstantOp: Select of floats and halves (vkQuake), vector ops on the workgroup size, signed arithmetic.
 const consts = (r: VkShaderResult | undefined) => [...(r?.wgsl ?? "").matchAll(/^const (\w+): [^=]+ = ([^;]+);/gm)].map((m) => `${m[1]}=${m[2]}`).join(" ");
 for (const f of ["specops.comp.spv", "specops.comp.opt.spv"]) {

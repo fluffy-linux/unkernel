@@ -1,0 +1,75 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+; What DXC (-fspv-reflect) makes of an HLSL compute shader with an
+; RWStructuredBuffer<float> and its UAV counter, as Unreal Engine's shaders
+; have it:
+;
+;   RWStructuredBuffer<float> buf : register(u0);
+;   [numthreads(64, 1, 1)]
+;   void main(uint3 id : SV_DispatchThreadID) { buf[id.x] = buf.IncrementCounter(); }
+;
+; SPV_GOOGLE_hlsl_functionality1, SPV_GOOGLE_user_type and
+; SPV_GOOGLE_decorate_string with an HLSL semantic and user types by
+; OpDecorateString and OpMemberDecorateString, and the counter buffer by
+; OpDecorateId. compile.sh assembles it (spirv-as).
+               OpCapability Shader
+               OpExtension "SPV_GOOGLE_hlsl_functionality1"
+               OpExtension "SPV_GOOGLE_user_type"
+               OpExtension "SPV_GOOGLE_decorate_string"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gl_GlobalInvocationID
+               OpExecutionMode %main LocalSize 64 1 1
+               OpSource HLSL 600
+               OpName %type_RWStructuredBuffer_float "type.RWStructuredBuffer.float"
+               OpName %buf "buf"
+               OpName %type_ACSBuffer_counter "type.ACSBuffer.counter"
+               OpMemberName %type_ACSBuffer_counter 0 "counter"
+               OpName %counter_var_buf "counter.var.buf"
+               OpName %main "main"
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorateString %gl_GlobalInvocationID UserSemantic "SV_DispatchThreadID"
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+               OpDecorate %counter_var_buf DescriptorSet 0
+               OpDecorate %counter_var_buf Binding 1
+               OpDecorateId %buf CounterBuffer %counter_var_buf
+               OpDecorateString %buf UserTypeGOOGLE "rwstructuredbuffer:<float>"
+               OpDecorate %_runtimearr_float ArrayStride 4
+               OpMemberDecorate %type_RWStructuredBuffer_float 0 Offset 0
+               OpMemberDecorateString %type_RWStructuredBuffer_float 0 UserTypeGOOGLE "float"
+               OpDecorate %type_RWStructuredBuffer_float BufferBlock
+               OpMemberDecorate %type_ACSBuffer_counter 0 Offset 0
+               OpMemberDecorateString %type_ACSBuffer_counter 0 UserSemantic "counter"
+               OpDecorate %type_ACSBuffer_counter BufferBlock
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+      %float = OpTypeFloat 32
+%_runtimearr_float = OpTypeRuntimeArray %float
+%type_RWStructuredBuffer_float = OpTypeStruct %_runtimearr_float
+%_ptr_Uniform_type_RWStructuredBuffer_float = OpTypePointer Uniform %type_RWStructuredBuffer_float
+%type_ACSBuffer_counter = OpTypeStruct %int
+%_ptr_Uniform_type_ACSBuffer_counter = OpTypePointer Uniform %type_ACSBuffer_counter
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+%_ptr_Uniform_int = OpTypePointer Uniform %int
+%_ptr_Uniform_float = OpTypePointer Uniform %float
+%counter_var_buf = OpVariable %_ptr_Uniform_type_ACSBuffer_counter Uniform
+        %buf = OpVariable %_ptr_Uniform_type_RWStructuredBuffer_float Uniform
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %id = OpLoad %v3uint %gl_GlobalInvocationID
+          %x = OpCompositeExtract %uint %id 0
+        %cnt = OpAccessChain %_ptr_Uniform_int %counter_var_buf %uint_0
+       %prev = OpAtomicIAdd %int %cnt %uint_1 %uint_0 %int_1
+          %f = OpConvertSToF %float %prev
+        %dst = OpAccessChain %_ptr_Uniform_float %buf %int_0 %x
+               OpStore %dst %f
+               OpReturn
+               OpFunctionEnd
