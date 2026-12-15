@@ -22,16 +22,17 @@
 //     -nosound -stdout -FullStdOutLogOutput -unattended -NoSplash -ResX=640 -ResY=360 -windowed
 //
 // (-featureleveles31: the mobile renderer.) The browser: the Playwright
-// Chromium (BIN or $CHROME), the only one with a WebGPU adapter here.
+// Chromium (BIN or $CHROME), the only one with a WebGPU adapter here: on
+// SwiftShader, or on the host's GPU with --gpu or KW_GPU=1 (test/chromium.ts).
 // Prints the renderer's stats and errors. Exit 0 when the page ran the
 // script, 2 when it did not.
 import { spawn } from "node:child_process";
 import { appendFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
-import { homedir } from "node:os";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { playwrightChromium, webgpuFlags } from "../chromium.ts";
 
 process.removeAllListeners("warning"); // stripTypeScriptTypes is experimental
 const here = dirname(fileURLToPath(import.meta.url));
@@ -49,7 +50,7 @@ const kernel = opt("--kernel") ? resolve(opt("--kernel")) : "";
 const disk = resolve(opt("--disk", join(build, "vk/x86-root.ext4")));
 const naga = join(build, "vk/kwvk-naga.wasm");
 const secs = Number(opt("--secs", "600"));
-const browser = opt("--browser", process.env.CHROME || join(homedir(), ".cache/ms-playwright/chromium-1234/chrome-linux64/chrome"));
+const browser = opt("--browser", process.env.CHROME || playwrightChromium());
 for (const [f, what] of [[kernel, "--kernel (a bundle with the x86 front end)"], [disk, "the disk (test/vk/x86-root.sh)"], [naga, "the translator (vk/build.sh naga)"]]) {
 	if (!f || !existsSync(f)) {
 		console.error(`no ${f || "file"}: ${what}`);
@@ -75,9 +76,7 @@ kill -9 $P 2>/dev/null; wait $P; echo "program status $? after $i s"
 cat /tmp/program.log
 `;
 writeFileSync(join(out, "run.sh"), script);
-const WEBGPU_FLAGS = ["--headless", "--no-sandbox", "--disable-gpu-sandbox", "--enable-unsafe-webgpu",
-	"--enable-features=Vulkan,WebGPU", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader", "--ignore-gpu-blocklist", "--disable-dev-shm-usage",
-	"--use-angle=swiftshader", "--enable-unsafe-swiftshader"];
+const WEBGPU_FLAGS = webgpuFlags();
 const pageLog = join(out, "page.log"), consoleLog = join(out, "console.log");
 writeFileSync(pageLog, "");
 writeFileSync(consoleLog, "");

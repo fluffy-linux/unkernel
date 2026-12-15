@@ -17,7 +17,7 @@ setInterval(() => {
 try {
 	const { createKernel } = await import("/js/web.ts");
 	const adapter = await navigator.gpu?.requestAdapter();
-	log(`WebGPU adapter features: ${adapter ? [...adapter.features].join(" ") : "(none)"}`);
+	log(`WebGPU adapter: ${adapter ? `${JSON.stringify(adapter.info?.description || adapter.info?.vendor)}; features ${[...adapter.features].join(" ")}` : "(none)"}`);
 	const vm = await createKernel({
 		kernel: "/img/unkernel.wasm",
 		disks: [{ kind: "http", url: "/img/x86-root.ext4" }],

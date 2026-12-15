@@ -3,7 +3,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The host renderer of guest Vulkan (vk/PROTOCOL.md) on this host, for the
 // ICD's native build: starts headless Chrome with WebGPU (SwiftShader's
-// Vulkan here), serves it a page that creates a GPUDevice, the SPIR-V
+// Vulkan, the host's GPU with --gpu or KW_GPU=1), serves it a page that creates a GPUDevice, the SPIR-V
 // translator (js/core/vk-shader.ts, loadVkShader on
 // $KW_BUILD/vk/kwvk-naga.wasm) and a VkRenderer (js/core/vk-host.ts), and
 // carries each connection to a TCP port (and a unix socket with --unix) to
@@ -31,7 +31,7 @@
 // imports vk-host.ts and vk-shader.ts afresh when a js/core/vk*.ts file or
 // the wasm changed since the last one, so the relay needs no restart while
 // they are being worked on. The browser: the Playwright Chromium (BIN or
-// $CHROME, default ~/.cache/ms-playwright/chromium-1234/...): dnf's
+// $CHROME, default the newest in ~/.cache/ms-playwright): dnf's
 // chromium-headless has no WebGPU adapter. Exit 2 when the page found no
 // WebGPU device within 60 s.
 import { spawn } from "node:child_process";
@@ -40,10 +40,11 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, u
 import { createServer } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
 import net from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acceptWebSocket } from "../ws-server.ts";
+import { playwrightChromium, webgpuFlags } from "../chromium.ts";
 
 process.removeAllListeners("warning"); // stripTypeScriptTypes is experimental: no warning per run
 
@@ -62,11 +63,8 @@ const quiet = args.includes("--quiet");
 const port = Number(opt("--port", "10210"));
 const unixPath = opt("--unix");
 const logFile = opt("--log");
-const CHROME_DEFAULT = join(homedir(), ".cache/ms-playwright/chromium-1234/chrome-linux64/chrome");
-/** The flags under which headless Chrome has a WebGPU adapter on this host (SwiftShader's Vulkan). */
-const WEBGPU_FLAGS = ["--headless", "--no-sandbox", "--disable-gpu-sandbox", "--enable-unsafe-webgpu",
-	"--enable-features=Vulkan,WebGPU", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader", "--ignore-gpu-blocklist", "--disable-dev-shm-usage"];
-const browser = opt("--browser", process.env.CHROME || CHROME_DEFAULT);
+const WEBGPU_FLAGS = webgpuFlags();
+const browser = opt("--browser", process.env.CHROME || playwrightChromium());
 const wasmFile = join(build, "vk/kwvk-naga.wasm");
 
 const say = (s) => {

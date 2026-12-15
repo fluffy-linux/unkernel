@@ -2061,6 +2061,7 @@ async function main() {
 	try {
 		const adapter = await navigator.gpu?.requestAdapter();
 		if (!adapter) throw new Error("no WebGPU adapter");
+		log(`WebGPU adapter: ${JSON.stringify(adapter.info?.description || adapter.info?.vendor)} (${adapter.info?.architecture || "?"})`);
 		const device = await adapter.requestDevice(vkDeviceDescriptor(adapter));
 		const fakeBytes = (name) => new TextEncoder().encode(`FAKE:${name}`);
 		await suite(device, adapter, fakeTranslator, "fake", fakeBytes);

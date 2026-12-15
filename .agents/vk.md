@@ -241,18 +241,33 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   compile clamped); `--profile N` writes instruction samples of the guest
   during `--cmd` to profile.json (symbolizeProfile).
 - `node test/vk/page-check.mjs`: the page's option (web.md, Guest Vulkan).
-- WebGPU in headless Chrome here: only the Playwright Chromium
-  (`~/.cache/ms-playwright/chromium-1234/`) with `--enable-unsafe-webgpu
-  --enable-features=Vulkan,WebGPU --use-vulkan=swiftshader
-  --use-webgpu-adapter=swiftshader --disable-dev-shm-usage` (adapter
-  "google swiftshader", no `shader-f16`, 256 invocations per workgroup);
-  dnf's `chromium-headless` has no adapter. External present also needs
-  `--use-angle=swiftshader --enable-unsafe-swiftshader` (the scripts pass
-  them): without a GL backend for canvases a WebGPU OffscreenCanvas's
-  transferToImageBitmap makes Chrome destroy the GPUDevice, which the SDK's
-  probe catches (no external present, a `[host] vk:` line). Without
+- WebGPU in headless Chrome here: only the Playwright Chromium (the
+  scripts take the newest `~/.cache/ms-playwright/chromium-*/`,
+  test/chromium.ts, unless `$CHROME` or `--browser` names one) with
+  `--enable-unsafe-webgpu --enable-features=Vulkan,WebGPU
+  --use-vulkan=swiftshader --use-webgpu-adapter=swiftshader
+  --use-angle=swiftshader --enable-unsafe-swiftshader
+  --disable-dev-shm-usage` (adapter "google swiftshader", no `shader-f16`,
+  256 invocations per workgroup); dnf's `chromium-headless` has no adapter.
+  The two ANGLE flags give WebGPU canvases a GL backend (without one a
+  WebGPU OffscreenCanvas's transferToImageBitmap makes Chrome destroy the
+  GPUDevice, which the SDK's probe catches: no external present, a
+  `[host] vk:` line); Chrome 160 (chromium-1259) has no adapter at all
+  without them. Without
   `--disable-dev-shm-usage` other browsers filled `/dev/shm` (64 MiB) and
   Chrome crashed before the page ran.
+- The host's GPU instead: `--gpu` or `KW_GPU=1` (host/check.mjs,
+  relay.mjs, unkernel-check.mjs, page-check.mjs, x86-game-check.mjs,
+  vk/naga/test/run.ts) drops the SwiftShader flags for `--use-angle=vulkan`;
+  SwiftShader stays the default, so results match on hosts without a GPU.
+  It needs a GPU with a Vulkan driver in the container (`/dev/dri`). The
+  scripts print the adapter. Measured 2026-12-15, Chrome 160 on an AMD
+  RX 9070 XT (RADV, adapter "amd" "rdna-4"): `texture-formats-tier2`,
+  `shader-f16`, `subgroups`, 1024 invocations per workgroup, 48 sampled
+  textures and 16 storage buffers per stage, no ASTC; transferToImageBitmap
+  keeps the device. host/check.mjs passes 150 of 150 there (153 of 153 on
+  SwiftShader: the 256-invocation refusals and the ASTC copies do not
+  apply), vk/naga/test/run.ts 359 of 359 on both.
 
 ## What runs (2026-11-24, SwiftShader WebGPU)
 

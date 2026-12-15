@@ -102,6 +102,7 @@ import { homedir } from "node:os";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { webmToIvf } from "./webm-ivf.mjs";
+import { playwrightChromium } from "../chromium.ts";
 
 process.removeAllListeners("warning");
 const here = dirname(fileURLToPath(import.meta.url));
@@ -113,7 +114,7 @@ const opt = (name, dflt) => {
 	return i >= 0 ? args[i + 1] : dflt;
 };
 const has = (name) => args.includes(name);
-const browser = opt("--browser", process.env.CHROME || join(homedir(), ".cache/ms-playwright/chromium-1234/chrome-linux64/chrome"));
+const browser = opt("--browser", process.env.CHROME || playwrightChromium());
 const out = resolve(opt("--out", "") || mkdtempSync("/tmp/kwva."));
 mkdirSync(out, { recursive: true });
 const distro = join(build, "distro/debian.erofs");

@@ -43,7 +43,7 @@
 //
 //   node test/vk/unkernel-check.mjs [--worker] [--skip h,a,b,c,w] [--tests DIR] [--no-push] [--kernel FILE] [--apps] [--snapshot] [--lose] [--cpus N] [--capture-shaders] [--disk FILE]
 //        [--relay FILE] [--wsizes WxH,...] [--wsecs S] [--device-re REGEX] [--cmd SHELL] [--out DIR] [--browser BIN] [--timeout S] [--no-build | --source]
-//        [--mem MIB] [--nogpu] [--profile N]
+//        [--mem MIB] [--nogpu] [--gpu] [--profile N]
 //
 // --lose adds step l: the renderer's WebGPU device destroyed (vm.vk.device)
 // while vkcube runs: vkcube must end, vm.vk.status must say lost, and
@@ -77,15 +77,16 @@
 // step run passed, 1 on a failure, 2 when it could not run. Writes the
 // steps' output, the page's log and the guest's console to --out (default
 // a new /tmp/kwvk.* directory, printed). The browser: the Playwright
-// Chromium (BIN or $CHROME), the only one with a WebGPU adapter here.
+// Chromium (BIN or $CHROME), the only one with a WebGPU adapter here: on
+// SwiftShader, or on the host's GPU with --gpu or KW_GPU=1 (test/chromium.ts).
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { inflateSync } from "node:zlib";
 import { stripTypeScriptTypes } from "node:module";
-import { homedir } from "node:os";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { playwrightChromium, webgpuFlags } from "../chromium.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -97,12 +98,9 @@ const opt = (name, dflt) => {
 };
 const has = (name) => args.includes(name);
 const timeout = Number(opt("--timeout", "1800")) * 1000;
-const browser = opt("--browser", process.env.CHROME || join(homedir(), ".cache/ms-playwright/chromium-1234/chrome-linux64/chrome"));
+const browser = opt("--browser", process.env.CHROME || playwrightChromium());
 process.removeAllListeners("warning"); // stripTypeScriptTypes is experimental
-const WEBGPU_FLAGS = ["--headless", "--no-sandbox", "--disable-gpu-sandbox", "--enable-unsafe-webgpu",
-	"--enable-features=Vulkan,WebGPU", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader", "--ignore-gpu-blocklist", "--disable-dev-shm-usage",
-	// a GL backend for WebGPU canvases (external present's pictures; without it Chrome destroys the device: vk.ts probeCanvas)
-	"--use-angle=swiftshader", "--enable-unsafe-swiftshader"];
+const WEBGPU_FLAGS = webgpuFlags();
 const out = resolve(opt("--out", "") || mkdtempSync("/tmp/kwvk."));
 mkdirSync(out, { recursive: true });
 const apps = has("--apps");
