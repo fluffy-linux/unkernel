@@ -133,7 +133,7 @@ const ppn_mask: u64 = (1 << 44) - 1;
 pub const block_ways = 4;
 const nsets = 8192;
 const nblocks = block_ways * nsets;
-/// Op arena (16 bytes per op, 6.41 MiB). With 128K ops, node's startup
+/// Op arena (16 bytes per op, 6.39 MiB). With 128K ops, node's startup
 /// filled it every ~2M instructions (about 270 resets per `npx --version`,
 /// each freeing every compiled block); 384K ops cut npx by ~7%.
 /// Two parts: the nursery [0, Priv.nursery), where blocks are decoded, and
@@ -141,13 +141,17 @@ const nblocks = block_ways * nsets;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops;
+const nops = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops;
 /// Ops given up for the JIT transfer cache (`jc.xfer_n` 16-byte entries + log + page filter)
 /// so `KW_CPU_SIZE` stays unchanged.
 const xfer_extra_ops = if (jc.enabled) jc.xfer_n + 64 else 0;
 /// Ops given up for the JIT's FP levels (`jc.fp_cap`, a level and a count per
 /// pool entry), so `KW_CPU_SIZE` stays unchanged.
 const fp_extra_ops = if (jc.enabled) (8 * jc.fp_caps + 2 * jc.npool + 16 + 15) / 16 else 0;
+/// Ops given up for the JIT's page-window bookkeeping (`jc.iv_trips`, and
+/// per pool entry a site mask and two counts), so `KW_CPU_SIZE` stays
+/// unchanged.
+const iv_extra_ops = if (jc.enabled) (8 * jc.iv_trips_n + 10 * jc.npool + 32 + 15) / 16 else 0;
 /// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
 /// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
 /// KW_CPU_SIZE stays. The nursery shrinks by as much.
@@ -155,7 +159,7 @@ const dtlb_extra_ops = blk: {
     const extra: usize = 2 * (dtlb_n - 1024) * @sizeOf(Tlb) + @sizeOf(DLog) + @sizeOf(WRmap);
     break :blk (extra + 16 * 1024 - 1) / (16 * 1024) * 1024;
 };
-/// The tenured ring's size in ops (the nursery has the rest, 282K): it holds
+/// The tenured ring's size in ops (the nursery has the rest, 281K): it holds
 /// the compiled set of one run of a Bun-based program, and a smaller
 /// nursery made npm slower (a64/performance.md, Tenured ring).
 pub const ten_default = 128 * 1024;
@@ -1099,6 +1103,46 @@ pub const Cpu = extern struct {
         for (0..@intCast(size)) |k| buf[k] = if (k < n0) hostLoad(u8, b0 + k) else hostLoad(u8, b1 + (k - n0));
         if (stats_on and jc.enabled) self.priv.stats.jit.hb[jc.Cx.base + jc.Cx.split] += 1;
         return @intFromPtr(buf);
+    }
+
+    /// A64 page windows (mem.zig `fillExit`): fill the data-TLB entry of an
+    /// access of `req & 0xff` bytes at va (a store if `req & 0x100`) as the
+    /// interpreter's load or store would; nonzero if it did. 0 for a fault,
+    /// a store to a page that holds decoded code (its stores stay the
+    /// interpreter's, which tracks them) or an access that crosses a page
+    /// end; such a straddle of readable pages counts against the windows
+    /// when a vector load is among the accesses (`req & 0x200`), whose own
+    /// check would run on through `jitLoadSplit` (`jc.ivHandBack`). Called
+    /// through env.table (type 0); `x` is unused.
+    pub fn jitWindowFill(x: u64, cpu: u64, va: u64, req: u64) callconv(.c) u64 {
+        _ = x;
+        const self: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
+        if (self.windowFill(va, req)) {
+            if (stats_on and jc.enabled) self.priv.stats.jit.hb[jc.Cx.base + jc.Cx.iv_fill] += 1;
+            return 1;
+        }
+        if (stats_on and jc.enabled) self.priv.stats.jit.hb[jc.Cx.base + jc.Cx.iv_fill_fail] += 1;
+        return 0;
+    }
+
+    fn windowFill(self: *Cpu, va: u64, req: u64) bool {
+        if ((va & page_mask) + (req & 0xff) > page_size) {
+            if (jc.enabled and req & 0x200 != 0) {
+                _ = self.readHost(va) catch return false;
+                _ = self.readHost((va | page_mask) +% 1) catch return false;
+                self.priv.jit.iv_flag = 1;
+            }
+            return false;
+        }
+        if (req & 0x100 != 0) {
+            const vpn = va >> page_shift;
+            const e = &self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))];
+            if (e.tag != vpn) {
+                if (e.tag != vpn | code_flag) _ = self.translate(va, .write) catch return false;
+                if (e.tag != vpn) return false;
+            }
+        } else _ = self.readHost(va) catch return false;
+        return true;
     }
 
     /// Returns true if the store hit decoded code (the block must end).

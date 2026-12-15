@@ -1627,6 +1627,169 @@ test "a64 jit: a vector load's TLB fill that evicts a hoisted base's entry leave
     if (jc.enabled and jc.table_ok) try t.expect(jitStats(&ms[0]).entries >= 1);
 }
 
+test "a64 jit: a strided copy loop runs on page windows: misses fill the TLB and retry, no hand-back" {
+    const words = [_]u32{
+        0xf863_7ac6, // ldr x6, [x22, x3, lsl #3]
+        0xf823_7aa6, // str x6, [x21, x3, lsl #3]
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff81, // b.ne the ldr
+        svc,
+    };
+    for ([_]u64{ 100_000, 977, 1001, 4093 }) |budget| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, 8);
+            for (0..4 * 4096) |i| m.at(0x44000 + i)[0] = @truncate(i *% 13 +% 5);
+            m.regs.x[0] = 1500; // about 3 pages of each stream
+            m.regs.x[21] = 0x40008;
+            m.regs.x[22] = 0x44010;
+            m.code(0x10000, &words);
+            m.regs.pc = 0x10000;
+        }
+        const et = ms[0].run(budget);
+        const er = ms[1].runRef(budget);
+        try t.expectEqual(er, et);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        for (0..8) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x40000 + 4096 * pg)[0..4096], ms[1].at(0x40000 + 4096 * pg)[0..4096]));
+        if (jc.enabled and jc.simd_ok and jc.table_ok) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).handbacks);
+    }
+}
+
+test "a64 jit: page windows of two streams in one data-TLB set: no endless fill retries, exact results" {
+    const words = [_]u32{
+        0xf863_7ac6, // ldr x6, [x22, x3, lsl #3]
+        0xf863_7ae7, // ldr x7, [x23, x3, lsl #3]
+        0x8b06_0129, // add x9, x9, x6
+        0xca07_0129, // eor x9, x9, x7
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff41, // b.ne the first ldr
+        svc,
+    };
+    // The data TLB is direct-mapped by page: streams dtlb_n pages apart
+    // evict each other's entry at every probe.
+    const apart: u64 = kwemu.dtlb_n * 4096;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, 2);
+        m.mapData(0x40000 + apart, 2);
+        for (0..2 * 4096) |i| {
+            m.at(0x40000 + i)[0] = @truncate(i *% 7 +% 1);
+            m.at(0x40000 + apart + i)[0] = @truncate(i *% 11 +% 3);
+        }
+        m.regs.x[0] = 900;
+        m.regs.x[22] = 0x40000;
+        m.regs.x[23] = 0x40000 + apart;
+        m.code(0x10000, &words);
+        m.regs.pc = 0x10000;
+    }
+    try t.expectEqual(ms[1].runRef(100_000), ms[0].run(100_000));
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    // Every pass's second miss of the first group is such a conflict: the
+    // loop keeps no windows (jc.iv_miss_limit).
+    if (jc.enabled and jc.simd_ok and jc.table_ok) {
+        const st = jitStats(&ms[0]);
+        try t.expect(st.compiles >= 1);
+        try t.expect(jc.ivFields(st, 0x10000) & jc.iv_no != 0);
+    }
+}
+
+test "a64 jit: page windows stay on for a store stream into pages that fault in on first touch" {
+    const words = [_]u32{
+        0xf823_7aa3, // str x3, [x21, x3, lsl #3]
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ffa1, // b.ne the str
+        svc,
+    };
+    // More pages than jc.iv_miss_limit: each fault is the pass's own, not
+    // the windows' (it hands back with per-access checks too). With
+    // windows a page hands back once (its fault); with a per-access check
+    // twice (its fault, then the miss after the page was mapped).
+    const pages = 24;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    var events: [2]u32 = undefined;
+    for (&ms, 0..) |*m, i| {
+        m.regs.x[0] = pages * 512;
+        m.regs.x[21] = 0x40000;
+        m.code(0x10000, &words);
+        var faults: usize = 0;
+        while (true) {
+            const ev = if (i == 0) m.run(1_000_000) else m.runRef(1_000_000);
+            if (ev != mach.EV_FAULT) {
+                events[i] = ev;
+                break;
+            }
+            faults += 1;
+            try t.expect(faults <= pages);
+            m.mapData(m.cpu.priv.fault_addr & ~@as(u64, 4095), 1);
+        }
+    }
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), events[1]);
+    try t.expectEqual(events[1], events[0]);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    for (0..pages) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x40000 + 4096 * pg)[0..4096], ms[1].at(0x40000 + 4096 * pg)[0..4096]));
+    if (jc.enabled and jc.simd_ok) {
+        const st = jitStats(&ms[0]);
+        try t.expect(st.compiles >= 1);
+        try t.expectEqual(@as(u64, 0), jc.ivFields(st, 0x10000) & jc.iv_no);
+        if (jc.table_ok) try t.expect(st.handbacks <= pages + 2);
+    }
+}
+
+test "a64 jit: page windows probe no access behind a side exit (an array that ends before an unmapped page)" {
+    const words = [_]u32{
+        0xf823_7aa3, // loop: str x3, [x21, x3, lsl #3]
+        0xeb00_007f, // cmp x3, x0
+        0x5400_00a2, // b.hs exit
+        0xf863_7ac6, // ldr x6, [x22, x3, lsl #3]: x22 + 8 * x0 is unmapped
+        0x8b06_0129, // add x9, x9, x6
+        0x9100_0463, // add x3, x3, #1
+        0x17ff_fffa, // b loop
+        0xf100_054a, // exit: subs x10, x10, #1
+        0xd280_0003, // movz x3, #0
+        0x9140_0ab5, // add x21, x21, #2, lsl #12
+        0x54ff_fec1, // b.ne loop
+        svc,
+    };
+    // More rounds than jc.iv_miss_limit, each ending at the page end. The
+    // stores go to 2 pages not touched before in every round: with windows
+    // their misses fill and retry, with per-access checks they would hand
+    // back; a window of the load would hand back at every round's last
+    // pass (its probe faults).
+    const rounds = 40;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, 2);
+        m.mapData(0x100000, 2 * rounds + 1);
+        for (0..2 * 4096) |i| m.at(0x40000 + i)[0] = @truncate(i *% 5 +% 1);
+        m.regs.x[0] = 1024;
+        m.regs.x[10] = rounds;
+        m.regs.x[21] = 0x100000;
+        m.regs.x[22] = 0x40000;
+        m.code(0x10000, &words);
+    }
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[1].runRef(1_000_000));
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[0].run(1_000_000));
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    for (0..2 * rounds + 1) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x100000 + 4096 * pg)[0..4096], ms[1].at(0x100000 + 4096 * pg)[0..4096]));
+    if (jc.enabled and jc.simd_ok) {
+        const st = jitStats(&ms[0]);
+        try t.expect(st.compiles >= 1);
+        if (jc.table_ok) try t.expect(st.handbacks < jc.iv_miss_limit);
+        try t.expectEqual(@as(u64, 0), jc.ivFields(st, 0x10000) & jc.iv_no);
+    }
+}
+
 test "a64 jit: checkedEntry stop must not inherit previous member's pending AES state" {
     if (!jc.enabled or !jc.simd_ok) return error.SkipZigTest;
 

@@ -108,7 +108,8 @@ pub const At = struct {
 /// The module's A64 emission state (`Emit.x`): one part per family.
 pub const EmitExt = struct {
     /// Position of the padded local count of the i64 group (`locals`; with
-    /// SIMD the v128 and i32 groups' counts follow at + 6 and + 12),
+    /// SIMD the v128, i32 and second i64 groups' counts follow at + 6, + 12
+    /// and + 18),
     /// patched once the code is emitted.
     locals_at: usize = 0,
     /// A `generic` call ran last: regs in memory are current and the
@@ -336,6 +337,8 @@ pub fn syncToMember(e: *Emit, t: usize) void {
 pub fn loopPreheader(e: *Emit, b: *const Block, o: []const Op) void {
     mem.loopPreheader(e, b, o);
 }
+pub const loopHead = mem.loopHead;
+pub const ivSites = mem.ivSites;
 
 /// MSR FPCR or MSR FPSR (register), which a module with FP entry checks must
 /// not run: they would change what its entry checks established.
@@ -450,13 +453,13 @@ pub fn helperCount(e: *Emit, use: Use) u32 {
     return 0;
 }
 
-/// One group of i64 locals, with SIMD followed by a v128 and an i32 group
-/// (common.zig); the counts are patched in `emitHelpers` once the code is
+/// One group of i64 locals, with SIMD followed by a v128, an i32 and a
+/// second i64 group (common.zig); the counts are patched in `emitHelpers` once the code is
 /// emitted (up to the highest local it uses, `Emit.top`; a group may be
 /// empty).
 pub fn locals(e: *Emit, region: bool) void {
     _ = region; // the region locals are among the first (common.zig)
-    e.op(if (e.simd) 0x03 else 0x01);
+    e.op(if (e.simd) 0x04 else 0x01);
     e.x.locals_at = e.reserve();
     e.op(W.i64_t);
     if (!e.simd) return;
@@ -464,6 +467,8 @@ pub fn locals(e: *Emit, region: bool) void {
     e.op(0x7b); // v128
     _ = e.reserve(); // locals_at + 12
     e.op(W.i32_t);
+    _ = e.reserve(); // locals_at + 18
+    e.op(W.i64_t);
 }
 
 fn patchCount(e: *Emit, at: usize, n: u32) void {
@@ -481,7 +486,8 @@ pub fn emitHelpers(e: *Emit) void {
     if (!e.simd) return patchCount(e, e.x.locals_at, end - first);
     patchCount(e, e.x.locals_at, @min(end, cm.l_vbase) - first);
     patchCount(e, e.x.locals_at + 6, std.math.clamp(end, cm.l_vbase, cm.l_w) - cm.l_vbase);
-    patchCount(e, e.x.locals_at + 12, @max(end, cm.l_w) - cm.l_w);
+    patchCount(e, e.x.locals_at + 12, std.math.clamp(end, cm.l_w, cm.l_iv) - cm.l_w);
+    patchCount(e, e.x.locals_at + 18, @max(end, cm.l_iv) - cm.l_iv);
 }
 
 fn load(e: *Emit, opc: u8, alignment: u8, slot: u8, l: u32) void {
@@ -573,6 +579,7 @@ pub fn epilogue(e: *Emit, use: Use) void {
     }
     if (use.tpidr_write) store(e, W.i64_store, 3, O.tpidr_slot, cm.local(O.tpidr_slot));
     if (use.flags_write) store(e, W.i64_store32, 2, O.nzcv_slot, cm.l_nzcv);
+    mem.fillExit(e);
 }
 
 pub const selfLoop = branch.selfLoop;

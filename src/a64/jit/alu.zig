@@ -28,7 +28,11 @@
 //!    emitted: a self-loop's back edge) emits nothing when the block needs
 //!    no flags at its start (`Ext.head_dead`): l_nzcv may then be stale
 //!    there, because nothing reads it and nothing can leave before the
-//!    block's first flag write.
+//!    block's first flag write. A page-window probe's exit at the loop head
+//!    (mem.zig `loopHead`) leaves before it with the stale value, which is
+//!    safe: the pass restarts at op 0 (`run` enters the block again or
+//!    hands it back there), and that first flag write comes before any read
+//!    or leave.
 //!
 //! Lazy flags. A flag-setting op does not compute NZCV: it leaves its
 //! operands and result in l_alu locals (A in l_fa, B in l_fb or the

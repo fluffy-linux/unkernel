@@ -58,7 +58,7 @@ const max_span_xseg: i64 = 256;
 const max_span_hoist: i64 = 128;
 const max_sym_off: i64 = 0x1000_0000; // 256 MiB: keeps i64 off arithmetic overflow-free
 
-const PlanMode = enum(u3) { normal, head, use, hoist_use, rg_hoist_head, rg_hoist_use };
+const PlanMode = enum(u3) { normal, head, use, hoist_use, rg_hoist_head, rg_hoist_use, iv_use };
 
 const Plan = packed struct(u32) {
     mode: PlanMode = .normal,
@@ -68,6 +68,40 @@ const Plan = packed struct(u32) {
     _pad: u4 = 0,
     cluster: u4 = 0,
     delta: u16 = 0,
+};
+
+/// Page-window groups of a self-loop (`ivPlan`): l_iv + 0..5 hold their
+/// addends, l_iv + 6 the passes left in the window.
+const max_iv = 6;
+const l_iv_cnt: u32 = cm.l_iv + max_iv;
+const max_terms = 3;
+
+/// A register's value relative to the loop head: c + sum of (head value of
+/// reg[i]) << sh[i], or not known.
+const Aff = struct {
+    known: bool = false,
+    n: u8 = 0,
+    reg: [max_terms]u8 = @splat(0),
+    sh: [max_terms]u8 = @splat(0),
+    c: u64 = 0,
+};
+
+/// Accesses at one affine address whose window the loop head probes:
+/// [terms + c, terms + c + span). Accesses at different offsets are
+/// different groups: an aligned access never straddles a page end, a
+/// span of several could.
+const IvGroup = struct {
+    is_write: bool = false,
+    /// A vector load is among the accesses: its own check would run on
+    /// across a page end (`tlbCheckSplit`), so a straddle there is a cost of
+    /// the window (Cpu.jitWindowFill).
+    vload: bool = false,
+    n: u8 = 0,
+    reg: [max_terms]u8 = @splat(0),
+    sh: [max_terms]u8 = @splat(0),
+    c: u64 = 0,
+    span: u16 = 0,
+    stride: i64 = 0,
 };
 
 const RgHoist = struct {
@@ -89,6 +123,14 @@ pub const Ext = struct {
     rg_hoist: [n_hoist_slots]RgHoist = @splat(.{}),
     n_rg_hoist: u8 = 0,
     rg_in_loop: u16 = 0, // bit m = member m is in a region CFG loop
+    // Self-loop page windows (set by loopPreheader, read by loopHead)
+    iv: [max_iv]IvGroup = @splat(.{}),
+    n_iv: u8 = 0,
+    /// Some self-loop of the module may leave to fill the TLB (`fillExit`).
+    fill_exit: bool = false,
+    /// A self-loop left without windows below jc.iv_trip_min: the ops they
+    /// would take (`ivSites`).
+    iv_sites: u64 = 0,
     // The planners' scratch, here rather than on the kernel stack (the Emit
     // lives in the CPU, jitcore.zig `newEmit`).
     tmp: Tmp = undefined,
@@ -249,16 +291,7 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
     const p: Plan = if (at.k < max_plan_ops) e.x.mem.plan[at.k] else .{};
     switch (p.mode) {
         .normal => {
-            if (is_reg) {
-                if (o.h == .ldr_v) vaReg(e, o.b, o.c, o.f, o.g, o.imm) else vaReg(e, o.b, o.c, o.e, o.f, o.imm);
-            } else if (p.is_const) {
-                e.k64(@bitCast(e.x.mem.head_lo[p.cluster]));
-                e.set(cm.l_va);
-            } else if (wb) {
-                vaIndex(e, o, pre);
-            } else {
-                vaImm(e, o.b, o.imm);
-            }
+            normalVa(e, o, p, is_reg, wb, pre);
             if (isVLoad(o.h)) {
                 if (p.is_const) {
                     e.tlbCheck(at.k, at.pc, tlb_off, size);
@@ -268,6 +301,15 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             } else {
                 e.tlbCheck(at.k, at.pc, tlb_off, size);
             }
+            return .{ .off = 0, .base = l_host };
+        },
+        .iv_use => {
+            // In the loop head's page window: va + the group's addend.
+            normalVa(e, o, p, is_reg, wb, pre);
+            e.get(cm.l_va);
+            e.get(cm.l_iv + @as(u32, p.slot));
+            e.op(W.i64_add);
+            e.addr();
             return .{ .off = 0, .base = l_host };
         },
         .head => {
@@ -331,6 +373,20 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             e.addr();
             return .{ .off = p.delta, .base = l_base };
         },
+    }
+}
+
+/// l_va of an access without a plan (`.normal`, `.iv_use`).
+fn normalVa(e: *Emit, o: Op, p: Plan, is_reg: bool, wb: bool, pre: u8) void {
+    if (is_reg) {
+        if (o.h == .ldr_v) vaReg(e, o.b, o.c, o.f, o.g, o.imm) else vaReg(e, o.b, o.c, o.e, o.f, o.imm);
+    } else if (p.is_const) {
+        e.k64(@bitCast(e.x.mem.head_lo[p.cluster]));
+        e.set(cm.l_va);
+    } else if (wb) {
+        vaIndex(e, o, pre);
+    } else {
+        vaImm(e, o.b, o.imm);
     }
 }
 
@@ -771,12 +827,19 @@ const Tmp = struct {
         nodes: [max_plan_ops]Node,
         clusters: [max_clusters]Cluster,
     },
-    pre: struct {
-        syms: [32]SymVal,
-        cands: [8]HoistCand,
-        op_cand: [max_plan_ops]u8,
-        op_off: [max_plan_ops]i64,
-        op_const_off: [max_plan_ops]u16,
+    /// `invHoist`'s, then `ivPlan`'s (which runs after it).
+    loop: union {
+        pre: struct {
+            syms: [32]SymVal,
+            cands: [8]HoistCand,
+            op_cand: [max_plan_ops]u8,
+            op_off: [max_plan_ops]i64,
+            op_const_off: [max_plan_ops]u16,
+        },
+        iv: struct {
+            vals: [32]Aff,
+            site_group: [max_plan_ops]u8,
+        },
     },
     region: struct {
         syms: [32]SymVal,
@@ -923,6 +986,12 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
 /// base TLB checks into the preheader (`l_hoist` locals) so the loop body has
 /// ZERO TLB checks for those accesses.
 pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
+    e.x.mem.n_iv = 0;
+    invHoist(e, b, o);
+    if (e.simd) ivPlan(e, b, o);
+}
+
+fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     const n = @min(o.len, max_plan_ops);
     if (n == 0) return;
     const base_slot: usize = e.x.mem.n_rg_hoist;
@@ -936,7 +1005,8 @@ pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     }
 
     // Forward symbolic pass
-    const t = &e.x.mem.tmp.pre;
+    e.x.mem.tmp.loop = .{ .pre = undefined };
+    const t = &e.x.mem.tmp.loop.pre;
     const syms = &t.syms;
     for (0..32) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
     var next_id: u16 = 32;
@@ -1067,6 +1137,407 @@ pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
             };
         }
     }
+}
+
+// ---- self-loop page windows --------------------------------------------------
+
+fn affReg(r: u8) Aff {
+    return .{ .known = true, .n = 1, .reg = .{ r, 0, 0 } };
+}
+fn affConst(v: u64) Aff {
+    return .{ .known = true, .c = v };
+}
+fn affOf(vals: *const [32]Aff, slot: u8) Aff {
+    if (slot == ops.zr) return affConst(0);
+    if (slot < 32) return vals[slot];
+    return .{};
+}
+fn affAdd(a: Aff, b: Aff) Aff {
+    if (!a.known or !b.known or a.n + b.n > max_terms) return .{};
+    var r = a;
+    for (0..b.n) |i| {
+        r.reg[r.n] = b.reg[i];
+        r.sh[r.n] = b.sh[i];
+        r.n += 1;
+    }
+    r.c = a.c +% b.c;
+    return r;
+}
+fn affShl(a: Aff, s: u8) Aff {
+    if (!a.known or s >= 64) return .{};
+    var r = a;
+    for (0..r.n) |i| {
+        if (@as(u16, r.sh[i]) + s >= 64) return .{};
+        r.sh[i] += s;
+    }
+    r.c = a.c << @intCast(s);
+    return r;
+}
+
+/// One op of the loop body on the affine register values (head-relative).
+fn ivStep(vals: *[32]Aff, o: Op) void {
+    const all_ones = std.math.maxInt(u64);
+    var result: ?Aff = null;
+    switch (o.h) {
+        .nop, .b_f => return,
+        .movi => result = affConst(o.imm),
+        .mov => result = if (o.imm == all_ones) affOf(vals, o.b) else Aff{},
+        .add_i => result = if (o.d == 0) affAdd(affOf(vals, o.b), affConst(o.imm)) else Aff{},
+        .add_rr => result = if (o.g == 0) affAdd(affOf(vals, o.b), affOf(vals, o.c)) else Aff{},
+        .addsub_r => result = if (o.g == 0 and o.e & 63 == 0 and o.imm == all_ones) affAdd(affOf(vals, o.b), affShl(affOf(vals, o.c), o.d & 63)) else Aff{},
+        else => {},
+    }
+    if (result) |r| {
+        if (o.a < 32) vals[o.a] = r;
+        return;
+    }
+    var wm = jit.usage(o).write;
+    if (jit.family(o.h) == .mem) {
+        if (memDesc(o)) |mi| {
+            if (mi.is_wb and mi.base < 32) {
+                const loaded_into_base = !mi.is_write and ((o.a == mi.base) or (mi.is_pair and o.c == mi.base));
+                if (!loaded_into_base) {
+                    vals[mi.base] = affAdd(vals[mi.base], affConst(@bitCast(mi.wb_delta)));
+                    wm &= ~(@as(u32, 1) << @intCast(mi.base));
+                }
+            }
+        }
+    }
+    for (0..32) |r| {
+        if (wm & (@as(u32, 1) << @intCast(r)) != 0) vals[r] = .{};
+    }
+}
+
+/// The address of mem op o as an affine value, before o runs.
+fn ivAddr(vals: *const [32]Aff, o: Op, mi: MemDesc) Aff {
+    if (!mi.is_reg) return affAdd(affOf(vals, mi.base), affConst(@bitCast(mi.off)));
+    const s1: u8, const s2: u8 = if (o.h == .ldr_v) .{ o.f, o.g } else .{ o.e, o.f };
+    if (s2 & 63 != 0 or o.imm != std.math.maxInt(u64)) return .{};
+    return affAdd(affOf(vals, mi.base), affShl(affOf(vals, o.c), s1 & 63));
+}
+
+/// Terms in a fixed order, so that equal sums compare equal.
+fn affSort(a: *Aff) void {
+    var i: usize = 1;
+    while (i < a.n) : (i += 1) {
+        var j = i;
+        while (j > 0 and (@as(u16, a.reg[j]) << 8 | a.sh[j]) < (@as(u16, a.reg[j - 1]) << 8 | a.sh[j - 1])) : (j -= 1) {
+            std.mem.swap(u8, &a.reg[j], &a.reg[j - 1]);
+            std.mem.swap(u8, &a.sh[j], &a.sh[j - 1]);
+        }
+    }
+}
+
+/// Finds the self-loop's accesses whose address moves by a constant stride
+/// per pass and groups them (at most `max_iv` groups); their ops take
+/// `.iv_use`. Only accesses before the first side exit: a probe then asks
+/// only for a page that the pass's own access touches (unless an op before
+/// it faults). Runs after `invHoist`, whose `.hoist_use` ops it leaves
+/// alone.
+fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
+    const n = @min(o.len, max_plan_ops);
+    if (n == 0) return;
+    // v2 clusters are functions of their own.
+    if (e.v2) return;
+    for (o[0..n]) |op| if (isGenericCall(e, op)) return;
+    // A loop that keeps handing its windows back keeps its per-access checks.
+    const jst = &e.cpu().priv.jit;
+    if (jc.ivFields(jst, b.pc) & jc.iv_no != 0) return;
+    const trips = ivTrips(e, b);
+    e.x.mem.tmp.loop = .{ .iv = undefined };
+    const t = &e.x.mem.tmp.loop.iv;
+    const vals = &t.vals;
+    for (0..32) |r| vals[r] = affReg(@intCast(r));
+    var written: u32 = 0;
+    for (o[0..n]) |op| written |= jit.usage(op).write;
+    // Pass 1: each register's change per pass.
+    for (o[0..n]) |op| ivStep(vals, op);
+    var delta: [32]i64 = @splat(0);
+    var delta_known: u32 = 0;
+    for (0..32) |r| {
+        const v = vals[r];
+        const bit = @as(u32, 1) << @intCast(r);
+        if (written & bit == 0) {
+            delta_known |= bit;
+        } else if (v.known and v.n == 1 and v.reg[0] == r and v.sh[0] == 0) {
+            delta[r] = @bitCast(v.c);
+            delta_known |= bit;
+        }
+    }
+    // Pass 2: the sites and their groups.
+    for (0..32) |r| vals[r] = affReg(@intCast(r));
+    const groups = &e.x.mem.iv;
+    var ng: usize = 0;
+    t.site_group = @splat(0xff);
+    for (o[0..n], 0..) |op, k| {
+        if (ops.isSide(op.h)) break;
+        defer ivStep(vals, op);
+        if (jit.family(op.h) != .mem) continue;
+        switch (e.x.mem.plan[k].mode) {
+            .hoist_use, .rg_hoist_head, .rg_hoist_use => continue,
+            else => {},
+        }
+        const mi = memDesc(op) orelse continue;
+        var a = ivAddr(vals, op, mi);
+        if (!a.known or a.n == 0) continue;
+        var stride: i64 = 0;
+        var ok = true;
+        for (0..a.n) |i| {
+            if (delta_known & (@as(u32, 1) << @intCast(a.reg[i])) == 0) {
+                ok = false;
+                break;
+            }
+            stride +%= delta[a.reg[i]] << @intCast(a.sh[i]);
+        }
+        if (!ok or stride > 2048 or stride < -2048) continue;
+        affSort(&a);
+        var gi: ?usize = null;
+        for (groups[0..ng], 0..) |*g, i| {
+            if (g.is_write != mi.is_write or g.n != a.n) continue;
+            if (!std.mem.eql(u8, g.reg[0..g.n], a.reg[0..a.n]) or !std.mem.eql(u8, g.sh[0..g.n], a.sh[0..a.n])) continue;
+            if (a.c != g.c) continue;
+            g.span = @max(g.span, mi.size);
+            g.vload = g.vload or isVLoad(op.h);
+            gi = i;
+            break;
+        }
+        if (gi == null) {
+            if (ng == max_iv) continue;
+            groups[ng] = .{ .is_write = mi.is_write, .vload = isVLoad(op.h), .n = a.n, .reg = a.reg, .sh = a.sh, .c = a.c, .span = mi.size, .stride = stride };
+            gi = ng;
+            ng += 1;
+        }
+        t.site_group[k] = @intCast(gi.?);
+    }
+    if (ng == 0) return;
+    // A loop counted below `iv_trip_min` passes per entry keeps its
+    // per-access checks unless they kept handing back (jc.ivHandBack).
+    const f = jc.ivFields(jst, b.pc);
+    if (f & jc.iv_force == 0) if (trips) |tr| if (tr < jc.iv_trip_min) {
+        if (e.rg == null) for (0..n) |k| {
+            if (t.site_group[k] != 0xff) e.x.mem.iv_sites |= @as(u64, 1) << @intCast(k);
+        };
+        return;
+    };
+    e.x.mem.n_iv = @intCast(ng);
+    // Re-plan the member without the group's ops, keeping invHoist's.
+    var keep: [max_plan_ops]Plan = undefined;
+    var skip: u64 = 0;
+    for (0..n) |k| {
+        keep[k] = e.x.mem.plan[k];
+        if (keep[k].mode == .hoist_use or t.site_group[k] != 0xff) skip |= @as(u64, 1) << @intCast(k);
+    }
+    planMember(e, o, skip);
+    for (0..n) |k| {
+        if (keep[k].mode == .hoist_use) e.x.mem.plan[k] = keep[k];
+        if (t.site_group[k] != 0xff) e.x.mem.plan[k] = .{ .mode = .iv_use, .slot = @intCast(t.site_group[k]) };
+    }
+    // The first pass probes.
+    e.k64(0);
+    e.set(l_iv_cnt);
+}
+
+/// A self-loop's passes per entry: while its block counts
+/// towards the compile threshold, `hits` counts its interpreted entries and
+/// passes (jc.ivCount); the first compile remembers the quotient
+/// in State.iv_trips for later ones (a guest copy, a grown region), when
+/// `hits` counts something else. Null: not known.
+fn ivTrips(e: *Emit, b: *const kwemu.Block) ?u64 {
+    const st = &e.cpu().priv.jit;
+    const f = jc.ivFields(st, b.pc);
+    const s = b.jx.st;
+    const entries = b.jx.hits & 1023;
+    if (s != jc.never and s < jc.compiled and entries >= 2) {
+        const trips = @min(jc.iv_passes - 1, (b.jx.hits >> 10) / entries / @max(1, b.ninsn));
+        jc.ivEntry(st, b.pc).* = jc.ivKey(b.pc) | (f & (jc.iv_no | jc.iv_force)) | trips;
+        return trips;
+    }
+    if (f & jc.iv_passes != jc.iv_passes) return f & jc.iv_passes;
+    return null;
+}
+
+const fill_key_off = jc.jit_off + @offsetOf(jc.State, "fill_key");
+
+fn clearFillKey(e: *Emit) void {
+    e.get(jc.l_cpu);
+    e.addr();
+    e.k64(0);
+    e.mem(W.i64_store, 3, fill_key_off);
+}
+
+/// At the top of every pass of a self-loop with page-window groups: when the
+/// window is used up, probe each group's span at its address this pass and
+/// count the passes that keep every group in its page. On a miss nothing of
+/// the pass has run: the loop's own module refunds the pass and leaves with
+/// pc at the block's start and a fill request that the epilogue carries out
+/// (`fillExit`: the TLB filled as the pass's own load or store would, then
+/// `run` enters the module again, jc.code_retry); a fault or straddle there,
+/// or a miss of the same or an earlier group again before a pass's probes
+/// all hit, hands the pass back to the interpreter instead, and so does a
+/// region's guest copy of the loop and a module without env.table. No call
+/// stays in the loop (a call in it makes the engine spill the loop's values
+/// on the hot path).
+pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
+    const ng = e.x.mem.n_iv;
+    if (ng == 0) return;
+    const l_min: u32 = cm.l_t;
+    const l_n: u32 = cm.l_t + 1;
+    e.get(l_iv_cnt);
+    e.k64(2);
+    e.op(W.i64_lt_u);
+    e.open(W.@"if", W.void_t);
+    e.k64(1 << 40);
+    e.set(l_min);
+    for (e.x.mem.iv[0..ng], 0..) |g, gi| {
+        for (0..g.n) |i| {
+            cm.get(e, g.reg[i]);
+            if (g.sh[i] != 0) {
+                e.k64(g.sh[i]);
+                e.op(W.i64_shl);
+            }
+            if (i > 0) e.op(W.i64_add);
+        }
+        if (g.c != 0) {
+            e.k64(g.c);
+            e.op(W.i64_add);
+        }
+        e.set(cm.l_va);
+        const tlb_off: u64 = if (g.is_write) jc.tlb_w_off else jc.tlb_r_off;
+        e.tlbProbe(tlb_off, g.span);
+        e.open(W.@"if", W.void_t);
+        if (e.rg != null) {
+            // A region's guest copy: the interpreter runs this pass (filling
+            // the TLB) and the next one enters the loop's own module.
+            e.handBack(0, b.pc);
+        } else if (e.table) {
+            // This group or an earlier one missed again before a pass's
+            // probes all hit: hand the pass back.
+            const key: u64 = b.pc << 4 | 8 | gi;
+            e.get(jc.l_cpu);
+            e.addr();
+            e.mem(W.i64_load, 3, fill_key_off);
+            e.k64(key);
+            e.op(W.i64_sub);
+            e.k64(8 - gi);
+            e.op(W.i64_lt_u);
+            e.open(W.@"if", W.void_t);
+            ivFlag(e);
+            e.handBack(0, b.pc);
+            e.close();
+            e.get(jc.l_cpu);
+            e.addr();
+            e.k64(key);
+            e.mem(W.i64_store, 3, fill_key_off);
+            e.get(jc.l_jl);
+            e.k64(b.ninsn);
+            e.op(W.i64_add);
+            e.set(jc.l_jl);
+            e.get(cm.l_va);
+            e.set(cm.l_fill_va);
+            e.k64(@as(u64, g.span) | (@as(u64, @intFromBool(g.is_write)) << 8) | (@as(u64, @intFromBool(g.vload)) << 9) | (@as(u64, b.ninsn) << 16));
+            e.set(cm.l_fill);
+            // Nothing of the pass ran: `run` enters this module again at
+            // once (no interrupt or epoch point, as before a pass), so no
+            // state stored at this exit is seen (`fillExit`).
+            e.exit(b.pc, jc.code_retry);
+            e.brExit();
+            e.x.mem.fill_exit = true;
+        } else {
+            e.handBack(0, b.pc);
+        }
+        e.close();
+        e.get(cm.l_e);
+        e.addr();
+        e.mem(W.i64_load, 3, tlb_off + 8); // the addend
+        e.set(cm.l_iv + @as(u32, @intCast(gi)));
+        if (g.stride == 0) continue;
+        // Passes left in the page, this one included.
+        const step: u64 = @abs(g.stride);
+        if (g.stride > 0) {
+            e.k64(4096 - @as(u64, g.span));
+            e.get(cm.l_va);
+            e.k64(4095);
+            e.op(W.i64_and);
+            e.op(W.i64_sub);
+        } else {
+            e.get(cm.l_va);
+            e.k64(4095);
+            e.op(W.i64_and);
+        }
+        if (std.math.isPowerOfTwo(step)) {
+            if (step > 1) {
+                e.k64(@as(u64, std.math.log2_int(u64, step)));
+                e.op(W.i64_shr_u);
+            }
+        } else {
+            e.k64(step);
+            e.op(W.i64_div_u);
+        }
+        e.k64(1);
+        e.op(W.i64_add);
+        e.tee(l_n);
+        e.get(l_min);
+        e.get(l_n);
+        e.get(l_min);
+        e.op(W.i64_lt_u);
+        e.op(W.select);
+        e.set(l_min);
+    }
+    e.get(l_min);
+    e.set(l_iv_cnt);
+    if (e.table) clearFillKey(e);
+    e.op(W.@"else");
+    e.get(l_iv_cnt);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.set(l_iv_cnt);
+    e.close();
+}
+
+/// In the epilogue, after the registers are stored: a fill request of a
+/// page-window probe (`loopHead`). Cpu.jitWindowFill fills the TLB entry of
+/// the access, and `run` enters the loop again (code_retry); where it fails
+/// (a fault, a straddle, a page of decoded code) the refunded pass is
+/// charged again and handed back at op 0 (cpu.jit.cur names the member),
+/// which the interpreter then runs.
+pub fn fillExit(e: *Emit) void {
+    if (!e.x.mem.fill_exit) return;
+    e.get(cm.l_fill);
+    e.op(W.i32_wrap);
+    e.open(W.@"if", W.void_t);
+    e.get(jc.l_x);
+    e.get(jc.l_cpu);
+    e.get(cm.l_fill_va);
+    e.get(cm.l_fill);
+    e.k64(0x3ff);
+    e.op(W.i64_and);
+    e.callTable(@intFromPtr(&kwemu.Cpu.jitWindowFill));
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    e.get(jc.l_jl);
+    e.get(cm.l_fill);
+    e.k64(16);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_sub);
+    e.set(jc.l_jl);
+    e.k64(0);
+    e.set(cm.l_code);
+    e.close();
+    e.close();
+}
+
+/// This hand-back is caused by the page windows (jc.ivHandBack).
+fn ivFlag(e: *Emit) void {
+    e.get(jc.l_cpu);
+    e.addr();
+    e.k32(1);
+    e.mem(W.i32_store, 2, jc.jit_off + @offsetOf(jc.State, "iv_flag"));
+}
+
+/// The ops of a self-loop's own module that page windows would take, had
+/// it not been left without them below jc.iv_trip_min (jc.ivHandBack).
+pub fn ivSites(e: *const Emit) u64 {
+    return e.x.mem.iv_sites;
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
@@ -1751,4 +2222,58 @@ test "a64 jit mem: stp64_w into decoded code" {
 }
 test "a64 jit mem: stp_q into decoded code" {
     try kt.kind(.stp_q, gen(.stp_q), smc_opt);
+}
+
+/// A self-loop whose loads and stores move by a stride per pass (index
+/// registers, a post-indexed base, a base made by ADD of two moving
+/// registers), from random starts and counts, so that the page windows
+/// (`ivPlan`) cross page ends, straddle, and run into the unmapped page.
+fn genIvLoop(r: std.Random, out: []u32, pc: u64) usize {
+    _ = pc;
+    var n: usize = 0;
+    const counts = [_]u32{ 1, 2, 3, 7, 64, 300, 700, 1100 };
+    out[n] = 0xd280_0000 | (counts[r.uintLessThan(usize, counts.len)] << 5); // movz x0, #count
+    out[n + 1] = 0xd280_0000 | (r.uintLessThan(u32, 1024) << 5) | 2; // movz x2, #start
+    out[n + 2] = 0xd280_0000 | (r.uintLessThan(u32, 256) << 5) | 3; // movz x3, #start
+    n += 3;
+    const loop = n;
+    while (n == loop) {
+        if (r.boolean()) {
+            out[n] = 0xf860_6800 | (2 << 16) | (r.uintLessThan(u32, 2) << 12) | (20 << 5) | 5; // ldr x5, [x20, x2{, lsl #3}]
+            n += 1;
+        }
+        if (r.boolean()) {
+            out[n] = 0xfc60_6800 | (3 << 16) | (r.uintLessThan(u32, 2) << 12) | (21 << 5) | 1; // ldr d1, [x21, x3{, lsl #3}]
+            n += 1;
+        }
+        if (r.boolean()) {
+            out[n] = 0x8b00_0000 | (2 << 16) | (22 << 5) | 9; // add x9, x22, x2
+            out[n + 1] = 0xf940_0000 | (r.uintLessThan(u32, 64) << 10) | (9 << 5) | 6; // ldr x6, [x9, #imm]
+            n += 2;
+        }
+        if (r.boolean()) {
+            out[n] = 0xf820_6800 | (3 << 16) | (r.uintLessThan(u32, 2) << 12) | (21 << 5) | 5; // str x5, [x21, x3{, lsl #3}]
+            n += 1;
+        }
+        if (r.boolean()) {
+            const imm: u32 = if (r.boolean()) 8 else 0x1f8;
+            out[n] = 0xf840_0400 | (imm << 12) | (22 << 5) | 7; // ldr x7, [x22], #8 or #-8
+            n += 1;
+        }
+    }
+    const steps = [_]u32{ 1, 2, 8, 24 };
+    for ([_]u32{ 2, 3 }) |x| {
+        const add_sub: u32 = if (r.boolean()) 0x9100_0000 else 0xd100_0000;
+        out[n] = add_sub | (steps[r.uintLessThan(usize, steps.len)] << 10) | (x << 5) | x; // add/sub xN, xN, #step
+        n += 1;
+    }
+    out[n] = 0xf100_0400; // subs x0, x0, #1
+    n += 1;
+    const back: u32 = @truncate((@as(u64, loop) -% @as(u64, n)) & 0x7ffff);
+    out[n] = 0x5400_0001 | (back << 5); // b.ne loop
+    return n + 1;
+}
+test "a64 jit mem: strided self-loop accesses (page windows)" {
+    try kt.kind(.ldr64_r, genIvLoop, .{ .words = 1, .rounds = 400, .budget = 200_000, .seed = 5 });
+    try kt.kind(.ldr64_r, genIvLoop, .{ .words = 1, .rounds = 400, .budget = 200_000, .seed = 6, .warm_tlb = true });
 }

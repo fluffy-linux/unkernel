@@ -103,11 +103,15 @@ pub const max_jl: u64 = (1 << 55) - 1;
 /// instruction was a system call (A64 SVC), which retired with it, pc is
 /// past it, and `run` returns the ISA's syscall event. Compiled code
 /// chains only the done codes below it (`chainOut`); statistics count it
-/// as a direct terminator.
+/// as a direct terminator. code_retry: nothing of the block at pc ran, and
+/// `run` enters that block's own module again at once, with no interrupt
+/// or epoch check (an ISA's exit to fill the TLB before a self-loop's pass,
+/// A64 mem.zig `loopHead`): nobody sees the state stored there.
 pub const code_done = 64;
 pub const code_done_side = code_done + 1;
 pub const code_done_stop = code_done + 2;
 pub const code_syscall = code_done + 3;
+pub const code_retry = code_done + 4;
 pub const code_side = 128;
 
 pub const cap_available: u32 = 1;
@@ -173,6 +177,54 @@ pub var fma_ok: bool = false;
 pub const fp_miss_limit = 16;
 /// Blocks remembered with a lowered FP level (direct-mapped by pc).
 pub const fp_caps = 1024;
+/// Page windows (A64 mem.zig `ivPlan`): a self-loop takes them only with
+/// at least this many passes per entry, as the interpreter counted them
+/// while its block counted towards the threshold (`ivCount`); a shorter
+/// loop pays more for its probes than for the per-access checks.
+pub const iv_trip_min = 8;
+/// Page-window hand-backs of one module that per-access checks would not
+/// have before its loop is compiled again without windows; hand-backs at
+/// accesses that windows would take of a loop left without them below
+/// `iv_trip_min` before it is compiled again with them (`ivHandBack`).
+pub const iv_miss_limit = 16;
+pub const iv_up_limit = 16;
+/// Entries of State.iv_trips: (pc >> 2) << iv_key_shift (pc below 2^48) |
+/// iv_valid | flags | passes per entry (`iv_passes`; all ones: not known).
+pub const iv_trips_n = 1024;
+pub const iv_key_shift = 18;
+pub const iv_valid: u64 = 1 << 17;
+pub const iv_passes: u64 = 0x3fff;
+/// No windows: they kept handing back (`ivHandBack`).
+pub const iv_no: u64 = 1 << 14;
+/// Windows although the loop is short: its checks kept handing back.
+pub const iv_force: u64 = 1 << 15;
+pub inline fn ivKey(pc: u64) u64 {
+    return (pc >> 2) << iv_key_shift | iv_valid;
+}
+pub inline fn ivEntry(st: *State, pc: u64) *u64 {
+    return &st.iv_trips[@intCast((pc >> 2) & (iv_trips_n - 1))];
+}
+/// The entry's flags and passes if it is pc's, else `iv_passes` (not known).
+pub inline fn ivFields(st: *State, pc: u64) u64 {
+    const v = ivEntry(st, pc).*;
+    return if (v & ~(iv_valid - 1) == ivKey(pc)) v & (iv_valid - 1) else iv_passes;
+}
+/// While b counts towards the threshold, `hits` holds its interpreted
+/// entries (low 10 bits) and the instructions they ran, self-loop passes
+/// included (high 22 bits), both halved when either would overflow, so that
+/// their quotient stays (`insns` per call: no division in the interpreter).
+pub inline fn ivCount(b: *Block, entries: u32, insns: u64) void {
+    var v: u64 = b.jx.hits & 1023;
+    var p: u64 = b.jx.hits >> 10;
+    while (v + entries > 1023 or p + insns > (1 << 22) - 1) {
+        if (v == 0 and p == 0) break;
+        v >>= 1;
+        p >>= 1;
+    }
+    v += entries;
+    p = @min(p + insns, (1 << 22) - 1);
+    b.jx.hits = @intCast(p << 10 | v);
+}
 /// Most blocks in one compiled region (see "regions" below).
 pub const max_members = 16;
 /// A region compiled for a page also takes the blocks of that page that have
@@ -206,8 +258,9 @@ extern "unkernel" fn kw_host_jit_free(slot: u32) void;
 pub const BlockState = if (enabled) extern struct {
     /// never / countdown / compiled | ref_bit? | pool entry (see above).
     st: u32 = never,
-    /// Times `run` entered this compiled block right after compiled code
-    /// of another region left towards it (see `noteExit`).
+    /// Compiled: times `run` entered this block right after compiled code of
+    /// another region left towards it (see `noteExit`). Counting down: its
+    /// interpreted entries and self-loop passes (`ivCount`).
     hits: u32 = 0,
 } else extern struct {};
 
@@ -304,6 +357,26 @@ pub const State = if (enabled) extern struct {
     /// `~pc & ~3 | level`, the highest level of a block whose module failed
     /// its checks (`fpCap`; 0: empty).
     fp_cap: [fp_caps]u64,
+    /// The self-loop and group whose page-window probe missed and left to
+    /// fill the TLB (A64 mem.zig `loopHead`: pc << 4 | 8 | group; 0: none):
+    /// a miss there again, or at an earlier group, before every probe of a
+    /// pass hit hands the pass back instead (progress when two windows
+    /// evict each other's TLB entry). `run` clears it at every hand-back.
+    fill_key: u64,
+    /// A self-loop's passes per entry as counted before its first compile,
+    /// and what its windows did (`ivKey`), for compiles after `hits` took
+    /// its compiled meaning.
+    iv_trips: [iv_trips_n]u64,
+    /// Set before a hand-back that the page windows caused, read by
+    /// `ivHandBack`.
+    iv_flag: u32,
+    /// Per pool entry: the ops (bit k: op k) of a self-loop left without
+    /// windows below `iv_trip_min` that windows would take (`ivHandBack`).
+    iv_sites: [npool]u64,
+    /// Per pool entry: page-window hand-backs, and hand-backs at `iv_sites`
+    /// (`ivHandBack`).
+    iv_miss: [npool]u8,
+    iv_up: [npool]u8,
     buf: [buf_size]u8,
 } else extern struct {};
 
@@ -600,6 +673,7 @@ fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
         if (slotOf(b) == i + 1) {
             dropXfer(cpu, b.pc);
             b.jx.st = st.threshold; // recompiled when hot again
+            b.jx.hits = 0; // `ivCount` counts anew
         }
         m.* = 0;
     }
@@ -622,6 +696,7 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
     if (b.jx.st >= compiled) {
         dropMember(cpu, b, .ring);
         b.jx.st = cpu.priv.jit.threshold;
+        b.jx.hits = 0; // `ivCount` counts anew
     }
 }
 
@@ -786,14 +861,16 @@ pub fn fpCap(cpu: *Cpu, pc: u64) u8 {
 
 /// After a hand-back from pool entry s: a failed FP check counts against its
 /// module; at `fp_miss_limit` the module is freed and its blocks are
-/// compiled again, when hot, one level lower.
-pub fn fpHandBack(cpu: *Cpu, s: u32) void {
+/// compiled again, when hot, one level lower. True if the hand-back was a
+/// failed FP check (which `ivHandBack` must not count: an entry check hands
+/// op 0 back, which may be a page-window site).
+pub fn fpHandBack(cpu: *Cpu, s: u32) bool {
     const st = &cpu.priv.jit;
-    if (st.fp_flag == 0) return;
+    if (st.fp_flag == 0) return false;
     st.fp_flag = 0;
-    if (st.owner[s] == 0 or st.fp_level[s] == 0) return;
+    if (st.owner[s] == 0 or st.fp_level[s] == 0) return true;
     st.fp_miss[s] += 1;
-    if (st.fp_miss[s] < fp_miss_limit) return;
+    if (st.fp_miss[s] < fp_miss_limit) return true;
     const lower = st.fp_level[s] - 1;
     for (st.members[s], st.member_op[s]) |m, o| {
         if (m == 0) continue;
@@ -801,6 +878,42 @@ pub fn fpHandBack(cpu: *Cpu, s: u32) void {
         if (@as(u16, @truncate(b.op)) != o) continue; // the table entry holds another block now
         st.fp_cap[fpCapIdx(b.pc)] = (~b.pc & ~@as(u64, 3)) | @min(lower, fpCap(cpu, b.pc));
     }
+    freeSlot(cpu, s, .other);
+    return true;
+}
+
+/// After a hand-back before op `code` from pool entry s, b's own module. A
+/// hand-back that per-access checks would not have (`iv_flag`: two groups
+/// whose fills evict each other's TLB entry, or a vector load's group
+/// across the end of a readable page) counts against the module; at `iv_miss_limit` the self-loop keeps no
+/// windows (State.iv_trips) and the module is freed. A hand-back at an
+/// access that windows would take (`iv_sites`) of a loop left without them
+/// counts too; at `iv_up_limit` the loop is compiled again with windows (a
+/// cluster check spanning a page end that the accesses themselves do not
+/// cross misses on every pass, a window would not). A failed FP check
+/// (`fp`, from `fpHandBack`) counts toward neither: an FP entry check
+/// hands op 0 back, which may be a window site, and its own count lowers
+/// the module's FP level.
+pub fn ivHandBack(cpu: *Cpu, s: u32, b: *const Block, code: u32, fp: bool) void {
+    const st = &cpu.priv.jit;
+    const window = st.iv_flag != 0;
+    st.iv_flag = 0;
+    // The interpreter runs the pass: a fill's retry has made progress.
+    st.fill_key = 0;
+    // Only a self-loop's own module counts (a region's guest copy of the
+    // loop hands its misses back, A64 mem.zig `loopHead`).
+    if (fp or st.owner[s] == 0 or slotOf(b) != s + 1) return;
+    if (window) {
+        st.iv_miss[s] +|= 1;
+        if (st.iv_miss[s] < iv_miss_limit) return;
+        ivEntry(st, b.pc).* = ivKey(b.pc) | iv_no | (ivFields(st, b.pc) & iv_passes);
+        freeSlot(cpu, s, .other);
+        return;
+    }
+    if (st.iv_sites[s] >> @intCast(code) & 1 == 0) return;
+    st.iv_up[s] +|= 1;
+    if (st.iv_up[s] < iv_up_limit) return;
+    ivEntry(st, b.pc).* = ivKey(b.pc) | iv_force | (ivFields(st, b.pc) & iv_passes);
     freeSlot(cpu, s, .other);
 }
 
@@ -856,7 +969,8 @@ pub const Jx = struct {
     pub const region_cross = 23;
     /// Compiled passes stopped at a block's start: the budget did not
     /// cover the next pass or member, an interrupt was pending, or a
-    /// member's checked entry failed (code_done_stop).
+    /// member's checked entry failed (code_done_stop); or a page-window
+    /// probe missed and filled the TLB (code_retry).
     pub const exit_stop = 24;
     /// ... of exit_side: side exits of a region member (code_done_side).
     pub const exit_side_region = 25;
@@ -892,6 +1006,10 @@ pub const Cx = struct {
     pub const split = 3;
     /// Loads that missed the data TLB within a page and ran on (`Cpu.jitLoadSplit`).
     pub const fill = 4;
+    /// A64 page windows: probe misses whose fill at the exit worked, and
+    /// those whose fill failed (the pass handed back; Cpu.jitWindowFill).
+    pub const iv_fill = 5;
+    pub const iv_fill_fail = 6;
 };
 
 /// Most bytes of one access through `tlbCheckSplit` (Cpu.jitLoadSplit's
@@ -1597,6 +1715,30 @@ pub fn Jit(comptime I: type) type {
                 e.addr();
             }
 
+            /// The test of `tlbCheck` without leaving: pushes an i32, nonzero
+            /// when the `size` bytes at `I.l_va` miss the TLB at `tlb_off`;
+            /// `I.l_e` then holds the entry (its addend at tlb_off + 8).
+            pub fn tlbProbe(e: *Emit, tlb_off: u64, size: u64) void {
+                e.get(l_cpu);
+                e.get(I.l_va);
+                e.k64(8);
+                e.op(W.i64_shr_u);
+                e.k64(dtlb_mask);
+                e.op(W.i64_and);
+                e.op(W.i64_add);
+                e.tee(I.l_e);
+                e.addr();
+                e.mem(W.i64_load, 3, tlb_off); // tag
+                e.get(I.l_va);
+                if (size > 1) {
+                    e.k64(size - 1);
+                    e.op(W.i64_add);
+                }
+                e.k64(12);
+                e.op(W.i64_shr_u);
+                e.op(W.i64_ne);
+            }
+
             /// Self-loop back edge: stop (pc = block start, done) when `I.poll`
             /// says so or when the budget does not cover another pass, else
             /// charge the pass and branch to the loop head. The self-loop's
@@ -2167,6 +2309,9 @@ pub fn Jit(comptime I: type) type {
             st.owner[i] = rg.idx[0] + 1;
             st.fp_level[i] = st.fp_emit_level;
             st.fp_miss[i] = 0;
+            st.iv_miss[i] = 0;
+            st.iv_up[i] = 0;
+            st.iv_sites[i] = if (@hasDecl(I, "ivSites")) I.ivSites(@ptrCast(&cpu.priv.emit)) else 0;
             // A self-loop's own module takes no members either: `findRegion` would
             // otherwise pull it into the next region of its page (kbench fp's dgemm
             // loop: 457 MIPS as a member, 540 on its own).
@@ -2178,7 +2323,10 @@ pub fn Jit(comptime I: type) type {
                 if (m >= rg.n) continue;
                 const x = &cpu.priv.blocks[rg.idx[m]];
                 st.member_op[i][m] = @truncate(x.op);
-                if (x.jx.st < compiled) x.jx.st = memberSt(i, m) | ref_bit;
+                if (x.jx.st < compiled) {
+                    x.jx.st = memberSt(i, m) | ref_bit;
+                    x.jx.hits = 0; // `ivCount`'s; from now on `noteHot`'s
+                }
             }
             st.members_total += rg.n;
             st.compiles += 1;
@@ -2315,7 +2463,7 @@ pub fn Jit(comptime I: type) type {
                 Jx.handbacks
             else if (code >= code_side or code == code_done_side)
                 Jx.exit_side
-            else if (code == code_done_stop)
+            else if (code == code_done_stop or code == code_retry)
                 Jx.exit_stop
             else if (I.indirect(I.ops(cpu, b)[b.n - 1]))
                 Jx.exit_jalr
@@ -2474,6 +2622,7 @@ pub fn Jit(comptime I: type) type {
                 if (self_loop) {
                     if (@hasDecl(I, "loopPreheader")) I.loopPreheader(e, b, all[0..u]);
                     e.open(W.loop, W.void_t);
+                    if (@hasDecl(I, "loopHead")) I.loopHead(e, b);
                 }
                 var pc = b.pc;
                 for (all[0..u], 0..) |o, k| {
@@ -2981,6 +3130,7 @@ pub fn Jit(comptime I: type) type {
             if (self_loop and @hasDecl(I, "loopPreheader")) I.loopPreheader(e, b, all[0..u]);
             e.open(W.loop, W.void_t);
             rg.self = e.nest;
+            if (self_loop and @hasDecl(I, "loopHead")) I.loopHead(e, b);
             var pc = b.pc;
             for (all[0..u], 0..) |o, k| {
                 I.emitOp(e, o, k, pc, b, self_loop);

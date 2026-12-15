@@ -43,6 +43,9 @@ const W = jc.W;
 //   79..110  V0..V31 (v128)
 //   111..118 l_q + 0..7: v128 scratch of one op's code
 //   119..134 l_w + 0..15: i32 scratch of one op's code
+//   135..143 l_iv + 0..8: with SIMD, i64 again: mem.zig's page windows of a
+//            self-loop (their addends and pass count, `ivPlan`) and its TLB
+//            fill request at the exit (`fillExit`)
 //
 // A module declares locals only up to the highest one its code uses
 // (emit.zig, `locals`), so they are in the order of how often a block
@@ -74,12 +77,20 @@ pub const l_vbase: u32 = l_u + n_u;
 /// One past the last local without SIMD.
 pub const n_locals: u32 = l_vbase + 64;
 /// With SIMD: v128 scratch, i32 scratch (each held only within one op),
-/// and one past the last local.
+/// and one past them.
 pub const l_q: u32 = l_vbase + 32;
 pub const n_q = 8;
 pub const l_w: u32 = l_q + n_q;
 pub const n_w = 16;
 pub const n_locals_simd: u32 = l_w + n_w;
+/// With SIMD, a fourth group (i64): only a self-loop with page windows
+/// declares it (emit.zig `locals`).
+pub const l_iv: u32 = n_locals_simd;
+pub const n_iv = 9;
+/// mem.zig's TLB fill request at the exit (size | write << 8 | vector load
+/// << 9 | ninsn << 16) and its address.
+pub const l_fill: u32 = l_iv + 7;
+pub const l_fill_va: u32 = l_iv + 8;
 
 comptime {
     std.debug.assert(l_region + jc.n_region_locals == l_nzcv);

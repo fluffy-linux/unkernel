@@ -353,18 +353,31 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 continue;
             }
             if (go == .compiled) {
-                const jl = @min(left, jc.max_jl);
-                const ret = jc.enter(cpu, blk, x, jl);
-                // The module that returned (with chaining, maybe not blk's).
-                xs = jc.lastSlot(cpu);
-                left = left - jl + (ret >> 8);
-                // A region charges every further member in full before it
-                // runs (like blk above); `code` refers to the last one.
-                blk = jc.lastBlock(cpu);
+                var entered = blk;
+                var jl: u64 = undefined;
+                var ret: u64 = undefined;
+                while (true) {
+                    jl = @min(left, jc.max_jl);
+                    ret = jc.enter(cpu, entered, x, jl);
+                    // The module that returned (with chaining, maybe not blk's).
+                    xs = jc.lastSlot(cpu);
+                    left = left - jl + (ret >> 8);
+                    // A region charges every further member in full before it
+                    // runs (like blk above); `code` refers to the last one.
+                    blk = jc.lastBlock(cpu);
+                    // A page-window probe of blk's self-loop (its own module)
+                    // missed and filled the TLB before the pass ran
+                    // (jc.code_retry): enter it again at once, charged as
+                    // above; no interrupt or epoch check, as nothing ran.
+                    if (ret & 0xff != jc.code_retry) break;
+                    if (kwemu.stats_on) jit.C.countNext(cpu, jitStats(cpu, entered, blk, jl -% (ret >> 8), jc.code_retry), blk, blk, xs);
+                    left -= blk.ninsn;
+                    entered = blk;
+                }
                 first = arena + cpu.opIndex(blk.op);
                 const code: u32 = @intCast(ret & 0xff);
                 if (kwemu.stats_on) {
-                    xk = jitStats(cpu, b, blk, jl -% (ret >> 8), code);
+                    xk = jitStats(cpu, entered, blk, jl -% (ret >> 8), code);
                     xb = blk;
                 }
                 if (code >= jc.code_done) {
@@ -386,7 +399,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 }
                 // Handed back before op `code`: the ops finish the pass.
                 jc.handedBack(cpu);
-                jc.fpHandBack(cpu, xs);
+                // A failed FP check is no page-window hand-back, and the
+                // reverse (both may hand op 0 back).
+                const fp_fail = jc.fpHandBack(cpu, xs);
+                jc.ivHandBack(cpu, xs, blk, code, fp_fail);
                 o = first + code;
                 cap = 0;
                 if (kwemu.stats_on) {
@@ -397,6 +413,8 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 }
             } else if (blk.jx.st != jc.never) {
                 cap = @min(left, blk.jx.st);
+                // A self-loop's passes per entry, for page windows (SIMD).
+                if (jc.simd_ok and jit.selfLoop(first[blk.n - 1], blk)) jc.ivCount(blk, 1, blk.ninsn);
                 if (kwemu.stats_on) axReason(cpu, Ax.countdown);
             }
         }
@@ -405,7 +423,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const r = opexec.runOps(o, x, cpu, blk.end_pc, blk.pc, blk.ninsn, cap);
         const passes = cap - r.left;
         left -= passes;
-        if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
+        if (jc.enabled and passes != 0) {
+            if (jc.simd_ok and blk.jx.st != jc.never and blk.jx.st < jc.compiled) jc.ivCount(blk, 0, passes);
+            jc.loopDone(blk, passes);
+        }
         if (kwemu.stats_on and jc.enabled) countdownHist(cpu, blk, passes);
         if (r.next == .done or r.next == .side) {
             if (r.next == .side) {
