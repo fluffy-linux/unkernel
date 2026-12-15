@@ -1451,6 +1451,47 @@ async function framebufferFetch(renderer, label, shaderBytes) {
 		cl.conn.close();
 	}
 
+	// D24S8 in DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL: depth read as an input attachment
+	// (a read-only depth aspect) while the stencil is written: a draw writes stencil 7 (no
+	// colour), the next draws where the stencil is 7
+	{
+		const cl = await setup("depthin.frag");
+		cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 });
+		cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateImage", id: 20, imageType: 1, format: 129, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x20 | 0x80 });
+		cl.post({ op: "vkCreateImageView", id: 21, image: 20, viewType: 1, format: 129, subresourceRange: { aspectMask: 6, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateImageView", id: 22, image: 20, viewType: 1, format: 129, subresourceRange: { aspectMask: 2, levelCount: 1, layerCount: 1 } });
+		cl.post({
+			op: "vkCreateRenderPass", id: 12,
+			attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }, { format: 129, samples: 1, loadOp: 1, storeOp: 0, stencilLoadOp: 1, stencilStoreOp: 0 }],
+			subpasses: [{ inputAttachments: [{ attachment: 1, layout: 1000117000, aspectMask: 2 }], colorAttachments: [{ attachment: 0, layout: 2 }], depthStencilAttachment: { attachment: 1, layout: 1000117000 } }],
+		});
+		cl.post({ op: "vkCreateFramebuffer", id: 13, renderPass: 12, attachments: [11, 21], width: W, height: H, layers: 1 });
+		const face = (compareOp, passOp) => ({ failOp: 0, passOp, depthFailOp: 0, compareOp, compareMask: 255, writeMask: 255, reference: 7 });
+		pipeline(cl, 14, 12, 0, { colorBlendState: { attachments: [{ colorWriteMask: 0 }] }, depthStencilState: { depthTestEnable: 1, depthWriteEnable: 1, depthCompareOp: 7, stencilTestEnable: 1, front: face(7, 2), back: face(7, 2) } });
+		pipeline(cl, 15, 12, 0, { depthStencilState: { depthTestEnable: 1, depthWriteEnable: 1, depthCompareOp: 7, stencilTestEnable: 1, front: face(2, 0), back: face(2, 0) } });
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 5, dstBinding: 0, descriptorType: 10, imageInfo: [{ sampler: 0, imageView: 22, imageLayout: 1000117000 }] }] });
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 12, framebuffer: 13, clearValues: [{ color: { float32: [0, 0, 1, 1] } }, { depthStencil: { depth: 0.5, stencil: 1 } }] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 14 },
+			bindSet, draw,
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 15 },
+			draw,
+			{ c: "vkCmdEndRenderPass" },
+		] });
+		let px = "no frame";
+		let ok = false;
+		try {
+			const b = (await cl.req({ op: "present", image: 10, readback: 1 })).bin;
+			px = `${at(b, 1, 1)} / ${at(b, 60, 60)}`;
+			ok = (near(at(b, 1, 1), [128, 0, 0, 255]) || near(at(b, 1, 1), [127, 0, 0, 255])) && at(b, 60, 60).join() === at(b, 1, 1).join();
+		} catch (e) {
+			px = e.message;
+		}
+		check(`${label} D24S8, depth read-only and read as an input attachment, stencil written in the same pass`, ok && !cl.lost, `${px}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+
 	// the stencil aspect of a D24S8 image copied to a buffer: one byte a texel (Vulkan's layout)
 	{
 		const cl = await setup("depthin.frag");
@@ -1468,6 +1509,38 @@ async function framebufferFetch(renderer, label, shaderBytes) {
 			got = e.message;
 		}
 		check(`${label} stencil aspect of D24S8 copied to a buffer, a byte a texel`, got === "ok" && !cl.lost, `${got}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+
+	// framebuffer fetch over a partial render area (the left half): cleared once, not again when the
+	// pass resumes after each copy; the right half keeps the image's earlier contents
+	{
+		const cl = await setup("fbfetch.frag");
+		cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x80 | 0x1 | 0x2 });
+		cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateRenderPass", id: 12, attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0, initialLayout: 1, finalLayout: 1 }], subpasses: [{ inputAttachments: [{ attachment: 0, layout: 1 }], colorAttachments: [{ attachment: 0, layout: 1 }] }] });
+		cl.post({ op: "vkCreateFramebuffer", id: 13, renderPass: 12, attachments: [11], width: W, height: H, layers: 1 });
+		pipeline(cl, 14, 12, 0, { viewportState: { viewports: [{ x: 0, y: 0, width: W, height: H, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: W / 2, height: H } }] } });
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 5, dstBinding: 0, descriptorType: 10, imageInfo: [{ sampler: 0, imageView: 11, imageLayout: 1 }] }] });
+		const c0 = renderer.stats.feedbackCopies;
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdClearColorImage", image: 10, imageLayout: 7, color: { float32: [0, 0, 1, 1] }, ranges: [{ aspectMask: 1, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: 1 }] },
+			{ c: "vkCmdBeginRenderPass", renderPass: 12, framebuffer: 13, renderArea: { offset: { x: 0, y: 0 }, extent: { width: W / 2, height: H } }, clearValues: [{ color: { float32: [0, 0, 0, 1] } }] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 14 },
+			bindSet, draw, draw, draw,
+			{ c: "vkCmdEndRenderPass" },
+		] });
+		let px = "no frame";
+		let ok = false;
+		try {
+			const b = (await cl.req({ op: "present", image: 10, readback: 1 })).bin;
+			px = `${at(b, 1, 1)} / ${at(b, 60, 60)}`;
+			ok = near(at(b, 1, 1), [192, 96, 0, 255]) && near(at(b, 30, 60), [192, 96, 0, 255]) && at(b, 60, 60).join() === "0,0,255,255";
+		} catch (e) {
+			px = e.message;
+		}
+		const copies = renderer.stats.feedbackCopies - c0;
+		check(`${label} framebuffer fetch over a partial render area: cleared once, 3 draws, the rest kept`, ok && copies === 3 && !cl.lost, `${px}; ${copies} copies; lost ${cl.lost}`);
 		cl.conn.close();
 	}
 
