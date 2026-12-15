@@ -14,6 +14,21 @@ let consoleBuf = "";
 setInterval(() => {
 	if (consoleBuf) post("/console", consoleBuf), (consoleBuf = "");
 }, 500);
+// --capture-shaders: every shader the translator or the WGSL compiler refuses goes to the out dir
+// as shader-fail-N.spv, .json (the options and the error) and .wgsl (the WGSL compiler's refusals)
+if (q.get("capture")) {
+	const seen = new Set();
+	globalThis.KWVK_CAPTURE = (c) => {
+		const key = `${c.moduleId} ${c.opts.stage} ${c.error}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		const name = `shader-fail-${seen.size}`;
+		post(`/file/${name}.spv`, c.spirv);
+		post(`/file/${name}.json`, JSON.stringify({ moduleId: c.moduleId, opts: c.opts, error: c.error }));
+		if (c.wgsl) post(`/file/${name}.wgsl`, c.wgsl);
+		log(`captured ${name}: ${c.opts.stage} stage of shader module ${c.moduleId}: ${c.error}`);
+	};
+}
 try {
 	const { createKernel } = await import("/js/web.ts");
 	const adapter = await navigator.gpu?.requestAdapter();

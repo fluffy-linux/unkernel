@@ -918,6 +918,7 @@ export class Conn implements VkConnection {
 			} catch (e) {
 				// Debugging: globalThis.KWVK_DUMP_SPIRV = true logs the module.
 				if ((globalThis as { KWVK_DUMP_SPIRV?: boolean }).KWVK_DUMP_SPIRV) this.log(`kwvk: shader ${moduleId} ${opts.stage} SPIR-V (base64): ${b64(m.code)}`);
+				captureShader({ moduleId, spirv: m.code, opts, error: String((e as Error)?.message ?? e) });
 				throw new Error(`${opts.stage} stage of shader module ${moduleId}: ${(e as Error)?.message ?? e}`);
 			}
 			this.stats.translations++;
@@ -928,11 +929,13 @@ export class Conn implements VkConnection {
 			const missing = (res.requires || []).filter((f) => !this.dev.features?.has?.(f) && !lang?.has?.(f));
 			if (missing.length) throw new Error(`${opts.stage} stage of shader module ${moduleId}: shader needs WebGPU features the device lacks: ${missing.map((f) => (f.includes("_") ? `${f} (a WGSL language feature this browser lacks)` : f)).join(", ")}`);
 			const module = this.dev.createShaderModule({ code: res.wgsl, label: `kwvk shader ${moduleId} ${opts.stage}` });
+			const spirv = m.code;
 			// the first WGSL error (Tint's, e.g. its uniformity analysis), or undefined: pipelines wait for it (pipelineCheck)
 			const check: Promise<string | undefined> = module.getCompilationInfo
 				? module.getCompilationInfo().then(
 						(info: any) => {
 							const m = (info.messages || []).find((x: any) => x.type === "error");
+							if (m) captureShader({ moduleId, spirv, opts, error: `WGSL ${m.lineNum}:${m.linePos}: ${firstLine(m.message)}`, wgsl: res.wgsl });
 							return m ? `${opts.stage} stage of shader module ${moduleId}: WGSL ${m.lineNum}:${m.linePos}: ${firstLine(m.message)}` : undefined;
 						},
 						() => undefined,
@@ -1348,6 +1351,25 @@ function b64(bytes: Uint8Array): string {
 	let s = "";
 	for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
 	return btoa(s);
+}
+
+/** A refused shader: the translator's error, or the WGSL compiler's with the WGSL. */
+export interface VkShaderCapture {
+	moduleId: number;
+	spirv: Uint8Array;
+	opts: VkShaderOpts;
+	error: string;
+	wgsl?: string;
+}
+
+/** Debugging: globalThis.KWVK_CAPTURE(capture) gets every shader the translator or the WGSL compiler refuses (test/vk/x86-game-check.mjs --capture-shaders). */
+function captureShader(c: VkShaderCapture): void {
+	const f = (globalThis as { KWVK_CAPTURE?: (c: VkShaderCapture) => void }).KWVK_CAPTURE;
+	if (typeof f === "function") {
+		try {
+			f(c);
+		} catch {}
+	}
 }
 
 /**

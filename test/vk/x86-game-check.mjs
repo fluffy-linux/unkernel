@@ -12,7 +12,7 @@
 // guest's console go to --out. The SDK runs from its sources (js/), the
 // translator is $KW_BUILD/vk/kwvk-naga.wasm.
 //
-//   node test/vk/x86-game-check.mjs --kernel BUNDLE [--disk FILE] [--secs S] [--mem MIB] [--out DIR] [--browser BIN] -- PROGRAM ARGS...
+//   node test/vk/x86-game-check.mjs --kernel BUNDLE [--disk FILE] [--secs S] [--mem MIB] [--out DIR] [--browser BIN] [--capture-shaders] -- PROGRAM ARGS...
 //
 // PROGRAM is a path in the disk's root, e.g. for Unreal Engine 5.0's
 // IslandScene (x86-root.sh OUT DIR with the game's Linux directory):
@@ -24,6 +24,9 @@
 // (-featureleveles31: the mobile renderer.) The browser: the Playwright
 // Chromium (BIN or $CHROME), the only one with a WebGPU adapter here: on
 // SwiftShader, or on the host's GPU with --gpu or KW_GPU=1 (test/chromium.ts).
+// --capture-shaders writes every shader the translator or the WGSL compiler
+// refuses to --out: shader-fail-N.spv, .json (the options and the error)
+// and, for the WGSL compiler's refusals, .wgsl (vk-host.ts KWVK_CAPTURE).
 // Prints the renderer's stats and errors. Exit 0 when the page ran the
 // script, 2 when it did not.
 import { spawn } from "node:child_process";
@@ -123,7 +126,8 @@ const server = createServer(async (req, res) => {
 		if (rel.startsWith("js/") && existsSync(file) && statSync(file).isFile()) {
 			if (file.endsWith(".ts")) {
 				res.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" });
-				res.end(stripTypeScriptTypes(readFileSync(file, "utf8"), { mode: "strip", sourceUrl: rel }));
+				const code = stripTypeScriptTypes(readFileSync(file, "utf8"), { mode: "strip", sourceUrl: rel });
+				res.end(code);
 				return;
 			}
 			return sendFile(req, res, file, file.endsWith(".wasm") ? "application/wasm" : /\.m?js$/.test(file) ? "text/javascript" : "application/octet-stream");
@@ -133,7 +137,7 @@ const server = createServer(async (req, res) => {
 	res.end();
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
-const pageUrl = `http://127.0.0.1:${server.address().port}/test/x86-game.html?t=${secs + 120}&mem=${opt("--mem", "3072")}`;
+const pageUrl = `http://127.0.0.1:${server.address().port}/test/x86-game.html?t=${secs + 120}&mem=${opt("--mem", "3072")}${args.includes("--capture-shaders") ? "&capture=1" : ""}`;
 console.log(`== ${pageUrl}\n   output in ${out}`);
 const chrome = spawn(browser, [...WEBGPU_FLAGS, "--no-first-run", `--user-data-dir=${join(out, "chromium-profile")}`, pageUrl], { stdio: ["ignore", "ignore", "pipe"] });
 let chromeErr = "";
