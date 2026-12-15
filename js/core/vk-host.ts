@@ -58,6 +58,8 @@ export interface VkShaderBinding {
 	arrayIndex?: number;
 	/** a texel buffer's words ("data", a storage buffer) or parameters ("params", a uniform): vk/PROTOCOL.md, Amendments, "Texel buffers" */
 	texel?: "data" | "params";
+	/** image atomics: a storage image's words ("data", a storage buffer) or parameters ("params", a uniform): vk/PROTOCOL.md, Amendments, "Image atomics" */
+	imageWords?: "data" | "params";
 }
 export interface VkShaderResult {
 	wgsl: string;
@@ -118,12 +120,14 @@ export interface VkStats {
 	externalImages: number;
 	/** attachment copies for draws that read an attachment their subpass writes (framebuffer fetch; vk-exec.ts feedbackCopies) */
 	feedbackCopies: number;
+	/** subresources of storage images copied into words for a dispatch's image atomics, and back (vk-exec.ts imageWordsIn) */
+	imageWordCopies: number;
 }
 
 const GAUGES = new Set(["liveObjects", "liveGpu"]);
 
 export function newStats(): VkStats {
-	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0, feedbackCopies: 0 };
+	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0, feedbackCopies: 0, imageWordCopies: 0 };
 }
 
 /** wland's ExternalRef (protocol/wland-external-buffer-v1.xml): the id, as the ICD made it, is (token << 32) | export id. */
@@ -836,9 +840,50 @@ export class Conn implements VkConnection {
 			this.r.gpuDestroy(o.results);
 		}
 		if (o.t === "bufferView") this.r.gpuDestroy(o.params);
+		if (o.t === "image" && o.words) for (const w of o.words.values()) (this.r.gpuDestroy(w.buf), this.r.gpuDestroy(w.params));
 	}
 
 	// --- views -----------------------------------------------------------
+
+	/**
+	 * The words of an image view's subresource for a compute stage's image
+	 * atomics (vk/naga/src/imgatom.rs; vk/PROTOCOL.md, Amendments, "Image
+	 * atomics"): a storage buffer of the view's mip level, rows `pitch` words
+	 * apart (256-byte steps, as copies want them), layers (a 2D array view's)
+	 * or slices (a 3D image's) `height` rows apart, and one word more where
+	 * the shader's accesses outside the image go; and a uniform of [pitch,
+	 * width, height, layers]. One per subresource range of the image (two
+	 * views of one range share it), destroyed with the image.
+	 */
+	imageWords(v: any): { buf: any; params: any; size: number; tex: any; mip: number; z: number; w: number; h: number; d: number; pitch: number } {
+		const img = v.image;
+		const r = v.range;
+		if (v.tex !== "r32uint" && v.tex !== "r32sint" && v.tex !== "r32float")
+			throw new Error(`image atomics on a ${v.tex} view: only r32uint, r32sint and r32float views are supported`);
+		if (img.samples > 1) throw new Error("image atomics on a multisampled image are not supported");
+		const mip = r.baseMipLevel;
+		const w = Math.max(1, img.width >> mip);
+		const h = Math.max(1, img.height >> mip);
+		const layers = isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - r.baseArrayLayer : r.layerCount;
+		const d = img.is3D ? Math.max(1, img.depth >> mip) : v.viewType === 5 ? layers : 1;
+		const z = img.is3D ? 0 : r.baseArrayLayer;
+		const key = `${mip}:${z}:${d}`;
+		const all: Map<string, any> = (img.words ||= new Map());
+		let s = all.get(key);
+		if (s) return s;
+		const pitch = alignUp(w * 4, 256) / 4;
+		const size = (pitch * h * d + 1) * 4;
+		const max = this.dev.limits?.maxStorageBufferBindingSize ?? 134217728;
+		if (size > max) throw new Error(`image atomics on a ${w}x${h}x${d} image: its words (${size} bytes) are over maxStorageBufferBindingSize (${max})`);
+		const buf = this.dev.createBuffer({ size, usage: BU.STORAGE | BU.COPY_SRC | BU.COPY_DST, label: "kwvk image words" });
+		const params = this.dev.createBuffer({ size: 16, usage: BU.UNIFORM | BU.COPY_DST, label: "kwvk image words params" });
+		this.r.gpuCreated();
+		this.r.gpuCreated();
+		this.dev.queue.writeBuffer(params, 0, new Uint32Array([pitch, w, h, d]));
+		s = { buf, params, size, tex: img.tex, mip, z, w, h, d, pitch };
+		all.set(key, s);
+		return s;
+	}
 
 	/** A GPUTextureView of an image view for binding ("bind"), attachment ("att"; `layer`: of a layered render pass, past the view's base) or storage ("storage"). */
 	viewFor(v: any, use: string, sampleType?: string, dimension?: string, layer = 0): any {
@@ -1033,7 +1078,7 @@ export class Conn implements VkConnection {
 		// each texel buffer takes a storage and a uniform buffer slot of its
 		// stages: past WebGPU's per-stage limits the pipeline is refused, named
 		// (WebGPU would refuse the layout less plainly)
-		if (sets.some((s) => s.entries.some((e: any) => e.kwTexel))) {
+		if (sets.some((s) => s.entries.some((e: any) => e.kwTexel || e.kwImg))) {
 			const l = this.dev.limits || {};
 			for (const [bit, stage] of [[SS.VERTEX, "vertex"], [SS.FRAGMENT, "fragment"], [SS.COMPUTE, "compute"]] as const) {
 				let storage = 0, uniform = pushSize > 0 ? 1 : 0, texels = 0;
@@ -1042,11 +1087,11 @@ export class Conn implements VkConnection {
 						if (!(e.visibility & bit) || !e.buffer) continue;
 						if (e.buffer.type === "uniform") uniform++;
 						else storage++;
-						if (e.kwTexel === "data") texels++;
+						if (e.kwTexel === "data" || e.kwImg === "data") texels++;
 					}
 				const sl = l.maxStorageBuffersPerShaderStage ?? 8, ul = l.maxUniformBuffersPerShaderStage ?? 12;
 				if (storage > sl || uniform > ul)
-					throw new Error(`the ${stage} stage needs ${storage} storage and ${uniform} uniform buffers, ${texels} texel buffers taking one of each, over the device's maxStorageBuffersPerShaderStage (${sl}) or maxUniformBuffersPerShaderStage (${ul})`);
+					throw new Error(`the ${stage} stage needs ${storage} storage and ${uniform} uniform buffers, ${texels} texel buffers${sets.some((s) => s.entries.some((e: any) => e.kwImg)) ? " (storage images with atomics included)" : ""} taking one of each, over the device's maxStorageBuffersPerShaderStage (${sl}) or maxUniformBuffersPerShaderStage (${ul})`);
 			}
 		}
 		const layout = this.dev.createPipelineLayout({ bindGroupLayouts: groups });
@@ -1130,6 +1175,13 @@ export class Conn implements VkConnection {
 					this.unwritten.set(key, res);
 				}
 				entries.push({ binding: e.binding, resource: res });
+				continue;
+			}
+			if (e.kwImg) {
+				// image atomics: the words of the view's subresource (copied in and out around each dispatch: vk-exec.ts imageWordsIn)
+				if (!d.imageView) throw new Error(`set binding ${vkb}${el ? `[${el}]` : ""}: the shader uses image atomics on a storage image, the descriptor is not one`);
+				const w = this.imageWords(this.get(d.imageView, "imageView"));
+				entries.push({ binding: e.binding, resource: e.kwImg === "params" ? { buffer: w.params, offset: 0, size: 16 } : { buffer: w.buf, offset: 0, size: w.size } });
 				continue;
 			}
 			if (e.kwTexel === "params") {
@@ -1585,6 +1637,8 @@ function entryFromReflection(b: VkShaderBinding, stage: number, dsl: any): any {
 	const e: any = { binding: b.wgslBinding, visibility: stage };
 	// a texel buffer: its words (a storage buffer) or its parameters (a uniform), bound from the view (bindGroup)
 	if (b.texel) e.kwTexel = b.texel;
+	// image atomics: the storage image's words or parameters, bound from the view (bindGroup, imageWords)
+	if (b.imageWords) e.kwImg = b.imageWords;
 	const vkd = dsl.bindings.get(b.binding);
 	const dyn = vkd && (vkd.type === DT.UNIFORM_DYN || vkd.type === DT.STORAGE_DYN);
 	switch (b.kind) {

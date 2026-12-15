@@ -408,16 +408,41 @@ for (const f of ["wgloadneg.comp.spv", "wgloadneg.comp.opt.spv"]) {
 	}
 }
 
-// Image atomics on a storage image (UE 5.0's per-tile counters): refused,
-// the image named (WGSL has no atomics on storage textures).
-for (const f of ["imgatomicneg.comp.spv", "imgatomicneg.comp.opt.spv"]) {
+// Image atomics on R32 storage images of a compute stage (UE 5.0's per-tile
+// counters; imgatom.rs): every access through a storage buffer of the
+// texels' words and a uniform of [pitch, width, height, layers], reflected
+// as imageWords; dispatched below (plain and spirv-opt -O SPIR-V) with
+// the words laid out as the host copies them, every texel compared.
+// imgatomicneg: what imgatom.rs does not lower, refused naming the image.
+for (const [name, file] of [["imgatom.comp", "imgatom.comp.spv"], ["imgatom.comp.opt.spv", "imgatom.comp.opt.spv"]]) {
+	const r = run(name, file, { stage: "compute", entryPoint: "main" });
+	const refl = r && [...r.bindings].sort((a, b) => a.wgslBinding - b.wgslBinding).map((b) => `${b.binding}/${b.wgslBinding}:${b.kind}${b.imageWords ? ":" + b.imageWords : ""}`).join();
+	check(`${name}: images as words and parameters`, refl === "0/0:storage:data,0/1:uniform:params,1/2:storage:data,1/3:uniform:params,2/4:storage", refl);
+	check(`${name}: no storage texture left`, !!r && !/texture_storage/.test(r.wgsl) && /array<atomic<u32>>/.test(r.wgsl) && /array<atomic<i32>>/.test(r.wgsl));
+}
+const imgatomRun = (() => {
+	// cnt: 8x8 r32ui (pitch 64 words), sacc: 4x4x2 r32i (pitch 64 words)
+	const cnt = Array.from({ length: 64 }, (_, k) => 1000 + k * 7);
+	const sacc = Array.from({ length: 32 }, (_, k) => k * 3 - 40);
+	const wantCnt = cnt.map((v, k) => {
+		const x = k % 8, y = k >> 3;
+		return y < 4 ? v + 32 * (1 + (x & 1)) : v * 3 + 1;
+	});
+	const wantSacc = sacc.map((v) => v - 32);
+	return { cnt, sacc, wantCnt, wantSacc };
+})();
+for (const [f, stage, re] of [
+	["imgatomicneg.comp.spv", "compute", /^image atomics on storage image `header` \(2D R32f\) at set 0 binding 3: only R32ui and R32i are supported/],
+	["imgatomicneg.comp.opt.spv", "compute", /^image atomics on storage image `header` \(2D R32f\) at set 0 binding 3: only R32ui and R32i are supported/],
+	["imgatomicneg.frag.spv", "fragment", /^image atomics on storage image `tiles` \(2D R32ui\) at set 0 binding 1: only compute stages are supported/],
+] as const) {
 	let err = "";
 	try {
-		t.translate(readFileSync(new URL(f, here)), { stage: "compute", entryPoint: "main" });
+		t.translate(readFileSync(new URL(f, here)), { stage, entryPoint: "main" });
 	} catch (e) {
 		err = (e as Error).message;
 	}
-	check(`${f}: refused, the image named`, /^image atomics on storage image `header` \(2D R32ui\) at set 0 binding 3: WebGPU has no atomics on storage textures$/.test(err), err || "translated");
+	check(`${f}: refused, the image named`, re.test(err), err || "translated");
 }
 
 // A 512- and a 1024-wide workgroup reducing through shared memory with
@@ -790,6 +815,7 @@ const pipelines = ${JSON.stringify(pipelines)};
 const pushpack = ${JSON.stringify(pushpack)};
 const barrierRun = ${JSON.stringify(barrierRun)};
 const wgloadRun = ${JSON.stringify(wgloadRun)};
+const imgatomRun = ${JSON.stringify(imgatomRun)};
 const virtRun = ${JSON.stringify(virtRun)};
 const builtinRun = ${JSON.stringify(builtinRun)};
 const subgroupRun = ${JSON.stringify(subgroupRun)};
@@ -922,6 +948,44 @@ try {
 		const got = [...new Float32Array(rb.getMappedRange())];
 		const bad = barrierRun.want.map((w, i) => (got[i] === w ? "" : "d[" + i + "] " + got[i] + " != " + w)).filter(Boolean);
 		res.push({ name: "WebGPU run " + name + ": every sum of the barrier loop with the continue", ok: !err && !bad.length, detail: (err ? err.message + " " : "") + bad.slice(0, 6).join(", ") });
+	}
+	// Run the image atomics (imgatom.rs) on words laid out as the host copies them and compare every texel.
+	for (const name of ["imgatom.comp", "imgatom.comp.opt.spv"]) {
+		const r = out[name];
+		if (!r) continue;
+		const U = GPUBufferUsage;
+		const mk = (words, h, d, vals, w) => {
+			const a = new Uint32Array(64 * h * d + 1);
+			vals.forEach((v, k) => { const x = k % w, y = Math.floor(k / w) % h, z = Math.floor(k / (w * h)); a[(z * h + y) * 64 + x] = v >>> 0; });
+			const b = device.createBuffer({ size: a.byteLength, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC });
+			device.queue.writeBuffer(b, 0, a);
+			return b;
+		};
+		const par = (v) => { const b = device.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST }); device.queue.writeBuffer(b, 0, new Uint32Array(v)); return b; };
+		const cw = mk(0, 8, 1, imgatomRun.cnt, 8), sw = mk(0, 4, 2, imgatomRun.sacc, 4);
+		const o = device.createBuffer({ size: 64, usage: U.STORAGE | U.COPY_SRC });
+		const res2 = { 0: cw, 1: par([64, 8, 8, 1]), 2: sw, 3: par([64, 4, 4, 2]), 4: o };
+		const l = device.createBindGroupLayout({ entries: r.bindings.map((b) => ({ binding: b.wgslBinding, visibility: GPUShaderStage.COMPUTE, buffer: { type: b.kind } })) });
+		device.pushErrorScope("validation");
+		const pl = await device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: mods[name], entryPoint: r.entryPoint } });
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		pass.setPipeline(pl);
+		pass.setBindGroup(0, device.createBindGroup({ layout: l, entries: r.bindings.map((b) => ({ binding: b.wgslBinding, resource: { buffer: res2[b.wgslBinding] } })) }));
+		pass.dispatchWorkgroups(4, 4);
+		pass.end();
+		const rbs = [cw, sw, o].map((b) => { const rb = device.createBuffer({ size: b.size, usage: U.MAP_READ | U.COPY_DST }); enc.copyBufferToBuffer(b, 0, rb, 0, b.size); return rb; });
+		device.queue.submit([enc.finish()]);
+		const err = await device.popErrorScope();
+		await Promise.all(rbs.map((b) => b.mapAsync(GPUMapMode.READ)));
+		const [gc, gs, go] = [new Uint32Array(rbs[0].getMappedRange()), new Int32Array(rbs[1].getMappedRange()), new Int32Array(rbs[2].getMappedRange())];
+		const bad = [];
+		imgatomRun.wantCnt.forEach((w, k) => { const g = gc[(k >> 3) * 64 + (k & 7)]; if (g !== w) bad.push("cnt " + k + ": " + g + " != " + w); });
+		imgatomRun.wantSacc.forEach((w, k) => { const g = gs[(k >> 2) * 64 + (k & 3)]; if (g !== w) bad.push("sacc " + k + ": " + g + " != " + w); });
+		// words past each row's texels (the pitch's padding) untouched
+		for (let y = 0; y < 8; y++) for (let x = 8; x < 64; x++) if (gc[y * 64 + x] !== 0) bad.push("cnt padding " + y + "." + x + ": " + gc[y * 64 + x]);
+		if ([...go.slice(0, 5)].join() !== "8,8,4,4,2") bad.push("sizes " + [...go.slice(0, 5)]);
+		res.push({ name: "WebGPU run " + name + ": atomics of 1024 invocations on shared texels, plain reads and writes, sizes", ok: !err && !bad.length, detail: (err ? err.message + " " : "") + bad.slice(0, 6).join(", ") });
 	}
 	// Run the counted reductions (flow.rs uniform_loads) and compare every output.
 	for (const name of ["wgload.comp", "wgload.comp.opt.spv"]) {

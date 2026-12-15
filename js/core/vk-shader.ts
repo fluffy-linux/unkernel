@@ -48,6 +48,8 @@ export interface VkShaderBinding {
 	arrayIndex?: number;
 	/** a texel buffer's words ("data", a storage buffer) or parameters ("params", a uniform): vk/PROTOCOL.md, Amendments, "Texel buffers" */
 	texel?: "data" | "params";
+	/** image atomics: a storage image's words ("data", a storage buffer) or parameters ("params", a uniform): vk/PROTOCOL.md, Amendments, "Image atomics" */
+	imageWords?: "data" | "params";
 }
 
 export interface VkShaderResult {

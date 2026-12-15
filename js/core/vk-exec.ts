@@ -737,6 +737,7 @@ class Exec {
 		p = this.c.storageVariant(p, this.comp.sets);
 		const refined = this.c.refine(p.layout, this.comp.sets);
 		// copies aside (outside the pass) before the pass and pipeline are set
+		this.imageWordsIn(refined || p.layout, this.comp);
 		const over = this.aliasFix(refined || p.layout, this.comp);
 		const pass = this.computePass();
 		const gpu = computeVariant(this.c, p, refined);
@@ -828,14 +829,73 @@ class Exec {
 		return over;
 	}
 
-	/** After a dispatch: the writable misaligned bindings' scratch copies back where the app bound them (aliasFix). */
+	/** image atomics' words to copy back into their images after the dispatch (imageWordsIn) */
+	imageBacks: any[] = [];
+	/**
+	 * Image atomics (vk/naga/src/imgatom.rs): a compute pipeline's storage
+	 * image the shader uses with atomics is bound as the words of the view's
+	 * subresource (vk-host.ts imageWords), copied from the image just before
+	 * the dispatch and back into it after (copyBack), indirect dispatches
+	 * too. Another binding of the dispatch may read the image (sampled or
+	 * read-only storage: it sees the image as it was before the dispatch);
+	 * one that may write it would lose its writes to the copy back, and two
+	 * different subresource ranges of the image overlapping would not see
+	 * each other: both refused, named (the submit fails).
+	 */
+	imageWordsIn(layout: any, st: { sets: any[]; dyn: number[][] }): void {
+		const words: any[] = [];
+		const views: { v: any; write: boolean; words?: any }[] = [];
+		layout.sets.forEach((slot: any, s: number) => {
+			const set = st.sets[s];
+			if (!set) return;
+			for (const e of slot.entries) {
+				if (e.kwImg !== "data" && !e.storageTexture && !e.texture) continue;
+				const [vkb, el] = slot.src.get(e.binding) || [e.binding >> 1, 0];
+				const d = set.desc.get(dkey(vkb, el));
+				if (!d?.imageView) continue;
+				const v = this.c.get(d.imageView, "imageView");
+				if (e.kwImg === "data") {
+					const w = this.c.imageWords(v);
+					views.push({ v, write: true, words: w });
+					if (!words.includes(w)) words.push(w);
+				} else views.push({ v, write: !!e.storageTexture && e.storageTexture.access !== "read-only" });
+			}
+		});
+		if (!words.length) return;
+		const range = (x: { v: any; words?: any }) => {
+			const r = x.v.range, img = x.v.image;
+			if (x.words) return { mip: x.words.mip, z0: img.is3D ? 0 : x.words.z, z1: img.is3D ? 1 << 30 : x.words.z + x.words.d };
+			const layers = isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - r.baseArrayLayer : r.layerCount;
+			return { mip: r.baseMipLevel, z0: img.is3D ? 0 : r.baseArrayLayer, z1: img.is3D ? 1 << 30 : r.baseArrayLayer + layers };
+		};
+		for (const a of views) {
+			if (!a.words) continue;
+			const ra = range(a);
+			for (const b of views) {
+				if (b === a || b.v.image !== a.v.image || b.words === a.words || !(b.write || b.words)) continue;
+				const rb = range(b);
+				// a sampled view of several levels may cover the level too: only writes count here
+				if (rb.mip !== ra.mip || rb.z1 <= ra.z0 || ra.z1 <= rb.z0) continue;
+				throw new Error(`a dispatch binds a storage image it uses with atomics (as its words) and ${b.words ? "another range of it with atomics" : "the same image writable"} at once: not supported`);
+			}
+		}
+		if (this.passKind === "compute") this.endPass();
+		for (const w of words) {
+			this.enc.copyTextureToBuffer({ texture: w.tex, mipLevel: w.mip, origin: { x: 0, y: 0, z: w.z } }, { buffer: w.buf, bytesPerRow: w.pitch * 4, rowsPerImage: w.h }, [w.w, w.h, w.d]);
+			this.imageBacks.push(w);
+		}
+		this.c.stats.imageWordCopies += words.length;
+	}
+
+	/** After a dispatch: the writable misaligned bindings' scratch copies back where the app bound them (aliasFix), and image atomics' words into their images (imageWordsIn). */
 	copyBack(): void {
-		if (!this.backs.length) return;
+		if (!this.backs.length && !this.imageBacks.length) return;
 		this.endPass();
 		for (const k of this.backs.splice(0)) {
 			if (k.off % 4 || k.size % 4) this.byteCopy(k.sc, 0, k.buf, k.off, k.size, false);
 			else this.enc.copyBufferToBuffer(k.sc, 0, k.buf, k.off, k.size);
 		}
+		for (const w of this.imageBacks.splice(0)) this.enc.copyBufferToTexture({ buffer: w.buf, bytesPerRow: w.pitch * 4, rowsPerImage: w.h }, { texture: w.tex, mipLevel: w.mip, origin: { x: 0, y: 0, z: w.z } }, [w.w, w.h, w.d]);
 	}
 
 	outside(): void {

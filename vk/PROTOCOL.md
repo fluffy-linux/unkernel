@@ -1062,3 +1062,32 @@ sides can (Amendments, "External present").
     not decorated NonWritable), GPU-written there for readback. The same
     scan recognizes plain storage buffers that the module never writes,
     so they are not read back after a fence wait.
+- Image atomics (2026-12-15, translator, host): a compute stage's storage
+  image declared R32ui or R32i (2D, 2D array or 3D, single-sampled) that
+  the module uses with atomics (OpImageTexelPointer; UE 5.0's Lumen
+  screen probe placement counts probes per screen tile with InterlockedAdd)
+  is, at set S binding B, a storage buffer at WGSL binding 2B (the texels'
+  words, `array<atomic<u32>>` or `array<atomic<i32>>`) and a uniform at
+  2B + 1 (`vec4<u32>`: row pitch in words, width, height, layers or depth),
+  reflected with `binding` B and `imageWords: "data"` or `"params"`. Every
+  access of the image in the module goes through the words (vk/naga/src/
+  imgatom.rs): atomics on the texel's word, imageLoad an atomic load as
+  (w, 0, 0, 1), imageStore an atomic store of the first component,
+  imageSize the parameters; a coordinate outside the image reaches a word
+  past the last row instead (undefined in Vulkan without robustness).
+  Refused, naming the image: other formats, other dimensions, multisampled
+  images, descriptor arrays of them, images passed to functions or through
+  OpPhi/OpSelect, other image operations, and stages other than compute.
+  - Host: the words of a view are one buffer per subresource range of the
+    image (its mip level; its layers, or a 3D level's slices), rows 256
+    bytes aligned, one word more at the end, made at the first bind and
+    destroyed with the image; the parameters are a uniform made with it.
+    Before each dispatch (indirect ones too) that binds one, the range is
+    copied from the image into the words, and after it back
+    (`stats.renderer.imageWordCopies` counts the ranges). The view must
+    be r32uint, r32sint or r32float (else the device is lost, named). In
+    the same dispatch another binding may sample or read the image (it sees
+    it as before the dispatch); one that may write the same range, or
+    another range of the image with atomics overlapping it, fails the
+    submit, named. Copies are made for every dispatch, also when nothing
+    touched the image in between.

@@ -993,6 +993,94 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 		}
 	}
 
+	// (q3) image atomics (UE 5.0's per-tile counters; imgatom.rs): an r32ui view of mip 1 of a
+	// 16x16 image and an r32i 2D array view of layers 1-2 of a 3-layer image, used with atomics by
+	// 1024 invocations on shared texels and read and written plainly; a dispatch and an indirect
+	// dispatch in a row, each copying the views' texels into words and back. Mip 0 and layer 0
+	// keep their texels; an rgba8unorm view bound there instead loses the device, named.
+	if (label === "spirv") {
+		const ci = nid(), cv = nid(), si = nid(), sv = nid(), sm = nid(), dsl = nid(), pl = nid(), pp = nid(), set = nid(), ob = nid(), ib = nid(), stg = nid(), rc = nid(), rs = nid(), r0 = nid();
+		cl.post({ op: "vkCreateImage", id: ci, imageType: 1, format: 98, extent: { width: 16, height: 16, depth: 1 }, mipLevels: 2, arrayLayers: 1, samples: 1, usage: 0x8 | 0x1 | 0x2 });
+		cl.post({ op: "vkCreateImageView", id: cv, image: ci, viewType: 1, format: 98, subresourceRange: { aspectMask: 1, baseMipLevel: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateImage", id: si, imageType: 1, format: 99, extent: { width: 4, height: 4, depth: 1 }, mipLevels: 1, arrayLayers: 3, samples: 1, usage: 0x8 | 0x1 | 0x2 });
+		cl.post({ op: "vkCreateImageView", id: sv, image: si, viewType: 5, format: 99, subresourceRange: { aspectMask: 1, levelCount: 1, baseArrayLayer: 1, layerCount: 2 } });
+		cl.post({ op: "vkCreateShaderModule", id: sm }, shaderBytes("imgatom.comp"));
+		cl.post({ op: "vkCreateDescriptorSetLayout", id: dsl, bindings: [3, 3, 7].map((descriptorType, binding) => ({ binding, descriptorType, descriptorCount: 1, stageFlags: 0x20 })) });
+		cl.post({ op: "vkCreatePipelineLayout", id: pl, setLayouts: [dsl] });
+		const made = await cl.req({ op: "vkCreateComputePipelines", id: pp, layout: pl, stage: { stage: 0x20, module: sm, name: "main" } }).then(() => "made", (e) => e.message);
+		check(`${label} image atomics on r32ui and r32i storage images: pipeline made`, made === "made", made);
+		cl.post({ op: "vkCreateBuffer", id: ob, size: 256, usage: 0x20 });
+		cl.post({ op: "vkCreateBuffer", id: ib, size: 16, usage: 0x100 });
+		cl.post({ op: "writeBuffer", buffer: ib, offset: 0 }, u8(new Uint32Array([4, 4, 1, 0])));
+		cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: set, layout: dsl }] });
+		const iw = (binding, v) => ({ dstSet: set, dstBinding: binding, descriptorType: 3, imageInfo: [{ sampler: 0, imageView: v, imageLayout: 1 }] });
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [iw(0, cv), iw(1, sv), { dstSet: set, dstBinding: 2, descriptorType: 7, bufferInfo: [{ buffer: ob, offset: 0, range: 256 }] }] });
+		// staging: mip 0 (16x16, 9s), mip 1 (8x8), layers 0-2 (4x4 each)
+		const mip0 = new Uint32Array(256).fill(9), cnt = Array.from({ length: 64 }, (_, k) => 1000 + k * 7), sacc = Array.from({ length: 48 }, (_, k) => k * 3 - 40);
+		const st = new Uint8Array(1024 + 256 + 256);
+		st.set(u8(mip0), 0);
+		st.set(u8(new Uint32Array(cnt)), 1024);
+		st.set(u8(new Int32Array(sacc)), 1280);
+		cl.post({ op: "vkCreateBuffer", id: stg, size: st.length, usage: 0x1 });
+		cl.post({ op: "writeBuffer", buffer: stg, offset: 0 }, st);
+		cl.post({ op: "vkCreateBuffer", id: rc, size: 256, usage: 0x2 });
+		cl.post({ op: "vkCreateBuffer", id: r0, size: 1024, usage: 0x2 });
+		cl.post({ op: "vkCreateBuffer", id: rs, size: 192, usage: 0x2 });
+		const sub = (mipLevel, baseArrayLayer, layerCount) => ({ aspectMask: 1, mipLevel, baseArrayLayer, layerCount });
+		const c0 = renderer.stats.imageWordCopies;
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdCopyBufferToImage", srcBuffer: stg, dstImage: ci, dstImageLayout: 7, regions: [
+				{ bufferOffset: 0, imageSubresource: sub(0, 0, 1), imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 16, height: 16, depth: 1 } },
+				{ bufferOffset: 1024, imageSubresource: sub(1, 0, 1), imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 8, height: 8, depth: 1 } },
+			] },
+			{ c: "vkCmdCopyBufferToImage", srcBuffer: stg, dstImage: si, dstImageLayout: 7, regions: [{ bufferOffset: 1280, imageSubresource: sub(0, 0, 3), imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 4, height: 4, depth: 1 } }] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: pp },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: pl, firstSet: 0, descriptorSets: [set] },
+			{ c: "vkCmdDispatch", groupCountX: 4, groupCountY: 4, groupCountZ: 1 },
+			{ c: "vkCmdDispatchIndirect", buffer: ib, offset: 0 },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: ci, dstBuffer: rc, regions: [{ bufferOffset: 0, imageSubresource: sub(1, 0, 1), imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 8, height: 8, depth: 1 } }] },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: ci, dstBuffer: r0, regions: [{ bufferOffset: 0, imageSubresource: sub(0, 0, 1), imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 16, height: 16, depth: 1 } }] },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: si, dstBuffer: rs, regions: [{ bufferOffset: 0, imageSubresource: sub(0, 0, 3), imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 4, height: 4, depth: 1 } }] },
+		] });
+		const gc = new Uint32Array((await cl.req({ op: "readBuffer", buffer: rc, offset: 0, size: 256 })).bin.slice().buffer);
+		const g0 = new Uint32Array((await cl.req({ op: "readBuffer", buffer: r0, offset: 0, size: 1024 })).bin.slice().buffer);
+		const gs = new Int32Array((await cl.req({ op: "readBuffer", buffer: rs, offset: 0, size: 192 })).bin.slice().buffer);
+		const go = new Int32Array((await cl.req({ op: "readBuffer", buffer: ob, offset: 0, size: 20 })).bin.slice().buffer);
+		const bad = [];
+		cnt.forEach((v, k) => {
+			const x = k % 8, y = k >> 3, w = y < 4 ? v + 64 * (1 + (x & 1)) : (v * 3 + 1) * 3 + 1;
+			if (gc[k] !== w) bad.push(`cnt ${x},${y}: ${gc[k]} != ${w}`);
+		});
+		sacc.forEach((v, k) => {
+			const w = k < 16 ? v : v - 64;
+			if (gs[k] !== w) bad.push(`sacc ${k}: ${gs[k]} != ${w}`);
+		});
+		if (!g0.every((x) => x === 9)) bad.push("mip 0 changed");
+		if ([...go].join() !== "8,8,4,4,2") bad.push(`sizes ${[...go]}`);
+		check(`${label} image atomics: a dispatch and an indirect one, every texel of a mip-1 view and a 2D array view at layer 1, other subresources kept`, !bad.length && !cl.closedByHost, bad.slice(0, 6).join(", ") + (cl.lost ? ` lost ${cl.lost}` : ""));
+		check(`${label} image atomics: each view's texels copied in and out per dispatch`, renderer.stats.imageWordCopies - c0 === 4, String(renderer.stats.imageWordCopies - c0));
+		// an rgba8unorm view where the shader uses image atomics: its own connection's device lost, named
+		{
+			const c2 = new Client(renderer);
+			c2.chunky = false;
+			c2.post({ op: "vkCreateImage", id: 1, imageType: 1, format: 37, extent: { width: 8, height: 8, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x8 | 0x1 | 0x2 });
+			c2.post({ op: "vkCreateImageView", id: 2, image: 1, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+			c2.post({ op: "vkCreateImage", id: 8, imageType: 1, format: 99, extent: { width: 4, height: 4, depth: 1 }, mipLevels: 1, arrayLayers: 2, samples: 1, usage: 0x8 | 0x1 | 0x2 });
+			c2.post({ op: "vkCreateImageView", id: 9, image: 8, viewType: 5, format: 99, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 2 } });
+			c2.post({ op: "vkCreateShaderModule", id: 3 }, shaderBytes("imgatom.comp"));
+			c2.post({ op: "vkCreateDescriptorSetLayout", id: 4, bindings: [3, 3, 7].map((descriptorType, binding) => ({ binding, descriptorType, descriptorCount: 1, stageFlags: 0x20 })) });
+			c2.post({ op: "vkCreatePipelineLayout", id: 5, setLayouts: [4] });
+			c2.post({ op: "vkCreateComputePipelines", id: 6, layout: 5, stage: { stage: 0x20, module: 3, name: "main" } });
+			c2.post({ op: "vkCreateBuffer", id: 10, size: 256, usage: 0x20 });
+			c2.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 7, layout: 4 }] });
+			const w2 = (binding, v) => ({ dstSet: 7, dstBinding: binding, descriptorType: 3, imageInfo: [{ sampler: 0, imageView: v, imageLayout: 1 }] });
+			c2.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [w2(0, 2), w2(1, 9), { dstSet: 7, dstBinding: 2, descriptorType: 7, bufferInfo: [{ buffer: 10, offset: 0, range: 256 }] }] });
+			c2.post({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 6 }, { c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 5, firstSet: 0, descriptorSets: [7] }, { c: "vkCmdDispatch", groupCountX: 1, groupCountY: 1, groupCountZ: 1 }] });
+			const serr = await c2.req({ op: "sync" }).then(() => "answered", (e) => e.message);
+			check(`${label} image atomics on an rgba8unorm view: device lost, named`, /image atomics on a rgba8unorm view: only r32uint, r32sint and r32float views are supported/.test(c2.lost) && serr !== "answered", `lost ${c2.lost}`);
+		}
+	}
+
 	// (o) an input attachment written in subpass 0 and read in subpass 1
 	if (label === "spirv") {
 		const iA = nid(), iAv = nid(), iB = nid(), iBv = nid(), irp = nid(), ifb = nid(), p0 = nid(), fsv = nid(), iaf = nid(), idsl = nid(), ipl = nid(), ip = nid(), iset = nid();

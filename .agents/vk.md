@@ -120,8 +120,13 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   the barrier dropped when nothing reads workgroup memory between (UE
   5.0's Lumen screen probe passes loop over a shared counter with barriers
   in the loop; `src/flow.rs` uniform_loads; not in modules run as virtual
-  invocations). Image atomics on a storage image (not a texel buffer) are
-  refused, the image named: WGSL has no atomics on storage textures.
+  invocations). A compute stage's R32ui/R32i storage image used with
+  image atomics (UE 5.0's per-tile counters) becomes a storage buffer of
+  its texels' words and a uniform of its dimensions, which the host copies
+  in from the bound view's subresource before each dispatch and back after
+  it (`src/imgatom.rs`; vk/PROTOCOL.md, Amendments, "Image atomics");
+  other image atomics are refused, the image named: WGSL has no atomics
+  on storage textures.
   Compute helpers that read num_workgroups or workgroup_id through
   spv-in's private copies get them as arguments (`src/builtins.rs`), and
   a workgroup over the device's limits that shares memory or has barriers
@@ -184,7 +189,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   refused, named); unwritten textures and samplers, unwritten
   immutable samplers; multi-draw indirect at strides past the record;
   indexed fans with primitive restart; storage bindings at offsets 4480
-  and 6146; texel buffers: the hello's formats, fetches of 12 view formats
+  and 6146; image atomics on a mip-1 view and a 2D array view by a
+  dispatch and an indirect one, every texel read back; texel buffers: the hello's formats, fetches of 12 view formats
   at offsets off the storage alignment (4496, 272, 8176, ...), a storage
   texel buffer written by compute and read back, a format refused at view
   creation and one refused as a storage texel buffer, a compute stage
@@ -197,7 +203,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   subgroup.v13.comp every value of lowered subgroup builtins, under
   virtual invocations too, texel.comp every element of 45 texel buffer
   view formats at a nonzero first byte, wgload.comp loops bounded by
-  workgroup memory read after a barrier, texelrt.comp every storage format
+  workgroup memory read after a barrier, imgatom.comp every texel of image
+  atomics on words laid out as the host's, texelrt.comp every storage format
   stored back to its bytes, texelimg.comp storage texel buffers with and
   without a format, atomics and narrow stores, hlsl.comp DXC's SPV_GOOGLE
   decorations);
@@ -600,8 +607,8 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   queries, sparse resources; subgroup clustered reductions, elect and
   ballot counts in shaders (naga lacks them).
 - vkQuake 1.34 (2026-11-28, its 51 shaders compiled with glslang 16.2,
-  translated and compiled in WebGPU): 42 pass. Image atomics on storage
-  images (refused, named) stop the 4 ssao_mip shaders, physical storage buffers
+  translated and compiled in WebGPU): 42 pass. Image atomics stopped the 4
+  ssao_mip shaders (not run since compute stages' R32 images take them), physical storage buffers
   mesh_interpolate and skinning, ray queries ray_debug, Tint's
   uniformity rule update_lightmap (a barrier in non-uniform control
   flow); world.vert uses set 4 and push constants, more bind groups than
@@ -637,9 +644,10 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   `texture-formats-tier1` its formats (rg11b10ufloat among them) get
   storage. Binding an image that cannot be a storage texture (made
   without STORAGE usage, which UE does for formats without storage) loses
-  the device, named. Image atomics on one are refused (UE 5.0's Lumen
-  screen probe placement, InterlockedAdd on an R32ui RWTexture2D per
-  screen tile, which several workgroups may hit at once).
+  the device, named. Image atomics work on R32ui/R32i images of compute
+  stages through words copied around each dispatch (Translator above; two
+  copies of the view's subresource per dispatch, never skipped); other
+  formats and stages are refused, named.
 - Vulkan 1.2 requirements left: uniformBufferStandardLayout is false (it
   needs every std430 uniform block translated for every engine; the
   translator leaves blocks with 8/16/64-bit or bool members, or used other

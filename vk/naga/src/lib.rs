@@ -35,6 +35,7 @@
 mod builtins;
 mod depth;
 mod flow;
+mod imgatom;
 mod layer;
 mod small;
 mod spirv;
@@ -300,7 +301,10 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::localize_subgroup_operands(words);
 	// Texel buffers: storage buffers of words and a uniform per binding (texel.rs).
 	let (words, texel) = texel::lower_texel_buffers(words, o.stage == naga::ShaderStage::Vertex)?;
-	// Image atomics on any other image: refused, named (spirv.rs).
+	// Image atomics on R32 storage images of a compute stage: a storage
+	// buffer of the texels' words and a uniform (imgatom.rs); on any other
+	// image refused, named (imgatom.rs, spirv.rs).
+	let (words, img_words) = imgatom::lower_image_atomics(words, o.stage == naga::ShaderStage::Compute)?;
 	spirv::refuse_image_atomics(&words)?;
 	let words = small::lower_small_storage(words, o.features.iter().any(|f| f == "shader-f16"))?;
 	let words = spirv::merge_aliased_buffers(words);
@@ -308,7 +312,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::subpass_inputs(words);
 	let words = spirv::flatten_io_arrays(words)?;
 	let (words, flats) = spirv::flatten_descriptor_arrays(words, &o.arrays)?;
-	let fixed: crate::HashMap<u32, u32> = flats.iter().map(|f| (f.var, f.wgsl_binding)).chain(texel.fixed.iter().copied()).collect();
+	let fixed: crate::HashMap<u32, u32> = flats.iter().map(|f| (f.var, f.wgsl_binding)).chain(texel.fixed.iter().copied()).chain(img_words.fixed.iter().copied()).collect();
 	let words = spirv::split_combined_samplers(words, &fixed)?;
 	let words = spirv::wrap_strided_arrays(words)?;
 	let words = spirv::split_misaligned_vectors(words);
@@ -537,6 +541,9 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 		}
 		if let Some(&(_, _, k)) = texel.reflect.iter().find(|t| t.0 == rb.group && t.1 == rb.binding) {
 			let _ = write!(s, "\"texel\":\"{}\",", k);
+		}
+		if let Some(&(_, _, k)) = img_words.reflect.iter().find(|t| t.0 == rb.group && t.1 == rb.binding) {
+			let _ = write!(s, "\"imageWords\":\"{}\",", k);
 		}
 		s.push_str("\"kind\":");
 		match gv.space {
