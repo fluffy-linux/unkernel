@@ -2031,6 +2031,124 @@ async function timestamps(device, adapter) {
 	}
 }
 
+// 3D images rendered and cleared by slice (a 2D view of a slice as an
+// attachment, vkCmdClearColorImage on every slice of each level), and
+// B10G11R11_UFLOAT as a render target as far as the device's caps say
+async function imageCases(device, adapter) {
+	const fake = (name) => new TextEncoder().encode(`FAKE:${name}`);
+	const fresh = (renderer) => {
+		const cl = new Client(renderer);
+		cl.chunky = false;
+		return cl;
+	};
+	const renderer = new VkRenderer({ device, adapter, shaders: fakeTranslator, log: (l) => log(`[image] ${l}`) });
+	const W = 8, D = 4;
+	const sub = (mip, layer = 0) => ({ aspectMask: 1, mipLevel: mip, baseArrayLayer: layer, layerCount: 1 });
+	const region = (off, mip, w, h, d) => ({ bufferOffset: off, bufferRowLength: 0, bufferImageHeight: 0, imageSubresource: sub(mip), imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: w, height: h, depth: d } });
+	const rgba = (o, i) => [o[i * 4], o[i * 4 + 1], o[i * 4 + 2], o[i * 4 + 3]].join(",");
+	const RED = "255,0,0,255", GREEN = "0,255,0,255", BLUE = "0,0,255,255";
+	{
+		const cl = fresh(renderer);
+		// RGBA8 8x8x4, two levels (8x8x4, 4x4x2), 2D_ARRAY_COMPATIBLE
+		cl.post({ op: "vkCreateImage", id: 1, flags: 0x20, imageType: 2, format: 37, extent: { width: W, height: W, depth: D }, mipLevels: 2, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 | 0x2 });
+		cl.post({ op: "vkCreateImageView", id: 2, image: 1, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 2, layerCount: 1 } });
+		cl.post({ op: "vkCreateRenderPass", id: 3, attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+		cl.post({ op: "vkCreateFramebuffer", id: 4, renderPass: 3, attachments: [2], width: W, height: W, layers: 1 });
+		cl.post({ op: "vkCreateShaderModule", id: 5 }, fake("pos.vert"));
+		cl.post({ op: "vkCreateShaderModule", id: 6 }, fake("red.frag"));
+		cl.post({ op: "vkCreatePipelineLayout", id: 7, setLayouts: [], pushConstantRanges: [] });
+		cl.post({
+			op: "vkCreateGraphicsPipelines", id: 8, layout: 7, renderPass: 3, subpass: 0,
+			stages: [{ stage: 1, module: 5, pName: "main" }, { stage: 0x10, module: 6, pName: "main" }],
+			vertexInputState: { vertexBindingDescriptions: [{ binding: 0, stride: 8, inputRate: 0 }], vertexAttributeDescriptions: [{ location: 0, binding: 0, format: 103, offset: 0 }] },
+			inputAssemblyState: { topology: 3 }, rasterizationState: { polygonMode: 0, cullMode: 0, frontFace: 0, lineWidth: 1 },
+			viewportState: { viewports: [{ x: 0, y: 0, width: W, height: W, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: W, height: W } }] },
+			multisampleState: { rasterizationSamples: 1 }, colorBlendState: { attachments: [{ blendEnable: 0, colorWriteMask: 15 }] },
+		});
+		// the left half of the slice: x in [-1, 0]
+		cl.post({ op: "vkCreateBuffer", id: 9, size: 48, usage: 0x80 });
+		cl.post({ op: "writeBuffer", buffer: 9, offset: 0 }, u8(new Float32Array([-1, -1, 0, -1, -1, 1, 0, -1, 0, 1, -1, 1])));
+		const lvl0 = W * W * D * 4, lvl1 = 4 * 4 * 2 * 4;
+		cl.post({ op: "vkCreateBuffer", id: 10, size: lvl0 + lvl1, usage: 0x2 });
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			// every slice of both levels green
+			{ c: "vkCmdClearColorImage", image: 1, imageLayout: 7, color: { float32: [0, 1, 0, 1] }, ranges: [{ aspectMask: 1, baseMipLevel: 0, levelCount: -1, baseArrayLayer: 0, layerCount: -1 }] },
+			// slice 2 of level 0: cleared blue by the render pass, its left half drawn red
+			{ c: "vkCmdBeginRenderPass", renderPass: 3, framebuffer: 4, renderArea: { offset: { x: 0, y: 0 }, extent: { width: W, height: W } }, clearValues: [{ color: { float32: [0, 0, 1, 1] } }] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 8 },
+			{ c: "vkCmdBindVertexBuffers", firstBinding: 0, buffers: [9], offsets: [0] },
+			{ c: "vkCmdDraw", vertexCount: 6, instanceCount: 1, firstVertex: 0, firstInstance: 0 },
+			{ c: "vkCmdEndRenderPass" },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 1, srcImageLayout: 6, dstBuffer: 10, regions: [region(0, 0, W, W, D), region(lvl0, 1, 4, 4, 2)] },
+		] });
+		const o = (await cl.req({ op: "readBuffer", buffer: 10, offset: 0, size: lvl0 + lvl1 })).bin;
+		const bad = [];
+		for (let z = 0; z < D; z++)
+			for (let y = 0; y < W; y++)
+				for (let x = 0; x < W; x++) {
+					const want = z !== 2 ? GREEN : x < W / 2 ? RED : BLUE;
+					const got = rgba(o, (z * W + y) * W + x);
+					if (got !== want && bad.length < 6) bad.push(`level 0 slice ${z} (${x},${y}) ${got} != ${want}`);
+				}
+		for (let i = 0; i < 4 * 4 * 2; i++) if (rgba(o, lvl0 / 4 + i) !== GREEN && bad.length < 8) bad.push(`level 1 texel ${i} ${rgba(o, lvl0 / 4 + i)}`);
+		check("3D image: every slice of both levels cleared, slice 2 cleared and drawn through a 2D view, the others untouched", !bad.length && !cl.closedByHost, `${bad.join("; ")}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+
+	// B10G11R11_UFLOAT (122): R 1.0, G 0.5 (11-bit floats: 5-bit exponent, bias 15), B 0.25 (10-bit)
+	const packed = (0x3c0 | (0x380 << 11) | (0x1a0 << 22)) >>> 0;
+	const rg11 = async (r, label) => {
+		const cl = fresh(r);
+		const caps = (await cl.req({ op: "hello", version: 1 })).json.formats["122"] ?? 0;
+		const want = r.device.features.has("rg11b10ufloat-renderable");
+		const res = { caps };
+		if (caps & 4) {
+			// a render target: vkCmdClearColorImage, and a render pass that clears it
+			cl.post({ op: "vkCreateImage", id: 1, imageType: 1, format: 122, extent: { width: 4, height: 4, depth: 1 }, mipLevels: 1, arrayLayers: 2, samples: 1, usage: 0x10 | 0x4 | 0x1 | 0x2 });
+			cl.post({ op: "vkCreateImageView", id: 2, image: 1, viewType: 1, format: 122, subresourceRange: { aspectMask: 1, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 1, layerCount: 1 } });
+			cl.post({ op: "vkCreateRenderPass", id: 3, attachments: [{ format: 122, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+			cl.post({ op: "vkCreateFramebuffer", id: 4, renderPass: 3, attachments: [2], width: 4, height: 4, layers: 1 });
+			cl.post({ op: "vkCreateBuffer", id: 5, size: 128, usage: 0x2 });
+			cl.post({ op: "vkQueueSubmit", cmds: [
+				{ c: "vkCmdClearColorImage", image: 1, imageLayout: 7, color: { float32: [1, 0.5, 0.25, 1] }, ranges: [{ aspectMask: 1, levelCount: 1, baseArrayLayer: 0, layerCount: 1 }] },
+				{ c: "vkCmdBeginRenderPass", renderPass: 3, framebuffer: 4, renderArea: { offset: { x: 0, y: 0 }, extent: { width: 4, height: 4 } }, clearValues: [{ color: { float32: [0.25, 1, 0.5, 1] } }] },
+				{ c: "vkCmdEndRenderPass" },
+				{ c: "vkCmdCopyImageToBuffer", srcImage: 1, srcImageLayout: 6, dstBuffer: 5, regions: [{ ...region(0, 0, 4, 4, 1), imageSubresource: { aspectMask: 1, mipLevel: 0, baseArrayLayer: 0, layerCount: 2 } }] },
+			] });
+			const o = new Uint32Array((await cl.req({ op: "readBuffer", buffer: 5, offset: 0, size: 128 })).bin.slice().buffer);
+			// layer 1: R 0.25, G 1.0, B 0.5
+			const second = (0x340 | (0x3c0 << 11) | (0x1c0 << 22)) >>> 0;
+			res.ok = o.slice(0, 16).every((v) => v === packed) && o.slice(16).every((v) => v === second);
+			res.got = `${o[0].toString(16)} ${o[16].toString(16)}`;
+		} else {
+			// not renderable here: a sampled image whose contents go through copies
+			cl.post({ op: "vkCreateImage", id: 1, imageType: 1, format: 122, extent: { width: 4, height: 4, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x4 | 0x1 | 0x2 });
+			cl.post({ op: "vkCreateBuffer", id: 5, size: 64, usage: 0x1 | 0x2 });
+			cl.post({ op: "writeBuffer", buffer: 5, offset: 0 }, u8(new Uint32Array(16).fill(packed)));
+			cl.post({ op: "vkQueueSubmit", cmds: [
+				{ c: "vkCmdCopyBufferToImage", srcBuffer: 5, dstImage: 1, dstImageLayout: 7, regions: [region(0, 0, 4, 4, 1)] },
+				{ c: "vkCmdFillBuffer", dstBuffer: 5, dstOffset: 0, size: 64, data: 0 },
+				{ c: "vkCmdCopyImageToBuffer", srcImage: 1, srcImageLayout: 6, dstBuffer: 5, regions: [region(0, 0, 4, 4, 1)] },
+			] });
+			const o = new Uint32Array((await cl.req({ op: "readBuffer", buffer: 5, offset: 0, size: 64 })).bin.slice().buffer);
+			res.ok = o.every((v) => v === packed);
+			res.got = o[0].toString(16);
+		}
+		check(`B10G11R11_UFLOAT ${label}: caps ${caps} ${want ? "with" : "without"} rg11b10ufloat-renderable, ${caps & 4 ? "cleared (vkCmdClearColorImage, render pass) and read back" : "not a colour attachment, copied in and back"}`, (!!(caps & 4) === want) && (caps & 1) && res.ok && !cl.closedByHost, `${res.got}; lost ${cl.lost}`);
+		cl.conn.close();
+	};
+	await rg11(renderer, "on this device");
+	// a device without the feature: the caps say no colour attachment
+	if (adapter.features.has("rg11b10ufloat-renderable")) {
+		const a2 = await navigator.gpu.requestAdapter();
+		const desc = vkDeviceDescriptor(a2);
+		desc.requiredFeatures = desc.requiredFeatures.filter((f) => f !== "rg11b10ufloat-renderable");
+		const d2 = await a2.requestDevice(desc);
+		await rg11(new VkRenderer({ device: d2, adapter: a2, shaders: fakeTranslator, log: (l) => log(`[image] ${l}`) }), "on a device without the feature");
+		d2.destroy();
+	}
+}
+
 async function deviceLoss() {
 	const adapter = await navigator.gpu.requestAdapter();
 	const device = await adapter.requestDevice(vkDeviceDescriptor(adapter));
@@ -2074,6 +2192,7 @@ async function main() {
 			await suite(device, adapter, tr, "spirv", (name) => spv[name]);
 		} else log("skip spirv suite (no translator or glslangValidator)");
 		await hostCases(device, adapter);
+		await imageCases(device, adapter);
 		await texelCases(device, adapter, cfg.spirv ? (await import("/js/core/vk-shader.ts")).loadVkShader(new URL("/naga.wasm", location.href)) : undefined, cfg.spirv);
 		await robustness(device, adapter);
 		await timestamps(device, adapter);
