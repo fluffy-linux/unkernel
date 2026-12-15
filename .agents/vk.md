@@ -94,7 +94,11 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   `bindings` hold only the resources its entry point reaches, after
   branches on baked constants and statements after a return, break or
   continue are dropped. OpLine/OpNoLine are dropped (Taisei's `-g`
-  modules), OpSpecConstantOp is folded (every Shader-capability operation
+  modules), as are DXC's SPV_GOOGLE_hlsl_functionality1, _user_type and
+  _decorate_string (Unreal Engine's shaders, which spv-in refuses): their
+  OpExtension, the HLSL semantics and user types (OpDecorateString,
+  OpMemberDecorateString) and the UAV counter buffers (OpDecorateId); the
+  counter stays an ordinary storage buffer. OpSpecConstantOp is folded (every Shader-capability operation
   on integers and booleans, scalar and vector; Select, FConvert,
   QuantizeToF16 and the composite operations on floats: vkQuake),
   isinf/isnan become bit tests and an `int[1]` gl_SampleMask(In) a u32.
@@ -147,7 +151,7 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   the translator on `test/vk/guest/double.comp` (skipped without
   `kwvk-naga.wasm`).
 - `node test/vk/host/check.mjs`: the host renderer alone in headless Chrome
-  with a fake client (153 cases, the failures that must reach the guest
+  with a fake client (156 cases, the failures that must reach the guest
   included: refused and unusable pipelines, lost devices; a pipeline made
   with its read-only buffers kept and dispatched with them in a buffer it
   also writes; a 512-wide shared-memory reduction on 256 invocations;
@@ -157,7 +161,11 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   sample that reads 0, never going backwards; descriptor copies
   past a binding's end; uniform bindings of 252 bytes read by a 256-byte
   block; block-compressed copies ending mid-block (BC1, ASTC 6x6) and
-  BC1 to and from R32G32_UINT; unwritten textures and samplers, unwritten
+  BC1 to and from R32G32_UINT; a 3D image cleared on every slice of
+  every level and one slice cleared and drawn through a 2D view as an
+  attachment (a 3D view with that `depthSlice`); B10G11R11_UFLOAT cleared
+  as a render target where the device has `rg11b10ufloat-renderable`, and
+  copied only on a device without it, whose caps say so; unwritten textures and samplers, unwritten
   immutable samplers; multi-draw indirect at strides past the record;
   indexed fans with primitive restart; storage bindings at offsets 4480
   and 6146; texel buffers: the hello's formats, fetches of 12 view formats
@@ -174,11 +182,13 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   virtual invocations too, texel.comp every element of 45 texel buffer
   view formats at a nonzero first byte, texelrt.comp every storage format
   stored back to its bytes, texelimg.comp storage texel buffers with and
-  without a format, atomics and narrow stores);
+  without a format, atomics and narrow stores, hlsl.comp DXC's SPV_GOOGLE
+  decorations);
   `corpus.sh`: a real-world corpus (Sascha Willems' examples, vkmark,
   GTK 4, SDL 3). `vk/naga/test/compile.sh` (the test shaders' SPIR-V;
-  `*.g.*` with `-g`) and `corpus.sh` need glslangValidator and spirv-opt
-  (`sudo dnf install glslang spirv-tools`; reset with the image).
+  `*.g.*` with `-g`; `*.spvasm` assembled by spirv-as) and `corpus.sh`
+  need glslangValidator and spirv-tools (`sudo dnf install glslang
+  spirv-tools`; reset with the image).
   `cargo run --release --features check --example check --manifest-path
   vk/naga/Cargo.toml -- DIR...` parses and validates WGSL files with
   naga's WGSL front end under WebGPU's capabilities, as Firefox does (2026-11-24: every translated ggml-vulkan variant of
@@ -241,6 +251,18 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   compile clamped); `--profile N` writes instruction samples of the guest
   during `--cmd` to profile.json (symbolizeProfile).
 - `node test/vk/page-check.mjs`: the page's option (web.md, Guest Vulkan).
+- `node test/vk/x86-game-check.mjs --kernel BUNDLE -- PROGRAM ARGS...`: an
+  x86-64 Vulkan program (an Unreal Engine game) on guest Vulkan. BUNDLE
+  must have the x86 front end (branch x86-exp; x64.md); it boots the base
+  shell, mounts `$KW_BUILD/vk/x86-root.ext4` (`--disk`) and runs PROGRAM
+  chrooted there as uid 1000 with `KWVK_DEBUG=1` for `--secs` seconds
+  (default 600), the SDK from its sources; prints the renderer's stats and
+  its `[vk]` lines, output in `--out`. `test/vk/x86-root.sh [OUT] [GAMEDIR]`
+  makes that disk: an amd64 trixie root (glibc, libstdc++, the loader,
+  vulkan-tools, libudev, which SDL 2's joystick code needs), the ICD built
+  for x86-64 glibc, a user and `/usr/bin/runas` (Unreal Engine refuses
+  root), GAMEDIR at `/game`; about 20 MB from deb.debian.org. No game is in
+  the repository.
 - WebGPU in headless Chrome here: only the Playwright Chromium (the
   scripts take the newest `~/.cache/ms-playwright/chromium-*/`,
   test/chromium.ts, unless `$CHROME` or `--browser` names one) with
