@@ -845,7 +845,10 @@ export class Conn implements VkConnection {
 		const layers = isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - r.baseArrayLayer : r.layerCount;
 		const ds = hasDepth(v.tex) && hasStencil(v.tex);
 		if (use === "att") {
-			desc.dimension = "2d";
+			// a 2D view of a 3D image (2D_ARRAY_COMPATIBLE) is a 3D view with
+			// the layer as the attachment's depthSlice (attachmentSlice)
+			desc.dimension = img.is3D ? "3d" : "2d";
+			if (img.is3D) desc.baseArrayLayer = 0;
 			desc.mipLevelCount = 1;
 			desc.arrayLayerCount = 1;
 			desc.aspect = "all";
@@ -1592,12 +1595,16 @@ function makeTexture(c: Conn, msg: any, info: VkFormatInfo): any {
 	const dim = msg.imageType === 0 ? "1d" : msg.imageType === 2 ? "3d" : "2d";
 	const tex = info.tex!;
 	let usage = TU.TEXTURE_BINDING;
-	const renderable = (info.caps & 20) !== 0 && dim === "2d";
+	// the caps the hello reply gave the guest (rg11b10ufloat is renderable with
+	// its feature); a 3D colour target is rendered and cleared a slice at a
+	// time (depthSlice)
+	const caps = formatCaps(info, c.dev.features ?? new Set());
+	const renderable = (dim === "2d" && (caps & 20) !== 0) || (dim === "3d" && (caps & 4) !== 0);
 	if (samples > 1) usage |= TU.RENDER_ATTACHMENT;
 	else {
 		usage |= TU.COPY_SRC | TU.COPY_DST;
 		if (renderable) usage |= TU.RENDER_ATTACHMENT;
-		if (msg.usage & 8 && info.caps & 32) usage |= TU.STORAGE_BINDING;
+		if (msg.usage & 8 && caps & 32) usage |= TU.STORAGE_BINDING;
 	}
 	const desc: any = {
 		label: `kwvk image ${msg.id}`,

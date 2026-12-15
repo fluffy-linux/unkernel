@@ -219,6 +219,8 @@ class Exec {
 			if (a === UNUSED) return null;
 			const att = pass.atts[a];
 			const ca: any = { view: view(a), loadOp: load(a, att.loadOp), storeOp: store(a, att.storeOp), clearValue: clearColorOf(rp.clear[a], att.tex) };
+			const slice = this.attachmentSlice(rp.fb.views[a]);
+			if (slice !== undefined) ca.depthSlice = slice;
 			if (partial && first(a) && att.loadOp === 1) clears.push({ aspectMask: 1, colorAttachment: j, clearValue: rp.clear[a] });
 			const r = sp.resolves[j];
 			if (r !== undefined && r !== UNUSED) ca.resolveTarget = view(r);
@@ -801,6 +803,12 @@ class Exec {
 		this.enc.copyBufferToTexture(layout, dst, [bx * di.bw, by * di.bh, n]);
 	}
 
+	/** The depth slice a framebuffer attachment's view selects of a 3D image (a 2D view's base layer), else undefined. */
+	attachmentSlice(viewId: number): number | undefined {
+		const v = this.c.get(viewId, "imageView");
+		return v.image?.is3D ? v.range?.baseArrayLayer || 0 : undefined;
+	}
+
 	renderableView(img: any, mip: number, layer: number): any {
 		return img.tex.createView({ dimension: "2d", baseMipLevel: mip, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 });
 	}
@@ -811,8 +819,11 @@ class Exec {
 			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
 			const layers = Math.min(isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - (r.baseArrayLayer || 0) : r.layerCount ?? 1, img.layers);
 			for (let m = 0; m < levels; m++) {
-				for (let l = 0; l < layers; l++) {
-					const view = this.renderableView(img, (r.baseMipLevel || 0) + m, (r.baseArrayLayer || 0) + l);
+				const mip = (r.baseMipLevel || 0) + m;
+				// a 3D image: every depth slice of the level, through a 3D view
+				const slices = img.is3D ? Math.max(1, img.depth >> mip) : layers;
+				for (let l = 0; l < slices; l++) {
+					const view = img.is3D ? img.tex.createView({ dimension: "3d", baseMipLevel: mip, mipLevelCount: 1 }) : this.renderableView(img, mip, (r.baseArrayLayer || 0) + l);
 					const desc: any = { colorAttachments: [] };
 					if (ds) {
 						const a: any = { view };
@@ -821,7 +832,7 @@ class Exec {
 						if (hasStencil(img.format)) Object.assign(a, mask & 4 ? { stencilLoadOp: "clear", stencilClearValue: ds.stencil ?? 0 } : { stencilLoadOp: "load" }, { stencilStoreOp: "store" });
 						desc.depthStencilAttachment = a;
 					} else {
-						desc.colorAttachments.push({ view, loadOp: "clear", storeOp: "store", clearValue: clearColorOf(color, img.format) });
+						desc.colorAttachments.push({ view, loadOp: "clear", storeOp: "store", clearValue: clearColorOf(color, img.format), ...(img.is3D ? { depthSlice: l } : {}) });
 					}
 					this.enc.beginRenderPass(desc).end();
 				}
