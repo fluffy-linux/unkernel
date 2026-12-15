@@ -863,6 +863,9 @@ export class Conn implements VkConnection {
 				const m = r.aspectMask;
 				if (sampleType === "uint" || (m & 4 && !(m & 2))) desc.aspect = hasDepth(v.tex) ? "stencil-only" : "all";
 				else desc.aspect = ds ? "depth-only" : "all";
+				// one aspect of a depth-stencil format: the view's format is the aspect's
+				// (depth32float of depth32float-stencil8), which WebGPU resolves when it is left out
+				if (desc.aspect !== "all") delete desc.format;
 			}
 		}
 		gv = img.tex.createView(desc);

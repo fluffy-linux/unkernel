@@ -471,6 +471,29 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 		const pd = await cl.req({ op: "present", image: col, readback: 1 });
 		const dr = pd.bin[(16 * S + 8) * 4 + 2];
 		check(`${label} depth texture sampled as float (refined layout)`, dr >= 180 && dr <= 195, `R=${dr} (sRGB of 0.5 is 188)`);
+		// the depth aspect of D32_SFLOAT_S8_UINT (WebGPU wants a depth-only view in depth32float)
+		if (device.features.has("depth32float-stencil8")) {
+			const ds = nid(), dsView = nid(), qset3 = nid();
+			cl.post({ op: "vkCreateImage", id: ds, imageType: 1, format: 130, extent: { width: 4, height: 4, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x20 | 0x4 | 0x2 });
+			cl.post({ op: "vkCreateImageView", id: dsView, image: ds, viewType: 1, format: 130, subresourceRange: { aspectMask: 2, levelCount: 1, layerCount: 1 } });
+			cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: qset3, layout: qdsl }] });
+			cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: qset3, dstBinding: 1, descriptorType: 1, imageInfo: [{ sampler: smp, imageView: dsView, imageLayout: 5 }] }] });
+			cl.post({ op: "vkQueueSubmit", cmds: [
+				{ c: "vkCmdClearDepthStencilImage", image: ds, imageLayout: 7, depthStencil: { depth: 0.5, stencil: 0 }, ranges: [{ aspectMask: 6, levelCount: 1, layerCount: 1 }] },
+				{ c: "vkCmdBeginRenderPass", renderPass: rp2, framebuffer: fb2, clearValues: [{ color: { float32: [0, 0, 0, 1] } }, { depthStencil: { depth: 1, stencil: 0 } }] },
+				{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: qp },
+				{ c: "vkCmdSetViewport", viewports: [{ x: 0, y: 0, width: S, height: S, minDepth: 0, maxDepth: 1 }] },
+				{ c: "vkCmdSetScissor", scissors: [{ offset: { x: 0, y: 0 }, extent: { width: S, height: S } }] },
+				{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 0, layout: qpl, firstSet: 0, descriptorSets: [qset3] },
+				{ c: "vkCmdBindVertexBuffers", firstBinding: 0, buffers: [qvb], offsets: [0] },
+				{ c: "vkCmdBindIndexBuffer", buffer: qib, offset: 0, indexType: 0 },
+				{ c: "vkCmdDrawIndexed", indexCount: 12, instanceCount: 1, firstIndex: 0, vertexOffset: 0, firstInstance: 0 },
+				{ c: "vkCmdEndRenderPass" },
+			] });
+			const pds = await cl.req({ op: "present", image: col, readback: 1 });
+			const dsr = pds.bin[(16 * S + 8) * 4 + 2];
+			check(`${label} depth aspect of a depth32float-stencil8 texture sampled`, dsr >= 180 && dsr <= 195, `R=${dsr} (sRGB of 0.5 is 188)`);
+		}
 		// component swizzles: an R8 texture viewed as (ONE, ONE, ONE, R), GTK's alpha-only glyph case
 		{
 			const r8 = nid(), r8v = nid(), sset = nid();
