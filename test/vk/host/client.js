@@ -1554,6 +1554,48 @@ async function framebufferFetch(renderer, label, shaderBytes) {
 		cl.conn.close();
 	}
 
+	// a pipeline without a fragment stage (UE5's mobile depth prepass) in a subpass
+	// with a colour attachment: depth 0 written, the colour (write mask 0) kept;
+	// then the depth read in subpass 1
+	{
+		const cl = await setup("depthin.frag");
+		cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 });
+		cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateImage", id: 20, imageType: 1, format: 126, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x20 | 0x80 });
+		cl.post({ op: "vkCreateImageView", id: 21, image: 20, viewType: 1, format: 126, subresourceRange: { aspectMask: 2, levelCount: 1, layerCount: 1 } });
+		cl.post({
+			op: "vkCreateRenderPass", id: 12,
+			attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }, { format: 126, samples: 1, loadOp: 1, storeOp: 0 }],
+			subpasses: [
+				{ colorAttachments: [{ attachment: 0, layout: 2 }], depthStencilAttachment: { attachment: 1, layout: 3 } },
+				{ inputAttachments: [{ attachment: 1, layout: 4 }], colorAttachments: [{ attachment: 0, layout: 2 }], depthStencilAttachment: { attachment: 1, layout: 4 } },
+			],
+		});
+		cl.post({ op: "vkCreateFramebuffer", id: 13, renderPass: 12, attachments: [11, 21], width: W, height: H, layers: 1 });
+		const ds = { depthStencilState: { depthTestEnable: 1, depthWriteEnable: 1, depthCompareOp: 7 } };
+		pipeline(cl, 15, 12, 0, { ...ds, stages: [{ stage: 1, module: 1, pName: "main" }], colorBlendState: { attachments: [{ colorWriteMask: 0 }] } });
+		pipeline(cl, 14, 12, 1, ds);
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 5, dstBinding: 0, descriptorType: 10, imageInfo: [{ sampler: 0, imageView: 21, imageLayout: 4 }] }] });
+		const begin = { c: "vkCmdBeginRenderPass", renderPass: 12, framebuffer: 13, clearValues: [{ color: { float32: [0, 0, 1, 1] } }, { depthStencil: { depth: 0.5, stencil: 0 } }] };
+		const px = [];
+		try {
+			// the prepass alone (subpass 1 draws nothing): the clear colour stays
+			cl.post({ op: "vkQueueSubmit", cmds: [begin, { c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 15 }, draw, { c: "vkCmdNextSubpass", contents: 0 }, { c: "vkCmdEndRenderPass" }] });
+			px.push(at((await cl.req({ op: "present", image: 10, readback: 1 })).bin, 30, 30));
+			cl.post({ op: "vkQueueSubmit", cmds: [
+				begin, { c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 15 }, draw,
+				{ c: "vkCmdNextSubpass", contents: 0 }, { c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 14 }, bindSet, draw,
+				{ c: "vkCmdEndRenderPass" },
+			] });
+			px.push(at((await cl.req({ op: "present", image: 10, readback: 1 })).bin, 30, 30));
+		} catch (e) {
+			px.push(e.message);
+		}
+		const ok = px.length === 2 && near(px[0], [0, 0, 255, 255]) && near(px[1], [0, 0, 0, 255]);
+		check(`${label} depth-only pipeline (no fragment stage) in a subpass with a colour attachment: depth written, colour kept`, ok && !cl.lost, `${px.join(" / ")}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+
 	// a depth attachment the subpass writes (GENERAL) read by the same draws: the
 	// first reads the clear (0.5) and writes 0, the second reads that 0
 	{

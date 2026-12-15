@@ -2495,6 +2495,14 @@ export function feedbackUnsupported(tex: string | undefined, samples: number): s
 	return undefined;
 }
 
+const emptyFragments = new WeakMap<GPUDevice, GPUShaderModule>();
+/** A fragment stage that writes nothing, per device. */
+function emptyFragment(dev: GPUDevice): GPUShaderModule {
+	let m = emptyFragments.get(dev);
+	if (!m) emptyFragments.set(dev, (m = dev.createShaderModule({ label: "kwvk empty fragment stage", code: "@fragment fn main() {}" })));
+	return m;
+}
+
 /** The GPURenderPipeline of a pipeline for a subpass's formats (and baked dynamic state). */
 export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, stripFormat: string | undefined, refined?: any): any {
 	// a subpass without attachments draws into a scratch colour target
@@ -2590,6 +2598,10 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 			}),
 		};
 		if (cb.logicOpEnable) c.log("kwvk: vkCreateGraphicsPipelines: logic ops are unsupported");
+	} else if (!fs && !rs.rasterizerDiscardEnable && sp.colorFormats.some((f: string | null) => f)) {
+		// no fragment stage (a depth-only pipeline, as UE5's mobile prepass) in a subpass with colour
+		// attachments: Vulkan leaves them undefined, WebGPU wants the pass's targets: an empty stage, writes masked
+		desc.fragment = { module: emptyFragment(c.dev), entryPoint: "main", targets: sp.colorFormats.map((f: string | null) => (f ? { format: f, writeMask: 0 } : null)) };
 	} else if (rs.rasterizerDiscardEnable) {
 		c.log("kwvk: vkCreateGraphicsPipelines: rasterizer discard is unsupported (fragments dropped)");
 	}
