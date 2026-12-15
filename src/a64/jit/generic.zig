@@ -363,7 +363,7 @@ fn isNan(e: *Emit, r: u8, double: bool) void {
     e.op(if (double) W.f64_ne else 0x5c); // f32.ne
 }
 
-const fpcr_off = cm.off(ops.nzcv_slot) + 4;
+pub const fpcr_off = cm.off(ops.nzcv_slot) + 4;
 
 pub fn emit(e: *Emit, f: Fast, at: At) void {
     switch (f.kind) {
@@ -1165,6 +1165,7 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
     e.tee(vr);
     e.vlane(cm.S.i64x2_extract_lane, 0);
     e.set(t0);
+    if (e.x.fp_checked) return fpCheckedResult(e, f, at, dbl, t0, vr);
     inRange(e, t0, dbl);
     fastIxc(e, t7);
     e.op(W.i32_and);
@@ -1183,6 +1184,46 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
     }
     if (f.kind == .farith and f.op >= 2) coldAddSub(e, f, at, dbl, ln, lm) else coldExactOrZero(e, f, at, dbl, ln, lm);
     e.close();
+}
+
+/// fpDomain in a member behind an FP entry check (emit.zig `fpEntry`):
+/// FPCR and FPSR hold e.x.fp_level's state and nothing in the module
+/// changes them, so at level 1 a result in range raises nothing new, nor
+/// does an exact zero (a sum; a product with a zero factor; a quotient or
+/// root of a zero), and at level 2 only a NaN result (whose payload is
+/// Arm's, not wasm's) needs the interpreter. Anything else hands the op
+/// back. t0 holds the result's bits, vr the result as a v128 (other lanes
+/// zero); the operands are read only for a zero result.
+fn fpCheckedResult(e: *Emit, f: Fast, at: At, dbl: bool, t0: u32, vr: u32) void {
+    if (e.x.fp_level == 2) {
+        pushF(e, t0, dbl);
+        pushF(e, t0, dbl);
+        fop(e, dbl, Fo.f64_ne, Fo.f32_ne);
+    } else {
+        inRange(e, t0, dbl);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.i32_t);
+        isZero(e, t0, dbl);
+        if (f.kind == .farith and f.op <= 1) {
+            isZero(e, srcLocal(e, vlo(f.n), cm.l_t + 4), dbl);
+            if (f.op == 0) {
+                isZero(e, srcLocal(e, vlo(f.m), cm.l_t + 5), dbl);
+                e.op(W.i32_or);
+            }
+            e.op(W.i32_and);
+        }
+        e.op(W.i32_eqz);
+        e.op(W.@"else");
+        e.k32(0);
+        e.close();
+    }
+    e.open(W.@"if", W.void_t);
+    jit.fpFail(e);
+    e.handBack(at.k, at.pc);
+    e.close();
+    e.get(vr);
+    if (f.neg) negLane0(e, dbl);
+    cm.setV(e, f.d);
 }
 
 /// FADD, FSUB, FMUL, FNMUL, FDIV, FSQRT, FMAX/FMIN(NM), FMADD/FMSUB/FNMADD/
@@ -1546,6 +1587,7 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
         e.op(W.i64_ext_u);
     }
     e.set(t0);
+    if (e.x.fp_checked) return fmaChecked(e, f, at, dbl);
     inRange(e, t0, dbl);
     fastIxc(e, t7);
     e.op(W.i32_and);
@@ -1596,6 +1638,51 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     fpSlow(e, f, at);
     e.close();
     e.close();
+}
+
+/// fmaFused in a member behind an FP entry check (emit.zig `fpEntry`, level
+/// e.x.fp_level), with the result in t0 (and, double, in l_q as a v128):
+/// FPCR and FPSR need no test. Level 2: only a NaN result goes back to the
+/// interpreter; level 1: anything but a result in range or an exact zero
+/// (as in fmaFused). A failure hands the op back.
+fn fmaChecked(e: *Emit, f: Fast, at: At, dbl: bool) void {
+    const t0 = cm.l_t;
+    if (e.x.fp_level == 2) {
+        pushF(e, t0, dbl);
+        pushF(e, t0, dbl);
+        fop(e, dbl, Fo.f64_ne, Fo.f32_ne);
+    } else {
+        inRange(e, t0, dbl);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.i32_t);
+        isZero(e, t0, dbl);
+        const ln = srcLocal(e, vlo(f.n), cm.l_t + 4);
+        const lm = srcLocal(e, vlo(f.m), cm.l_t + 5);
+        const la = srcLocal(e, vlo(f.a), cm.l_t + 6);
+        isZero(e, la, dbl);
+        isZero(e, ln, dbl);
+        isZero(e, lm, dbl);
+        e.op(W.i32_or);
+        e.op(W.i32_and);
+        fineProduct(e, ln, lm, dbl);
+        e.op(W.i32_or);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.op(W.@"else");
+        e.k32(0);
+        e.close();
+    }
+    e.open(W.@"if", W.void_t);
+    jit.fpFail(e);
+    e.handBack(at.k, at.pc);
+    e.close();
+    if (dbl) {
+        e.get(cm.l_q);
+        cm.setV64(e, f.d);
+    } else {
+        e.get(t0);
+        cm.setScalar(e, vlo(f.d));
+    }
 }
 
 /// The cold path of FMUL, FDIV, FSQRT (t0 the result, t7 FPCR and FPSR).

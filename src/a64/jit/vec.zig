@@ -3073,8 +3073,71 @@ fn emitFpRun(e: *Emit, first: V, at: At) bool {
     return true;
 }
 
+/// FADD, FSUB, FMUL, FDIV .2d in a member behind an FP entry check (emit.zig
+/// `fpEntry`): FPCR and FPSR hold e.x.fp_level's state, so at level 1 every
+/// result lane with a biased exponent of 2..2045, or a zero that is exact (a
+/// sum; a product with a zero factor; a quotient of a zero), raises nothing
+/// new, and at level 2 everything but a NaN lane (Arm's payload) is exact.
+/// Any other result hands the op back.
+fn emitFpBinChecked(e: *Emit, v: V, at: At) void {
+    const r_loc = lq + 2;
+    const t_loc = lq + 3;
+    get(e, v.n);
+    get(e, v.m);
+    vop(e, v.code);
+    e.tee(r_loc);
+    if (e.x.fp_level == 2) {
+        e.get(r_loc);
+        e.vop(cm.S.f64x2_ne);
+        e.vop(v128_any_true);
+    } else {
+        e.k32(1);
+        e.vop(cm.S.i64x2_shl);
+        e.tee(t_loc);
+        e.k64(@as(u64, 2) << 53);
+        e.vop(cm.S.i64x2_splat);
+        e.vop(cm.S.i64x2_add);
+        e.k32(55);
+        e.vop(cm.S.i64x2_shr_u);
+        k128(e, 0, 0);
+        e.vop(cm.S.i64x2_eq);
+        e.get(t_loc);
+        k128(e, 0, 0);
+        e.vop(cm.S.i64x2_eq);
+        if (v.x >= 2) {
+            get(e, v.n);
+            e.k32(1);
+            e.vop(cm.S.i64x2_shl);
+            k128(e, 0, 0);
+            e.vop(cm.S.i64x2_eq);
+            if (v.x == 2) {
+                get(e, v.m);
+                e.k32(1);
+                e.vop(cm.S.i64x2_shl);
+                k128(e, 0, 0);
+                e.vop(cm.S.i64x2_eq);
+                e.vop(v128_or);
+            }
+            e.vop(v128_and);
+        }
+        e.vop(v128_andnot);
+        e.vop(v128_any_true);
+    }
+    e.open(W.@"if", W.void_t);
+    jit.fpFail(e);
+    e.handBack(at.k, at.pc);
+    e.close();
+    e.get(r_loc);
+    cm.setV(e, v.d);
+}
+
+pub fn fpCheckable(v: V) bool {
+    return v.k == .fp_bin and v.size == 3 and v.q and !isSc(v) and !v.bc and v.x <= 3;
+}
+
 fn emitFpBin(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
+    if (e.x.fp_checked and fpCheckable(v)) return emitFpBinChecked(e, v, at);
     const a_loc = lq;
     const b_loc = lq + 1;
     const r_loc = lq + 2;
