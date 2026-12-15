@@ -1489,6 +1489,29 @@ external buffer), else as wl_shm windows (frames read back).
   (2026-12-11) the install and a dictation ran, and the dictation outlasted
   `stop --print`. The History wait (checked with a stub `hex` only), the
   window and GPU inference are untried on the page.
+- Unreal Engine games (Games folder; Debian, `needs.vk`, `wayland`, `net`;
+  `apps/ue.ts` and each game's file are described at their top): IslandScene
+  (`games/islandscene.ts`, UE 5.0, x86-64) and Chrono Leap
+  (`games/chronoleap.ts`, UE 5.3, its arm64 build), free on itch.io. Their
+  `itch.sh` fetches the game in the guest on the first launch (a POST to
+  the game's `/file/<upload id>` gives a signed link; itch.io and its
+  storage send no CORS headers), pinned by size and SHA-256, into
+  `~/.apps/<id>/game` (225 and 113 MiB to download, 362 and 294 MiB
+  unpacked), or takes the zip from `~/Downloads` (dropped on the page) and
+  says so when the download fails. `ue.sh` runs the game as the user: an
+  x86-64 one with amd64 libraries from multiarch, on the kernel's x86 front
+  end (a kernel from branch x86-exp, x64.md there; the box64 entry of
+  binfmt_misc off while it runs, the Debian image's x86-64 ICD
+  `/usr/lib/kw/x86_64` named with `VK_DRIVER_FILES`) where both are there,
+  else on box64 (`KW_X86=auto|native|box64`); SDL on Wayland, or X through
+  `xwl.sh` (`WSI=x11`; Chrono Leap's SDL has no Wayland driver). IslandScene
+  starts the mobile renderer (`-featureleveles31`; `RENDERER=sm5` the
+  desktop one, which crashes on kwvk), Chrono Leap has SM5 shaders only.
+  Both want about 3 GiB of guest memory (ue.sh warns below 2900 MiB). DDNet
+  (Vulkan) (`games/ddnet.ts`): Debian's ddnet with `gfx_backend Vulkan` and
+  the SPIR-V its package lacks, taken from DDNet's x86-64 release (42 MiB,
+  the guest's curl) on its first start, on a loopback server as Teeworlds.
+  None of the three has been run on the page (2026-12-15).
 - The page needs a base bundle with the ICD (vk.md). `test/vk/page-check.mjs`:
   the dev server on a free port with `KW_KERNEL=$KW_BUILD/vk/base/unkernel.wasm`
   where it exists (`--kernel FILE`; `--built`: web/.output, whose kernel
