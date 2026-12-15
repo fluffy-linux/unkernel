@@ -18,7 +18,7 @@ export interface VkShaderOpts {
 	link?: VkShaderVarying[];
 	/** Storage images declared without a format, "set.binding" -> WebGPU format (default rgba8unorm / rgba32sint / rgba32uint). */
 	storageFormats?: Record<string, string>;
-	/** The device's WebGPU features: "shader-f16" keeps float16_t as f16 (else f32, with 16-bit buffers read as u32 words). */
+	/** The device's WebGPU features: "shader-f16" keeps float16_t as f16 (else f32, with 16-bit buffers read as u32 words); "texture-formats-tier2" allows storage images of its formats that a stage both reads and writes (else only r32float, r32uint and r32sint: refused). */
 	features?: string[];
 	/** Compute: the device's workgroup limits; a larger workgroup that only uses global_invocation_id is shrunk (result.dispatchScale). */
 	limits?: { maxComputeWorkgroupSizeX: number; maxComputeWorkgroupSizeY: number; maxComputeWorkgroupSizeZ: number; maxComputeInvocationsPerWorkgroup: number };
@@ -66,7 +66,7 @@ export interface VkShaderTranslator {
 }
 
 // WebGPU format names at their SPIR-V ImageFormat numbers.
-const SPIRV_FORMATS = ["", "rgba32float", "rgba16float", "r32float", "rgba8unorm", "rgba8snorm", "rg32float", "rg16float", "", "r16float", "rgba16unorm", "rgb10a2unorm", "rg16unorm", "rg8unorm", "r16unorm", "r8unorm", "rgba16snorm", "rg16snorm", "rg8snorm", "r16snorm", "r8snorm", "rgba32sint", "rgba16sint", "rgba8sint", "r32sint", "rg32sint", "rg16sint", "rg8sint", "r16sint", "r8sint", "rgba32uint", "rgba16uint", "rgba8uint", "r32uint", "rgb10a2uint", "rg32uint", "rg16uint", "rg8uint", "r16uint", "r8uint"];
+const SPIRV_FORMATS = ["", "rgba32float", "rgba16float", "r32float", "rgba8unorm", "rgba8snorm", "rg32float", "rg16float", "rg11b10ufloat", "r16float", "rgba16unorm", "rgb10a2unorm", "rg16unorm", "rg8unorm", "r16unorm", "r8unorm", "rgba16snorm", "rg16snorm", "rg8snorm", "r16snorm", "r8snorm", "rgba32sint", "rgba16sint", "rgba8sint", "r32sint", "rg32sint", "rg16sint", "rg8sint", "r16sint", "r8sint", "rgba32uint", "rgba16uint", "rgba8uint", "r32uint", "rgb10a2uint", "rg32uint", "rg16uint", "rg8uint", "r16uint", "r8uint"];
 
 interface Exports {
 	memory: WebAssembly.Memory;

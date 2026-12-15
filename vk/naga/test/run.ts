@@ -136,6 +136,26 @@ const ic = run("image.comp", "image.comp.spv", { stage: "compute", entryPoint: "
 const ib = ic?.bindings[0];
 check("image.comp: storage texture", ib?.kind === "storage-texture" && ib.format === "rgba8unorm" && ib.access === "write-only" && ib.wgslBinding === 6 && ib.viewDimension === "2d", JSON.stringify(ic?.bindings));
 
+// Storage images without readonly/writeonly (DXC's RWTexture): the access their uses need.
+for (const f of ["storageimg.comp.spv", "storageimg.comp.opt.spv"]) {
+	const r = run(f, f, { stage: "compute", entryPoint: "main" });
+	const acc = r?.bindings.filter((b) => b.kind === "storage-texture").sort((a, b) => a.binding - b.binding).map((b) => `${b.binding}:${b.format}:${b.access}`).join();
+	check(`${f}: read-only, write-only (also queried) and read-write (r32float) storage images`, acc === "0:rgba32float:read-only,1:rgba32float:write-only,2:rgba32uint:write-only,3:r32float:read-write", acc);
+	check(`${f}: WGSL access modes`, has(r, /texture_storage_3d<rgba32float, ?read>/) && has(r, /texture_storage_3d<rgba32float, ?write>/) && has(r, /texture_storage_3d<rgba32uint, ?write>/) && has(r, /texture_storage_3d<r32float, ?read_write>/));
+}
+for (const f of ["storagerw.comp.spv", "storagerw.comp.opt.spv"]) {
+	let err = "";
+	try {
+		t.translate(readFileSync(new URL(f, here)), { stage: "compute", entryPoint: "main", features: ["shader-f16"] });
+	} catch (e) {
+		err = (e as Error).message;
+	}
+	check(`${f}: an rgba32float image read and written is refused without texture-formats-tier2, naming it`, /set 0 binding 1\) of format rgba32float is both read and written.*texture-formats-tier2/.test(err), err || "translated");
+	const r = run(`${f}.tier2`, f, { stage: "compute", entryPoint: "main", features: ["texture-formats-tier2"] });
+	const acc = r?.bindings.sort((a, b) => a.binding - b.binding).map((b) => `${b.binding}:${b.format}:${b.access}`).join();
+	check(`${f}: read_write with texture-formats-tier2, a queried-only image read-only`, acc === "1:rgba32float:read-write,2:rgba8unorm:read-only" && has(r, /texture_storage_2d<rgba32float, ?read_write>/), acc);
+}
+
 const sh = run("shadow.frag", "shadow.frag.spv", { stage: "fragment", entryPoint: "main" });
 check("shadow.frag: depth texture + comparison sampler", has(sh, /texture_depth_2d/) && has(sh, /sampler_comparison/) && has(sh, /textureSampleCompare/));
 check("shadow.frag: reflection", sh?.bindings.map((b) => `${b.wgslBinding}:${b.kind}:${b.sampleType ?? ""}`).join() === "0:texture:depth,1:comparison-sampler:,2:texture:float,3:sampler:", JSON.stringify(sh?.bindings));
@@ -585,7 +605,7 @@ const texelRun = (() => {
 })();
 
 // Every shader again as spirv-opt -O output: translates and (below) compiles.
-for (const f of readdirSync(here).filter((f) => f.endsWith(".opt.spv") && !f.startsWith("barrierneg") && !f.startsWith("builtinneg") && !f.startsWith("subgroup") && !f.startsWith("texelw"))) {
+for (const f of readdirSync(here).filter((f) => f.endsWith(".opt.spv") && !f.startsWith("barrierneg") && !f.startsWith("builtinneg") && !f.startsWith("subgroup") && !f.startsWith("texelw") && !f.startsWith("storagerw"))) {
 	const stage = f.includes(".vert.") ? "vertex" : f.includes(".frag.") ? "fragment" : "compute";
 	const spec: Record<number, number> = f.startsWith("specwg") ? { 0: 64, 1: 8 } : f.startsWith("fastdiv") ? { 0: 128 } : {};
 	const arrays = f.startsWith("gtkish") ? { "0.0": { base: 0, count: 3 } } : arraysAll;
@@ -669,6 +689,10 @@ const pipelines: [string, string, string | undefined][] = [
 	["texel", "texel.vert.spv", "texel.frag.spv"],
 	["texel.comp", "texel.comp.spv", undefined],
 	["texelimg.comp", "texelimg.comp.opt.spv", undefined],
+	["storageimg", "storageimg.comp.spv", undefined],
+	["storageimg.opt", "storageimg.comp.opt.spv", undefined],
+	["storagerw.tier2", "storagerw.comp.spv.tier2", undefined],
+	["storagerw.opt.tier2", "storagerw.comp.opt.spv.tier2", undefined],
 ];
 const page = `<!doctype html><meta charset="utf-8"><title>vk-shader</title><script type="module">
 const out = ${JSON.stringify(out)};
@@ -706,8 +730,10 @@ function layout(device, results, pushGroup) {
 }
 try {
 	const adapter = await navigator.gpu.requestAdapter();
-	const device = await adapter.requestDevice({ requiredFeatures: adapter.features.has("clip-distances") ? ["clip-distances"] : [] });
+	const device = await adapter.requestDevice({ requiredFeatures: ["clip-distances", "texture-formats-tier2"].filter((f) => adapter.features.has(f)) });
 	if (!adapter.features.has("clip-distances")) for (const k of Object.keys(out)) if (k.startsWith("clip.vert")) delete out[k];
+	// read_write rgba32float needs the feature (SwiftShader lacks it)
+	if (!adapter.features.has("texture-formats-tier2")) for (const k of Object.keys(out)) if (k.endsWith(".tier2")) delete out[k];
 	const mods = {};
 	for (const [name, r] of Object.entries(out)) {
 		device.pushErrorScope("validation");
@@ -719,6 +745,7 @@ try {
 		mods[name] = m;
 	}
 	for (const [name, vs, fs] of pipelines) {
+		if (!out[vs] || (fs && !out[fs])) continue;
 		device.pushErrorScope("validation");
 		const S = GPUShaderStage;
 		try {
@@ -1089,6 +1116,79 @@ try {
 			if (gm[0] !== 7) bad.push("imax " + gm[0]);
 		}
 		res.push({ name: "WebGPU run " + name + ": storage texel buffers in three formats, without a format (4-, 1- and 2-byte texels), atomics, a store past the end dropped", ok: !bad.length, detail: bad.join(", ") });
+	}
+	// Run the storage images' shader (4x4x4 texels): dst = 2 * src + 4 (imageSize of dst), idx = (p, 7), acc += src.x.
+	for (const name of ["storageimg.comp.spv", "storageimg.comp.opt.spv"]) {
+		const r = out[name];
+		if (!r) continue;
+		const T = GPUTextureUsage, U = GPUBufferUsage, S = GPUShaderStage.COMPUTE;
+		const size = [4, 4, 4];
+		const tex = (format) => device.createTexture({ size, dimension: "3d", format, usage: T.STORAGE_BINDING | T.COPY_SRC | T.COPY_DST });
+		const fmts = ["rgba32float", "rgba32float", "rgba32uint", "r32float"];
+		const texs = fmts.map(tex);
+		const srcv = new Float32Array(256), accv = new Float32Array(64);
+		for (let i = 0; i < 256; i++) srcv[i] = i * 0.5 - 7;
+		for (let i = 0; i < 64; i++) accv[i] = 100 + i;
+		device.queue.writeTexture({ texture: texs[0] }, srcv, { bytesPerRow: 64, rowsPerImage: 4 }, size);
+		device.queue.writeTexture({ texture: texs[3] }, accv, { bytesPerRow: 16, rowsPerImage: 4 }, size);
+		const st = r.bindings.filter((b) => b.kind === "storage-texture");
+		const l = device.createBindGroupLayout({ entries: st.map((b) => ({ binding: b.wgslBinding, visibility: S, storageTexture: { access: b.access, format: b.format, viewDimension: "3d" } })) });
+		device.pushErrorScope("validation");
+		const pl = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: mods[name], entryPoint: r.entryPoint } });
+		const bg = device.createBindGroup({ layout: l, entries: st.map((b) => ({ binding: b.wgslBinding, resource: texs[b.binding].createView() })) });
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		pass.setPipeline(pl);
+		pass.setBindGroup(0, bg);
+		pass.dispatchWorkgroups(1);
+		pass.end();
+		const rbs = [1, 2, 3].map((i) => {
+			const b = device.createBuffer({ size: 256 * 16, usage: U.MAP_READ | U.COPY_DST });
+			enc.copyTextureToBuffer({ texture: texs[i] }, { buffer: b, bytesPerRow: 256, rowsPerImage: 4 }, size);
+			return b;
+		});
+		device.queue.submit([enc.finish()]);
+		const err = await device.popErrorScope();
+		await Promise.all(rbs.map((b) => b.mapAsync(GPUMapMode.READ)));
+		const [d, x, a] = [new Float32Array(rbs[0].getMappedRange()), new Uint32Array(rbs[1].getMappedRange()), new Float32Array(rbs[2].getMappedRange())];
+		const bad = [];
+		for (let z = 0; z < 4; z++) for (let y = 0; y < 4; y++) for (let xx = 0; xx < 4; xx++) {
+			const t = (z * 4 + y) * 4 + xx, row = (z * 4 + y) * 64;
+			for (let c = 0; c < 4; c++) if (d[row + xx * 4 + c] !== srcv[t * 4 + c] * 2 + 4) bad.push("dst " + t + "." + c + " " + d[row + xx * 4 + c]);
+			if ([...x.subarray(row + xx * 4, row + xx * 4 + 4)].join() !== [xx, y, z, 7].join()) bad.push("idx " + t + " " + [...x.subarray(row + xx * 4, row + xx * 4 + 4)]);
+			if (a[row + xx] !== accv[t] + srcv[t * 4]) bad.push("acc " + t + " " + a[row + xx]);
+		}
+		res.push({ name: "WebGPU run " + name + ": rgba32float read-only and write-only, rgba32uint write-only, r32float read-write", ok: !err && !bad.length, detail: (err ? err.message + " " : "") + bad.slice(0, 6).join(", ") });
+	}
+	// texture-formats-tier2 (a real GPU; not SwiftShader): the rgba32float image read and written, img = 2 * img + 4.
+	for (const name of ["storagerw.comp.spv.tier2", "storagerw.comp.opt.spv.tier2"]) {
+		const r = out[name];
+		if (!r) continue;
+		const T = GPUTextureUsage, S = GPUShaderStage.COMPUTE;
+		const img = device.createTexture({ size: [4, 4], format: "rgba32float", usage: T.STORAGE_BINDING | T.COPY_SRC | T.COPY_DST });
+		const q = device.createTexture({ size: [4, 4], format: "rgba8unorm", usage: T.STORAGE_BINDING });
+		const v = new Float32Array(64).map((_, i) => i - 20);
+		device.queue.writeTexture({ texture: img }, v, { bytesPerRow: 64 }, [4, 4]);
+		const st = r.bindings;
+		const l = device.createBindGroupLayout({ entries: st.map((b) => ({ binding: b.wgslBinding, visibility: S, storageTexture: { access: b.access, format: b.format } })) });
+		device.pushErrorScope("validation");
+		const pl = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: mods[name], entryPoint: r.entryPoint } });
+		const bg = device.createBindGroup({ layout: l, entries: st.map((b) => ({ binding: b.wgslBinding, resource: (b.binding === 1 ? img : q).createView() })) });
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		pass.setPipeline(pl);
+		pass.setBindGroup(0, bg);
+		pass.dispatchWorkgroups(1);
+		pass.end();
+		const rb = device.createBuffer({ size: 1024, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+		enc.copyTextureToBuffer({ texture: img }, { buffer: rb, bytesPerRow: 256 }, [4, 4]);
+		device.queue.submit([enc.finish()]);
+		const err = await device.popErrorScope();
+		await rb.mapAsync(GPUMapMode.READ);
+		const got = new Float32Array(rb.getMappedRange());
+		const bad = [];
+		for (let y = 0; y < 4; y++) for (let i = 0; i < 16; i++) if (got[y * 64 + i] !== v[y * 16 + i] * 2 + 4) bad.push(y + "." + i + " " + got[y * 64 + i]);
+		res.push({ name: "WebGPU run " + name + ": an rgba32float image read and written", ok: !err && !bad.length, detail: (err ? err.message + " " : "") + bad.slice(0, 6).join(", ") });
 	}
 	// Shapes flow.rs and virt.rs leave alone: WebGPU refuses them for uniformity.
 	for (const [name, r] of Object.entries(neg)) {

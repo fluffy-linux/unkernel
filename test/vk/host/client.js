@@ -915,6 +915,84 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 		check(`${label} format-less storage image on rgba16float`, hb[0] === 0x3c00 && hb[1] === 0x3800 && hb[2] === 0 && hb[3] === 0x3c00 && hb[12] === 0x3c00, [...hb.slice(0, 4)].map((x) => x.toString(16)).join(","));
 	}
 
+	// (q2) rgba32float storage images without readonly/writeonly (DXC's RWTexture, UE 5.0): one only
+	// written and one only read are made on any device and computed right; one read and written
+	// needs texture-formats-tier2: made and right with it, refused naming it without
+	if (label === "spirv") {
+		const ims = [nid(), nid()], ivs = [nid(), nid()], sm = nid(), rwm = nid(), dsl2 = nid(), dsl1 = nid(), pl2 = nid(), pl1 = nid(), pw = nid(), prw = nid(), sa = nid(), sb2 = nid(), s1 = nid(), rb = nid();
+		ims.forEach((im, k) => {
+			cl.post({ op: "vkCreateImage", id: im, imageType: 1, format: 109, extent: { width: 2, height: 2, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x8 | 0x1 });
+			cl.post({ op: "vkCreateImageView", id: ivs[k], image: im, viewType: 1, format: 109, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		});
+		cl.post({ op: "vkCreateShaderModule", id: sm }, shaderBytes("rgba32f.comp"));
+		cl.post({ op: "vkCreateShaderModule", id: rwm }, shaderBytes("rgba32frw.comp"));
+		cl.post({ op: "vkCreateDescriptorSetLayout", id: dsl2, bindings: [0, 1].map((binding) => ({ binding, descriptorType: 3, descriptorCount: 1, stageFlags: 0x20 })) });
+		cl.post({ op: "vkCreateDescriptorSetLayout", id: dsl1, bindings: [{ binding: 0, descriptorType: 3, descriptorCount: 1, stageFlags: 0x20 }] });
+		cl.post({ op: "vkCreatePipelineLayout", id: pl2, setLayouts: [dsl2] });
+		cl.post({ op: "vkCreatePipelineLayout", id: pl1, setLayouts: [dsl1] });
+		const made = await cl.req({ op: "vkCreateComputePipelines", id: pw, layout: pl2, stage: { stage: 0x20, module: sm, name: "main" } }).then(() => "made", (e) => e.message);
+		check(`${label} rgba32float storage images only written and only read: pipeline made`, made === "made", made);
+		const tier2 = device.features.has("texture-formats-tier2");
+		const rw = await cl.req({ op: "vkCreateComputePipelines", id: prw, layout: pl1, stage: { stage: 0x20, module: rwm, name: "main" } }).then(() => "made", (e) => e.message);
+		if (tier2) check(`${label} rgba32float storage image read and written, texture-formats-tier2: pipeline made`, rw === "made", rw);
+		else check(`${label} rgba32float storage image read and written, no texture-formats-tier2: refused, named`, /img \(set 0 binding 0\) of format rgba32float is both read and written.*texture-formats-tier2/.test(rw) && !cl.closedByHost, rw);
+		cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: sa, layout: dsl2 }, { id: sb2, layout: dsl2 }, { id: s1, layout: dsl1 }] });
+		const w = (set, binding, v) => ({ dstSet: set, dstBinding: binding, descriptorType: 3, imageInfo: [{ sampler: 0, imageView: v, imageLayout: 1 }] });
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [w(sa, 0, ivs[0]), w(sa, 1, ivs[1]), w(sb2, 0, ivs[1]), w(sb2, 1, ivs[0]), w(s1, 0, ivs[1])] });
+		cl.post({ op: "vkCreateBuffer", id: rb, size: 256 * 2, usage: 0x2 });
+		// image 0 = (x, y, 1, 2) + image 1 (zeros); then image 1 = (x, y, 1, 2) + image 0; then, with tier2, image 1 *= 2
+		const bindDispatch = (layout, set) => [
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout, firstSet: 0, descriptorSets: [set] },
+			{ c: "vkCmdDispatch", groupCountX: 2, groupCountY: 2, groupCountZ: 1 },
+		];
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: pw },
+			...bindDispatch(pl2, sa),
+			...bindDispatch(pl2, sb2),
+			...(tier2 && rw === "made" ? [{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: prw }, ...bindDispatch(pl1, s1)] : []),
+			{ c: "vkCmdCopyImageToBuffer", srcImage: ims[1], dstBuffer: rb, regions: [{ bufferOffset: 0, bufferRowLength: 0, imageSubresource: { aspectMask: 1, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 2, height: 2, depth: 1 } }] },
+		] });
+		const f = new Float32Array((await cl.req({ op: "readBuffer", buffer: rb, offset: 0, size: 64 })).bin.buffer.slice(0, 64));
+		const k = tier2 && rw === "made" ? 4 : 2;
+		const want = [0, 1].flatMap((y) => [0, 1].flatMap((x) => [x * k, y * k, k, 2 * k]));
+		check(`${label} rgba32float storage images computed right${k === 4 ? " (and read and written with texture-formats-tier2)" : ""}`, [...f].join() === want.join(), [...f].join());
+		// the same pipeline with an rgba8unorm view bound where the shader declares Rgba32f (UE 5.0
+		// binds such views): a variant in the view's format, writes converted as a driver does
+		const i8 = nid(), v8 = nid(), iz = nid(), vz = nid(), s8 = nid(), rb8 = nid();
+		cl.post({ op: "vkCreateImage", id: i8, imageType: 1, format: 37, extent: { width: 2, height: 2, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x8 | 0x1 });
+		cl.post({ op: "vkCreateImageView", id: v8, image: i8, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateImage", id: iz, imageType: 1, format: 109, extent: { width: 2, height: 2, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x8 | 0x1 });
+		cl.post({ op: "vkCreateImageView", id: vz, image: iz, viewType: 1, format: 109, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: s8, layout: dsl2 }] });
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [w(s8, 0, v8), w(s8, 1, vz)] });
+		cl.post({ op: "vkCreateBuffer", id: rb8, size: 256 * 2, usage: 0x2 });
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: pw },
+			...bindDispatch(pl2, s8),
+			{ c: "vkCmdCopyImageToBuffer", srcImage: i8, dstBuffer: rb8, regions: [{ bufferOffset: 0, bufferRowLength: 0, imageSubresource: { aspectMask: 1, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 2, height: 2, depth: 1 } }] },
+		] });
+		// (x, y, 1, 2) clamped to unorm8, rows packed
+		const got8 = [...new Uint8Array((await cl.req({ op: "readBuffer", buffer: rb8, offset: 0, size: 16 })).bin.buffer.slice(0, 16))];
+		check(`${label} rgba8unorm view bound where the shader declares Rgba32f: written in the view's format`, got8.join() === "0,0,255,255,255,0,255,255,0,255,255,255,255,255,255,255", got8.join());
+		// an image made without STORAGE usage bound as a storage image (UE 5.0 drops the usage for
+		// formats without storage and binds them anyway): its own connection's device lost, named
+		{
+			const c2 = new Client(renderer);
+			c2.chunky = false;
+			c2.post({ op: "vkCreateImage", id: 1, imageType: 1, format: 109, extent: { width: 2, height: 2, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x4 | 0x1 });
+			c2.post({ op: "vkCreateImageView", id: 2, image: 1, viewType: 1, format: 109, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+			c2.post({ op: "vkCreateShaderModule", id: 3 }, shaderBytes("rgba32f.comp"));
+			c2.post({ op: "vkCreateDescriptorSetLayout", id: 4, bindings: [0, 1].map((binding) => ({ binding, descriptorType: 3, descriptorCount: 1, stageFlags: 0x20 })) });
+			c2.post({ op: "vkCreatePipelineLayout", id: 5, setLayouts: [4] });
+			c2.post({ op: "vkCreateComputePipelines", id: 6, layout: 5, stage: { stage: 0x20, module: 3, name: "main" } });
+			c2.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 7, layout: 4 }] });
+			c2.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [w(7, 0, 2), w(7, 1, 2)] });
+			c2.post({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 6 }, ...bindDispatch(5, 7)] });
+			const serr = await c2.req({ op: "sync" }).then(() => "answered", (e) => e.message);
+			check(`${label} an image without STORAGE usage bound as a storage image: device lost, named`, /set 0 binding 0: a view of a rgba32float image bound as a storage image.*without VK_IMAGE_USAGE_STORAGE_BIT/.test(c2.lost) && serr !== "answered", `lost ${c2.lost}`);
+		}
+	}
+
 	// (o) an input attachment written in subpass 0 and read in subpass 1
 	if (label === "spirv") {
 		const iA = nid(), iAv = nid(), iB = nid(), iBv = nid(), irp = nid(), ifb = nid(), p0 = nid(), fsv = nid(), iaf = nid(), idsl = nid(), ipl = nid(), ip = nid(), iset = nid();
@@ -1415,6 +1493,22 @@ async function texelCases(device, adapter, translatorP, spirvUrls) {
 // multi-draw indirect, misaligned storage offsets ------------------------------
 
 async function hostCases(device, adapter) {
+	// every format the hello gives storage (CAP_STORAGE) makes a texture with STORAGE_BINDING
+	// (texture-formats-tier1's on a device with it)
+	{
+		const { formatTable, vkFormat } = await import("/js/core/vk-formats.ts");
+		const bad = [];
+		let n = 0;
+		for (const [vk, caps] of Object.entries(formatTable(device.features))) {
+			if (!(caps & 32)) continue;
+			n++;
+			device.pushErrorScope("validation");
+			device.createTexture({ size: [4, 4], format: vkFormat(Number(vk)).tex, usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }).destroy();
+			const e = await device.popErrorScope();
+			if (e) bad.push(`${vk} ${vkFormat(Number(vk)).tex}: ${e.message.split("\n")[0]}`);
+		}
+		check(`storage formats: ${n} made with STORAGE_BINDING${device.features.has("texture-formats-tier1") ? " (texture-formats-tier1)" : ""}`, n > 0 && !bad.length, bad.join("; "));
+	}
 	const renderer = new VkRenderer({ device, adapter, shaders: fakeTranslator, log: (l) => log(`[rules] ${l}`) });
 	const fake = (name) => new TextEncoder().encode(`FAKE:${name}`);
 	const words = (bin) => new Uint32Array(bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.length));

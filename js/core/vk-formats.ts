@@ -144,6 +144,10 @@ export function texFormatInfo(tex: string): VkFormatInfo | undefined {
 	return byTex.get(tex);
 }
 
+// formats texture-formats-tier1 gives read-only and write-only storage (a
+// stage that reads and writes one needs tier2: refused by the translator)
+const TIER1_STORAGE = new Set(["r8unorm", "r8snorm", "r8uint", "r8sint", "rg8unorm", "rg8snorm", "rg8uint", "rg8sint", "r16uint", "r16sint", "r16float", "rg16uint", "rg16sint", "rg16float", "rgb10a2uint", "rgb10a2unorm", "rg11b10ufloat"]);
+
 /** The texture caps of a format on a device with these features. */
 export function formatCaps(info: VkFormatInfo, features: { has(name: string): boolean }): number {
 	let caps = 0;
@@ -154,6 +158,7 @@ export function formatCaps(info: VkFormatInfo, features: { has(name: string): bo
 		if (features.has("float32-blendable") && /^r(g|gba)?32float$/.test(t)) caps |= CAP_BLEND;
 		if (features.has("rg11b10ufloat-renderable") && t === "rg11b10ufloat") caps |= CAP_COLOR | CAP_BLEND;
 		if (features.has("bgra8unorm-storage") && t === "bgra8unorm") caps |= CAP_STORAGE;
+		if (features.has("texture-formats-tier1") && TIER1_STORAGE.has(t)) caps |= CAP_STORAGE;
 	}
 	if (info.vtx) caps |= CAP_VERTEX;
 	return caps;

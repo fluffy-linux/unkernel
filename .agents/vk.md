@@ -601,6 +601,18 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   R32_SINT. A storage texel buffer the module writes whose SPIR-V format
   is 8/16-bit or Unknown (vkd3d's UAV clears) has atomic words, every
   access to it atomic. Measured only on SwiftShader.
+- Storage images (2026-12-15): the translator gives each the access its
+  uses need (`src/spirv.rs` mark_storage_image_access: DXC never marks
+  RWTexture NonReadable/NonWritable), and a bound view's format replaces
+  a declared one of the same kind (UE 5.0 declares Rgba32f and binds
+  rgba8unorm). An image a stage both reads and writes is refused, named,
+  unless its format is r32float/r32uint/r32sint, or one of
+  `texture-formats-tier2`'s with that feature (real GPUs; not SwiftShader,
+  where UE 5.0's SM5 renderer needs it: no emulation). With
+  `texture-formats-tier1` its formats (rg11b10ufloat among them) get
+  storage. Binding an image that cannot be a storage texture (made
+  without STORAGE usage, which UE does for formats without storage) loses
+  the device, named.
 - Vulkan 1.2 requirements left: uniformBufferStandardLayout is false (it
   needs every std430 uniform block translated for every engine; the
   translator leaves blocks with 8/16/64-bit or bool members, or used other

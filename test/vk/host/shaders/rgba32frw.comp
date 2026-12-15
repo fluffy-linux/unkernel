@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// An rgba32f storage image read and written by one stage: WebGPU needs
+// texture-formats-tier2 for that.
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, rgba32f) uniform image2D img;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	imageStore(img, p, imageLoad(img, p) * 2.0);
+}

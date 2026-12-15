@@ -18,7 +18,7 @@
 // use fails with the reason. Pipelines are requests with a reply that waits
 // for WGSL compilation and pipeline validation (pipelineCheck).
 
-import { formatTable, formatCaps, CAP_FILTER, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
+import { formatTable, formatCaps, CAP_FILTER, CAP_STORAGE, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
 import { runSubmit, resolveQueries } from "./vk-exec.ts";
 
 // The translator's interface (js/core/vk-shader.ts), restated so this
@@ -35,7 +35,7 @@ export interface VkShaderOpts {
 	link?: { location: number; interpolation: string; sampling: string }[];
 	/** storage images declared without a format, "set.binding" -> WebGPU format */
 	storageFormats?: Record<string, string>;
-	/** the device's WebGPU features that change the translation ("shader-f16") */
+	/** the device's WebGPU features that change the translation ("shader-f16", "texture-formats-tier2") */
 	features?: string[];
 	limits?: { maxComputeWorkgroupSizeX: number; maxComputeWorkgroupSizeY: number; maxComputeWorkgroupSizeZ: number; maxComputeInvocationsPerWorkgroup: number };
 	/** compute: the subgroup size the guest reports (subgroup builtins without operations become arithmetic for it) */
@@ -305,7 +305,7 @@ function normalize(v: any, depth = 0): any {
 export const VK_FEATURES = [
 	"depth-clip-control", "depth32float-stencil8", "texture-compression-bc", "texture-compression-etc2", "texture-compression-astc",
 	"indirect-first-instance", "rg11b10ufloat-renderable", "bgra8unorm-storage", "float32-filterable", "float32-blendable", "dual-source-blending",
-	"clip-distances", "texture-component-swizzle", "shader-f16", "subgroups", "timestamp-query",
+	"clip-distances", "texture-component-swizzle", "shader-f16", "subgroups", "timestamp-query", "texture-formats-tier1", "texture-formats-tier2",
 ];
 
 /** A GPUDeviceDescriptor for adapter.requestDevice(): the features above the adapter has and its best limits. */
@@ -1218,6 +1218,10 @@ export class Conn implements VkConnection {
 				const [b, el] = slot.src?.get(e.binding) || [e.binding >> 1, 0];
 				const d = sets[s]?.desc.get(dkey(b, el));
 				const v = d?.imageView && this.objs.get(d.imageView);
+				// an image made without STORAGE_BINDING (no Vulkan STORAGE usage, or a format this device
+				// cannot store to: UE 5.0 drops the usage for such formats and binds the image anyway)
+				if (typeof v?.image?.tex?.usage === "number" && !(v.image.tex.usage & TU.STORAGE_BINDING))
+					throw new Error(`set ${s} binding ${b}: a view of a ${v.image.format} image bound as a storage image, but the image cannot be one on this device (${formatStorable(v.image.format, this.dev.features) ? "it was made without VK_IMAGE_USAGE_STORAGE_BIT" : "the format has no storage here"})`);
 				if (v && v.tex !== e.storageTexture.format) {
 					formats[`${s}.${b}`] = v.tex;
 					key += `${s}.${b}=${v.tex},`;
@@ -1256,8 +1260,10 @@ export class Conn implements VkConnection {
 			if (!kind) throw new Error(`unsupported shader stage ${st.stage}`);
 			const opts: VkShaderOpts = { stage: kind as any, entryPoint: st.name || "main", pushGroup: pushGroupOf };
 			if (keepReadOnly && kind === "compute") (opts as any).keepReadOnly = true;
-			// "shader-f16" keeps float16_t native; without it 16-bit storage is emulated (vk-shader.ts)
-			if (this.dev.features?.has?.("shader-f16")) opts.features = ["shader-f16"];
+			// "shader-f16" keeps float16_t native; without it 16-bit storage is emulated (vk-shader.ts);
+			// "texture-formats-tier2" lets a stage read and write storage images of 12 more formats than r32*
+			const tf = ["shader-f16", "texture-formats-tier2"].filter((f) => this.dev.features?.has?.(f));
+			if (tf.length) opts.features = tf;
 			if (kind === "compute" && this.dev.limits) {
 				// a larger workgroup may be shrunk (res.dispatchScale, applied at dispatch in vk-exec.ts)
 				const l = this.dev.limits;
@@ -2451,6 +2457,11 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	return v;
 }
 
+
+function formatStorable(tex: string, features: { has(name: string): boolean }): boolean {
+	const info = texFormatInfo(tex);
+	return !!info && (formatCaps(info, features) & CAP_STORAGE) !== 0;
+}
 
 function formatFilterable(tex: string, features: { has(name: string): boolean }): boolean {
 	const info = texFormatInfo(tex);

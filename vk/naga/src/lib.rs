@@ -179,6 +179,43 @@ fn err_chain(e: &dyn std::error::Error) -> String {
 
 static NO_VALIDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// A storage image the stage both reads and writes (spirv.rs
+// mark_storage_image_access found both uses) needs read_write access,
+// which WebGPU allows for r32float, r32uint and r32sint, and with the
+// texture-formats-tier2 feature (opts.features, the device's) for 12 more
+// formats. Others are refused here, naming the binding and the format,
+// rather than by WebGPU's layout check.
+fn read_write_storage_images(module: &naga::Module, features: &[String]) -> Result<(), String> {
+	const CORE: &[&str] = &["r32float", "r32uint", "r32sint"];
+	const TIER2: &[&str] = &[
+		"r8unorm", "r8uint", "r8sint", "rgba8unorm", "rgba8uint", "rgba8sint", "r16uint", "r16sint", "r16float", "rgba16uint", "rgba16sint", "rgba16float", "rgba32uint", "rgba32sint", "rgba32float",
+	];
+	let tier2 = features.iter().any(|f| f == "texture-formats-tier2");
+	for (_, gv) in module.global_variables.iter() {
+		let mut t = gv.ty;
+		while let TypeInner::BindingArray { base, .. } | TypeInner::Array { base, .. } = module.types[t].inner {
+			t = base;
+		}
+		let TypeInner::Image { class: ImageClass::Storage { format, access }, .. } = module.types[t].inner else { continue };
+		if !access.contains(StorageAccess::LOAD | StorageAccess::STORE) {
+			continue;
+		}
+		let f = format!("{:?}", format).to_lowercase();
+		if CORE.contains(&f.as_str()) || (tier2 && TIER2.contains(&f.as_str())) {
+			continue;
+		}
+		let at = gv.binding.as_ref().map(|b| format!(" (set {} binding {})", b.group, b.binding >> 1)).unwrap_or_default();
+		return Err(format!(
+			"storage image {}{} of format {} is both read and written: WebGPU allows that for r32float, r32uint and r32sint{}",
+			gv.name.as_deref().unwrap_or("?"),
+			at,
+			f,
+			if TIER2.contains(&f.as_str()) { ", and for this format with the texture-formats-tier2 feature, which the device lacks" } else { " only" }
+		));
+	}
+	Ok(())
+}
+
 // What WGSL allows on WebGPU, as Firefox's naga grants it: the core
 // language and every optional WebGPU feature the translator may enable
 // (the WGSL's `enable`s become result.requires, which the host checks
@@ -227,6 +264,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::strip_google_hlsl(words);
 	let words = spirv::member_access_to_variables(words);
 	let words = spirv::mark_unwritten_buffers(words);
+	let words = spirv::mark_storage_image_access(words);
 	let words = spirv::bake_spec_constants(words, &o.spec);
 	let words = spirv::fold_spec_ops(words);
 	let words = spirv::misc_fixes(words);
@@ -300,6 +338,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 		}
 	}
 	naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+	read_write_storage_images(&module, &o.features)?;
 	split_input_blocks(&mut module);
 	flat_integer_varyings(&mut module, &o.link);
 	for (_, f) in module.functions.iter_mut() {
