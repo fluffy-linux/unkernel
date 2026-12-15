@@ -19,14 +19,15 @@ setInterval(() => {
 if (q.get("capture")) {
 	const seen = new Set();
 	globalThis.KWVK_CAPTURE = (c) => {
-		const key = `${c.moduleId} ${c.opts.stage} ${c.error}`;
+		// the retry of a compute pipeline with its read-only buffers kept (vk-host.ts readOnlyRetry) is its own capture
+		const key = `${c.moduleId} ${c.opts.stage} ${c.opts.keepReadOnly ? "kept " : ""}${c.error}`;
 		if (seen.has(key)) return;
 		seen.add(key);
 		const name = `shader-fail-${seen.size}`;
 		post(`/file/${name}.spv`, c.spirv);
 		post(`/file/${name}.json`, JSON.stringify({ moduleId: c.moduleId, opts: c.opts, error: c.error }));
 		if (c.wgsl) post(`/file/${name}.wgsl`, c.wgsl);
-		log(`captured ${name}: ${c.opts.stage} stage of shader module ${c.moduleId}: ${c.error}`);
+		log(`captured ${name}: ${c.opts.stage} stage of shader module ${c.moduleId}${c.opts.keepReadOnly ? " (read-only buffers kept)" : ""}: ${c.error}`);
 	};
 }
 try {

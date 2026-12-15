@@ -3897,3 +3897,89 @@ mod tests {
 		assert_eq!(super::f32_to_f16(1e-10), 0x0000);
 	}
 }
+
+// Image atomics on storage images (OpImageTexelPointer into an image that
+// is not a texel buffer, which texel.rs lowered before): WGSL has no
+// atomics on storage textures, and a read-modify-write is only right when
+// no two invocations of a dispatch touch one texel, which the translator
+// cannot know (UE 5.0's Lumen screen probe placement counts probes per
+// screen tile with InterlockedAdd on an R32ui RWTexture2D). Refused with
+// the image named, rather than spv-in's "unsupported storage class".
+pub fn refuse_image_atomics(words: &[u32]) -> Result<(), String> {
+	const OP_TYPE_IMAGE: u32 = 25;
+	const OP_ACCESS_CHAIN: u32 = 65;
+	const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+	const OP_IMAGE_TEXEL_POINTER: u32 = 60;
+	let mut names: HashMap<u32, String> = HashMap::default();
+	let mut images: HashMap<u32, (u32, u32)> = HashMap::default();
+	let mut pointee: HashMap<u32, u32> = HashMap::default();
+	let mut var_ty: HashMap<u32, u32> = HashMap::default();
+	let mut base: HashMap<u32, u32> = HashMap::default();
+	let mut set_binding: HashMap<u32, (Option<u32>, Option<u32>)> = HashMap::default();
+	let mut atomic: Vec<u32> = Vec::new();
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let op = words[i] & 0xffff;
+		let a = &words[i + 1..i + n];
+		match op {
+			OP_NAME if !a.is_empty() => {
+				names.insert(a[0], read_string(&a[1..]));
+			}
+			OP_DECORATE if a.len() >= 3 && (a[1] == DEC_DESCRIPTOR_SET || a[1] == DEC_BINDING) => {
+				let e = set_binding.entry(a[0]).or_default();
+				if a[1] == DEC_DESCRIPTOR_SET { e.0 = Some(a[2]) } else { e.1 = Some(a[2]) }
+			}
+			OP_TYPE_IMAGE if a.len() >= 8 => {
+				images.insert(a[0], (a[2], a[7]));
+			}
+			OP_TYPE_POINTER if a.len() >= 3 => {
+				pointee.insert(a[0], a[2]);
+			}
+			// arrays of images: the element type
+			28 | 29 if a.len() >= 2 => {
+				pointee.insert(a[0], a[1]);
+			}
+			OP_VARIABLE if a.len() >= 3 => {
+				var_ty.insert(a[1], a[0]);
+			}
+			OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if a.len() >= 3 => {
+				base.insert(a[1], a[2]);
+			}
+			OP_IMAGE_TEXEL_POINTER if a.len() >= 3 => atomic.push(a[2]),
+			_ => {}
+		}
+		i += n;
+	}
+	let Some(&first) = atomic.first() else { return Ok(()) };
+	let mut v = first;
+	while let Some(&b) = base.get(&v) {
+		v = b;
+	}
+	// the image type: through the variable's pointer and any arrays
+	let mut t = var_ty.get(&v).copied().unwrap_or(0);
+	while let Some(&p) = pointee.get(&t) {
+		t = p;
+	}
+	let (dim, format) = images.get(&t).copied().unwrap_or((u32::MAX, u32::MAX));
+	let dim = match dim {
+		0 => "1D",
+		1 => "2D",
+		2 => "3D",
+		3 => "Cube",
+		_ => "?",
+	};
+	let format = match format {
+		0 => "Unknown".to_string(),
+		3 => "R32f".to_string(),
+		24 => "R32i".to_string(),
+		33 => "R32ui".to_string(),
+		f => format!("format {}", f),
+	};
+	let name = names.get(&v).filter(|s| !s.is_empty()).map(|s| format!("`{}` ", s)).unwrap_or_default();
+	let at = match set_binding.get(&v) {
+		Some((Some(s), Some(b))) => format!(" at set {} binding {}", s, b),
+		_ => String::new(),
+	};
+	Err(format!("image atomics on storage image {}({} {}){}: WebGPU has no atomics on storage textures", name, dim, format, at))
+}

@@ -22,7 +22,8 @@
 // become a uniform buffer, only the requested entry point kept and what it
 // reaches (constant branches and unreachable statements pruned), uniform
 // compute builtins passed to helpers as arguments (builtins.rs), loop
-// continues that would make a barrier non-uniform restructured (flow.rs).
+// continues that would make a barrier non-uniform restructured and
+// workgroup memory read right after a barrier read uniformly (flow.rs).
 // Compute modules with subgroup builtins but no subgroup operation get the
 // builtins as arithmetic on the local index for opts subgroupSize
 // (subgroup.rs, a SPIR-V pass).
@@ -284,6 +285,8 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::localize_subgroup_operands(words);
 	// Texel buffers: storage buffers of words and a uniform per binding (texel.rs).
 	let (words, texel) = texel::lower_texel_buffers(words, o.stage == naga::ShaderStage::Vertex)?;
+	// Image atomics on any other image: refused, named (spirv.rs).
+	spirv::refuse_image_atomics(&words)?;
 	let words = small::lower_small_storage(words, o.features.iter().any(|f| f == "shader-f16"))?;
 	let words = spirv::merge_aliased_buffers(words);
 	let words = spirv::storage_image_formats(words, &o.storage_formats);
@@ -393,14 +396,29 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	// barriers: K virtual invocations per invocation (virt.rs), kept only
 	// when the result validates (else fit_workgroup refuses it below).
 	let mut virt_refused = None;
+	let mut virtualized = false;
 	if let (naga::ShaderStage::Compute, Some(l)) = (o.stage, o.limits) {
 		let saved = module.clone();
 		match virt::virtualize(&mut module, &info, &virt::Limits { max: l }).and_then(|done| if done { validate(&module).map(Some) } else { Ok(None) }) {
-			Ok(Some(i)) => info = i,
+			Ok(Some(i)) => {
+				info = i;
+				virtualized = true;
+			}
 			Ok(None) => module = saved,
 			Err(e) => {
 				virt_refused = Some(e);
 				module = saved;
+			}
+		}
+	}
+	// Workgroup memory read right after a barrier: workgroupUniformLoad
+	// (flow.rs), kept only when the result validates.
+	if o.stage == naga::ShaderStage::Compute && !virtualized {
+		let saved = module.clone();
+		if flow::uniform_loads(&mut module, &info) {
+			match validate(&module) {
+				Ok(i) => info = i,
+				Err(_) => module = saved,
 			}
 		}
 	}

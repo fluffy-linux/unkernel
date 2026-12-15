@@ -341,6 +341,49 @@ for (const f of ["barrierneg.comp.spv", "barrierneg.comp.opt.spv"]) {
 	check(`${f} SHAPE=0: the continue under an if that more statements follow stays`, /continue;/.test(neg[`${f} SHAPE=0`]?.wgsl ?? ""));
 }
 
+// Workgroup memory read right after a barrier bounding loops with barriers
+// (UE 5.0's Lumen screen probe passes): read with workgroupUniformLoad
+// (flow.rs), the barrier before it dropped; dispatched below (plain and
+// spirv-opt -O SPIR-V) and every output compared. wgloadneg.comp: an
+// element at an index that depends on the invocation stays a plain read,
+// which WebGPU must still refuse.
+for (const [name, file] of [["wgload.comp", "wgload.comp.spv"], ["wgload.comp.opt.spv", "wgload.comp.opt.spv"]]) {
+	const r = run(name, file, { stage: "compute", entryPoint: "main", pushGroup: 1 });
+	check(`${name}: two workgroupUniformLoads`, (r?.wgsl.match(/workgroupUniformLoad\(/g) ?? []).length === 2, r?.wgsl);
+	check(`${name}: no workgroupBarrier right before them`, !!r && !/workgroupBarrier\(\);\s*let \w+ = workgroupUniformLoad/.test(r.wgsl));
+}
+const wgloadRun = (() => {
+	const a = Array.from({ length: 256 }, (_, k) => ((k * 7) % 11) - 4 + (k >> 6));
+	const want: number[] = [];
+	for (let wg = 0; wg < 4; wg++) {
+		const pos = a.slice(wg * 64, wg * 64 + 64).filter((v) => v > 0);
+		const n0 = pos.length;
+		for (let tid = 0; tid < 64; tid++) want.push(tid === 0 ? pos.reduce((x, y) => x + y, 0) : (n0 % 5) + 1 + n0 * 100);
+	}
+	return { a, want };
+})();
+for (const f of ["wgloadneg.comp.spv", "wgloadneg.comp.opt.spv"]) {
+	try {
+		const r = t.translate(readFileSync(new URL(f, here)), { stage: "compute", entryPoint: "main", pushGroup: 1 });
+		check(`${f}: the element at a non-uniform index stays a plain read`, !/workgroupUniformLoad/.test(r.wgsl), r.wgsl);
+		neg[f] = r;
+	} catch (e) {
+		check(`${f} translates`, false, (e as Error).message);
+	}
+}
+
+// Image atomics on a storage image (UE 5.0's per-tile counters): refused,
+// the image named (WGSL has no atomics on storage textures).
+for (const f of ["imgatomicneg.comp.spv", "imgatomicneg.comp.opt.spv"]) {
+	let err = "";
+	try {
+		t.translate(readFileSync(new URL(f, here)), { stage: "compute", entryPoint: "main" });
+	} catch (e) {
+		err = (e as Error).message;
+	}
+	check(`${f}: refused, the image named`, /^image atomics on storage image `header` \(2D R32ui\) at set 0 binding 3: WebGPU has no atomics on storage textures$/.test(err), err || "translated");
+}
+
 // A 512- and a 1024-wide workgroup reducing through shared memory with
 // barriers on a 256-invocation device (llama.cpp's norm family): run as
 // 2 or 4 virtual invocations per invocation (virt.rs), the workgroup count
@@ -614,7 +657,7 @@ const texelRun = (() => {
 })();
 
 // Every shader again as spirv-opt -O output: translates and (below) compiles.
-for (const f of readdirSync(here).filter((f) => f.endsWith(".opt.spv") && !f.startsWith("barrierneg") && !f.startsWith("builtinneg") && !f.startsWith("subgroup") && !f.startsWith("texelw") && !f.startsWith("storagerw") && !f.startsWith("entryids"))) {
+for (const f of readdirSync(here).filter((f) => f.endsWith(".opt.spv") && !f.startsWith("barrierneg") && !f.startsWith("wgloadneg") && !f.startsWith("imgatomicneg") && !f.startsWith("builtinneg") && !f.startsWith("subgroup") && !f.startsWith("texelw") && !f.startsWith("storagerw") && !f.startsWith("entryids"))) {
 	const stage = f.includes(".vert.") ? "vertex" : f.includes(".frag.") ? "fragment" : "compute";
 	const spec: Record<number, number> = f.startsWith("specwg") ? { 0: 64, 1: 8 } : f.startsWith("fastdiv") ? { 0: 128 } : {};
 	const arrays = f.startsWith("gtkish") ? { "0.0": { base: 0, count: 3 } } : arraysAll;
@@ -695,6 +738,7 @@ const pipelines: [string, string, string | undefined][] = [
 	["boolvec", "boolvec.comp", undefined],
 	["boolvec.logical", "boolvec.logical", undefined],
 	["barriercont", "barriercont.comp", undefined],
+	["wgload", "wgload.comp", undefined],
 	["texel", "texel.vert.spv", "texel.frag.spv"],
 	["texel.comp", "texel.comp.spv", undefined],
 	["texelimg.comp", "texelimg.comp.opt.spv", undefined],
@@ -708,6 +752,7 @@ const out = ${JSON.stringify(out)};
 const pipelines = ${JSON.stringify(pipelines)};
 const pushpack = ${JSON.stringify(pushpack)};
 const barrierRun = ${JSON.stringify(barrierRun)};
+const wgloadRun = ${JSON.stringify(wgloadRun)};
 const virtRun = ${JSON.stringify(virtRun)};
 const builtinRun = ${JSON.stringify(builtinRun)};
 const subgroupRun = ${JSON.stringify(subgroupRun)};
@@ -840,6 +885,32 @@ try {
 		const got = [...new Float32Array(rb.getMappedRange())];
 		const bad = barrierRun.want.map((w, i) => (got[i] === w ? "" : "d[" + i + "] " + got[i] + " != " + w)).filter(Boolean);
 		res.push({ name: "WebGPU run " + name + ": every sum of the barrier loop with the continue", ok: !err && !bad.length, detail: (err ? err.message + " " : "") + bad.slice(0, 6).join(", ") });
+	}
+	// Run the counted reductions (flow.rs uniform_loads) and compare every output.
+	for (const name of ["wgload.comp", "wgload.comp.opt.spv"]) {
+		const r = out[name];
+		if (!r) continue;
+		const U = GPUBufferUsage;
+		const a = device.createBuffer({ size: 1024, usage: U.STORAGE | U.COPY_DST });
+		const d = device.createBuffer({ size: 1024, usage: U.STORAGE | U.COPY_SRC });
+		const rb = device.createBuffer({ size: 1024, usage: U.MAP_READ | U.COPY_DST });
+		device.queue.writeBuffer(a, 0, new Float32Array(wgloadRun.a));
+		const l = device.createBindGroupLayout({ entries: r.bindings.map((b) => ({ binding: b.wgslBinding, visibility: GPUShaderStage.COMPUTE, buffer: { type: b.kind } })) });
+		device.pushErrorScope("validation");
+		const pl = await device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: mods[name], entryPoint: r.entryPoint } });
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		pass.setPipeline(pl);
+		pass.setBindGroup(0, device.createBindGroup({ layout: l, entries: r.bindings.map((b) => ({ binding: b.wgslBinding, resource: { buffer: b.binding === 0 ? a : d } })) }));
+		pass.dispatchWorkgroups(4);
+		pass.end();
+		enc.copyBufferToBuffer(d, 0, rb, 0, 1024);
+		device.queue.submit([enc.finish()]);
+		const err = await device.popErrorScope();
+		await rb.mapAsync(GPUMapMode.READ);
+		const got = [...new Float32Array(rb.getMappedRange())];
+		const bad = wgloadRun.want.map((w, i) => (got[i] === w ? "" : "d[" + i + "] " + got[i] + " != " + w)).filter(Boolean);
+		res.push({ name: "WebGPU run " + name + ": every sum and count of the loops bounded by workgroup memory", ok: !err && !bad.length, detail: (err ? err.message + " " : "") + bad.slice(0, 6).join(", ") });
 	}
 	// Run the helper's builtin loop (builtins.rs) and compare every output.
 	for (const name of ["builtinloop.comp", "builtinloop.comp.opt.spv"]) {
