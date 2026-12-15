@@ -736,9 +736,9 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   fetch: a colour attachment, or depth/stencil not in a read-only layout)
   is read from a copy of the attachment, taken before each draw that reads
   it after a draw or clear wrote it (the render pass ends and begins again,
-  loading; `stats.renderer.feedbackCopies`); multisampled, 3D and
-  depth24plus ones cannot be copied: logged at vkCreateRenderPass, and a
-  draw that reads one loses the device. A depth/stencil attachment in a
+  loading; `stats.renderer.feedbackCopies`); multisampled and 3D ones
+  cannot be copied: logged at vkCreateRenderPass, and a draw that reads one
+  loses the device. A depth/stencil attachment in a
   read-only layout is a read-only attachment, which the same pass may bind
   (UE5's mobile renderer reads scene depth so in its second subpass); the
   stencil layout of a separate-layout reference does not reach the host,

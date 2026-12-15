@@ -2430,11 +2430,14 @@ export function subpassReadOnly(s: any, layout: number | undefined): void {
 	s.key = `${s.colorFormats.join(",")}|${df}|${s.samples}${s.depthRO || s.stencilRO ? `|ro${s.depthRO ? "d" : ""}${s.stencilRO ? "s" : ""}` : ""}`;
 }
 
-/** Why an attachment a subpass reads while writing it cannot be copied aside, or undefined. */
+/**
+ * Why an attachment a subpass reads while writing it cannot be copied aside,
+ * or undefined (depth24plus formats copy: copyTextureToTexture takes whole
+ * subresources of them, only buffer copies take none).
+ */
 export function feedbackUnsupported(tex: string | undefined, samples: number): string | undefined {
 	if (!tex) return "its format is unsupported";
 	if (samples > 1) return `it is multisampled (${samples} samples; WebGPU copies no multisampled texture)`;
-	if (tex.startsWith("depth24plus")) return `its format ${tex} cannot be copied in WebGPU`;
 	return undefined;
 }
 

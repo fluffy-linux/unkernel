@@ -1471,6 +1471,40 @@ async function framebufferFetch(renderer, label, shaderBytes) {
 		cl.conn.close();
 	}
 
+	// framebuffer fetch of a D24S8 depth attachment the subpass writes (D24_UNORM_S8_UINT,
+	// depth24plus-stencil8: the most common Vulkan depth format) read by the same draws
+	{
+		const cl = await setup("depthin.frag");
+		cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 });
+		cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateImage", id: 20, imageType: 1, format: 129, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x20 | 0x80 });
+		cl.post({ op: "vkCreateImageView", id: 21, image: 20, viewType: 1, format: 129, subresourceRange: { aspectMask: 6, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateImageView", id: 22, image: 20, viewType: 1, format: 129, subresourceRange: { aspectMask: 2, levelCount: 1, layerCount: 1 } });
+		cl.post({
+			op: "vkCreateRenderPass", id: 12,
+			attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }, { format: 129, samples: 1, loadOp: 1, storeOp: 0, stencilLoadOp: 1, stencilStoreOp: 0 }],
+			subpasses: [{ inputAttachments: [{ attachment: 1, layout: 1, aspectMask: 2 }], colorAttachments: [{ attachment: 0, layout: 2 }], depthStencilAttachment: { attachment: 1, layout: 1 } }],
+		});
+		cl.post({ op: "vkCreateFramebuffer", id: 13, renderPass: 12, attachments: [11, 21], width: W, height: H, layers: 1 });
+		pipeline(cl, 14, 12, 0, { depthStencilState: { depthTestEnable: 1, depthWriteEnable: 1, depthCompareOp: 7 } });
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 5, dstBinding: 0, descriptorType: 10, imageInfo: [{ sampler: 0, imageView: 22, imageLayout: 1 }] }] });
+		const c0 = renderer.stats.feedbackCopies;
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 12, framebuffer: 13, clearValues: [{ color: { float32: [0, 0, 1, 1] } }, { depthStencil: { depth: 0.5, stencil: 0 } }] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 14 },
+			bindSet, draw, draw,
+			{ c: "vkCmdEndRenderPass" },
+		] });
+		let px = "no frame";
+		try {
+			px = at((await cl.req({ op: "present", image: 10, readback: 1 })).bin, 30, 30).join();
+		} catch (e) {
+			px = e.message;
+		}
+		const copies = renderer.stats.feedbackCopies - c0;
+		check(`${label} framebuffer fetch of a D24S8 depth attachment the subpass writes: read from a copy per draw`, near(px.split(",").map(Number), [0, 0, 0, 255]) && copies === 2 && !cl.lost, `${px}; ${copies} copies; lost ${cl.lost}`);
+		cl.conn.close();
+	}
 }
 
 async function flipHint(renderer, label, shaderBytes) {
