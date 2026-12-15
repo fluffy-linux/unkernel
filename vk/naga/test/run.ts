@@ -143,6 +143,11 @@ for (const f of ["storageimg.comp.spv", "storageimg.comp.opt.spv"]) {
 	check(`${f}: read-only, write-only (also queried) and read-write (r32float) storage images`, acc === "0:rgba32float:read-only,1:rgba32float:write-only,2:rgba32uint:write-only,3:r32float:read-write", acc);
 	check(`${f}: WGSL access modes`, has(r, /texture_storage_3d<rgba32float, ?read>/) && has(r, /texture_storage_3d<rgba32float, ?write>/) && has(r, /texture_storage_3d<rgba32uint, ?write>/) && has(r, /texture_storage_3d<r32float, ?read_write>/));
 }
+// A literal operand equal to an image variable's id (Exp2 is 29, Function 7) is no use of it.
+for (const f of ["storagelit.comp.spv", "storagelit.comp.opt.spv"]) {
+	const r = run(f, f, { stage: "compute", entryPoint: "main", storageFormats: { "0.0": "rg11b10ufloat", "0.1": "rg11b10ufloat" }, features: ["texture-formats-tier2"] });
+	check(`${f}: write-only, with Exp2's number and the Function storage class equal to their ids`, (r?.wgsl.match(/texture_storage_3d<rg11b10ufloat, ?write>/g) ?? []).length === 2, r?.wgsl);
+}
 for (const f of ["storagerw.comp.spv", "storagerw.comp.opt.spv"]) {
 	let err = "";
 	try {

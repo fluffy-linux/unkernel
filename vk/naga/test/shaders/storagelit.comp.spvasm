@@ -1,0 +1,53 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+; Write-only storage images whose ids are also literal operands in the
+; function: GLSL.std.450 Exp2 is extended instruction 29, a Function
+; variable's storage class is 7 (UE 5.0's RWVolumeTraceRadiance, an
+; rg11b10ufloat image it only writes, which WebGPU cannot read and
+; write). Both must stay write-only:
+;
+;   RWTexture3D<float4> img : register(u0);
+;   RWTexture3D<float4> img2 : register(u1);
+;   [numthreads(4, 4, 4)]
+;   void main(uint3 id : SV_DispatchThreadID) { float t = exp2(float(id.x)); img[id] = t.xxxx; img2[id] = t.xxxx; }
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 4 4 4
+               OpName %29 "img"
+               OpName %7 "img2"
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %29 DescriptorSet 0
+               OpDecorate %29 Binding 0
+               OpDecorate %7 DescriptorSet 0
+               OpDecorate %7 Binding 1
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+    %v4float = OpTypeVector %float 4
+     %img_ty = OpTypeImage %float 3D 2 0 0 2 Rgba32f
+    %img_ptr = OpTypePointer UniformConstant %img_ty
+    %gid_ptr = OpTypePointer Input %v3uint
+      %f_ptr = OpTypePointer Function %float
+         %29 = OpVariable %img_ptr UniformConstant
+          %7 = OpVariable %img_ptr UniformConstant
+        %gid = OpVariable %gid_ptr Input
+       %main = OpFunction %void None %fn
+         %10 = OpLabel
+          %t = OpVariable %f_ptr Function
+         %11 = OpLoad %v3uint %gid
+         %12 = OpCompositeExtract %uint %11 0
+         %13 = OpConvertUToF %float %12
+         %14 = OpExtInst %float %1 Exp2 %13
+               OpStore %t %14
+         %17 = OpLoad %float %t
+         %15 = OpCompositeConstruct %v4float %17 %17 %17 %17
+         %16 = OpLoad %img_ty %29
+               OpImageWrite %16 %11 %15
+         %18 = OpLoad %img_ty %7
+               OpImageWrite %18 %11 %15
+               OpReturn
+               OpFunctionEnd

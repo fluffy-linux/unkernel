@@ -1334,7 +1334,8 @@ pub fn mark_unwritten_buffers(words: Vec<u32>) -> Vec<u32> {
 // access chains and OpCopyObject) reaches only OpImageRead or
 // OpImageSparseRead (a read), OpImageWrite (a write) and the size, level
 // and sample queries (neither); OpImageTexelPointer (atomics), a function
-// call or any use this pass does not know count as both. Variables sharing
+// call, OpPhi, OpSelect, OpStore and OpCompositeConstruct count as both,
+// and no other instruction takes an image or its pointer. Variables sharing
 // a binding are marked only by what all of them allow, and a variable
 // already decorated either way is left alone.
 pub fn mark_storage_image_access(words: Vec<u32>) -> Vec<u32> {
@@ -1348,11 +1349,11 @@ pub fn mark_storage_image_access(words: Vec<u32>) -> Vec<u32> {
 	const OP_COPY_OBJECT: u32 = 83;
 	const OP_IMAGE_READ: u32 = 98;
 	const OP_IMAGE_WRITE: u32 = 99;
-	const OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
-	const OP_IMAGE_QUERY_SIZE: u32 = 104;
-	const OP_IMAGE_QUERY_LEVELS: u32 = 106;
-	const OP_IMAGE_QUERY_SAMPLES: u32 = 107;
 	const OP_IMAGE_SPARSE_READ: u32 = 320;
+	const OP_STORE: u32 = 62;
+	const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+	const OP_SELECT: u32 = 169;
+	const OP_PHI: u32 = 245;
 	const OP_DECORATE_ID: u32 = 332;
 	const OP_DECORATE_STRING: u32 = 5632;
 	const OP_MEMBER_DECORATE_STRING: u32 = 5633;
@@ -1430,33 +1431,34 @@ pub fn mark_storage_image_access(words: Vec<u32>) -> Vec<u32> {
 					root.insert(a[1], r);
 				}
 			}
-			OP_IMAGE_READ | OP_IMAGE_SPARSE_READ if a.len() >= 4 => {
-				mark(a[2], READ);
+			// Only the operands that can be an image or its pointer count:
+			// others may be literals equal to its id (GLSL.std.450's Exp2 is
+			// 29, a Function variable's storage class 7), which made UE 5.0's
+			// write-only rg11b10ufloat RWVolumeTraceRadiance read and written.
+			OP_IMAGE_READ | OP_IMAGE_SPARSE_READ if a.len() >= 3 => mark(a[2], READ),
+			OP_IMAGE_WRITE if !a.is_empty() => mark(a[0], WRITE),
+			OP_IMAGE_TEXEL_POINTER if a.len() >= 3 => mark(a[2], READ | WRITE),
+			OP_FUNCTION_CALL if a.len() >= 3 => {
 				for &x in &a[3..] {
 					mark(x, READ | WRITE);
 				}
 			}
-			OP_IMAGE_WRITE if a.len() >= 3 => {
-				mark(a[0], WRITE);
-				for &x in &a[1..] {
+			OP_PHI => {
+				for &x in a.iter().skip(2).step_by(2) {
 					mark(x, READ | WRITE);
 				}
 			}
-			OP_IMAGE_QUERY_SIZE_LOD | OP_IMAGE_QUERY_SIZE | OP_IMAGE_QUERY_LEVELS | OP_IMAGE_QUERY_SAMPLES if a.len() >= 3 => {
-				for &x in &a[3..] {
+			OP_SELECT if a.len() >= 5 => {
+				mark(a[3], READ | WRITE);
+				mark(a[4], READ | WRITE);
+			}
+			OP_STORE if a.len() >= 2 => mark(a[1], READ | WRITE),
+			OP_COMPOSITE_CONSTRUCT => {
+				for &x in a.iter().skip(2) {
 					mark(x, READ | WRITE);
 				}
 			}
-			OP_IMAGE_TEXEL_POINTER => {
-				for &x in a {
-					mark(x, READ | WRITE);
-				}
-			}
-			_ => {
-				for &x in a {
-					mark(x, READ | WRITE);
-				}
-			}
+			_ => {}
 		}
 		i += n;
 	}
