@@ -681,6 +681,17 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   unnormalizedCoordinates ignored, timestamps inside render passes read 0,
   layered rendering to layer 0 only. Not logged: events set by a command
   buffer never reach vkGetEventStatus.
+- Input attachments (2026-12-15): one its subpass also writes (framebuffer
+  fetch: a colour attachment, or depth/stencil not in a read-only layout)
+  is read from a copy of the attachment, taken before each draw that reads
+  it after a draw or clear wrote it (the render pass ends and begins again,
+  loading; `stats.renderer.feedbackCopies`); multisampled, 3D and
+  depth24plus ones cannot be copied: logged at vkCreateRenderPass, and a
+  draw that reads one loses the device. A depth/stencil attachment in a
+  read-only layout is a read-only attachment, which the same pass may bind
+  (UE5's mobile renderer reads scene depth so in its second subpass); the
+  stencil layout of a separate-layout reference does not reach the host,
+  so that stencil counts as written.
 - Open in the host (2026-11-28): block-compressed images whose base size
   is not a whole number of blocks (Vulkan allows a 6x6 BC image) fail at
   creation, as WebGPU wants whole blocks; a storage or uniform binding at

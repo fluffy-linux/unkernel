@@ -9,7 +9,7 @@
 // uniform offset, push constants) read back with copyImageToBuffer and
 // present, a scaled blit, and a compute dispatch; failures that must reach
 // the guest (pipelines refused or unusable, lost devices). With glslangValidator
-// (else vk/glslc.sh's glslc) and vendor/build/vk/kwvk-naga.wasm it runs again on
+// (else vk/glslc.sh's glslc) and $KW_BUILD/vk/kwvk-naga.wasm (vendor/build) it runs again on
 // real SPIR-V through js/core/vk-shader.ts. Exit 0 when every check passes.
 //
 //   node test/vk/host/check.mjs [--chrome PATH] [--gpu] [--keep]
@@ -41,9 +41,9 @@ const argVal = (name) => {
 
 
 // SPIR-V for the real-translator suite
-const naga = join(root, "vendor/build/vk/kwvk-naga.wasm");
+const naga = join(process.env.KW_BUILD ? resolve(process.env.KW_BUILD) : join(root, "vendor/build"), "vk/kwvk-naga.wasm");
 const spirv = {};
-const SHADERS = ["tri.vert", "tri.frag", "double.comp", "quad.vert", "quad.frag", "fs.vert", "ia.frag", "arr.frag", "store.comp", "flat.vert", "flat.frag", "wide.comp", "dead.comp", "barrier.comp", "shared512.comp", "shared512fn.comp", "earlyro.comp", "sgids.comp", "tbfetch.comp", "tbstore.comp", "rgba32f.comp", "rgba32frw.comp"];
+const SHADERS = ["tri.vert", "tri.frag", "double.comp", "quad.vert", "quad.frag", "fs.vert", "ia.frag", "arr.frag", "store.comp", "flat.vert", "flat.frag", "wide.comp", "dead.comp", "barrier.comp", "shared512.comp", "shared512fn.comp", "earlyro.comp", "sgids.comp", "tbfetch.comp", "tbstore.comp", "rgba32f.comp", "rgba32frw.comp", "fbfetch.frag", "depthin.frag", "fbfetchms.frag"];
 const work = await mkdtemp(join(tmpdir(), "kwvk-host-"));
 // glslangValidator, else vk/glslc.sh's glslc (vendor/toolchain/glslc)
 const glslc = join(root, "vendor/toolchain/glslc/bin/glslc");
@@ -102,7 +102,7 @@ const server = createServer(async (req, res) => {
 		if (url.pathname === "/naga.wasm") file = naga;
 		else if (url.pathname.startsWith("/spv/")) file = join(work, url.pathname.slice(5));
 		else file = join(root, decodeURIComponent(url.pathname));
-		if (!file.startsWith(root) && !file.startsWith(work)) throw new Error("outside");
+		if (file !== naga && !file.startsWith(root) && !file.startsWith(work)) throw new Error("outside");
 		let data = await readFile(file);
 		if (extname(file) === ".ts") data = stripTypeScriptTypes(data.toString(), { mode: "strip" });
 		res.setHeader("content-type", types[extname(file)] || "application/octet-stream");

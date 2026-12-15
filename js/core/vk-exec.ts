@@ -9,7 +9,7 @@
 // fails the whole submit (VkDeviceLost: the guest's device is lost) rather
 // than being skipped.
 
-import { BU, TU, UNUSED, alignDown, alignUp, isWhole, dkey, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, type Conn } from "./vk-host.ts";
+import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, type Conn } from "./vk-host.ts";
 import { hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
 
 const ALIGN = 256;
@@ -201,11 +201,17 @@ class Exec {
 
 	// --- render passes ---------------------------------------------------
 
-	beginSubpass(): void {
+	/**
+	 * Begins the WebGPU render pass of the current subpass; `resume`: again
+	 * after a framebuffer-fetch copy split it (feedbackCopies), every
+	 * attachment loaded.
+	 */
+	beginSubpass(resume = false): void {
 		const rp = this.rp!;
 		const pass = rp.pass;
 		const sp = pass.subpasses[rp.subpass];
 		if (!sp) throw new Error(`no subpass ${rp.subpass}`);
+		if (!resume) this.fbCopies.clear();
 		const view = (a: number) => this.c.viewFor(this.c.get(rp.fb.views[a], "imageView"), "att");
 		const first = (a: number) => pass.first.get(a) === rp.subpass;
 		const last = (a: number) => pass.last.get(a) === rp.subpass;
@@ -213,15 +219,17 @@ class Exec {
 		const ar = rp.area;
 		const partial = !!ar && ((ar.offset?.x || 0) > 0 || (ar.offset?.y || 0) > 0 || (ar.offset?.x || 0) + ar.extent.width < rp.width || (ar.offset?.y || 0) + ar.extent.height < rp.height);
 		const clears: any[] = [];
-		const load = (a: number, op: number) => (!first(a) || op === 0 || partial ? "load" : "clear");
-		const store = (a: number, op: number) => (!last(a) || op !== 1 || partial ? "store" : "discard");
+		const load = (a: number, op: number) => (resume || !first(a) || op === 0 || partial ? "load" : "clear");
+		// a subpass that may be split (feedbackCopies) keeps what its first part drew
+		const split = sp.feedback?.size > 0;
+		const store = (a: number, op: number) => (split || !last(a) || op !== 1 || partial ? "store" : "discard");
 		const colorAttachments = sp.colors.map((a: number, j: number) => {
 			if (a === UNUSED) return null;
 			const att = pass.atts[a];
 			const ca: any = { view: view(a), loadOp: load(a, att.loadOp), storeOp: store(a, att.storeOp), clearValue: clearColorOf(rp.clear[a], att.tex) };
 			const slice = this.attachmentSlice(rp.fb.views[a]);
 			if (slice !== undefined) ca.depthSlice = slice;
-			if (partial && first(a) && att.loadOp === 1) clears.push({ aspectMask: 1, colorAttachment: j, clearValue: rp.clear[a] });
+			if (!resume && partial && first(a) && att.loadOp === 1) clears.push({ aspectMask: 1, colorAttachment: j, clearValue: rp.clear[a] });
 			const r = sp.resolves[j];
 			if (r !== undefined && r !== UNUSED) ca.resolveTarget = view(r);
 			return ca;
@@ -233,15 +241,35 @@ class Exec {
 			const dc = depthClearOf(rp.clear[a]);
 			const ds: any = { view: view(a) };
 			let mask = 0;
+			// a read-only aspect (subpassReadOnly) has no load or store op: one
+			// the render pass clears at its first use is cleared by a pass of its own first
+			let pre = 0;
 			if (hasDepth(att.tex)) {
-				Object.assign(ds, { depthLoadOp: load(a, att.loadOp), depthStoreOp: store(a, att.storeOp), depthClearValue: dc.depth });
-				if (att.loadOp === 1) mask |= 2;
+				if (sp.depthRO) {
+					ds.depthReadOnly = true;
+					if (!resume && first(a) && att.loadOp === 1) pre |= 2;
+				} else {
+					Object.assign(ds, { depthLoadOp: load(a, att.loadOp), depthStoreOp: store(a, att.storeOp), depthClearValue: dc.depth });
+					if (att.loadOp === 1) mask |= 2;
+				}
 			}
 			if (hasStencil(att.tex)) {
-				Object.assign(ds, { stencilLoadOp: load(a, att.stencilLoadOp), stencilStoreOp: store(a, att.stencilStoreOp), stencilClearValue: dc.stencil });
-				if (att.stencilLoadOp === 1) mask |= 4;
+				if (sp.stencilRO) {
+					ds.stencilReadOnly = true;
+					if (!resume && first(a) && att.stencilLoadOp === 1) pre |= 4;
+				} else {
+					Object.assign(ds, { stencilLoadOp: load(a, att.stencilLoadOp), stencilStoreOp: store(a, att.stencilStoreOp), stencilClearValue: dc.stencil });
+					if (att.stencilLoadOp === 1) mask |= 4;
+				}
 			}
-			if (partial && first(a) && mask) clears.push({ aspectMask: mask, colorAttachment: 0, clearValue: rp.clear[a] });
+			if (pre) {
+				if (partial) throw new Error(`subpass ${rp.subpass}: a depth/stencil attachment in a read-only layout cleared over a partial render area is unsupported`);
+				const pd: any = { view: view(a) };
+				if (hasDepth(att.tex)) Object.assign(pd, { depthLoadOp: pre & 2 ? "clear" : "load", depthStoreOp: "store", depthClearValue: dc.depth });
+				if (hasStencil(att.tex)) Object.assign(pd, { stencilLoadOp: pre & 4 ? "clear" : "load", stencilStoreOp: "store", stencilClearValue: dc.stencil });
+				this.enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: pd, label: "kwvk read-only depth clear" }).end();
+			}
+			if (!resume && partial && first(a) && mask) clears.push({ aspectMask: mask, colorAttachment: 0, clearValue: rp.clear[a] });
 			desc.depthStencilAttachment = ds;
 		}
 		// occlusion queries inside this pass: WebGPU wants their query set at the pass's start
@@ -258,7 +286,7 @@ class Exec {
 				break;
 			}
 		}
-		this.prepareFans();
+		if (!resume) this.prepareFans();
 		this.pass = this.enc.beginRenderPass(desc);
 		this.passKind = "render";
 		this.bound = { groups: [], vbs: [] };
@@ -306,7 +334,8 @@ class Exec {
 		const depthFormat = depth === UNUSED ? null : atts[depth].tex;
 		let samples = 1;
 		for (const a of [...colors, depth]) if (a !== UNUSED) samples = atts[a].samples || 1;
-		const sp = { colors, resolves, depth, colorFormats, depthFormat, samples, key: `${colorFormats.join(",")}|${depthFormat}|${samples}` };
+		const sp: any = { colors, resolves, depth, colorFormats, depthFormat, samples };
+		subpassReadOnly(sp, (da || sa)?.imageLayout);
 		const all = new Map(atts.map((_, i) => [i, 0]));
 		const pass = { atts, subpasses: [sp], first: all, last: all };
 		this.rp = { pass, fb: { views, width, height }, subpass: 0, clear, width, height, area: k.renderArea };
@@ -574,13 +603,18 @@ class Exec {
 			v = pipelineVariant(this.c, p, sp, dyn, indexed ? ib?.format : undefined, refined);
 			this.drawMemo = { key: memo, v, refined, p };
 		}
+		const sp = this.rp!.pass.subpasses[this.rp!.subpass];
+		// may end the pass, copy and begin it again: before anything is set on it
+		const over = sp.feedback?.size ? this.feedbackCopies(sp, refined || p.layout) : undefined;
 		if (this.bound.pipe !== v) {
 			this.pass.setPipeline(v);
 			this.bound.pipe = v;
 			this.bound.groups = [];
 			this.bound.push = undefined;
 		}
-		this.bindSets(this.pass, refined || p.layout, this.gfx);
+		this.bindSets(this.pass, refined || p.layout, this.gfx, over);
+		// the draw may write what a later draw reads
+		if (sp.feedback?.size) for (const f of this.fbCopies.values()) f.dirty = true;
 		p.buffers.forEach((b: any, slot: number) => {
 			const vb = this.vbs.get(b.binding);
 			if (!vb) throw new Error(`vertex binding ${b.binding} not bound`);
@@ -597,6 +631,78 @@ class Exec {
 			}
 		}
 		return true;
+	}
+
+	/** copies of attachments the current subpass reads while writing them, by attachment */
+	fbCopies = new Map<number, { tex: any; dirty: boolean; img: any; mip: number; layer: number; w: number; h: number; views: Map<number, any> }>();
+
+	/**
+	 * Framebuffer fetch: an input attachment that the subpass also writes
+	 * (a colour attachment, or a depth/stencil aspect not in a read-only
+	 * layout) is a feedback loop WebGPU refuses. A draw whose pipeline reads
+	 * one through an input attachment descriptor reads a copy instead: when
+	 * the attachment may have changed since the last copy (a draw or clear
+	 * since), the render pass ends, the attachment's subresource is copied
+	 * to a texture of the subpass's own, and the pass begins again loading
+	 * every attachment. Returns the bind group overrides (set, WGSL binding)
+	 * for the draw, or undefined when the pipeline reads none of them.
+	 */
+	feedbackCopies(sp: any, layout: any): Map<number, Map<number, any>> | undefined {
+		const rp = this.rp!;
+		let over: Map<number, Map<number, any>> | undefined;
+		let split = false;
+		layout.sets.forEach((slot: any, s: number) => {
+			const set = this.gfx.sets[s];
+			if (!set) return;
+			for (const e of slot.entries) {
+				if (!e.texture) continue;
+				const [vkb, el] = slot.src?.get(e.binding) || [e.binding >> 1, 0];
+				const d = set.desc.get(dkey(vkb, el));
+				if (d?.type !== DT.INPUT_ATTACHMENT || !d.imageView) continue;
+				const v = this.c.objs.get(d.imageView);
+				if (v?.t !== "imageView") continue;
+				const mip = v.range.baseMipLevel || 0;
+				const layer = v.range.baseArrayLayer || 0;
+				for (const a of sp.feedback) {
+					const av = this.c.get(rp.fb.views[a], "imageView");
+					if (av.image !== v.image || (av.range.baseMipLevel || 0) !== mip || (av.range.baseArrayLayer || 0) !== layer) continue;
+					let f = this.fbCopies.get(a);
+					if (!f) {
+						const img = v.image;
+						const why = img.is3D ? "it is a 3D image" : feedbackUnsupported(img.format, img.samples);
+						if (why) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, and ${why}: unsupported`);
+						const w = Math.max(1, img.width >> mip);
+						const h = Math.max(1, img.height >> mip);
+						const twin = srgbTwin(img.format);
+						const tex = this.dev.createTexture({ label: `kwvk framebuffer fetch copy ${a}`, size: [w, h, 1], format: img.format, usage: TU.TEXTURE_BINDING | TU.COPY_DST, ...(twin ? { viewFormats: [twin] } : {}) });
+						this.scratch.push(tex);
+						f = { tex, dirty: true, img, mip, layer, w, h, views: new Map() };
+						this.fbCopies.set(a, f);
+					}
+					if (f.dirty) {
+						if (this.activeQuery !== undefined) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, inside an occlusion query: unsupported`);
+						if (this.passKind === "render") this.endPass();
+						this.enc.copyTextureToTexture({ texture: f.img.tex, mipLevel: f.mip, origin: { x: 0, y: 0, z: f.layer } }, { texture: f.tex }, [f.w, f.h, 1]);
+						f.dirty = false;
+						split = true;
+						this.c.stats.feedbackCopies++;
+					}
+					// the descriptor's view (format, aspect) over the copy
+					let cv = f.views.get(d.imageView);
+					if (!cv) {
+						const fake = { ...v, image: { ...f.img, tex: f.tex, mipLevels: 1, layers: 1, is3D: false }, range: { ...v.range, baseMipLevel: 0, baseArrayLayer: 0, levelCount: 1, layerCount: 1 }, cache: new Map() };
+						cv = this.c.viewFor(fake, "bind", e.texture.sampleType, e.texture.viewDimension);
+						f.views.set(d.imageView, cv);
+					}
+					if (!over) over = new Map();
+					let m = over.get(s);
+					if (!m) over.set(s, (m = new Map()));
+					m.set(e.binding, { view: cv });
+				}
+			}
+		});
+		if (split) this.beginSubpass(true);
+		return over;
 	}
 
 	computePass(): any {
@@ -945,7 +1051,16 @@ class Exec {
 		if (this.passKind !== "render") throw new Error("vkCmdClearAttachments outside a render pass");
 		const rp = this.rp!;
 		const sp = rp.pass.subpasses[rp.subpass];
-		for (const a of k.attachments || []) {
+		for (const f of this.fbCopies.values()) f.dirty = true;
+		for (const a0 of k.attachments || []) {
+			let a = a0;
+			// a read-only depth or stencil aspect is not cleared (Vulkan: not in such a layout)
+			if (!(a.aspectMask & 1) && (sp.depthRO || sp.stencilRO)) {
+				const mask = a.aspectMask & ~(sp.depthRO ? 2 : 0) & ~(sp.stencilRO ? 4 : 0);
+				if (mask !== a.aspectMask) this.c.log("kwvk: vkCmdClearAttachments: a depth/stencil aspect in a read-only layout is not cleared");
+				if (!mask) continue;
+				a = { ...a, aspectMask: mask };
+			}
 			const isColor = (a.aspectMask & 1) !== 0;
 			const target = isColor ? a.colorAttachment : -1;
 			const fmt = isColor ? sp.colorFormats[target] : sp.depthFormat;

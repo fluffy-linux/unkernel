@@ -111,12 +111,14 @@ export interface VkStats {
 	externalPresents: number;
 	/** pictures made for a page compositor by `renderer.external()` (resolved external buffers) */
 	externalImages: number;
+	/** attachment copies for draws that read an attachment their subpass writes (framebuffer fetch; vk-exec.ts feedbackCopies) */
+	feedbackCopies: number;
 }
 
 const GAUGES = new Set(["liveObjects", "liveGpu"]);
 
 export function newStats(): VkStats {
-	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0 };
+	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0, feedbackCopies: 0 };
 }
 
 /** wland's ExternalRef (protocol/wland-external-buffer-v1.xml): the id, as the ICD made it, is (token << 32) | export id. */
@@ -1144,6 +1146,12 @@ export class Conn implements VkConnection {
 				const sid = d.sampler || set.layout.bindings.get(vkb)?.immutable?.[el];
 				entries.push({ binding: e.binding, resource: this.get(sid, "sampler").gpu });
 			} else if (e.texture) {
+				// an input attachment the subpass also writes: the draw's copy (vk-exec.ts feedbackCopies)
+				const sub = override?.get(e.binding);
+				if (sub?.view) {
+					entries.push({ binding: e.binding, resource: sub.view });
+					continue;
+				}
 				const v = this.get(d.imageView, "imageView");
 				entries.push({ binding: e.binding, resource: this.viewFor(v, "bind", e.texture.sampleType, e.texture.viewDimension) });
 			} else if (e.storageTexture) {
@@ -1997,7 +2005,9 @@ const handlers: Record<string, Handler> = {
 			colors: (s.colorAttachments || []).map((r: any) => r.attachment),
 			resolves: (s.resolveAttachments || []).map((r: any) => r.attachment),
 			depth: s.depthStencilAttachment ? s.depthStencilAttachment.attachment : UNUSED,
+			depthLayout: s.depthStencilAttachment?.layout,
 			inputs: (s.inputAttachments || []).map((r: any) => r.attachment),
+			inputAspects: (s.inputAttachments || []).map((r: any) => r.aspectMask | 0),
 		}));
 		const first = new Map<number, number>();
 		const last = new Map<number, number>();
@@ -2007,11 +2017,8 @@ const handlers: Record<string, Handler> = {
 				if (!first.has(a)) first.set(a, i);
 				last.set(a, i);
 			}
-			if (s.inputs?.some?.((a: number) => a !== UNUSED && (s.colors.includes(a) || s.depth === a))) {
-				c.log("kwvk: vkCreateRenderPass: an input attachment that is also written in the same subpass is unsupported");
-			}
 		});
-		for (const s of subpasses) {
+		subpasses.forEach((s: any, i: number) => {
 			const colors = s.colors.map((a: number) => (a === UNUSED ? null : atts[a]?.tex || null));
 			const depth = s.depth === UNUSED ? null : atts[s.depth]?.tex || null;
 			let samples = 1;
@@ -2019,8 +2026,23 @@ const handlers: Record<string, Handler> = {
 			s.colorFormats = colors;
 			s.depthFormat = depth;
 			s.samples = samples;
-			s.key = `${colors.join(",")}|${depth}|${samples}`;
-		}
+			subpassReadOnly(s, s.depthLayout);
+			// attachments the subpass reads as input attachments while writing them
+			// (framebuffer fetch): a draw that reads one reads a copy (vk-exec.ts feedbackCopies)
+			s.feedback = new Set<number>();
+			s.inputs.forEach((a: number, j: number) => {
+				if (a === UNUSED || a === undefined) return;
+				if (s.colors.includes(a)) s.feedback.add(a);
+				else if (a === s.depth && depth) {
+					const aspect = s.inputAspects[j] || (hasDepth(depth) ? 2 : 4);
+					if ((aspect & 2 && !s.depthRO) || (aspect & 4 && !s.stencilRO)) s.feedback.add(a);
+				}
+			});
+			for (const a of s.feedback) {
+				const why = feedbackUnsupported(atts[a]?.tex, atts[a]?.samples || 1);
+				if (why) c.log(`kwvk: vkCreateRenderPass: subpass ${i} reads attachment ${a} as an input attachment while writing it, and ${why}: unsupported (a draw that reads it loses the device)`);
+			}
+		});
 		c.put(msg.id, { t: "renderPass", atts, subpasses, first, last });
 		return undefined;
 	},
@@ -2355,6 +2377,37 @@ export function effectiveExt(p: any, ext: Record<string, any> | undefined): Reco
 	return eff;
 }
 
+// image layouts read-only for the depth aspect, and for the stencil aspect
+// (DEPTH_STENCIL_READ_ONLY, DEPTH_READ_ONLY_STENCIL_ATTACHMENT,
+// DEPTH_ATTACHMENT_STENCIL_READ_ONLY, DEPTH_READ_ONLY, READ_ONLY). The
+// stencil layout of a separate-layout reference (VkAttachmentReferenceStencilLayout)
+// does not reach the host: its stencil counts as written.
+const DEPTH_RO_LAYOUTS = new Set([4, 1000117000, 1000241001, 1000314000]);
+const STENCIL_RO_LAYOUTS = new Set([4, 1000117001, 1000314000]);
+
+/**
+ * A subpass's depth/stencil attachment in a read-only layout is a read-only
+ * attachment in WebGPU (depthReadOnly, stencilReadOnly), which the same
+ * pass may also bind as a texture: the input attachment or sampled depth
+ * of UE5's mobile renderer, which reads scene depth in the subpass after
+ * the base pass. Sets depthRO, stencilRO and the key (pipelines made for
+ * it write neither aspect: pipelineVariant).
+ */
+export function subpassReadOnly(s: any, layout: number | undefined): void {
+	const df = s.depthFormat as string | null;
+	s.depthRO = !!df && hasDepth(df) && DEPTH_RO_LAYOUTS.has(layout as number);
+	s.stencilRO = !!df && hasStencil(df) && STENCIL_RO_LAYOUTS.has(layout as number);
+	s.key = `${s.colorFormats.join(",")}|${df}|${s.samples}${s.depthRO || s.stencilRO ? `|ro${s.depthRO ? "d" : ""}${s.stencilRO ? "s" : ""}` : ""}`;
+}
+
+/** Why an attachment a subpass reads while writing it cannot be copied aside, or undefined. */
+export function feedbackUnsupported(tex: string | undefined, samples: number): string | undefined {
+	if (!tex) return "its format is unsupported";
+	if (samples > 1) return `it is multisampled (${samples} samples; WebGPU copies no multisampled texture)`;
+	if (tex.startsWith("depth24plus")) return `its format ${tex} cannot be copied in WebGPU`;
+	return undefined;
+}
+
 /** The GPURenderPipeline of a pipeline for a subpass's formats (and baked dynamic state). */
 export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, stripFormat: string | undefined, refined?: any): any {
 	const eff = effectiveExt(p, dyn.ext);
@@ -2455,14 +2508,15 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 				: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" };
 		const ds: any = {
 			format: df,
-			depthWriteEnabled: depth && !cullAll && !!d.depthTestEnable && !!d.depthWriteEnable,
+			// a read-only attachment takes no writes (Vulkan wants none there either)
+			depthWriteEnabled: depth && !cullAll && !sp.depthRO && !!d.depthTestEnable && !!d.depthWriteEnable,
 			depthCompare: depth && d.depthTestEnable ? COMPARE[d.depthCompareOp] || "less" : "always",
 		};
 		if (stencil) {
 			ds.stencilFront = face(d.front);
 			ds.stencilBack = face(d.back);
 			ds.stencilReadMask = rm ?? d.front?.compareMask ?? 0xff;
-			ds.stencilWriteMask = d.stencilTestEnable && !cullAll ? (wm ?? d.front?.writeMask ?? 0xff) : 0;
+			ds.stencilWriteMask = d.stencilTestEnable && !cullAll && !sp.stencilRO ? (wm ?? d.front?.writeMask ?? 0xff) : 0;
 		}
 		if (tri && depth) {
 			const b = useBias || (rs.depthBiasEnable ? [rs.depthBiasConstantFactor || 0, rs.depthBiasClamp || 0, rs.depthBiasSlopeFactor || 0] : undefined);
