@@ -1337,8 +1337,14 @@ pub fn mark_unwritten_buffers(words: Vec<u32>) -> Vec<u32> {
 // call, OpPhi, OpSelect, OpStore and OpCompositeConstruct count as both,
 // and no other instruction takes an image or its pointer. Variables sharing
 // a binding are marked only by what all of them allow, and a variable
-// already decorated either way is left alone.
-pub fn mark_storage_image_access(words: Vec<u32>) -> Vec<u32> {
+// already decorated either way is left alone. So is one whose format
+// (`formats`' replacement where storage_image_formats will make it, else
+// the declared one) `keep_rw` takes: it stays read_write, as before this
+// pass, where the stage may have read_write images of that format (r32*,
+// tier2's): pipelines that write one and pipelines that read it may then
+// share a render pass, which WebGPU takes as one usage scope (a
+// read-only storage use beside a write-only one is refused there).
+pub fn mark_storage_image_access(words: Vec<u32>, formats: &[(u32, u32, u32)], keep_rw: &dyn Fn(u32) -> bool) -> Vec<u32> {
 	const OP_TYPE_IMAGE: u32 = 25;
 	const OP_TYPE_ARRAY: u32 = 28;
 	const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
@@ -1365,7 +1371,8 @@ pub fn mark_storage_image_access(words: Vec<u32>) -> Vec<u32> {
 	const WRITE: u8 = 2;
 
 	let mut has = crate::HashSet::<(u32, u32)>::default();
-	let mut storage_images = crate::HashSet::<u32>::default();
+	let mut storage_images = crate::HashMap::<u32, u32>::default(); // image type -> declared format
+	let mut var_format: HashMap<u32, u32> = HashMap::default();
 	let (mut elem, mut pointee) = (HashMap::<u32, u32>::default(), HashMap::<u32, u32>::default());
 	let (mut set, mut binding) = (HashMap::<u32, u32>::default(), HashMap::<u32, u32>::default());
 	let mut vars: Vec<u32> = Vec::new();
@@ -1395,7 +1402,7 @@ pub fn mark_storage_image_access(words: Vec<u32>) -> Vec<u32> {
 				}
 				OP_MEMBER_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING | OP_MEMBER_DECORATE_STRING | 73 | 74 | 75 => last_annotation = i + n,
 				OP_TYPE_IMAGE if a.len() >= 8 && a[6] == 2 && a[2] != DIM_BUFFER && a[2] != DIM_SUBPASS_DATA => {
-					storage_images.insert(a[0]);
+					storage_images.insert(a[0], a[7]);
 				}
 				OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if a.len() >= 2 => {
 					elem.insert(a[0], a[1]);
@@ -1408,7 +1415,8 @@ pub fn mark_storage_image_access(words: Vec<u32>) -> Vec<u32> {
 					while let Some(&e) = elem.get(&t) {
 						t = e;
 					}
-					if storage_images.contains(&t) {
+					if let Some(&f) = storage_images.get(&t) {
+						var_format.insert(a[1], f);
 						vars.push(a[1]);
 						root.insert(a[1], a[1]);
 						used.insert(a[1], 0);
@@ -1473,6 +1481,16 @@ pub fn mark_storage_image_access(words: Vec<u32>) -> Vec<u32> {
 	let mut add = Vec::new();
 	for v in vars {
 		if has.contains(&(v, DEC_NON_WRITABLE)) || has.contains(&(v, DEC_NON_READABLE)) {
+			continue;
+		}
+		// the format the image will have (storage_image_formats' rule: a declared format is
+		// replaced only by one of the same kind)
+		let kind = |f: u32| if (21..=29).contains(&f) { 21 } else if (30..=39).contains(&f) { 30 } else { 4 };
+		let declared = var_format[&v];
+		let (s, b) = slot(v);
+		let bound = b.and_then(|b| formats.iter().find(|f| f.0 == s && f.1 == b)).map(|f| f.2).filter(|&f| declared == 0 || kind(f) == kind(declared));
+		let format = bound.unwrap_or(declared);
+		if format != 0 && by_slot[&slot(v)] != 0 && keep_rw(format) {
 			continue;
 		}
 		match by_slot[&slot(v)] {

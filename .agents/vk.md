@@ -622,7 +622,13 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   access to it atomic. Measured only on SwiftShader.
 - Storage images (2026-12-15): the translator gives each the access its
   uses need (`src/spirv.rs` mark_storage_image_access: DXC never marks
-  RWTexture NonReadable/NonWritable), and a bound view's format replaces
+  RWTexture NonReadable/NonWritable), except that one of a format the
+  stage may read and write (r32float/r32uint/r32sint, `texture-formats-tier2`'s
+  with that feature; not in vertex stages) stays read_write: a render pass
+  is one usage scope in WebGPU, where a pipeline's read-only use beside
+  another's write-only one is refused. A binding whose access or format
+  differs between a pipeline's stages (a vertex stage reads it, the
+  fragment stage writes it) refuses the pipeline, named. A bound view's format replaces
   a declared one of the same kind (UE 5.0 declares Rgba32f and binds
   rgba8unorm). An image a stage both reads and writes is refused, named,
   unless its format is r32float/r32uint/r32sint, or one of

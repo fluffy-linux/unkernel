@@ -43,7 +43,7 @@ const argVal = (name) => {
 // SPIR-V for the real-translator suite
 const naga = join(process.env.KW_BUILD ? resolve(process.env.KW_BUILD) : join(root, "vendor/build"), "vk/kwvk-naga.wasm");
 const spirv = {};
-const SHADERS = ["tri.vert", "tri.frag", "double.comp", "quad.vert", "quad.frag", "fs.vert", "ia.frag", "arr.frag", "store.comp", "flat.vert", "flat.frag", "wide.comp", "dead.comp", "barrier.comp", "shared512.comp", "shared512fn.comp", "earlyro.comp", "sgids.comp", "tbfetch.comp", "tbstore.comp", "rgba32f.comp", "rgba32frw.comp", "fbfetch.frag", "depthin.frag", "fbfetchms.frag", "layer.vert", "layer.geom", "layerbad.geom", "layer.frag"];
+const SHADERS = ["tri.vert", "tri.frag", "double.comp", "quad.vert", "quad.frag", "fs.vert", "ia.frag", "arr.frag", "store.comp", "flat.vert", "flat.frag", "wide.comp", "dead.comp", "barrier.comp", "shared512.comp", "shared512fn.comp", "earlyro.comp", "sgids.comp", "tbfetch.comp", "tbstore.comp", "rgba32f.comp", "rgba32frw.comp", "fbfetch.frag", "depthin.frag", "fbfetchms.frag", "layer.vert", "layer.geom", "layerbad.geom", "layer.frag", "simg.vert", "simgw.frag", "simgr.frag"];
 const work = await mkdtemp(join(tmpdir(), "kwvk-host-"));
 // glslangValidator, else vk/glslc.sh's glslc (vendor/toolchain/glslc)
 const glslc = join(root, "vendor/toolchain/glslc/bin/glslc");

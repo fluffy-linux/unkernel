@@ -160,6 +160,19 @@ for (const f of ["storagerw.comp.spv", "storagerw.comp.opt.spv"]) {
 	const acc = r?.bindings.sort((a, b) => a.binding - b.binding).map((b) => `${b.binding}:${b.format}:${b.access}`).join();
 	check(`${f}: read_write with texture-formats-tier2, a queried-only image read-only`, acc === "1:rgba32float:read-write,2:rgba8unorm:read-only" && has(r, /texture_storage_2d<rgba32float, ?read_write>/), acc);
 }
+// Images of formats the stage may read and write stay read_write (pipelines sharing a render pass), not in vertex stages.
+for (const f of ["storagefrag.frag.spv", "storagefrag.frag.opt.spv"]) {
+	const access = (r: any) => r?.bindings.filter((b: any) => b.kind === "storage-texture").sort((a: any, b: any) => a.binding - b.binding).map((b: any) => `${b.binding}:${b.format}:${b.access}`).join();
+	const a1 = access(run(f, f, { stage: "fragment", entryPoint: "main" }));
+	check(`${f}: an r32float image only written stays read-write, rgba8unorm write-only`, a1 === "0:r32float:read-write,1:rgba8unorm:write-only", a1);
+	const a2 = access(run(`${f}.tier2`, f, { stage: "fragment", entryPoint: "main", features: ["texture-formats-tier2"] }));
+	check(`${f}: with texture-formats-tier2 both read-write`, a2 === "0:r32float:read-write,1:rgba8unorm:read-write", a2);
+}
+for (const f of ["storagevert.vert.spv", "storagevert.vert.opt.spv"]) {
+	const r = run(f, f, { stage: "vertex", entryPoint: "main", features: ["texture-formats-tier2"] });
+	const b = r?.bindings.find((b) => b.kind === "storage-texture");
+	check(`${f}: an r32float image a vertex stage reads is read-only`, b?.access === "read-only", JSON.stringify(b));
+}
 
 const sh = run("shadow.frag", "shadow.frag.spv", { stage: "fragment", entryPoint: "main" });
 check("shadow.frag: depth texture + comparison sampler", has(sh, /texture_depth_2d/) && has(sh, /sampler_comparison/) && has(sh, /textureSampleCompare/));

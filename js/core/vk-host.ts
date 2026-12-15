@@ -987,6 +987,13 @@ export class Conn implements VkConnection {
 						if (b.group !== s) continue;
 						const prev = byWgsl.get(b.wgslBinding);
 						if (prev) {
+							// one layout entry serves every stage: a storage image's access (the
+							// translator derives it per stage) and format must agree across them
+							const e = prev.storageTexture && entryFromReflection(b, st.stage, dsl).storageTexture;
+							if (e && (e.access !== prev.storageTexture.access || e.format !== prev.storageTexture.format)) {
+								const name = (bits: number) => ["vertex", "fragment", "compute"].filter((_, i) => bits & [SS.VERTEX, SS.FRAGMENT, SS.COMPUTE][i]!).join(" and ");
+								throw new Error(`storage image at set ${s} binding ${b.binding ?? b.wgslBinding >> 1} is ${prev.storageTexture.access} ${prev.storageTexture.format} in the ${name(prev.visibility)} stage and ${e.access} ${e.format} in the ${name(st.stage)} stage: WebGPU wants one access and format across a pipeline's stages, and has no writable storage in vertex stages`);
+							}
 							prev.visibility |= st.stage;
 							continue;
 						}

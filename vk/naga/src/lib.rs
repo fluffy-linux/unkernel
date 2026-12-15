@@ -192,6 +192,10 @@ static NO_VALIDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 // texture-formats-tier2 feature (opts.features, the device's) for 12 more
 // formats. Others are refused here, naming the binding and the format,
 // rather than by WebGPU's layout check.
+// The formats above at their SPIR-V ImageFormat numbers (mark_storage_image_access).
+const RW_CORE_SPV: &[u32] = &[3, 24, 33];
+const RW_TIER2_SPV: &[u32] = &[15, 39, 29, 4, 32, 23, 38, 28, 9, 31, 22, 2, 30, 21, 1];
+
 fn read_write_storage_images(module: &naga::Module, features: &[String]) -> Result<(), String> {
 	const CORE: &[&str] = &["r32float", "r32uint", "r32sint"];
 	const TIER2: &[&str] = &[
@@ -271,7 +275,11 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::strip_google_hlsl(words);
 	let words = spirv::member_access_to_variables(words);
 	let words = spirv::mark_unwritten_buffers(words);
-	let words = spirv::mark_storage_image_access(words);
+	// images of formats this stage may read and write stay read_write (spirv.rs): not in vertex
+	// stages (WebGPU has no writable storage there)
+	let tier2 = o.features.iter().any(|f| f == "texture-formats-tier2");
+	let keep_rw = |f: u32| o.stage != naga::ShaderStage::Vertex && (RW_CORE_SPV.contains(&f) || (tier2 && RW_TIER2_SPV.contains(&f)));
+	let words = spirv::mark_storage_image_access(words, &o.storage_formats, &keep_rw);
 	let words = spirv::bake_spec_constants(words, &o.spec);
 	let words = spirv::fold_spec_ops(words);
 	let words = spirv::misc_fixes(words);

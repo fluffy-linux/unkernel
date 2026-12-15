@@ -1105,6 +1105,7 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	await flipHint(renderer, label, shaderBytes);
 	if (label === "spirv") await framebufferFetch(renderer, label, shaderBytes);
 	if (label === "spirv") await layered(renderer, label, shaderBytes);
+	if (label === "spirv") await storageAcrossStages(renderer, label, shaderBytes);
 }
 
 // --- layered rendering (js/core/vk-layer.ts): a pass-through geometry
@@ -1182,6 +1183,64 @@ async function layered(renderer, label, shaderBytes) {
 		check(`${label} a geometry stage that is not a pass-through: refused, named (VK_ERROR_FEATURE_NOT_PRESENT)`, /geometry stage of shader module 4: geometry shaders are unsupported.*opcode 142/.test(err?.message) && err.result === -8, err ? `${err.message} (${err.result})` : "created");
 		cl.conn.close();
 	}
+}
+
+// --- storage images whose access the translator derives per stage (DXC
+// marks none): one binding a vertex stage reads and the fragment stage
+// writes (WebGPU has no writable storage in vertex stages: refused, named),
+// and an r32float image one pipeline writes and another reads in the same
+// render pass (a render pass is one usage scope in WebGPU)
+async function storageAcrossStages(renderer, label, shaderBytes) {
+	const W = 8, H = 8;
+	const cl = new Client(renderer);
+	cl.chunky = false;
+	await cl.req({ op: "hello", version: 1, subgroupSize: 0 });
+	cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("fs.vert"));
+	cl.post({ op: "vkCreateShaderModule", id: 2 }, shaderBytes("simg.vert"));
+	cl.post({ op: "vkCreateShaderModule", id: 3 }, shaderBytes("simgw.frag"));
+	cl.post({ op: "vkCreateShaderModule", id: 4 }, shaderBytes("simgr.frag"));
+	cl.post({ op: "vkCreateDescriptorSetLayout", id: 5, bindings: [{ binding: 0, descriptorType: 3, descriptorCount: 1, stageFlags: 0x1 | 0x10 }] });
+	cl.post({ op: "vkCreatePipelineLayout", id: 6, setLayouts: [5] });
+	cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 });
+	cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+	cl.post({ op: "vkCreateImage", id: 12, imageType: 1, format: 100, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x8 | 0x1 });
+	cl.post({ op: "vkCreateImageView", id: 13, image: 12, viewType: 1, format: 100, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+	cl.post({ op: "vkCreateRenderPass", id: 14, attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+	cl.post({ op: "vkCreateFramebuffer", id: 15, renderPass: 14, attachments: [11], width: W, height: H, layers: 1 });
+	cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 16, layout: 5 }] });
+	cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 16, dstBinding: 0, descriptorType: 3, imageInfo: [{ sampler: 0, imageView: 13, imageLayout: 1 }] }] });
+	const pipeline = (id, vs, fs) =>
+		cl.req({
+			op: "vkCreateGraphicsPipelines", id, layout: 6, renderPass: 14, subpass: 0,
+			viewportState: { viewports: [{ x: 0, y: 0, width: W, height: H, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: W, height: H } }] },
+			stages: [{ stage: 1, module: vs, pName: "main" }, { stage: 0x10, module: fs, pName: "main" }],
+			vertexInputState: {}, inputAssemblyState: { topology: 3 }, rasterizationState: { cullMode: 0 }, multisampleState: { rasterizationSamples: 1 }, colorBlendState: { attachments: [{ colorWriteMask: 15 }] },
+		}).then(() => "made", (e) => e.message);
+	const vsfs = await pipeline(20, 2, 3);
+	check(`${label} storage image read by the vertex stage and written by the fragment stage: refused, named`, /set 0 binding 0.*vertex.*fragment/.test(vsfs) && !cl.closedByHost, vsfs);
+	const pw = await pipeline(21, 1, 3);
+	const pr = await pipeline(22, 1, 4);
+	let got = `${pw} / ${pr}`;
+	if (pw === "made" && pr === "made") {
+		cl.post({ op: "vkCreateBuffer", id: 30, size: 256 * H, usage: 0x2 });
+		const draw = { c: "vkCmdDraw", vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0 };
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 14, framebuffer: 15, clearValues: [{ color: { float32: [0, 0, 0, 1] } }] },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 0, layout: 6, firstSet: 0, descriptorSets: [16] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 21 }, draw,
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 22 }, draw,
+			{ c: "vkCmdEndRenderPass" },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 12, dstBuffer: 30, regions: [{ bufferOffset: 0, bufferRowLength: 0, imageSubresource: { aspectMask: 1, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: W, height: H, depth: 1 } }] },
+		] });
+		try {
+			const f = new Float32Array((await cl.req({ op: "readBuffer", buffer: 30, offset: 0, size: W * H * 4 })).bin.slice().buffer);
+			got = f.every((v) => v === 0.5) ? "ok" : `image ${[...f.slice(0, 4)]}`;
+		} catch (e) {
+			got = e.message;
+		}
+	}
+	check(`${label} r32float storage image written by one pipeline and read by another in one render pass`, got === "ok" && !cl.lost, `${got}; lost ${cl.lost}`);
+	cl.conn.close();
 }
 
 /**
