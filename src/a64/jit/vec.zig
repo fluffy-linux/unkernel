@@ -3652,8 +3652,6 @@ const f64x2_ceil: u32 = 0x74;
 const f64x2_floor: u32 = 0x75;
 const f64x2_trunc: u32 = 0x7a;
 const f64x2_nearest: u32 = 0x94;
-const f64x2_extract: u32 = 0x21;
-const f64x2_replace: u32 = 0x22;
 
 fn isSc(v: V) bool {
     return v.sh == 1;
@@ -3822,7 +3820,7 @@ fn emitFpCvti(e: *Emit, v: V, at: At) void {
         k128(e, 0, 0);
         for (0..2) |i| {
             e.get(r_loc);
-            e.vlane(f64x2_extract, @intCast(i));
+            e.vlane(cm.S.f64x2_extract_lane, @intCast(i));
             e.op(if (unsigned) W.i64_trunc_f64_u else W.i64_trunc_f64_s);
             e.vlane(cm.S.i64x2_replace_lane, @intCast(i));
         }
@@ -3881,7 +3879,7 @@ fn emitFpCvtf2(e: *Emit, v: V, at: At) void {
     for (0..2) |i| {
         e.get(lu + @as(u32, @intCast(i)));
         e.op(if (unsigned) W.f64_convert_i64_u else W.f64_convert_i64_s);
-        e.vlane(f64x2_replace, @intCast(i));
+        e.vlane(cm.S.f64x2_replace_lane, @intCast(i));
     }
     cm.setV(e, v.d);
     e.get(lw);
