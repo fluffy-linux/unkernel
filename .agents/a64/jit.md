@@ -408,14 +408,17 @@ MSR FPSR. So a module with a level has no MSR of them, and inside one
 call of it nothing changes FPCR or clears an FPSR flag: interpreter calls
 only OR flags in, and the kernel runs only after the module returns. A member with FADD,
 FSUB, FMUL, FNMUL, FDIV, FSQRT, fused FMADD/FMSUB/FNMADD/FNMSUB (where
-`jc.fma_ok`) or FADD, FSUB, FMUL, FDIV .2d checks the level's FPCR and
-FPSR bits once where it starts
-(`fpEntry`: one load and branch; a failure hands op 0 back), and those
+`jc.fma_ok`), FADD, FSUB, FMUL, FDIV .2d or fused FMLA/FMLS (vector and
+by element, Q = 1) checks the level's FPCR and FPSR bits once where it
+starts (`fpEntry`: one load and branch; a failure hands op 0 back), and those
 ops then test only their result: at level 1 a result in range or an
-exact zero (fused FMADD also an exact cancellation, as in `fmaFused`), at
+exact zero (fused FMADD also an exact cancellation, as in `fmaFused`;
+FMLA: in every lane, a zero from a zero addend and a zero factor), at
 level 2 that it is no NaN (Arm's payload); scalar FADD to FSQRT keep
 `fpDomain`'s V-register form and fused FMADD `fmaFused`'s, without their
-FPCR/FPSR test and cold paths. Anything else hands the op back. Each failure counts against
+FPCR/FPSR test and cold paths. Anything else hands the op back. A run of grouped .4s ops
+(`emitFpRun`) in such a member skips its FPCR and FPSR.IXC test. Each
+failure counts against
 the module (`fpFail`, `jc.fpHandBack`); at 16 the module is freed and its
 blocks are compiled again, when hot, one level lower (`jc.fpCap`, 1024
 pcs per CPU, direct-mapped: an evicted cap lets a block start at level 2
