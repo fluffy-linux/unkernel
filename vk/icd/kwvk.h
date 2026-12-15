@@ -257,9 +257,18 @@ struct kw_cmdbuf {
 	struct kw_dset *sets[2][KW_MAX_SETS];
 	uint32_t dyn[2][KW_MAX_SETS][KW_MAX_DYN]; /* their dynamic offsets */
 	uint32_t ndyn[2][KW_MAX_SETS];
+	/* vkCmdSetEvent / vkCmdResetEvent, in order: applied when the submit
+	 * is done, as fences signal (icd.c, Events) */
+	struct kw_evop *evops;
+	size_t nevops, capevops;
 	/* recorded something the host cannot run (an unusable pipeline, a
 	 * non-zero dispatch base, ...): submitting it loses the device */
 	char bad[384];
+};
+struct kw_event;
+struct kw_evop {
+	struct kw_event *ev;
+	int set;
 };
 struct kw_cmdpool {
 	struct kw_cmdbuf *bufs;

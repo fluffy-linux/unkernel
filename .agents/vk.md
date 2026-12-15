@@ -172,7 +172,7 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   the translator on `test/vk/guest/double.comp` (skipped without
   `kwvk-naga.wasm`).
 - `node test/vk/host/check.mjs`: the host renderer alone in headless Chrome
-  with a fake client (171 cases, the failures that must reach the guest
+  with a fake client (205 cases, the failures that must reach the guest
   included: refused and unusable pipelines, lost devices; a pipeline made
   with its read-only buffers kept and dispatched with them in a buffer it
   also writes; a 512-wide shared-memory reduction on 256 invocations;
@@ -256,6 +256,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   released in order by another thread's vkSignalSemaphore or an earlier
   held submit, wait-idle across a release, wait any and all, timeouts,
   device loss with a held submit, and the inter-stage limit per engine),
+  events set and reset by command buffers (primary and secondary) seen by
+  vkGetEventStatus alone,
   c (`vkcube --wsi wayland`
   under `weston --backend=headless --renderer=pixman --debug`, started by
   the page's `/usr/local/bin/kwvk-wl CMD`; then a running vkcube's frame
@@ -323,7 +325,7 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   RX 9070 XT (RADV, adapter "amd" "rdna-4"): `texture-formats-tier2`,
   `shader-f16`, `subgroups`, 1024 invocations per workgroup, 48 sampled
   textures and 16 storage buffers per stage, no ASTC; transferToImageBitmap
-  keeps the device. host/check.mjs passes 168 of 168 there (171 of 171 on
+  keeps the device. host/check.mjs passes 202 of 202 there (205 of 205 on
   SwiftShader: the 256-invocation refusals and the ASTC copies do not
   apply), vk/naga/test/run.ts 399 of 399 there, 393 of 393 on SwiftShader.
 
@@ -726,8 +728,7 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   of triangle fans drawn as lists (indexed fans are rewritten as lists
   before their render pass), CLAMP_TO_BORDER as clamp-to-edge,
   unnormalizedCoordinates ignored, timestamps inside render passes read 0,
-  multiview rendering to layer 0 only. Not logged: events set by a command
-  buffer never reach vkGetEventStatus.
+  multiview rendering to layer 0 only.
 - Subpasses without attachments (2026-12-15; draws that only write
   storage, and UE 5.0's empty render passes): WebGPU wants an attachment,
   so such a subpass (or vkCmdBeginRendering without one, the render
@@ -774,11 +775,11 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
 - Unreal Engine 5.0 (IslandScene, `-featureleveles31`, 2026-12-15): its
   main menu presents the frame native RADV shows, pixel for pixel on the
   RX 9070 XT, within 2% per channel on SwiftShader; its level beach01
-  runs only with `r.AllowOcclusionQueries 0`: with occlusion queries
-  (UE single-threaded, one guest CPU) it presents 5 frames, then logs
-  "Timed out while waiting for GPU to catch up on occlusion results"
-  every 0.5 s and draws nothing more, where natively on one CPU it runs
-  (cause not found: no vkGetQueryPoolResults is made for the pool).
+  matches native but for the idle animation. UE (single-threaded on one
+  guest CPU) polls vkGetEventStatus on an event its command buffer sets
+  before it reads occlusion results: events set by command buffers take
+  effect as fences signal (at the submit, or at its reply where it may
+  write host-visible memory; `test/vk/guest/vk-events.c`).
 - Open in the host (2026-11-28): block-compressed images whose base size
   is not a whole number of blocks (Vulkan allows a 6x6 BC image) fail at
   creation, as WebGPU wants whole blocks; a storage or uniform binding at

@@ -2519,6 +2519,16 @@ struct kw_sem {
 struct kw_tlsig {
 	struct kw_sem *sem; /* NULL: destroyed since */
 	uint64_t value;
+	struct kw_event *ev; /* instead of sem: an event command buffers set (value 1) or reset (0) */
+};
+/* Events (vkCmdSetEvent, vkCmdResetEvent) follow the timeline values' rule:
+ * a submit's event commands take effect at the submit, or at its reply
+ * where it may write host-visible memory (a tl entry like its values', in
+ * command order); vkGetEventStatus reads back mapped memory as a fence
+ * wait does once the event is set. `pend` counts the entries still due. */
+struct kw_event {
+	int set;
+	int pend;
 };
 struct kw_tlpend {
 	struct kw_tlpend *next;
@@ -2549,6 +2559,18 @@ static void sem_raise(struct kw_sem *sem, uint64_t v)
 		sem->value = v;
 }
 
+/* sem_mu held: a signal reached (a timeline value, or an event command; due: it was counted in pend) */
+static void tlsig_apply(const struct kw_tlsig *s, int due)
+{
+	if (s->ev) {
+		s->ev->set = (int)s->value;
+		if (due)
+			s->ev->pend--;
+	} else {
+		sem_raise(s->sem, s->value);
+	}
+}
+
 /* sem_mu held: every submit up to `seq` is done, so the values of the tl
  * entries up to it are reached (in queue order); entries whose reply was
  * taken as well are dropped */
@@ -2558,7 +2580,7 @@ static void tl_reach_locked(struct kw_device *d, uint64_t seq)
 	for (struct kw_tlpend **pp = &d->tl, *e; (e = *pp) && e->seq <= seq;) {
 		if (!e->reached) {
 			for (uint32_t k = 0; k < e->n; k++)
-				sem_raise(e->sig[k].sem, e->sig[k].value);
+				tlsig_apply(&e->sig[k], 1);
 			e->reached = any = 1;
 		}
 		if (!e->r && !e->claimed) {
@@ -2682,29 +2704,72 @@ static API void CALL kw_vkDestroySemaphore(VkDevice dh, VkSemaphore s, const VkA
 static API VkResult CALL kw_vkCreateEvent(VkDevice d, const VkEventCreateInfo *ci, const VkAllocationCallbacks *a, VkEvent *out)
 {
 	(void)d, (void)ci, (void)a;
-	*out = (VkEvent)(uintptr_t)calloc(1, sizeof(int));
+	struct kw_event *ev = calloc(1, sizeof *ev);
+	if (!ev)
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	*out = (VkEvent)(uintptr_t)ev;
 	return VK_SUCCESS;
 }
-static API void CALL kw_vkDestroyEvent(VkDevice d, VkEvent e, const VkAllocationCallbacks *a)
+static API void CALL kw_vkDestroyEvent(VkDevice dh, VkEvent e, const VkAllocationCallbacks *a)
 {
-	(void)d, (void)a;
-	free(HANDLE(void, e));
+	(void)a;
+	struct kw_event *ev = HANDLE(struct kw_event, e);
+	struct kw_device *d = DEV(dh);
+	if (!ev)
+		return;
+	/* work that sets it may not have been answered yet: forget it there */
+	pthread_mutex_lock(&sem_mu);
+	if (ev->pend && d)
+		for (struct kw_tlpend *t = d->tl; t; t = t->next)
+			for (uint32_t k = 0; k < t->n; k++)
+				if (t->sig[k].ev == ev) {
+					t->sig[k].ev = NULL;
+					t->sig[k].sem = NULL;
+				}
+	pthread_mutex_unlock(&sem_mu);
+	free(ev);
 }
-static API VkResult CALL kw_vkGetEventStatus(VkDevice d, VkEvent e)
+static API VkResult CALL kw_vkGetEventStatus(VkDevice dh, VkEvent e)
 {
-	(void)d;
-	return *HANDLE(int, e) ? VK_EVENT_SET : VK_EVENT_RESET;
+	struct kw_device *d = DEV(dh);
+	struct kw_event *ev = HANDLE(struct kw_event, e);
+	/* the replies that have come; an event set by a submit still due waits
+	 * up to 1 ms for the next one (an app spinning here keeps an inline-mode
+	 * host from answering, as for vkGetFenceStatus) */
+	link_poll(d->link, 0);
+	inflight_reap(d, KW_INFLIGHT);
+	tl_poll(d);
+	pthread_mutex_lock(&sem_mu);
+	int set = ev->set, pend = ev->pend;
+	pthread_mutex_unlock(&sem_mu);
+	if (!set && pend && !d->link->dead) {
+		tl_take(d, 1000000);
+		tl_poll(d);
+		pthread_mutex_lock(&sem_mu);
+		set = ev->set;
+		pthread_mutex_unlock(&sem_mu);
+	}
+	/* what the work before it wrote to mapped memory, as at a fence wait */
+	if (set && !d->link->dead)
+		kw_readback(d, NULL);
+	if (d->link->dead)
+		return VK_ERROR_DEVICE_LOST;
+	return set ? VK_EVENT_SET : VK_EVENT_RESET;
 }
 static API VkResult CALL kw_vkSetEvent(VkDevice d, VkEvent e)
 {
 	(void)d;
-	*HANDLE(int, e) = 1;
+	pthread_mutex_lock(&sem_mu);
+	HANDLE(struct kw_event, e)->set = 1;
+	pthread_mutex_unlock(&sem_mu);
 	return VK_SUCCESS;
 }
 static API VkResult CALL kw_vkResetEvent(VkDevice d, VkEvent e)
 {
 	(void)d;
-	*HANDLE(int, e) = 0;
+	pthread_mutex_lock(&sem_mu);
+	HANDLE(struct kw_event, e)->set = 0;
+	pthread_mutex_unlock(&sem_mu);
 	return VK_SUCCESS;
 }
 
@@ -2821,6 +2886,7 @@ static void cb_reset(struct kw_cmdbuf *cb)
 	jb_reset(&cb->cmds);
 	cb->nwritten = 0;
 	cb->nreads = 0;
+	cb->nevops = 0;
 	memset(cb->pipe, 0, sizeof cb->pipe);
 	memset(cb->sets, 0, sizeof cb->sets);
 	memset(cb->ndyn, 0, sizeof cb->ndyn);
@@ -2852,6 +2918,7 @@ static void cb_free(struct kw_cmdbuf *cb)
 	jb_free(&cb->cmds);
 	free(cb->written);
 	free(cb->reads);
+	free(cb->evops);
 	free(cb);
 }
 
@@ -3443,11 +3510,14 @@ static API void CALL kw_vkCmdPushConstants(VkCommandBuffer c, VkPipelineLayout l
 	JS(b, "}");
 }
 
+static void cb_evop(struct kw_cmdbuf *cb, struct kw_event *ev, int set);
 static API void CALL kw_vkCmdExecuteCommands(VkCommandBuffer c, uint32_t n, const VkCommandBuffer *cbs)
 {
 	struct kw_cmdbuf *p = CB(c);
 	for (uint32_t i = 0; i < n; i++) {
 		struct kw_cmdbuf *s = CB(cbs[i]);
+		for (size_t k = 0; k < s->nevops; k++)
+			cb_evop(p, s->evops[k].ev, s->evops[k].set);
 		if (!s->cmds.n)
 			continue;
 		if (p->cmds.n)
@@ -3470,8 +3540,30 @@ static API void CALL kw_vkCmdPipelineBarrier(VkCommandBuffer c, VkPipelineStageF
 {
 	(void)c, (void)s, (void)d, (void)f, (void)a, (void)b, (void)bc, (void)bb, (void)ic, (void)ib;
 }
-static API void CALL kw_vkCmdSetEvent(VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s) { (void)c, (void)e, (void)s; }
-static API void CALL kw_vkCmdResetEvent(VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s) { (void)c, (void)e, (void)s; }
+static void cb_evop(struct kw_cmdbuf *cb, struct kw_event *ev, int set)
+{
+	if (!ev)
+		return;
+	if (cb->nevops == cb->capevops) {
+		size_t cap = cb->capevops ? cb->capevops * 2 : 4;
+		struct kw_evop *p = realloc(cb->evops, cap * sizeof *p);
+		if (!p)
+			abort();
+		cb->evops = p;
+		cb->capevops = cap;
+	}
+	cb->evops[cb->nevops++] = (struct kw_evop){ev, set};
+}
+static API void CALL kw_vkCmdSetEvent(VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s)
+{
+	(void)s;
+	cb_evop(CB(c), HANDLE(struct kw_event, e), 1);
+}
+static API void CALL kw_vkCmdResetEvent(VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s)
+{
+	(void)s;
+	cb_evop(CB(c), HANDLE(struct kw_event, e), 0);
+}
 static API void CALL kw_vkCmdWaitEvents(VkCommandBuffer c, uint32_t n, const VkEvent *e, VkPipelineStageFlags s, VkPipelineStageFlags d,
 	uint32_t a, const VkMemoryBarrier *b, uint32_t bc, const VkBufferMemoryBarrier *bb, uint32_t ic, const VkImageMemoryBarrier *ib)
 {
@@ -3593,17 +3685,28 @@ static void tl_reached(struct kw_device *d, uint64_t seq)
  * Sends one vkQueueSubmit of the command buffers, signalling the timeline
  * values `sig` and the fence f; under q_mu, in queue order.
  */
-static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint32_t ncb, const struct kw_tlsig *sig, uint32_t nsig, struct kw_fence *f)
+static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint32_t ncb, const struct kw_tlsig *sig_in, uint32_t nsig_in, struct kw_fence *f)
 {
 	if (f && f->r)
 		fence_complete(d, f);
+	/* the values signalled, then the command buffers' event commands in order */
+	uint32_t nsig = nsig_in;
+	for (uint32_t k = 0; k < ncb; k++)
+		nsig += (uint32_t)cbs[k]->nevops;
 	struct kw_tlpend *e = NULL;
+	const struct kw_tlsig *sig = sig_in;
 	if (nsig) {
 		e = calloc(1, sizeof *e + nsig * sizeof *sig);
 		if (!e)
 			abort();
 		e->n = nsig;
-		memcpy(e->sig, sig, nsig * sizeof *sig);
+		if (nsig_in)
+			memcpy(e->sig, sig_in, nsig_in * sizeof *sig_in);
+		uint32_t m = nsig_in;
+		for (uint32_t k = 0; k < ncb; k++)
+			for (size_t i = 0; i < cbs[k]->nevops; i++)
+				e->sig[m++] = (struct kw_tlsig){NULL, (uint64_t)cbs[k]->evops[i].set, cbs[k]->evops[i].ev};
+		sig = e->sig;
 	}
 	/* mark GPU-written buffers and send under one lock, so no readback
 	 * (another thread's fence wait) slips between: it would read the data
@@ -3684,6 +3787,9 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 			if (sig[k].sem && sig[k].value > sig[k].sem->submitted)
 				sig[k].sem->submitted = sig[k].value;
 		if (slow) {
+			for (uint32_t k = 0; k < nsig; k++)
+				if (sig[k].ev)
+					sig[k].ev->pend++;
 			struct kw_tlpend **pp = &d->tl;
 			while (*pp)
 				pp = &(*pp)->next;
@@ -3691,7 +3797,7 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 		} else {
 			/* reached at the submit, as are the values of earlier submits */
 			for (uint32_t k = 0; k < nsig; k++)
-				sem_raise(sig[k].sem, sig[k].value);
+				tlsig_apply(&sig[k], 0);
 			free(e);
 			tl_reach_locked(d, seq);
 		}
