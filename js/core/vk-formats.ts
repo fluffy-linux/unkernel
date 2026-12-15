@@ -12,6 +12,8 @@ export const CAP_BLEND = 8;
 export const CAP_DEPTH = 16;
 export const CAP_STORAGE = 32;
 export const CAP_VERTEX = 64;
+/** a linear-tiling image of the format (vk/PROTOCOL.md, Amendments, "Linear-tiling images") */
+export const CAP_LINEAR = 128;
 
 export interface VkFormatInfo {
 	vk: number;
@@ -159,9 +161,20 @@ export function formatCaps(info: VkFormatInfo, features: { has(name: string): bo
 		if (features.has("rg11b10ufloat-renderable") && t === "rg11b10ufloat") caps |= CAP_COLOR | CAP_BLEND;
 		if (features.has("bgra8unorm-storage") && t === "bgra8unorm") caps |= CAP_STORAGE;
 		if (features.has("texture-formats-tier1") && TIER1_STORAGE.has(t)) caps |= CAP_STORAGE;
+		if (linearFormat(info) && caps & CAP_SAMPLED) caps |= CAP_LINEAR;
 	}
 	if (info.vtx) caps |= CAP_VERTEX;
 	return caps;
+}
+
+/**
+ * Whether a linear-tiling image of the format can keep its texels in a
+ * buffer with the bytes Vulkan gives them: an uncompressed colour format
+ * whose WebGPU texel has the Vulkan texel's bytes (every such entry of the
+ * table; depth and stencil formats are not copied as their Vulkan bytes).
+ */
+export function linearFormat(info: VkFormatInfo): boolean {
+	return !!info.tex && info.bw === 1 && info.bh === 1 && (info.kind === "float" || info.kind === "uint" || info.kind === "sint");
 }
 
 /** The hello reply's "formats" object. */

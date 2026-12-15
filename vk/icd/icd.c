@@ -624,9 +624,22 @@ static VkFormatFeatureFlags fmt_features(uint32_t c)
 		f |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
 	if (c & 32)
 		f |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-	if (c & ~64u)
+	if (c & ~(64u | 128u))
 		f |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 	return f;
+}
+
+/* what a linear-tiling image of a format with caps bit 128 can do: be
+ * sampled, copied and blitted from (vk/PROTOCOL.md, Amendments,
+ * "Linear-tiling images"); nothing without the bit (an older host) */
+#define KW_CAP_LINEAR 128u
+#define KW_LINEAR_FEATURES (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | \
+	VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)
+#define KW_LINEAR_USAGE (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+static int linear_ok(uint32_t c, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags)
+{
+	return (c & KW_CAP_LINEAR) && type == VK_IMAGE_TYPE_2D && !(usage & ~KW_LINEAR_USAGE) &&
+	       !(flags & ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
 }
 
 static API void CALL kw_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties *out)
@@ -634,6 +647,8 @@ static API void CALL kw_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice pd,
 	uint32_t c = (fmt > 0 && fmt < 256) ? PD(pd)->fmtcaps[fmt] : 0;
 	memset(out, 0, sizeof *out);
 	out->optimalTilingFeatures = fmt_features(c);
+	if (c & KW_CAP_LINEAR)
+		out->linearTilingFeatures = out->optimalTilingFeatures & KW_LINEAR_FEATURES;
 	if (c & 64)
 		out->bufferFeatures = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
 	uint8_t t = (fmt > 0 && fmt < 256) ? PD(pd)->texelcaps[fmt] : 0;
@@ -651,6 +666,17 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	struct kw_physical_device *pd = PD(pdh);
 	uint32_t c = (fmt > 0 && fmt < 256) ? pd->fmtcaps[fmt] : 0;
 	memset(out, 0, sizeof *out);
+	if (tiling == VK_IMAGE_TILING_LINEAR) {
+		/* 2D, one mip level, one layer, one sample */
+		if (!linear_ok(c, type, usage, flags))
+			return VK_ERROR_FORMAT_NOT_SUPPORTED;
+		const VkPhysicalDeviceLimits *l = &pd->props.limits;
+		out->maxExtent = (VkExtent3D){l->maxImageDimension2D, l->maxImageDimension2D, 1};
+		out->maxMipLevels = out->maxArrayLayers = 1;
+		out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+		out->maxResourceSize = 1ull << 31;
+		return VK_SUCCESS;
+	}
 	(void)flags;
 	if (tiling != VK_IMAGE_TILING_OPTIMAL || !(c & ~64u))
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -1262,9 +1288,11 @@ static API VkResult CALL kw_vkBindBufferMemory2(VkDevice d, uint32_t n, const Vk
 		kw_vkBindBufferMemory(d, b[i].buffer, b[i].memory, b[i].memoryOffset);
 	return VK_SUCCESS;
 }
+static API VkResult CALL kw_vkBindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o);
 static API VkResult CALL kw_vkBindImageMemory2(VkDevice d, uint32_t n, const VkBindImageMemoryInfo *b)
 {
-	(void)d, (void)n, (void)b;
+	for (uint32_t i = 0; i < n; i++)
+		kw_vkBindImageMemory(d, b[i].image, b[i].memory, b[i].memoryOffset);
 	return VK_SUCCESS;
 }
 static API void CALL kw_vkGetDeviceQueue2(VkDevice d, const VkDeviceQueueInfo2 *i, VkQueue *q)
@@ -1287,6 +1315,61 @@ uint32_t kw_create_image_msg(struct kw_device *d, const VkImageCreateInfo *ci)
 	return id;
 }
 
+/*
+ * A linear-tiling image (vk/PROTOCOL.md, Amendments, "Linear-tiling
+ * images"): the host makes the texture and a buffer of its texels, rows
+ * rowPitch bytes apart, and keeps the two in step; here the buffer is a
+ * kw_buffer like any other (bound with the image, its CPU writes sent at
+ * every submit, read back once a copy, blit, clear or resolve wrote it).
+ */
+static VkResult create_linear(struct kw_device *d, const VkImageCreateInfo *ci, VkImage *out)
+{
+	uint32_t id = link_id(d->link), bid = link_id(d->link);
+	struct jb j = {0};
+	jb_printf(&j, "{\"op\":\"vkCreateImage\",\"id\":%u,\"flags\":%u,\"imageType\":%u,\"format\":%u,\"extent\":", id, ci->flags,
+		  ci->imageType, ci->format);
+	j_ext3(&j, ci->extent);
+	jb_printf(&j, ",\"mipLevels\":1,\"arrayLayers\":1,\"samples\":1,\"tiling\":1,\"usage\":%u,\"sharingMode\":%u,\"initialLayout\":%u,\"linearBuffer\":%u}",
+		  ci->usage, ci->sharingMode, ci->initialLayout, bid);
+	struct kw_reply *rep = link_call(d->link, &j, NULL, 0);
+	jb_free(&j);
+	if (!rep)
+		return VK_ERROR_DEVICE_LOST;
+	const char *e = js_get(rep->json, "err");
+	double pitch = js_num(js_get(rep->json, "rowPitch"), 0), size = js_num(js_get(rep->json, "size"), 0);
+	if (e || !(pitch > 0) || !(size > 0)) {
+		char why[512] = "no row pitch";
+		if (e)
+			js_strcpy(e, why, sizeof why);
+		kw_err("vkCreateImage: a linear-tiling image of format %u, %ux%u: %s: VK_ERROR_FORMAT_NOT_SUPPORTED", ci->format, ci->extent.width,
+		       ci->extent.height, why);
+		reply_free(rep);
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	}
+	reply_free(rep);
+	struct kw_buffer *b = calloc(1, sizeof *b);
+	struct kw_image *im = calloc(1, sizeof *im);
+	if (!b || !im)
+		abort();
+	b->id = bid;
+	b->size = (VkDeviceSize)size;
+	b->usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	b->linear = 1;
+	pthread_mutex_lock(&d->mu);
+	b->next = d->buffers;
+	if (d->buffers)
+		d->buffers->prev = b;
+	d->buffers = b;
+	pthread_mutex_unlock(&d->mu);
+	im->id = id;
+	im->format = ci->format;
+	im->extent = ci->extent;
+	im->lin = b;
+	im->pitch = (uint32_t)pitch;
+	*out = (VkImage)(uintptr_t)im;
+	return VK_SUCCESS;
+}
+
 static API VkResult CALL kw_vkCreateImage(VkDevice dh, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out)
 {
 	(void)a;
@@ -1296,6 +1379,9 @@ static API VkResult CALL kw_vkCreateImage(VkDevice dh, const VkImageCreateInfo *
 		kw_err("vkCreateImage: format %u is not supported (no format features): VK_ERROR_FORMAT_NOT_SUPPORTED", ci->format);
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	}
+	if (ci->tiling == VK_IMAGE_TILING_LINEAR && linear_ok(caps, ci->imageType, ci->usage, ci->flags) && ci->mipLevels == 1 &&
+	    ci->arrayLayers == 1 && ci->samples == VK_SAMPLE_COUNT_1_BIT)
+		return create_linear(d, ci, out);
 	/* kept working as optimal (right while the app only renders to, copies
 	 * or samples it), but the memory the CPU maps is not the texels */
 	if (ci->tiling != VK_IMAGE_TILING_OPTIMAL)
@@ -1314,13 +1400,19 @@ static API void CALL kw_vkDestroyImage(VkDevice dh, VkImage ih, const VkAllocati
 	struct kw_image *im = HANDLE(struct kw_image, ih);
 	if (!im || im->swapchain)
 		return;
+	if (im->lin)
+		kw_vkDestroyBuffer(dh, (VkBuffer)(uintptr_t)im->lin, NULL);
 	destroy_id(DEV(dh), im->id);
 	free(im);
 }
 
 static API void CALL kw_vkGetImageMemoryRequirements(VkDevice d, VkImage i, VkMemoryRequirements *r)
 {
-	(void)d, (void)i;
+	struct kw_image *im = HANDLE(struct kw_image, i);
+	if (im && im->lin) { /* its texels: host-visible memory for the CPU to read or write */
+		kw_vkGetBufferMemoryRequirements(d, (VkBuffer)(uintptr_t)im->lin, r);
+		return;
+	}
 	r->size = 256;
 	r->alignment = 256;
 	r->memoryTypeBits = 3;
@@ -1328,7 +1420,9 @@ static API void CALL kw_vkGetImageMemoryRequirements(VkDevice d, VkImage i, VkMe
 
 static API VkResult CALL kw_vkBindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o)
 {
-	(void)d, (void)i, (void)m, (void)o;
+	struct kw_image *im = HANDLE(struct kw_image, i);
+	if (im && im->lin)
+		return kw_vkBindBufferMemory(d, (VkBuffer)(uintptr_t)im->lin, m, o);
 	return VK_SUCCESS;
 }
 
@@ -1337,10 +1431,20 @@ static API void CALL kw_vkGetImageSubresourceLayout(VkDevice d, VkImage ih, cons
 	(void)d, (void)s;
 	struct kw_image *im = HANDLE(struct kw_image, ih);
 	memset(l, 0, sizeof *l);
+	if (im->lin) { /* the host's layout of the texels (one level, one layer) */
+		l->rowPitch = im->pitch;
+		l->size = im->lin->size;
+		l->depthPitch = l->arrayPitch = l->size;
+		return;
+	}
 	l->rowPitch = im->extent.width * 4;
 	l->size = l->rowPitch * im->extent.height;
 	l->depthPitch = l->arrayPitch = l->size;
 }
+
+/* a command writes the image: a linear one's texels are read back after it */
+static void cb_written(struct kw_cmdbuf *cb, struct kw_buffer *b);
+static void image_written(VkCommandBuffer c, VkImage ih);
 
 static API void CALL kw_vkGetImageSparseMemoryRequirements(VkDevice d, VkImage i, uint32_t *n, VkSparseImageMemoryRequirements *r)
 {
@@ -3026,6 +3130,12 @@ static void cb_written_range(struct kw_cmdbuf *cb, struct kw_buffer *b, uint64_t
 	cb_list_add(&cb->written, &cb->nwritten, &cb->capwritten, b, lo, hi);
 }
 static void cb_written(struct kw_cmdbuf *cb, struct kw_buffer *b) { cb_written_range(cb, b, 0, KW_WHOLE); }
+static void image_written(VkCommandBuffer c, VkImage ih)
+{
+	struct kw_image *im = HANDLE(struct kw_image, ih);
+	if (im && im->lin)
+		cb_written((struct kw_cmdbuf *)c, im->lin);
+}
 /* the GPU may read [lo, hi) of b: flushed at submit (when host-visible) */
 static void cb_read_range(struct kw_cmdbuf *cb, struct kw_buffer *b, uint64_t lo, uint64_t hi)
 {
@@ -3354,6 +3464,7 @@ static API void CALL kw_vkCmdCopyImage(VkCommandBuffer c, VkImage src, VkImageLa
 		JS(b, "}");
 	}
 	JS(b, "]}");
+	image_written(c, dst);
 }
 
 static API void CALL kw_vkCmdBlitImage(VkCommandBuffer c, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n,
@@ -3377,6 +3488,7 @@ static API void CALL kw_vkCmdBlitImage(VkCommandBuffer c, VkImage src, VkImageLa
 		JS(b, "]}");
 	}
 	jb_printf(b, "],\"filter\":%u}", filter);
+	image_written(c, dst);
 }
 
 static void j_bic(struct jb *b, const VkBufferImageCopy *r, uint32_t n)
@@ -3403,6 +3515,7 @@ static API void CALL kw_vkCmdCopyBufferToImage(VkCommandBuffer c, VkBuffer src, 
 	/* from each region's bufferOffset to the end (as vkCmdCopyImageToBuffer's writes) */
 	for (uint32_t i = 0; i < n; i++)
 		cb_read_range(CB(c), HANDLE(struct kw_buffer, src), r[i].bufferOffset, KW_WHOLE);
+	image_written(c, dst);
 }
 
 static API void CALL kw_vkCmdCopyImageToBuffer(VkCommandBuffer c, VkImage src, VkImageLayout sl, VkBuffer dst, uint32_t n, const VkBufferImageCopy *r)
@@ -3451,6 +3564,7 @@ static API void CALL kw_vkCmdClearColorImage(VkCommandBuffer c, VkImage im, VkIm
 	jb_printf(b, ",\"image\":%u,\"imageLayout\":%u,\"color\":", OID(im), l);
 	j_ccolor(b, col);
 	j_ranges(b, r, n);
+	image_written(c, im);
 }
 
 static API void CALL kw_vkCmdClearDepthStencilImage(VkCommandBuffer c, VkImage im, VkImageLayout l, const VkClearDepthStencilValue *ds, uint32_t n, const VkImageSubresourceRange *r)
@@ -3497,6 +3611,7 @@ static API void CALL kw_vkCmdResolveImage(VkCommandBuffer c, VkImage src, VkImag
 		JS(b, "}");
 	}
 	JS(b, "]}");
+	image_written(c, dst);
 }
 
 static API void CALL kw_vkCmdPushConstants(VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags st, uint32_t off, uint32_t size, const void *v)
@@ -3719,6 +3834,11 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 		flush_list(d, cbs[k]->reads, cbs[k]->nreads);
 		flush_list(d, cbs[k]->written, cbs[k]->nwritten);
 	}
+	/* linear-tiling images: any command may read their texels (a copy, a
+	 * blit, a descriptor that samples them), so CPU writes always go */
+	for (struct kw_buffer *b = d->buffers; b; b = b->next)
+		if (b->linear && b->mem && b->mem->touched)
+			send_diff(d, b);
 	kw_stats.flush_ns += kw_now() - t0;
 	t0 = kw_now();
 	struct jb j = {0};

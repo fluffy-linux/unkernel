@@ -194,7 +194,9 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   immutable samplers; multi-draw indirect at strides past the record;
   indexed fans with primitive restart; storage bindings at offsets 4480
   and 6146; image atomics on a mip-1 view and a 2D array view by a
-  dispatch and an indirect one, every texel read back; indirect
+  dispatch and an indirect one, every texel read back; linear-tiling
+  images (a copy in read from the buffer at the row pitch, bytes written
+  to it copied out, a partial copy keeping them, refusals); indirect
   arguments in a buffer the dispatch, or a fragment stage of the render
   pass, binds writable (read from copies; values and the copy count
   compared); texel buffers: the hello's formats, fetches of 12 view formats
@@ -615,7 +617,9 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
 - Not offered: geometry and tessellation shaders (a pass-through
   geometry stage that only selects gl_Layer is emulated: Layered
   rendering below),
-  1D-array storage images (WGSL has none), linear-tiling images,
+  1D-array storage images (WGSL has none), linear-tiling images but for
+  2D ones of one level and layer, sampled or copied (vk/PROTOCOL.md,
+  Amendments, "Linear-tiling images"),
   robustBufferAccess, logicOp, fillModeNonSolid, wide
   lines, large points, shaderInt16/Int64/Float64, pipeline statistics
   queries, sparse resources; subgroup clustered reductions, elect and

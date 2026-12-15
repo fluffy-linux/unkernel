@@ -9,7 +9,7 @@
 // fails the whole submit (VkDeviceLost: the guest's device is lost) rather
 // than being skipped.
 
-import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, type Conn } from "./vk-host.ts";
+import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, linearCopy, type Conn, type LinearTexels } from "./vk-host.ts";
 import { encodeClear, hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
 
 const ALIGN = 256;
@@ -1877,6 +1877,17 @@ export function runSubmit(c: Conn, cmds: any[]): Promise<void> {
 	}
 	try {
 		if (ex.pass) ex.endPass();
+		// linear-tiling images the commands wrote: their texels into the
+		// buffer the guest reads back (vk/PROTOCOL.md, Amendments, "Linear-tiling images")
+		const lin = new Set<LinearTexels>();
+		for (const k of cmds) {
+			for (const id of [k?.dstImage, k?.c === "vkCmdClearColorImage" ? k.image : undefined]) {
+				const o = id ? c.objs.get(id) : undefined;
+				if (o?.t === "image" && o.linear) lin.add(o.linear);
+			}
+		}
+		for (const l of lin) linearCopy(ex.enc, l, false);
+		c.stats.linearCopies += lin.size;
 	} catch (e) {
 		throw abandon("the end of the command list", e);
 	}

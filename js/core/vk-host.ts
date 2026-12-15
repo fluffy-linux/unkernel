@@ -18,7 +18,7 @@
 // use fails with the reason. Pipelines are requests with a reply that waits
 // for WGSL compilation and pipeline validation (pipelineCheck).
 
-import { formatTable, formatCaps, CAP_FILTER, CAP_STORAGE, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
+import { formatTable, formatCaps, CAP_FILTER, CAP_STORAGE, CAP_LINEAR, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
 import { runSubmit, resolveQueries } from "./vk-exec.ts";
 import { passThroughLayer } from "./vk-layer.ts";
 
@@ -124,12 +124,14 @@ export interface VkStats {
 	imageWordCopies: number;
 	/** indirect argument records read from copies (a buffer also bound writable: vk-exec.ts argsAside, flushDispatch) */
 	indirectCopies: number;
+	/** linear-tiling images whose texels a submit copied back into their buffer */
+	linearCopies: number;
 }
 
 const GAUGES = new Set(["liveObjects", "liveGpu"]);
 
 export function newStats(): VkStats {
-	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0, feedbackCopies: 0, imageWordCopies: 0, indirectCopies: 0 };
+	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0, feedbackCopies: 0, imageWordCopies: 0, indirectCopies: 0, linearCopies: 0 };
 }
 
 /** wland's ExternalRef (protocol/wland-external-buffer-v1.xml): the id, as the ICD made it, is (token << 32) | export id. */
@@ -254,6 +256,24 @@ export class VkResultError extends Error {
 	}
 }
 export const VK_ERROR_FEATURE_NOT_PRESENT = -8;
+export const VK_ERROR_FORMAT_NOT_SUPPORTED = -11;
+
+/** A linear-tiling image's texels: its texture and their buffer, rows pitch bytes apart (vk/PROTOCOL.md, Amendments, "Linear-tiling images"). */
+export interface LinearTexels {
+	tex: any;
+	buf: any;
+	pitch: number;
+	width: number;
+	height: number;
+}
+
+/** Copy a linear-tiling image's buffer into its texture (toTexture) or back. */
+export function linearCopy(e: any, l: LinearTexels, toTexture: boolean): void {
+	const layout = { buffer: l.buf, offset: 0, bytesPerRow: l.pitch, rowsPerImage: l.height };
+	const tex = { texture: l.tex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } };
+	if (toTexture) e.copyBufferToTexture(layout, tex, [l.width, l.height, 1]);
+	else e.copyTextureToBuffer(tex, layout, [l.width, l.height, 1]);
+}
 
 /** Ops that create objects by id: when one fails without a reply, its ids become tombstones (failing at first use). */
 const CREATE_OPS = new Set([
@@ -1861,6 +1881,12 @@ const handlers: Record<string, Handler> = {
 		if (off + bin.length > room) throw new Error(`write past the end (${off}+${bin.length} > ${room})`);
 		c.dev.queue.writeBuffer(b.buf, off, bin);
 		c.stats.bytesWritten += bin.length;
+		// a linear-tiling image's texels: into its texture, in queue order
+		if (b.linearOf) {
+			const e = c.dev.createCommandEncoder({ label: "kwvk linear image upload" });
+			linearCopy(e, b.linearOf, true);
+			c.dev.queue.submit([e.finish()]);
+		}
 		return undefined;
 	},
 
@@ -1896,8 +1922,31 @@ const handlers: Record<string, Handler> = {
 	vkCreateImage(c, msg) {
 		const info = vkFormat(msg.format);
 		if (!info?.tex) throw new Error(`unsupported image format ${msg.format}`);
-		if (msg.tiling === 1) c.log("kwvk: vkCreateImage: linear tiling is unsupported (treated as optimal)");
+		const linear = msg.tiling === 1 && msg.linearBuffer !== undefined;
+		if (msg.tiling === 1 && !linear) c.log("kwvk: vkCreateImage: linear tiling without linearBuffer (an older ICD) is treated as optimal");
+		let pitch = 0;
+		let lsize = 0;
+		if (linear) {
+			// one level, one layer, one sample of a 2D image whose texels are bytes as Vulkan's
+			const why =
+				!(formatCaps(info, c.dev.features ?? new Set()) & CAP_LINEAR) ? `format ${msg.format} (${info.tex}) has no linear layout`
+				: msg.imageType !== 1 || (msg.mipLevels ?? 1) !== 1 || (msg.arrayLayers ?? 1) !== 1 || (msg.samples ?? 1) !== 1 ? "only 2D images of one level, one layer and one sample can be linear"
+				: (msg.usage || 0) & ~0x7 ? `usage ${msg.usage} beyond TRANSFER_SRC, TRANSFER_DST and SAMPLED`
+				: "";
+			if (why) throw new VkResultError(`a linear-tiling image: ${why}`, VK_ERROR_FORMAT_NOT_SUPPORTED);
+			const w = msg.extent?.width || 1;
+			const h = msg.extent?.height || 1;
+			pitch = alignUp(w * info.bpb, 256);
+			lsize = pitch * h;
+			if (!(lsize <= c.dev.limits.maxBufferSize)) throw new VkResultError(`a linear-tiling image of ${lsize} bytes over maxBufferSize`, VK_ERROR_FORMAT_NOT_SUPPORTED);
+		}
 		const tex = makeTexture(c, msg, info);
+		if (linear) {
+			// the texels' buffer, an object of its own for writeBuffer, readBuffer and destroy
+			handlers.vkCreateBuffer!(c, { id: msg.linearBuffer, size: lsize, usage: 0x3 }, new Uint8Array(0));
+			const b = c.get(msg.linearBuffer, "buffer");
+			b.linearOf = { tex, pitch, width: msg.extent?.width || 1, height: msg.extent?.height || 1, buf: b.buf };
+		}
 		c.put(msg.id, {
 			t: "image",
 			tex,
@@ -1910,8 +1959,9 @@ const handlers: Record<string, Handler> = {
 			mipLevels: msg.mipLevels || 1,
 			layers: msg.arrayLayers || 1,
 			samples: msg.samples || 1,
+			linear: linear ? c.get(msg.linearBuffer, "buffer").linearOf : undefined,
 		});
-		return undefined;
+		return linear ? { json: { rowPitch: pitch, size: lsize } } : undefined;
 	},
 
 	vkCreateImageView(c, msg) {

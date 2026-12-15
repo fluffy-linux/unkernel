@@ -1196,6 +1196,73 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	if (label === "spirv") await storageAcrossStages(renderer, label, shaderBytes);
 	if (label === "spirv") await attachmentless(renderer, label, shaderBytes);
 	if (label === "spirv") await indirectWritable(renderer, label, shaderBytes);
+	if (label === "spirv") await linearImages(renderer, label);
+}
+
+// --- linear-tiling images (vk/PROTOCOL.md, Amendments, "Linear-tiling
+// images"): the texels in a buffer rows rowPitch apart, kept in step with
+// the texture both ways; compared by value
+async function linearImages(renderer, label) {
+	const cl = new Client(renderer);
+	cl.chunky = false;
+	const h = (await cl.req({ op: "hello", version: 1, subgroupSize: 0 })).json;
+	check(`${label} linear images: caps bit 128 on rgba8uint, not on depth32float or BC1`, h.formats["41"] & 128 && !(h.formats["126"] & 128) && !(h.formats["131"] & 128), `${h.formats["41"]} ${h.formats["126"]} ${h.formats["131"]}`);
+	const W = 5, H = 3;
+	const texel = (seed, x, y) => [seed + x, 16 * y + 1, x * y + 2, 255 - seed];
+	const tight = (seed) => Uint8Array.from({ length: W * H * 4 }, (_, i) => texel(seed, (i >> 2) % W, Math.floor((i >> 2) / W))[i & 3]);
+	const region = (w, hh) => ({ bufferOffset: 0, bufferRowLength: 0, bufferImageHeight: 0, imageSubresource: { aspectMask: 1, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: w, height: hh, depth: 1 } });
+	const sub = { aspectMask: 1, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 };
+	cl.post({ op: "vkCreateImage", id: 2, imageType: 1, format: 41, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, tiling: 0, usage: 0x3 });
+	cl.post({ op: "vkCreateBuffer", id: 3, size: W * H * 4, usage: 0x3 });
+	cl.post({ op: "writeBuffer", buffer: 3, offset: 0 }, tight(10));
+	let rp = "";
+	try {
+		const r = (await cl.req({ op: "vkCreateImage", id: 4, imageType: 1, format: 41, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, tiling: 1, usage: 0x7, linearBuffer: 5 })).json;
+		rp = `${r.rowPitch},${r.size}`;
+	} catch (e) {
+		rp = e.message;
+	}
+	check(`${label} linear images: a ${W}x${H} rgba8uint image has rows 256 bytes apart`, rp === "256,768", rp);
+	const rows = (bin, pitch) => [...Array(H)].map((_, y) => [...bin.subarray(y * pitch, y * pitch + W * 4)].join(",")).join(" | ");
+	const want = (seed, patch) => {
+		const t = tight(seed);
+		if (patch) for (const [x, y, sx, sy] of patch) t.set(texel(10, sx, sy), (y * W + x) * 4);
+		return rows(t, W * 4);
+	};
+	const read = async (buf, size) => (await cl.req({ op: "readBuffer", buffer: buf, offset: 0, size })).bin;
+	try {
+		// the GPU writes the image (a copy): the texels reach the buffer
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdCopyBufferToImage", srcBuffer: 3, dstImage: 2, dstImageLayout: 7, regions: [region(W, H)] },
+			{ c: "vkCmdCopyImage", srcImage: 2, srcImageLayout: 6, dstImage: 4, dstImageLayout: 7, regions: [{ srcSubresource: sub, srcOffset: { x: 0, y: 0, z: 0 }, dstSubresource: sub, dstOffset: { x: 0, y: 0, z: 0 }, extent: { width: W, height: H, depth: 1 } }] },
+		] });
+		const a = rows(await read(5, 768), 256);
+		check(`${label} linear images: a copy into the image, read from its buffer at the row pitch`, a === want(10), `${a} (want ${want(10)})`);
+		// the CPU writes the buffer: the texture sees it (a copy out of the image, and a partial copy into it keeps the rest)
+		const b = new Uint8Array(768);
+		const t = tight(40);
+		for (let y = 0; y < H; y++) b.set(t.subarray(y * W * 4, (y + 1) * W * 4), y * 256);
+		cl.post({ op: "writeBuffer", buffer: 5, offset: 0 }, b);
+		cl.post({ op: "vkCreateBuffer", id: 6, size: W * H * 4, usage: 0x3 });
+		cl.post({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdCopyImageToBuffer", srcImage: 4, srcImageLayout: 6, dstBuffer: 6, regions: [region(W, H)] }] });
+		const c = rows(await read(6, W * H * 4), W * 4);
+		check(`${label} linear images: bytes written to the buffer, copied out of the image`, c === want(40), `${c} (want ${want(40)})`);
+		cl.post({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdCopyImage", srcImage: 2, srcImageLayout: 6, dstImage: 4, dstImageLayout: 7, regions: [{ srcSubresource: sub, srcOffset: { x: 0, y: 0, z: 0 }, dstSubresource: sub, dstOffset: { x: 1, y: 1, z: 0 }, extent: { width: 2, height: 1, depth: 1 } }] }] });
+		const d = rows(await read(5, 768), 256);
+		const wd = want(40, [[1, 1, 0, 0], [2, 1, 1, 0]]);
+		check(`${label} linear images: a partial copy into the image keeps the bytes the CPU wrote around it`, d === wd, `${d} (want ${wd})`);
+	} catch (e) {
+		check(`${label} linear images: copies`, false, e.message);
+	}
+	let refused = "";
+	try {
+		await cl.req({ op: "vkCreateImage", id: 7, imageType: 1, format: 41, extent: { width: W, height: H, depth: 1 }, mipLevels: 2, arrayLayers: 1, samples: 1, tiling: 1, usage: 0x3, linearBuffer: 8 });
+	} catch (e) {
+		refused = `${e.result} ${e.message}`;
+	}
+	check(`${label} linear images: two mip levels refused with VK_ERROR_FORMAT_NOT_SUPPORTED`, refused.startsWith("-11 ") && /one level/.test(refused), refused);
+	check(`${label} linear images: device not lost`, !cl.lost, cl.lost);
+	cl.conn.close();
 }
 
 // --- indirect arguments in a buffer the same dispatch or render pass binds

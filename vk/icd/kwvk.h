@@ -168,6 +168,7 @@ struct kw_buffer {
 	VkDeviceSize offset;
 	struct kw_ranges dirty; /* what submitted work may have written: read back at the next wait (or map) */
 	int fresh; /* bound while its memory had no last-sent copy */
+	int linear; /* a linear-tiling image's texels (kw_image.lin): flushed at every submit */
 	struct kw_buffer *next, *prev;
 };
 struct kw_image {
@@ -175,6 +176,10 @@ struct kw_image {
 	VkFormat format;
 	VkExtent3D extent;
 	int swapchain;
+	/* a linear-tiling image: its texels as a host buffer, rows pitch bytes
+	 * apart (vk/PROTOCOL.md, Amendments, "Linear-tiling images") */
+	struct kw_buffer *lin;
+	uint32_t pitch;
 };
 struct kw_obj { /* every other host object */
 	uint32_t id;

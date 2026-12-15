@@ -74,7 +74,8 @@ translates compute shaders for (Amendments, "Subgroup size").
 `engineName`: the app's VkApplicationInfo.pEngineName, when it gave one
 (Amendments, "Y flip hint").
 caps bits: 1 sampled, 2 linear filter, 4 colour attachment, 8 blend, 16
-depth/stencil attachment, 32 storage image, 64 vertex attribute format.
+depth/stencil attachment, 32 storage image, 64 vertex attribute format,
+128 linear-tiling images (Amendments, "Linear-tiling images").
 Only formats the host can map are listed; the ICD derives
 VkFormatProperties, VkPhysicalDeviceLimits and features from this reply
 alone (it has no format table of its own). One queue family (graphics,
@@ -85,8 +86,9 @@ compute, transfer), one queue.
 VkDeviceMemory is guest-only. No message. Two memory types: 0
 DEVICE_LOCAL (no shadow: nothing is diffed or read back), 1 HOST_VISIBLE |
 HOST_COHERENT (a malloc'd shadow); no DEVICE_LOCAL | HOST_VISIBLE type
-(Amendments, "Device memory tracking"). Images have no CPU-visible data
-(linear-tiling images are unsupported); only buffers carry data.
+(Amendments, "Device memory tracking"). Images have no CPU-visible data,
+but for linear-tiling ones, whose texels are a buffer (Amendments,
+"Linear-tiling images"); otherwise only buffers carry data.
 
 - `vkCreateBuffer {id,size,usage}`: the host makes a GPUBuffer (size
   rounded up to 4, to 16 with UNIFORM_BUFFER usage; COPY_SRC | COPY_DST |
@@ -706,7 +708,7 @@ sides can (Amendments, "External present").
     vkCmdDraw(Indexed)IndirectCount is marked; vkQueueSubmit of it returns
     VK_ERROR_DEVICE_LOST and loses the device. Timeline semaphores:
     Amendments, "Timeline semaphores". Wrong-result approximations that stay warn once on stderr:
-    linear-tiling images (treated as optimal), BaseVertex/BaseInstance read as 0 in a draw with non-zero
+    linear-tiling images the host cannot make linear (treated as optimal), BaseVertex/BaseInstance read as 0 in a draw with non-zero
     bases, buffer device addresses (0). Errors and these warnings are
     printed whatever `KWVK_DEBUG` says, each distinct line once.
   - Host: vkCmdDispatchIndirect of a pipeline whose workgroup was split
@@ -1091,3 +1093,38 @@ sides can (Amendments, "External present").
     another range of the image with atomics overlapping it, fails the
     submit, named. Copies are made for every dispatch, also when nothing
     touched the image in between.
+- Linear-tiling images (2026-12-15, ICD, host): UE 5.0 makes its
+  CPU-readback textures VK_IMAGE_TILING_LINEAR and requires
+  SAMPLED_IMAGE in linearTilingFeatures (else it asserts, VulkanTexture.cpp
+  446). Hello caps bit 128: the format can be a linear-tiling image (an
+  uncompressed colour format whose WebGPU texel has Vulkan's bytes,
+  sampled). The ICD then reports linearTilingFeatures as the optimal ones
+  masked to SAMPLED_IMAGE, SAMPLED_IMAGE_FILTER_LINEAR, BLIT_SRC,
+  TRANSFER_SRC and TRANSFER_DST, and accepts LINEAR in
+  vkGetPhysicalDeviceImageFormatProperties for 2D images with usage
+  within TRANSFER_SRC | TRANSFER_DST | SAMPLED and no flags but
+  MUTABLE_FORMAT (maxMipLevels and maxArrayLayers 1, one sample).
+  - vkCreateImage of such an image (one level, one layer, one sample)
+    is a request: `{"op":"vkCreateImage",...,"tiling":1,"linearBuffer":B,"r":N}`
+    -> `{"rowPitch":P,"size":S}` (P the row's bytes aligned to 256,
+    WebGPU's bytesPerRow; S = P x height), or `err` with `result`
+    VK_ERROR_FORMAT_NOT_SUPPORTED, which vkCreateImage returns. The host
+    makes the texture and buffer B (S bytes) of the texels, rows P bytes
+    apart; B is an object like any buffer for writeBuffer, readBuffer and
+    destroy (the ICD destroys it with the image).
+  - The two are kept in step by the host: a writeBuffer to B is copied
+    into the texture right after it (in queue order), and at the end of a
+    submit whose vkCmdCopyImage, vkCmdBlitImage, vkCmdCopyBufferToImage,
+    vkCmdResolveImage or vkCmdClearColorImage writes the image, the texture
+    is copied into B (`stats.renderer.linearCopies` counts these).
+  - ICD: B is a buffer of its device memory tracking, bound with the image
+    (vkGetImageMemoryRequirements as a buffer of S bytes);
+    vkGetImageSubresourceLayout gives offset 0, rowPitch P and size S. Its
+    CPU writes are sent at every submit (any command may read the texels:
+    copies, blits, descriptors that sample them), and the commands above
+    mark it GPU-written, read back at the next fence wait or map.
+  - Compatibility: an older ICD sends no linearBuffer and gets the image
+    as optimal, logged, as before; it ignores bit 128. A new ICD on an
+    older host sees no bit 128, reports no linear features and keeps the
+    old behaviour (an image the host cannot make linear is treated as
+    optimal, with the warning).
