@@ -30,6 +30,7 @@
 // turn off derivative_uniformity. flipY is spv-in's adjust_coordinate_space.
 
 mod builtins;
+mod depth;
 mod flow;
 mod small;
 mod spirv;
@@ -427,6 +428,8 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let mut module = module.into_owned();
 	declare_f16(&mut module);
 	let pads = struct_paddings(&mut module)?;
+	// Expressions nested past the WGSL parsers' depth limits get a `let` (depth.rs).
+	depth::bake_deep_expressions(&mut module, &info);
 	let mut wgsl = naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
 		.map_err(|e| format!("WGSL: {}", err_chain(&e)))?;
 	apply_paddings(&mut wgsl, &pads);

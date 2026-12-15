@@ -207,6 +207,8 @@ const gv = run("gtkish.vert", "gtkish.vert.spv", { stage: "vertex", entryPoint: 
 check("gtkish.vert: array varyings flattened to consecutive locations", [1, 2, 3, 4].every((l) => has(gv, new RegExp(`@location\\(${l}\\) @interpolate\\(flat\\) \\w+: vec4<f32>,`))));
 const gf = run("gtkish.frag", "gtkish.frag.spv", { stage: "fragment", entryPoint: "main", spec: { 1: 2 }, arrays: { "0.0": { base: 0, count: 3 } } });
 check("gtkish.frag: array element through a spec-constant if chain", has(gf, /textureSample\(TEX_1_, TEX_1_sampler/));
+const ei = run("entryids.frag.spvasm", "entryids.frag.spv", { stage: "fragment", entryPoint: "main_b" });
+check("entryids.frag.spvasm: input arrays with ids equal to the model and a name word flattened", !!ei && [3, 4, 5, 0, 1].every((l) => has(ei, new RegExp(`@location\\(${l}\\) param(_\\d+)?: vec4<f32>`))));
 const sp = run("subpass.frag", "subpass.frag.spv", { stage: "fragment", entryPoint: "main" });
 check("subpass.frag: input attachment as textureLoad at the fragment position", has(sp, /var inColor: texture_2d<f32>;/) && has(sp, /textureLoad\(inColor, /) && sp?.bindings[0].kind === "texture");
 check("subpass.frag: gl_PointCoord is vec2(0.5), write-only buffer readable", has(sp, /vec2<f32>\(0\.5f, 0\.5f\)/) && has(sp, /var<storage, read_write> outBuf/));
@@ -467,6 +469,13 @@ const zd = run("zerodiv.comp", "zerodiv.comp.spv", { stage: "compute", entryPoin
 check("zerodiv.comp: no constant zero divisor left", !!zd && !/[/%] *\(?(0[iu]|w)\b/.test(zd.wgsl), zd?.wgsl.match(/.*[/%] *\(?(0[iu]|w)\b.*/)?.[0]);
 const zd4 = run("zerodiv.comp.tk4", "zerodiv.comp.spv", { stage: "compute", entryPoint: "main", spec: { 0: 4, 1: true } });
 check("zerodiv.comp with TK = 4: divisions kept", has(zd4, /\/ w\b/) && has(zd4, /% w\b/));
+
+// A sum of 160 single-use loads: no expression nested past depth.rs's limit (Tint's parser stops at 128; run below).
+for (const f of ["deep.comp.spv", "deep.comp.opt.spv"]) {
+	const dp = run(f === "deep.comp.spv" ? "deep.comp" : f, f, { stage: "compute", entryPoint: "main" });
+	const parens = Math.max(0, ...(dp?.wgsl.split("\n").map((l) => l.split("(").length - 1) ?? []));
+	check(`${f}: deep sum split into lets (${parens} parentheses at most on a line)`, has(dp, /let deep(_\d+)? = /) && parens <= 40);
+}
 
 const sm = run("small.comp", "small.comp.spv", { stage: "compute", entryPoint: "main" });
 check("small.comp: 8/16-bit buffers as u32 words (one per binding), f16 via unpack2x16float, 16-bit stores atomic", has(sm, /unpack2x16float/) && has(sm, /atomicAnd\(/) && has(sm, /atomicOr\(/) && !!sm && !/enable f16/.test(sm.wgsl) && sm.bindings.filter((b) => b.wgslBinding === 0).length === 1 && sm.bindings.find((b) => b.wgslBinding === 0)?.kind === "read-only-storage", JSON.stringify(sm?.bindings));
@@ -1195,6 +1204,30 @@ try {
 		const info = await device.createShaderModule({ code: r.wgsl }).getCompilationInfo();
 		const msgs = info.messages.filter((x) => x.type === "error").map((x) => x.message);
 		res.push({ name: "WebGPU refuses " + name + " (uniformity)", ok: msgs.some((m) => /uniform control flow/.test(m)), detail: msgs.join("; ") || "compiled" });
+	}
+	// Run the deep sum (depth.rs) and compare it.
+	for (const name of ["deep.comp", "deep.comp.opt.spv"]) {
+		const r = out[name];
+		if (!r) continue;
+		const U = GPUBufferUsage;
+		const d = device.createBuffer({ size: 16, usage: U.STORAGE | U.COPY_SRC });
+		const rb = device.createBuffer({ size: 16, usage: U.MAP_READ | U.COPY_DST });
+		const l = device.createBindGroupLayout({ entries: [{ binding: r.bindings[0].wgslBinding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }] });
+		device.pushErrorScope("validation");
+		const pl = await device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: mods[name], entryPoint: r.entryPoint } });
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		pass.setPipeline(pl);
+		pass.setBindGroup(0, device.createBindGroup({ layout: l, entries: [{ binding: r.bindings[0].wgslBinding, resource: { buffer: d } }] }));
+		pass.dispatchWorkgroups(1);
+		pass.end();
+		enc.copyBufferToBuffer(d, 0, rb, 0, 16);
+		device.queue.submit([enc.finish()]);
+		const err = await device.popErrorScope();
+		await rb.mapAsync(GPUMapMode.READ);
+		const got = new Uint32Array(rb.getMappedRange())[0];
+		// h[i] = i for i < 64 twice, and for i < 32
+		res.push({ name: "WebGPU run " + name + ": the sum of 160 loads", ok: !err && got === 2016 * 2 + 496, detail: (err ? err.message + " " : "") + got });
 	}
 	res.push({ name: "WebGPU adapter " + (adapter.info?.description || adapter.info?.vendor || "?"), ok: true });
 } catch (e) {
