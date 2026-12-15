@@ -1325,6 +1325,54 @@ pub fn strip_debug_lines(words: Vec<u32>) -> Vec<u32> {
 	out
 }
 
+// DXC's SPV_GOOGLE_hlsl_functionality1, SPV_GOOGLE_user_type and
+// SPV_GOOGLE_decorate_string (Unreal Engine's shaders): HLSL semantic
+// names, user types and UAV counter buffers, which naga's spv-in refuses
+// ("unsupported extension") and which mean nothing to WGSL. Their
+// OpExtension, OpDecorateString/OpMemberDecorateString with
+// HlslSemanticGOOGLE or UserTypeGOOGLE, and OpDecorateId with
+// CounterBufferGOOGLE are dropped.
+pub fn strip_google_hlsl(words: Vec<u32>) -> Vec<u32> {
+	const OP_EXTENSION: u32 = 10;
+	const OP_DECORATE_ID: u32 = 332;
+	const OP_DECORATE_STRING: u32 = 5632;
+	const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+	const DEC_COUNTER_BUFFER: u32 = 5634;
+	const DEC_HLSL_SEMANTIC: u32 = 5635;
+	const DEC_USER_TYPE: u32 = 5636;
+	let google = |w: &[u32]| -> bool {
+		let a = &w[1..];
+		match w[0] & 0xffff {
+			OP_EXTENSION => read_string(a).starts_with("SPV_GOOGLE_"),
+			OP_DECORATE_ID => a.len() >= 2 && a[1] == DEC_COUNTER_BUFFER,
+			OP_DECORATE_STRING => a.len() >= 2 && matches!(a[1], DEC_HLSL_SEMANTIC | DEC_USER_TYPE),
+			OP_MEMBER_DECORATE_STRING => a.len() >= 3 && matches!(a[2], DEC_HLSL_SEMANTIC | DEC_USER_TYPE),
+			_ => false,
+		}
+	};
+	let mut any = false;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		any |= google(&words[i..i + n]);
+		i += n;
+	}
+	if !any {
+		return words;
+	}
+	let mut out: Vec<u32> = Vec::with_capacity(words.len());
+	out.extend_from_slice(&words[..5]);
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		if !google(&words[i..i + n]) {
+			out.extend_from_slice(&words[i..i + n]);
+		}
+		i += n;
+	}
+	out
+}
+
 // Constructs naga's spv-in rejects that have a WGSL-compatible meaning:
 // - NonSemantic.* extended instructions (DebugPrintf, ...): dropped.
 // - gl_PointCoord (no WGSL builtin; points are 1 px): a private vec2(0.5).
