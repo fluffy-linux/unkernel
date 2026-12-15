@@ -2140,7 +2140,7 @@ pub fn flatten_descriptor_arrays(words: Vec<u32>, arrays: &[(u32, u32, u32, u32)
 // Input attachments (subpassInput, Dim SubpassData) are textures in WGSL:
 // the image type becomes 2D sampled, and OpImageRead (subpassLoad) an
 // OpImageFetch at the fragment's position (gl_FragCoord.xy + the offset),
-// level 0 or the given sample. A FragCoord input is added when missing.
+// level 0 or the given sample (other image operands are dropped). A FragCoord input is added when missing.
 pub fn subpass_inputs(words: Vec<u32>) -> Vec<u32> {
 	const OP_TYPE_INT: u32 = 21;
 	const OP_TYPE_FLOAT: u32 = 22;
@@ -2234,10 +2234,12 @@ pub fn subpass_inputs(words: Vec<u32>) -> Vec<u32> {
 				out.extend(inst(OP_CONVERT_F_TO_S, &[v2i, ixy, sh]));
 				out.extend(inst(OP_IADD, &[v2i, c, ixy, a[3]]));
 				let mut ops = vec![a[0], a[1], a[2], c];
-				if a.len() > 4 {
-					ops.extend(&a[4..]); // Sample for subpassInputMS
+				// Sample for subpassInputMS; else Lod 0, also where the mask
+				// names no operand at all (DXC writes `None`)
+				if a.len() > 4 && a[4] & 0x40 != 0 {
+					ops.extend(&a[4..]);
 				} else {
-					ops.extend([2, zero]); // Lod 0
+					ops.extend([2, zero]);
 				}
 				out.extend(inst(OP_IMAGE_FETCH, &ops));
 			}

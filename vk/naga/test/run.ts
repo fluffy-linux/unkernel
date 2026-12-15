@@ -247,6 +247,10 @@ const ei = run("entryids.frag.spvasm", "entryids.frag.spv", { stage: "fragment",
 check("entryids.frag.spvasm: input arrays with ids equal to the model and a name word flattened", !!ei && [3, 4, 5, 0, 1].every((l) => has(ei, new RegExp(`@location\\(${l}\\) param(_\\d+)?: vec4<f32>`))));
 const sp = run("subpass.frag", "subpass.frag.spv", { stage: "fragment", entryPoint: "main" });
 check("subpass.frag: input attachment as textureLoad at the fragment position", has(sp, /var inColor: texture_2d<f32>;/) && has(sp, /textureLoad\(inColor, /) && sp?.bindings[0].kind === "texture");
+for (const f of ["subpassnone.frag.spv", "subpassnone.frag.opt.spv"]) {
+	const sn = run(f, f, { stage: "fragment", entryPoint: "main" });
+	check(`${f}: an OpImageRead with an empty operand mask (DXC) loads level 0`, has(sn, /textureLoad\(inColor, [^;]*, 0i\)/), sn?.wgsl.match(/textureLoad\([^;]*/)?.[0]);
+}
 check("subpass.frag: gl_PointCoord is vec2(0.5), write-only buffer readable", has(sp, /vec2<f32>\(0\.5f, 0\.5f\)/) && has(sp, /var<storage, read_write> outBuf/));
 const dm = run("demote.v13.frag", "demote.v13.frag.spv", { stage: "fragment", entryPoint: "main" });
 check("demote.v13.frag: SPIR-V 1.6 demote and OpCopyLogical", has(dm, /discard;/) && has(dm, /var copy: L;/));
