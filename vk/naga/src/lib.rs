@@ -43,6 +43,7 @@ mod subgroup;
 mod texel;
 mod uniform;
 mod virt;
+mod wgflat;
 
 use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, StorageAccess, TypeInner};
 use std::fmt::Write as _;
@@ -291,6 +292,8 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 		(naga::ShaderStage::Compute, Some(n)) => subgroup::lower_subgroup_builtins(words, n),
 		_ => words,
 	};
+	// Subgroup builtins in a multi-dimensional workgroup: one dimension (wgflat.rs).
+	let words = if o.stage == naga::ShaderStage::Compute { wgflat::flatten_workgroup(words, &o.entry) } else { words };
 	let words = spirv::lower_umul_extended(words);
 	let words = spirv::int_ext_inst_signedness(words);
 	let words = spirv::select_vector_logical_ops(words);
@@ -489,6 +492,13 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	if !wgsl.contains("enable subgroups;") && uses_subgroups(&wgsl) {
 		// naga's writer uses subgroup builtins without enabling them.
 		wgsl.insert_str(0, "enable subgroups;\n");
+	}
+	if wgsl.contains("enable subgroups;") {
+		// Vulkan's subgroup operations act on the active invocations
+		// wherever they are called, as WGSL's do; Tint's uniformity
+		// analysis still refuses them outside subgroup uniform control
+		// flow (UE 5.0's subgroupAll after a branch on a texture read).
+		wgsl.insert_str(0, "diagnostic(off, subgroup_uniformity);\n");
 	}
 	let dispatch_scale = match (o.stage, o.limits) {
 		(naga::ShaderStage::Compute, Some(l)) => fit_workgroup(&mut wgsl, l).map_err(|e| match &virt_refused {

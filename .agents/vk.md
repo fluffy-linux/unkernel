@@ -137,7 +137,11 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   them as arithmetic on the local index for the reported subgroup size,
   so they need no `subgroups` feature and see that size whatever the
   adapter's (`src/subgroup.rs`; vk/PROTOCOL.md, Amendments, "Subgroup
-  size"). Uniform blocks WGSL cannot lay out (std430 push
+  size"). A multi-dimensional workgroup that reads SubgroupId or
+  SubgroupLocalInvocationId (UE 5.0) is flattened to one dimension,
+  WGSL's rule, its local and global ids derived from the index
+  (`src/wgflat.rs`), and subgroup operations outside subgroup uniform
+  control flow are allowed (`diagnostic(off, subgroup_uniformity)`). Uniform blocks WGSL cannot lay out (std430 push
   constants with arrays of stride 4, as llama.cpp's rope, which Firefox
   and Safari refused) are repacked into `array<vec4<u32>, N>` words
   (`src/uniform.rs`; vk/PROTOCOL.md, Amendments), and naga validates
@@ -204,7 +208,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   in `vk/naga/test/shaders/`, validated in a real WebGPU (pushpack.comp
   also runs and compares every value of a repacked push block, and
   subgroup.v13.comp every value of lowered subgroup builtins, under
-  virtual invocations too, texel.comp every element of 45 texel buffer
+  virtual invocations too, wgflat.v13.comp every id of a flattened
+  4x2x2 workgroup on a device with subgroups, texel.comp every element of 45 texel buffer
   view formats at a nonzero first byte, wgload.comp loops bounded by
   workgroup memory read after a barrier, imgatom.comp every texel of image
   atomics on words laid out as the host's, texelrt.comp every storage format
