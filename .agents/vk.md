@@ -716,6 +716,14 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   unnormalizedCoordinates ignored, timestamps inside render passes read 0,
   multiview rendering to layer 0 only. Not logged: events set by a command
   buffer never reach vkGetEventStatus.
+- Subpasses without attachments (2026-12-15; draws that only write
+  storage, and UE 5.0's empty render passes): WebGPU wants an attachment,
+  so such a subpass (or vkCmdBeginRendering without one, the render
+  area's size) renders into a scratch r8unorm target of its size and the
+  sample count of its first pipeline (cached on the renderer, never
+  stored), the pipelines made with that target and write mask 0. Draws of
+  another sample count in the same subpass are refused at the draw, named
+  (device lost).
 - Layered rendering (2026-12-15): WebGPU renders to one layer per pass
   and has no geometry stage or gl_Layer. A render pass whose framebuffer
   (or vkCmdBeginRendering's layerCount) has more than one layer, as many

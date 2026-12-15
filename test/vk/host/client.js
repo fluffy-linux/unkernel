@@ -1194,6 +1194,113 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	if (label === "spirv") await framebufferFetch(renderer, label, shaderBytes);
 	if (label === "spirv") await layered(renderer, label, shaderBytes);
 	if (label === "spirv") await storageAcrossStages(renderer, label, shaderBytes);
+	if (label === "spirv") await attachmentless(renderer, label, shaderBytes);
+}
+
+// --- subpasses without attachments (Vulkan allows them; WebGPU wants one):
+// draws that only write storage, into a scratch colour target of the
+// render area's size and the pipeline's sample count
+async function attachmentless(renderer, label, shaderBytes) {
+	const setup = () => {
+		const cl = new Client(renderer);
+		cl.chunky = false;
+		cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("fs.vert"));
+		cl.post({ op: "vkCreateShaderModule", id: 2 }, shaderBytes("noatt.frag"));
+		cl.post({ op: "vkCreateDescriptorSetLayout", id: 3, bindings: [{ binding: 0, descriptorType: 7, descriptorCount: 1, stageFlags: 0x10 }] });
+		cl.post({ op: "vkCreatePipelineLayout", id: 4, setLayouts: [3] });
+		cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 5, layout: 3 }] });
+		cl.post({ op: "vkCreateBuffer", id: 6, size: 16, usage: 0x20 | 0x2 | 0x1 });
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 5, dstBinding: 0, descriptorType: 7, bufferInfo: [{ buffer: 6, offset: 0, range: -1 }] }] });
+		return cl;
+	};
+	const pipeline = (cl, id, W, H, extra) =>
+		cl.req({
+			op: "vkCreateGraphicsPipelines", id, layout: 4, subpass: 0,
+			stages: [{ stage: 1, module: 1, pName: "main" }, { stage: 0x10, module: 2, pName: "main" }],
+			vertexInputState: {}, inputAssemblyState: { topology: 3 }, rasterizationState: { cullMode: 0 }, multisampleState: { rasterizationSamples: 1 },
+			viewportState: { viewports: [{ x: 0, y: 0, width: W, height: H, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: W, height: H } }] },
+			colorBlendState: { attachments: [] },
+			...extra,
+		}).then(() => undefined, (e) => e.message);
+	const count = async (cl, cmds) => {
+		cl.post({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdFillBuffer", dstBuffer: 6, dstOffset: 0, size: 16, data: 0 }, ...cmds] });
+		try {
+			const b = (await cl.req({ op: "readBuffer", buffer: 6, offset: 0, size: 12 })).bin;
+			return [...new Uint32Array(b.slice().buffer)].join(",");
+		} catch (e) {
+			return e.message;
+		}
+	};
+	const draw = [
+		{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 0, layout: 4, firstSet: 0, descriptorSets: [5] },
+		{ c: "vkCmdDraw", vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0 },
+	];
+	// a render pass of no attachments, 8x4, single-sampled and with 4 samples (a fragment per pixel either way)
+	for (const samples of [1, 4]) {
+		const cl = setup();
+		cl.post({ op: "vkCreateRenderPass", id: 7, attachments: [], subpasses: [{ colorAttachments: [] }] });
+		cl.post({ op: "vkCreateFramebuffer", id: 8, renderPass: 7, attachments: [], width: 8, height: 4, layers: 1 });
+		const perr = await pipeline(cl, 9, 8, 4, { renderPass: 7, multisampleState: { rasterizationSamples: samples } });
+		const got = perr ?? (await count(cl, [
+			{ c: "vkCmdBeginRenderPass", renderPass: 7, framebuffer: 8, renderArea: { offset: { x: 0, y: 0 }, extent: { width: 8, height: 4 } }, clearValues: [] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 9 },
+			...draw,
+			{ c: "vkCmdEndRenderPass" },
+		]));
+		check(`${label} render pass without attachments (8x4, ${samples} sample${samples > 1 ? "s" : ""}): the fragment stage's storage writes`, got === "32,7,3" && !cl.lost, `${got} (want 32,7,3); lost ${cl.lost}`);
+		cl.conn.close();
+	}
+	// an empty render pass of no attachments (UE 5.0 begins and ends one)
+	{
+		const cl = setup();
+		cl.post({ op: "vkCreateRenderPass", id: 7, attachments: [], subpasses: [{ colorAttachments: [] }] });
+		cl.post({ op: "vkCreateFramebuffer", id: 8, renderPass: 7, attachments: [], width: 160, height: 90, layers: 1 });
+		const got = await count(cl, [
+			{ c: "vkCmdBeginRenderPass", renderPass: 7, framebuffer: 8, renderArea: { offset: { x: 0, y: 0 }, extent: { width: 160, height: 90 } }, clearValues: [] },
+			{ c: "vkCmdEndRenderPass" },
+		]);
+		check(`${label} empty render pass without attachments`, got === "0,0,0" && !cl.lost, `${got}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+	// dynamic rendering of no attachments over a 6x5 render area
+	{
+		const cl = setup();
+		const perr = await pipeline(cl, 9, 6, 5, { renderPass: 0, rendering: { viewMask: 0, colorAttachmentFormats: [], depthAttachmentFormat: 0, stencilAttachmentFormat: 0 } });
+		const got = perr ?? (await count(cl, [
+			{ c: "vkCmdBeginRendering", renderArea: { offset: { x: 0, y: 0 }, extent: { width: 6, height: 5 } }, layerCount: 1, viewMask: 0, colorAttachments: [] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 9 },
+			...draw,
+			{ c: "vkCmdEndRendering" },
+		]));
+		check(`${label} dynamic rendering without attachments (6x5): the fragment stage's storage writes`, got === "30,5,4" && !cl.lost, `${got} (want 30,5,4); lost ${cl.lost}`);
+		cl.conn.close();
+	}
+	// subpass 0 clears a colour attachment, subpass 1 has none and draws
+	{
+		const cl = setup();
+		cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: 8, height: 4, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 });
+		cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateRenderPass", id: 7, attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }, { colorAttachments: [] }] });
+		cl.post({ op: "vkCreateFramebuffer", id: 8, renderPass: 7, attachments: [11], width: 8, height: 4, layers: 1 });
+		const perr = await pipeline(cl, 9, 8, 4, { renderPass: 7, subpass: 1 });
+		cl.post({ op: "vkCreateBuffer", id: 12, size: 4, usage: 0x2 });
+		const got = perr ?? (await count(cl, [
+			{ c: "vkCmdBeginRenderPass", renderPass: 7, framebuffer: 8, renderArea: { offset: { x: 0, y: 0 }, extent: { width: 8, height: 4 } }, clearValues: [{ color: { float32: [0, 1, 0, 1] } }] },
+			{ c: "vkCmdNextSubpass", contents: 0 },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 9 },
+			...draw,
+			{ c: "vkCmdEndRenderPass" },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 10, srcImageLayout: 6, dstBuffer: 12, regions: [{ bufferOffset: 0, bufferRowLength: 0, bufferImageHeight: 0, imageSubresource: { aspectMask: 1, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 }, imageOffset: { x: 7, y: 3, z: 0 }, imageExtent: { width: 1, height: 1, depth: 1 } }] },
+		]));
+		let px = "";
+		try {
+			px = [...(await cl.req({ op: "readBuffer", buffer: 12, offset: 0, size: 4 })).bin].join(",");
+		} catch (e) {
+			px = e.message;
+		}
+		check(`${label} second subpass without attachments: its storage writes, the first subpass's clear kept`, got === "32,7,3" && px === "0,255,0,255" && !cl.lost, `${got} (want 32,7,3); pixel ${px}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
 }
 
 // --- layered rendering (js/core/vk-layer.ts): a pass-through geometry

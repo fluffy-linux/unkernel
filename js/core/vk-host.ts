@@ -2497,6 +2497,12 @@ export function feedbackUnsupported(tex: string | undefined, samples: number): s
 
 /** The GPURenderPipeline of a pipeline for a subpass's formats (and baked dynamic state). */
 export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, stripFormat: string | undefined, refined?: any): any {
+	// a subpass without attachments draws into a scratch colour target
+	// (vk-exec.ts scratchTarget) of the pipeline's sample count, never written
+	if (!sp.depthFormat && !(sp.colorFormats || []).some(Boolean)) {
+		const n = p.msg.multisampleState?.rasterizationSamples || 1;
+		sp = { ...sp, colorFormats: ["r8unorm"], samples: n, key: `${sp.key}|none${n}`, noAttachments: true };
+	}
 	const eff = effectiveExt(p, dyn.ext);
 	const topoN = eff.topology ?? p.topology;
 	const topo = TOPOLOGY[topoN];
@@ -2567,9 +2573,9 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 			targets: sp.colorFormats.map((f: string | null, i: number) => {
 				if (!f) return null;
 				const a = cb.attachments?.[i] || cb.attachments?.[0] || { colorWriteMask: 15 };
-				const t: any = { format: f, writeMask: cullAll ? 0 : (a.colorWriteMask ?? 15) };
+				const t: any = { format: f, writeMask: cullAll || sp.noAttachments ? 0 : (a.colorWriteMask ?? 15) };
 				const fi = texFormatInfo(f);
-				if (a.blendEnable && fi && fi.caps & 8) {
+				if (a.blendEnable && fi && fi.caps & 8 && !sp.noAttachments) {
 					const comp = (src: number, dst: number, op: number) => {
 						const operation = BLEND_OP[op] || "add";
 						if (operation === "min" || operation === "max") return { operation, srcFactor: "one", dstFactor: "one" };

@@ -36,6 +36,19 @@ class Upload {
 
 const MAX_UPLOAD = 1 << 28;
 
+/** A colour target of an attachmentless subpass (cached per size and sample count, on the connection). */
+function scratchTarget(c: Conn, w: number, h: number, samples: number): any {
+	// the renderer's, as its fan index buffer is: a handful of sizes
+	const m: Map<string, any> = ((c as any).r.scratchTargets ||= new Map());
+	const key = `${w}x${h}x${samples}`;
+	let t = m.get(key);
+	if (!t) {
+		t = c.dev.createTexture({ label: `kwvk attachmentless target ${key}`, size: [Math.max(1, w), Math.max(1, h), 1], format: "r8unorm", sampleCount: samples, usage: TU.RENDER_ATTACHMENT });
+		m.set(key, t);
+	}
+	return t.createView();
+}
+
 const DRAWS = new Set(["vkCmdDraw", "vkCmdDrawIndexed", "vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect"]);
 
 // commands that cannot change which pipeline variant a draw uses (the draw lookup memo survives them)
@@ -168,7 +181,7 @@ class Exec {
 	readMask?: number;
 	writeMask?: number;
 	/** layers: of a layered render pass (vk-layer.ts), drawn one layer at a time; layer: the one the WebGPU pass renders to */
-	rp?: { pass: any; fb: any; subpass: number; clear: any[]; width: number; height: number; area?: any; layers: number; layer: number };
+	rp?: { pass: any; fb: any; subpass: number; clear: any[]; width: number; height: number; area?: any; layers: number; layer: number; noAttSamples?: number };
 	/** extended dynamic state set in this command list */
 	ext: Record<string, any> = {};
 	bound: Bound = { groups: [], vbs: [] };
@@ -247,6 +260,15 @@ class Exec {
 			return ca;
 		});
 		const desc: any = { colorAttachments, label: "kwvk render pass" };
+		// no attachments (Vulkan allows draws that only write storage): a
+		// scratch colour target of the render area's size and the sample
+		// count of the subpass's pipelines, never stored (vk-host.ts attachmentless)
+		rp.noAttSamples = undefined;
+		if (sp.depth === UNUSED && sp.colors.every((a: number) => a === UNUSED)) {
+			const n = this.subpassSamples();
+			rp.noAttSamples = n;
+			desc.colorAttachments = [{ view: scratchTarget(this.c, rp.width, rp.height, n), loadOp: "clear", storeOp: "discard", clearValue: { r: 0, g: 0, b: 0, a: 0 } }];
+		}
 		if (sp.depth !== UNUSED) {
 			const a = sp.depth;
 			const att = pass.atts[a];
@@ -342,6 +364,10 @@ class Exec {
 			depth = add((da || sa).imageView, { loadOp: da ? da.loadOp ?? 0 : 0, storeOp: da ? da.storeOp ?? 0 : 0, stencilLoadOp: sa ? sa.loadOp ?? 0 : 0, stencilStoreOp: sa ? sa.storeOp ?? 0 : 0 }, dv);
 		}
 		if (k.viewMask) this.c.log("kwvk: vkCmdBeginRendering: multiview rendering is unsupported (layer 0 only)");
+		// no attachments: the render area's size
+		const ra = k.renderArea;
+		if (!width && ra?.extent) width = Math.max(1, (ra.offset?.x || 0) + ra.extent.width);
+		if (!height && ra?.extent) height = Math.max(1, (ra.offset?.y || 0) + ra.extent.height);
 		const colorFormats = colors.map((a) => (a === UNUSED ? null : atts[a].tex));
 		const depthFormat = depth === UNUSED ? null : atts[depth].tex;
 		let samples = 1;
@@ -597,6 +623,8 @@ class Exec {
 		const p0 = this.gfx.pipeline;
 		if (!p0) throw new Error("no graphics pipeline bound");
 		this.c.stats.draws++;
+		const nas = this.rp?.noAttSamples;
+		if (nas && (p0.msg.multisampleState?.rasterizationSamples || 1) !== nas) throw new Error(`subpass ${this.rp!.subpass} has no attachments and pipelines of ${nas} and ${p0.msg.multisampleState?.rasterizationSamples || 1} samples draw in it: unsupported`);
 		const ib = ibOverride || this.ib;
 		// back-to-back draws with no other command between them reuse the last variant lookup
 		const memo = `${this.stateVer}|${indexed}|${!!ibOverride}`;
@@ -992,6 +1020,24 @@ class Exec {
 	attachmentSlice(viewId: number): number | undefined {
 		const v = this.c.get(viewId, "imageView");
 		return v.image?.is3D ? v.range?.baseArrayLayer || 0 : undefined;
+	}
+
+	/** The sample count of the first graphics pipeline the current subpass draws with (rasterizationSamples; 1 without any): an attachmentless subpass's. */
+	subpassSamples(): number {
+		let p = this.gfx.pipeline;
+		for (let i = this.index + 1; i < this.cmds.length; i++) {
+			const k = this.cmds[i];
+			const kc = k?.c;
+			if (kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
+			if (kc === "vkCmdBindPipeline") {
+				const q = this.c.objs.get(k.pipeline);
+				if (q?.t === "pipeline" && q.kind === "graphics") {
+					p = q;
+					break;
+				}
+			}
+		}
+		return p?.msg?.multisampleState?.rasterizationSamples || 1;
 	}
 
 	/** The layers a render pass draws: the framebuffer's, at most as many as each attachment's view has (a 3D view: its slices). */
