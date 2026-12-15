@@ -27,12 +27,15 @@
 // Compute modules with subgroup builtins but no subgroup operation get the
 // builtins as arithmetic on the local index for opts subgroupSize
 // (subgroup.rs, a SPIR-V pass).
+// Layered rendering (layer.rs): a fragment stage's gl_Layer and a vertex
+// stage's opts layerOut read the override kwvk_layer, the layer drawn.
 // On the WGSL text: struct padding for Vulkan offsets, and fragment shaders
 // turn off derivative_uniformity. flipY is spv-in's adjust_coordinate_space.
 
 mod builtins;
 mod depth;
 mod flow;
+mod layer;
 mod small;
 mod spirv;
 mod subgroup;
@@ -100,13 +103,14 @@ struct Opts {
 	features: Vec<String>,
 	limits: Option<[u32; 4]>,
 	subgroup_size: Option<u32>,
+	layer_out: Option<u32>,
 }
 
 impl Opts {
 	fn parse(s: &str) -> Opts {
 		NO_VALIDATE.store(false, std::sync::atomic::Ordering::Relaxed);
 		STD_LAYOUT.store(false, std::sync::atomic::Ordering::Relaxed);
-		let mut o = Opts { stage: naga::ShaderStage::Vertex, entry: "main".into(), flip_y: false, push_group: 0, spec: Vec::new(), arrays: Vec::new(), dump: false, link: Vec::new(), storage_formats: Vec::new(), features: Vec::new(), limits: None, subgroup_size: None };
+		let mut o = Opts { stage: naga::ShaderStage::Vertex, entry: "main".into(), flip_y: false, push_group: 0, spec: Vec::new(), arrays: Vec::new(), dump: false, link: Vec::new(), storage_formats: Vec::new(), features: Vec::new(), limits: None, subgroup_size: None, layer_out: None };
 		for line in s.lines() {
 			let Some((k, v)) = line.split_once('=') else { continue };
 			match k {
@@ -127,6 +131,7 @@ impl Opts {
 					}
 				}
 				"subgroupSize" => o.subgroup_size = v.parse().ok().filter(|&n: &u32| n > 0),
+				"layerOut" => o.layer_out = v.parse().ok(),
 				"features" => o.features = v.split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
 				"noValidate" => NO_VALIDATE.store(v == "1", std::sync::atomic::Ordering::Relaxed),
 				"pushGroup" => o.push_group = v.parse().unwrap_or(0),
@@ -282,6 +287,8 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::select_vector_logical_ops(words);
 	let words = spirv::lower_isinf_isnan(words);
 	let words = spirv::output_sample_mask(words);
+	// gl_Layer in a fragment stage: the host's per-layer constant (layer.rs)
+	let words = if o.stage == naga::ShaderStage::Fragment { layer::fragment_layer_input(words).0 } else { words };
 	let words = spirv::localize_subgroup_operands(words);
 	// Texel buffers: storage buffers of words and a uniform per binding (texel.rs).
 	let (words, texel) = texel::lower_texel_buffers(words, o.stage == naga::ShaderStage::Vertex)?;
@@ -444,6 +451,14 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	};
 
 	let mut module = module.into_owned();
+	// Layered rendering (layer.rs): the override kwvk_layer, added after
+	// the others were baked
+	let mut layered = layer::store_layer_input(&mut module)?;
+	if let (naga::ShaderStage::Vertex, Some(l)) = (o.stage, o.layer_out) {
+		layer::cull_other_layers(&mut module, l)?;
+		layered = true;
+	}
+	let info = if layered { std::borrow::Cow::Owned(validate(&module)?) } else { info };
 	declare_f16(&mut module);
 	let pads = struct_paddings(&mut module)?;
 	// Expressions nested past the WGSL parsers' depth limits get a `let` (depth.rs).
@@ -485,6 +500,9 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	s.push_str("{");
 	if let Some([x, y, z]) = dispatch_scale {
 		let _ = write!(s, "\"dispatchScale\":[{},{},{}],", x, y, z);
+	}
+	if layered {
+		s.push_str("\"layered\":true,");
 	}
 	s.push_str("\"wgsl\":");
 	json_str(&mut s, &wgsl);

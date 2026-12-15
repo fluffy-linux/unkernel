@@ -24,6 +24,8 @@ export interface VkShaderOpts {
 	limits?: { maxComputeWorkgroupSizeX: number; maxComputeWorkgroupSizeY: number; maxComputeWorkgroupSizeZ: number; maxComputeInvocationsPerWorkgroup: number };
 	/** Compute: the subgroup size the ICD reports. A module that reads the subgroup builtins but uses no subgroup operation gets them as arithmetic on the local invocation index for this size (no `subgroups` feature); others keep WebGPU's subgroups. */
 	subgroupSize?: number;
+	/** Vertex: its output at this location is the layer a pass-through geometry stage wrote to gl_Layer; vertices of other layers than the override kwvk_layer are culled (layered render passes draw once per layer). */
+	layerOut?: number;
 }
 
 export interface VkShaderVarying {
@@ -59,6 +61,8 @@ export interface VkShaderResult {
 	dispatchScale?: [number, number, number];
 	/** Vertex: the outputs' interpolation, for the fragment stage's opts.link. */
 	varyings?: VkShaderVarying[];
+	/** The WGSL declares `override kwvk_layer: u32` (a fragment stage reading gl_Layer, or opts.layerOut): the layer drawn, 0 by default. */
+	layered?: boolean;
 }
 
 export interface VkShaderTranslator {
@@ -121,6 +125,7 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 			if (l) text += `limits=${l.maxComputeWorkgroupSizeX},${l.maxComputeWorkgroupSizeY},${l.maxComputeWorkgroupSizeZ},${l.maxComputeInvocationsPerWorkgroup}\n`;
 			if (opts.features?.length) text += `features=${opts.features.join(",")}\n`;
 			if (opts.subgroupSize) text += `subgroupSize=${opts.subgroupSize}\n`;
+			if (opts.layerOut !== undefined) text += `layerOut=${opts.layerOut}\n`;
 			for (const v of opts.link ?? []) text += `link.${v.location}=${v.interpolation},${v.sampling}\n`;
 			const o = enc.encode(text);
 			const sp = e.kwvk_alloc(spirv.length);

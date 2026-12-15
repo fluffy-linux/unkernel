@@ -36,6 +36,8 @@ class Upload {
 
 const MAX_UPLOAD = 1 << 28;
 
+const DRAWS = new Set(["vkCmdDraw", "vkCmdDrawIndexed", "vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect"]);
+
 // commands that cannot change which pipeline variant a draw uses (the draw lookup memo survives them)
 const NO_VARIANT_CHANGE = new Set([
 	"vkCmdDraw", "vkCmdDrawIndexed", "vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect", "vkCmdPushConstants",
@@ -61,9 +63,13 @@ function scanSize(cmds: any[]): number {
 				// layers per region are capped by the image's in blit()
 				for (const r of Array.isArray(k.regions) ? k.regions : []) n += ALIGN * Math.min(2048, Math.max(1, r?.srcSubresource?.layerCount | 0));
 				break;
-			case "vkCmdClearAttachments":
-				n += ALIGN * len(k.attachments);
+			case "vkCmdClearAttachments": {
+				// once per layer of a layered render pass (vk-layer.ts)
+				let layers = 1;
+				for (const r of Array.isArray(k.rects) ? k.rects : []) layers = Math.max(layers, Math.min(2048, r?.layerCount | 0));
+				n += ALIGN * len(k.attachments) * layers;
 				break;
+			}
 			case "vkCmdBeginRenderPass":
 			case "vkCmdBeginRenderPass2":
 			case "vkCmdBeginRendering":
@@ -161,7 +167,8 @@ class Exec {
 	bias?: [number, number, number];
 	readMask?: number;
 	writeMask?: number;
-	rp?: { pass: any; fb: any; subpass: number; clear: any[]; width: number; height: number; area?: any };
+	/** layers: of a layered render pass (vk-layer.ts), drawn one layer at a time; layer: the one the WebGPU pass renders to */
+	rp?: { pass: any; fb: any; subpass: number; clear: any[]; width: number; height: number; area?: any; layers: number; layer: number };
 	/** extended dynamic state set in this command list */
 	ext: Record<string, any> = {};
 	bound: Bound = { groups: [], vbs: [] };
@@ -171,6 +178,8 @@ class Exec {
 	drawMemo?: { key: string; v: any; refined: any; p: any };
 	/** textures to destroy once the submit is done */
 	scratch: any[] = [];
+	/** inside run()'s loop over a layered render pass's layers */
+	inLayers = false;
 
 	constructor(c: Conn, cmds: any[]) {
 		this.c = c;
@@ -212,7 +221,7 @@ class Exec {
 		const sp = pass.subpasses[rp.subpass];
 		if (!sp) throw new Error(`no subpass ${rp.subpass}`);
 		if (!resume) this.fbCopies.clear();
-		const view = (a: number) => this.c.viewFor(this.c.get(rp.fb.views[a], "imageView"), "att");
+		const view = (a: number) => this.c.viewFor(this.c.get(rp.fb.views[a], "imageView"), "att", undefined, undefined, rp.layer);
 		const first = (a: number) => pass.first.get(a) === rp.subpass;
 		const last = (a: number) => pass.last.get(a) === rp.subpass;
 		// a render area smaller than the attachments: load, then clear only the area with a draw
@@ -222,13 +231,16 @@ class Exec {
 		const load = (a: number, op: number) => (resume || !first(a) || op === 0 || partial ? "load" : "clear");
 		// a subpass that may be split (feedbackCopies) keeps what its first part drew
 		const split = sp.feedback?.size > 0;
-		const store = (a: number, op: number) => (split || !last(a) || op !== 1 || partial ? "store" : "discard");
+		// a layered pass is drawn one layer at a time: every part keeps what it drew
+		const layered = rp.layers > 1;
+		const store = (a: number, op: number) => (split || layered || !last(a) || op !== 1 || partial ? "store" : "discard");
+		if (layered && !resume) this.clearOtherLayers(sp, partial);
 		const colorAttachments = sp.colors.map((a: number, j: number) => {
 			if (a === UNUSED) return null;
 			const att = pass.atts[a];
 			const ca: any = { view: view(a), loadOp: load(a, att.loadOp), storeOp: store(a, att.storeOp), clearValue: clearColorOf(rp.clear[a], att.tex) };
 			const slice = this.attachmentSlice(rp.fb.views[a]);
-			if (slice !== undefined) ca.depthSlice = slice;
+			if (slice !== undefined) ca.depthSlice = slice + rp.layer;
 			if (!resume && partial && first(a) && att.loadOp === 1) clears.push({ aspectMask: 1, colorAttachment: j, clearValue: rp.clear[a] });
 			const r = sp.resolves[j];
 			if (r !== undefined && r !== UNUSED) ca.resolveTarget = view(r);
@@ -329,7 +341,7 @@ class Exec {
 			const dv = { depthStencil: { depth: da?.clearValue?.depthStencil?.depth ?? 1, stencil: sa?.clearValue?.depthStencil?.stencil ?? 0 } };
 			depth = add((da || sa).imageView, { loadOp: da ? da.loadOp ?? 0 : 0, storeOp: da ? da.storeOp ?? 0 : 0, stencilLoadOp: sa ? sa.loadOp ?? 0 : 0, stencilStoreOp: sa ? sa.storeOp ?? 0 : 0 }, dv);
 		}
-		if ((k.layerCount || 1) > 1 || k.viewMask) this.c.log("kwvk: vkCmdBeginRendering: layered and multiview rendering are unsupported (layer 0 only)");
+		if (k.viewMask) this.c.log("kwvk: vkCmdBeginRendering: multiview rendering is unsupported (layer 0 only)");
 		const colorFormats = colors.map((a) => (a === UNUSED ? null : atts[a].tex));
 		const depthFormat = depth === UNUSED ? null : atts[depth].tex;
 		let samples = 1;
@@ -338,7 +350,9 @@ class Exec {
 		subpassReadOnly(sp, (da || sa)?.imageLayout);
 		const all = new Map(atts.map((_, i) => [i, 0]));
 		const pass = { atts, subpasses: [sp], first: all, last: all };
-		this.rp = { pass, fb: { views, width, height }, subpass: 0, clear, width, height, area: k.renderArea };
+		const rp = { pass, fb: { views, width, height }, subpass: 0, clear, width, height, area: k.renderArea, layers: 1, layer: 0 };
+		rp.layers = this.passLayers(views, k.viewMask ? 1 : k.layerCount || 1);
+		this.rp = rp;
 		this.beginSubpass();
 	}
 
@@ -598,6 +612,7 @@ class Exec {
 			if (this.writeMask !== undefined) dyn.writeMask = this.writeMask;
 			if (this.viewport && this.viewport.height < 0) dyn.noFlip = true;
 			dyn.ext = this.ext;
+			if (this.rp!.layer) dyn.layer = this.rp!.layer;
 			p = this.c.storageVariant(p0, this.gfx.sets);
 			refined = this.c.refine(p.layout, this.gfx.sets);
 			v = pipelineVariant(this.c, p, sp, dyn, indexed ? ib?.format : undefined, refined);
@@ -664,6 +679,7 @@ class Exec {
 				const mip = v.range.baseMipLevel || 0;
 				const layer = v.range.baseArrayLayer || 0;
 				for (const a of sp.feedback) {
+					if (rp.layers > 1) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, in a layered render pass: unsupported`);
 					const av = this.c.get(rp.fb.views[a], "imageView");
 					if (av.image !== v.image || (av.range.baseMipLevel || 0) !== mip || (av.range.baseArrayLayer || 0) !== layer) continue;
 					let f = this.fbCopies.get(a);
@@ -915,6 +931,67 @@ class Exec {
 		return v.image?.is3D ? v.range?.baseArrayLayer || 0 : undefined;
 	}
 
+	/** The layers a render pass draws: the framebuffer's, at most as many as each attachment's view has (a 3D view: its slices). */
+	passLayers(views: number[], layers: number): number {
+		let n = Math.max(1, layers | 0);
+		if (n === 1) return 1;
+		for (const id of views) {
+			const v = this.c.get(id, "imageView");
+			const img = v.image;
+			const r = v.range || {};
+			const mip = r.baseMipLevel || 0;
+			const avail = img.is3D && v.viewType === 2 ? Math.max(1, (img.depth || 1) >> mip) : isWhole(r.layerCount) || r.layerCount === UNUSED ? (img.is3D ? Math.max(1, (img.depth || 1) >> mip) : img.layers) - (r.baseArrayLayer || 0) : r.layerCount ?? 1;
+			n = Math.min(n, Math.max(1, avail));
+		}
+		return n;
+	}
+
+	/** Renders the rest of the subpass to layer l of a layered render pass (a new WebGPU pass loading every attachment). */
+	toLayer(l: number): void {
+		const rp = this.rp!;
+		if (rp.layer === l && this.passKind === "render") return;
+		if (this.activeQuery !== undefined) throw new Error(`subpass ${rp.subpass}: an occlusion query in a layered render pass drawn to more than one layer: unsupported`);
+		this.endPass();
+		rp.layer = l;
+		this.stateVer++;
+		this.beginSubpass(true);
+	}
+
+	/**
+	 * A layered render pass's first subpass that uses an attachment clears
+	 * every layer: layers 1 and up by passes of their own, before the
+	 * subpass's pass on layer 0.
+	 */
+	clearOtherLayers(sp: any, partial: boolean): void {
+		const rp = this.rp!;
+		const pass = rp.pass;
+		const first = (a: number) => pass.first.get(a) === rp.subpass;
+		const atts = [...sp.colors, sp.depth].filter((a: number) => a !== UNUSED && first(a));
+		const clears = atts.filter((a: number) => pass.atts[a].loadOp === 1 || pass.atts[a].stencilLoadOp === 1);
+		if (!clears.length) return;
+		if (partial) throw new Error(`subpass ${rp.subpass}: a layered render pass that clears over a partial render area: unsupported`);
+		for (let l = 1; l < rp.layers; l++) {
+			const colorAttachments: any[] = [];
+			let depthStencilAttachment: any;
+			for (const a of clears) {
+				const att = pass.atts[a];
+				const view = this.c.viewFor(this.c.get(rp.fb.views[a], "imageView"), "att", undefined, undefined, l);
+				if (a === sp.depth) {
+					const dc = depthClearOf(rp.clear[a]);
+					depthStencilAttachment = { view };
+					if (hasDepth(att.tex)) Object.assign(depthStencilAttachment, { depthLoadOp: att.loadOp === 1 ? "clear" : "load", depthStoreOp: "store", depthClearValue: dc.depth });
+					if (hasStencil(att.tex)) Object.assign(depthStencilAttachment, { stencilLoadOp: att.stencilLoadOp === 1 ? "clear" : "load", stencilStoreOp: "store", stencilClearValue: dc.stencil });
+				} else if (att.loadOp === 1) {
+					const ca: any = { view, loadOp: "clear", storeOp: "store", clearValue: clearColorOf(rp.clear[a], att.tex) };
+					const slice = this.attachmentSlice(rp.fb.views[a]);
+					if (slice !== undefined) ca.depthSlice = slice + l;
+					colorAttachments.push(ca);
+				}
+			}
+			this.enc.beginRenderPass({ colorAttachments, depthStencilAttachment, label: `kwvk layer ${l} clear` }).end();
+		}
+	}
+
 	renderableView(img: any, mip: number, layer: number): any {
 		return img.tex.createView({ dimension: "2d", baseMipLevel: mip, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 });
 	}
@@ -1101,13 +1178,28 @@ class Exec {
 
 	run(k: any): void {
 		if (!NO_VARIANT_CHANGE.has(k.c)) this.stateVer++;
+		// a layered render pass: a draw whose pipeline chose the layer (vk-layer.ts)
+		// runs once per layer, others on layer 0 (Vulkan's layer when no stage writes one)
+		if (DRAWS.has(k.c) && this.rp && this.rp.layers > 1 && !this.inLayers) {
+			const n = this.gfx.pipeline?.layerOut ? this.rp.layers : 1;
+			this.inLayers = true;
+			try {
+				for (let l = 0; l < n; l++) {
+					this.toLayer(l);
+					this.run(k);
+				}
+			} finally {
+				this.inLayers = false;
+			}
+			return;
+		}
 		switch (k.c) {
 			case "vkCmdBeginRenderPass2":
 			case "vkCmdBeginRenderPass": {
 				this.outside();
 				const pass = this.c.get(k.renderPass, "renderPass");
 				const fb = this.c.get(k.framebuffer, "framebuffer");
-				this.rp = { pass, fb, subpass: 0, clear: k.clearValues || [], width: fb.width, height: fb.height, area: k.renderArea };
+				this.rp = { pass, fb, subpass: 0, clear: k.clearValues || [], width: fb.width, height: fb.height, area: k.renderArea, layers: this.passLayers(fb.views, fb.layers || 1), layer: 0 };
 				this.beginSubpass();
 				break;
 			}
@@ -1161,6 +1253,7 @@ class Exec {
 			case "vkCmdNextSubpass":
 				this.endPass();
 				this.rp!.subpass++;
+				this.rp!.layer = 0;
 				this.beginSubpass();
 				break;
 			case "vkCmdEndRenderPass2":
@@ -1447,7 +1540,17 @@ class Exec {
 				this.clearImage(k.image, k.ranges, undefined, k.depthStencil || {});
 				break;
 			case "vkCmdClearAttachments":
-				this.clearAttachments(k);
+				if (this.rp && this.rp.layers > 1) {
+					// each layer of the rects' range, one at a time
+					const rects = k.rects || [];
+					const top = Math.min(this.rp.layers, Math.max(0, ...rects.map((r: any) => (r.baseArrayLayer || 0) + (r.layerCount ?? 1))));
+					for (let l = 0; l < top; l++) {
+						const rs = rects.filter((r: any) => l >= (r.baseArrayLayer || 0) && l < (r.baseArrayLayer || 0) + (r.layerCount ?? 1));
+						if (!rs.length) continue;
+						this.toLayer(l);
+						this.clearAttachments({ ...k, rects: rs });
+					}
+				} else this.clearAttachments(k);
 				break;
 			case "vkCmdUpdateBuffer": {
 				this.outside();

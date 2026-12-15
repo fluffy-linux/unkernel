@@ -20,6 +20,7 @@
 
 import { formatTable, formatCaps, CAP_FILTER, CAP_STORAGE, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
 import { runSubmit, resolveQueries } from "./vk-exec.ts";
+import { passThroughLayer } from "./vk-layer.ts";
 
 // The translator's interface (js/core/vk-shader.ts), restated so this
 // module does not depend on the wasm loader.
@@ -40,6 +41,8 @@ export interface VkShaderOpts {
 	limits?: { maxComputeWorkgroupSizeX: number; maxComputeWorkgroupSizeY: number; maxComputeWorkgroupSizeZ: number; maxComputeInvocationsPerWorkgroup: number };
 	/** compute: the subgroup size the guest reports (subgroup builtins without operations become arithmetic for it) */
 	subgroupSize?: number;
+	/** vertex: its output at this location is the layer (a pass-through geometry stage's gl_Layer, vk-layer.ts) */
+	layerOut?: number;
 }
 export interface VkShaderBinding {
 	set: number;
@@ -64,6 +67,8 @@ export interface VkShaderResult {
 	varyings?: { location: number; interpolation: string; sampling: string }[];
 	requires?: string[];
 	dispatchScale?: [number, number, number];
+	/** the WGSL declares `override kwvk_layer: u32` (the layer drawn) */
+	layered?: boolean;
 }
 export interface VkShaderTranslator {
 	translate(spirv: Uint8Array, opts: VkShaderOpts): VkShaderResult;
@@ -835,9 +840,10 @@ export class Conn implements VkConnection {
 
 	// --- views -----------------------------------------------------------
 
-	/** A GPUTextureView of an image view for binding ("bind"), attachment ("att") or storage ("storage"). */
-	viewFor(v: any, use: string, sampleType?: string, dimension?: string): any {
-		const key = `${use}:${sampleType || ""}:${dimension || ""}`;
+	/** A GPUTextureView of an image view for binding ("bind"), attachment ("att"; `layer`: of a layered render pass, past the view's base) or storage ("storage"). */
+	viewFor(v: any, use: string, sampleType?: string, dimension?: string, layer = 0): any {
+		if (v.image.is3D) layer = 0;
+		const key = `${use}:${sampleType || ""}:${dimension || ""}${layer ? `:${layer}` : ""}`;
 		let gv = v.cache.get(key);
 		if (gv) return gv;
 		const img = v.image;
@@ -851,6 +857,7 @@ export class Conn implements VkConnection {
 			// the layer as the attachment's depthSlice (attachmentSlice)
 			desc.dimension = img.is3D ? "3d" : "2d";
 			if (img.is3D) desc.baseArrayLayer = 0;
+			else desc.baseArrayLayer += layer;
 			desc.mipLevelCount = 1;
 			desc.arrayLayerCount = 1;
 			desc.aspect = "all";
@@ -1266,7 +1273,18 @@ export class Conn implements VkConnection {
 			const dsl = id ? this.objs.get(id) : undefined;
 			for (const b in dsl?.arrays || {}) (arrays ||= {})[`${s}.${b}`] = dsl.arrays[b];
 		});
+		// a geometry stage: only a pass-through that selects the layer, made
+		// without it (vk-layer.ts); the vertex stage's output at layerOut is the layer
+		let layerOut: number | undefined;
+		const gst = (msg.stages || []).find((x: any) => x.stage === 0x8);
+		if (gst) {
+			const gm = this.get(gst.module, "shader");
+			const r = passThroughLayer(gm.code, gst.name || "main");
+			if (typeof r === "string") throw new VkResultError(`geometry stage of shader module ${gst.module}: geometry shaders are unsupported, but for a pass-through that only selects gl_Layer; this one has ${r}`, VK_ERROR_FEATURE_NOT_PRESENT);
+			layerOut = r.layerLocation;
+		}
 		for (const st of msg.stages || []) {
+			if (st === gst) continue;
 			const kind = st.stage === 1 ? "vertex" : st.stage === 0x10 ? "fragment" : st.stage === 0x20 ? "compute" : "";
 			if (!kind) throw new Error(`unsupported shader stage ${st.stage}`);
 			const opts: VkShaderOpts = { stage: kind as any, entryPoint: st.name || "main", pushGroup: pushGroupOf };
@@ -1286,6 +1304,7 @@ export class Conn implements VkConnection {
 			if (kind === "compute") opts.subgroupSize = this.subgroupSize;
 			// the orientation the app is expected to draw with (Conn.noFlip); the other is a variant made at draw time
 			if (kind === "vertex") opts.flipY = !this.noFlip;
+			if (kind === "vertex" && layerOut !== undefined) opts.layerOut = layerOut;
 			const sm = this.get(st.module, "shader");
 			if (st.specializationInfo && !sm.specTypes) sm.specTypes = specTypes(sm.code);
 			const spec = specValues(st.specializationInfo, sm.specTypes);
@@ -2296,6 +2315,8 @@ function graphicsPipeline(c: Conn, msg: any): any {
 		variants: new Map<string, any>(),
 		// BaseVertex / BaseInstance / DrawIndex: WGSL has none, the translator reads 0
 		usesBase: stages.some((st: any) => st.mod.baseBuiltins),
+		// a geometry stage chose the layer (vk-layer.ts): a layered render pass draws it once per layer
+		layerOut: stages.some((st: any) => st.opts.layerOut !== undefined),
 	};
 	// build the variant of the render pass it was created for, so errors show here
 	const rp = msg.renderPass ? c.objs.get(msg.renderPass) : undefined;
@@ -2357,6 +2378,8 @@ export interface VariantDyn {
 	noFlip?: boolean;
 	/** extended dynamic state (VK_EXT_extended_dynamic_state(2), Vulkan 1.3) as set by the vkCmdSet* commands */
 	ext?: Record<string, any>;
+	/** the layer of a layered render pass drawn: the stages' override kwvk_layer (vk-layer.ts) */
+	layer?: number;
 }
 
 // VkDynamicState -> the ext key its setter fills
@@ -2418,7 +2441,9 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	const useBias = p.dynamic.has(3) ? dyn.bias : undefined;
 	const rm = p.dynamic.has(6) ? dyn.readMask : undefined;
 	const wm = p.dynamic.has(7) ? dyn.writeMask : undefined;
-	const key = `${sp.key}|${strip}|${useBias}|${rm}|${wm}|${refined?.refineKey || ""}|${dyn.noFlip ? 1 : 0}|${JSON.stringify(eff)}`;
+	const layered = p.stages.some((s: any) => s.res.layered);
+	const layer = layered ? dyn.layer || 0 : 0;
+	const key = `${sp.key}|${strip}|${useBias}|${rm}|${wm}|${refined?.refineKey || ""}|${dyn.noFlip ? 1 : 0}|${JSON.stringify(eff)}${layer ? `|L${layer}` : ""}`;
 	let v = p.variants.get(key);
 	if (v) return v;
 	c.stats.pipelines++;
@@ -2454,7 +2479,7 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	const desc: any = {
 		label: `kwvk pipeline ${m.id}`,
 		layout: (refined || p.layout).layout,
-		vertex: { module: vs.module, entryPoint: vs.res.entryPoint, buffers },
+		vertex: { module: vs.module, entryPoint: vs.res.entryPoint, buffers, ...(vs.res.layered ? { constants: { kwvk_layer: layer } } : {}) },
 		primitive: {
 			topology: topo,
 			frontFace: (rs.frontFace || 0) === 0 ? "ccw" : "cw",
@@ -2474,6 +2499,7 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 		desc.fragment = {
 			module: fs.module,
 			entryPoint: fs.res.entryPoint,
+			...(fs.res.layered ? { constants: { kwvk_layer: layer } } : {}),
 			targets: sp.colorFormats.map((f: string | null, i: number) => {
 				if (!f) return null;
 				const a = cb.attachments?.[i] || cb.attachments?.[0] || { colorWriteMask: 15 };

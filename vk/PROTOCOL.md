@@ -323,7 +323,9 @@ sides can (Amendments, "External present").
     0 = unused) and `vkCmdEndRendering`. A graphics pipeline with
     `renderPass` 0 carries `rendering:{viewMask, colorAttachmentFormats,
     depthAttachmentFormat, stencilAttachmentFormat}` (VkFormats, 0 =
-    none). Layer 0 only (layerCount > 1 and viewMask are logged).
+    none). layerCount > 1 renders every layer as a layered render pass
+    does (.agents/vk.md, Layered rendering); viewMask is logged, layer 0
+    only.
   - `vkCreateRenderPass2` is read like vkCreateRenderPass (pNext resolve
     info ignored); `vkCmdBeginRenderPass2`,
     `vkCmdNextSubpass2`, `vkCmdEndRenderPass2` are aliases of the 1.0

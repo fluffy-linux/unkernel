@@ -186,6 +186,24 @@ const tx = run("textures.frag", "textures.frag.spv", { stage: "fragment", entryP
 check("textures.frag: kinds", tx?.bindings.map((b) => `${b.wgslBinding}:${b.kind}:${b.viewDimension ?? ""}:${b.sampleType ?? ""}`).join() === "0:texture:2d:float,2:sampler::,4:texture:cube:float,5:sampler::,6:texture:3d:float,7:sampler::,8:texture:2d-array:float,9:sampler::,10:texture:2d:uint,12:texture:2d:sint,0:storage::", JSON.stringify(tx?.bindings));
 const cl = run("clip.vert", "clip.vert.spv", { stage: "vertex", entryPoint: "main", flipY: true });
 check("clip.vert: clip_distances enabled", has(cl, /^enable clip_distances;/));
+// Layered rendering (layer.rs): gl_Layer in a fragment stage, and a vertex
+// stage's layer output (layerOut) culling the vertices of other layers
+for (const f of ["layer.frag.spv", "layer.frag.opt.spv"]) {
+	const r = run(f.replace(".spv", ""), f, { stage: "fragment", entryPoint: "main" });
+	check(`${f}: gl_Layer reads the override kwvk_layer`, r?.layered === true && has(r, /override kwvk_layer: u32 = 0u;/) && has(r, /= bitcast<i32>\(kwvk_layer\);/) && !has(r, /builtin\(layer/), r?.wgsl);
+}
+for (const f of ["layerout.vert.spv", "layerout.vert.opt.spv"]) {
+	const r = run(f.replace(".spv", ""), f, { stage: "vertex", entryPoint: "main", flipY: true, layerOut: 0 });
+	check(`${f} layerOut=0: vertices of other layers moved out of the clip volume`, r?.layered === true && has(r, /override kwvk_layer: u32 = 0u;/) && has(r, /select\([^;]*vec4<f32>\(-2f, -2f, -2f, 1f\), \(bitcast<u32>\([^;]*\) != kwvk_layer\)\)/), r?.wgsl);
+}
+const lyn = run("layerout.vert.plain", "layerout.vert.spv", { stage: "vertex", entryPoint: "main", flipY: true });
+check("layerout.vert without layerOut: no override", !!lyn && !lyn.layered && !has(lyn, /kwvk_layer/));
+try {
+	t.translate(readFileSync(new URL("layerout.vert.spv", here)), { stage: "vertex", entryPoint: "main", layerOut: 1 });
+	check("layerout.vert layerOut=1 (a vec2): refused", false, "translated");
+} catch (e) {
+	check("layerout.vert layerOut=1 (a vec2): refused", /location 1 is not a 32-bit integer/.test((e as Error).message), (e as Error).message);
+}
 const ly = run("layout.frag", "layout.frag.spv", { stage: "fragment", entryPoint: "main" });
 check("layout.frag: std140 struct array padded to stride 16", has(ly, /struct (\w+) \{\s*@size\(16\) a: f32,\s*\}/) && has(ly, /@size\(16\) f: f32,\s*s: array<\w+, 3>,/));
 check("layout.frag: row-major matrix transposed on load", has(ly, /transpose\(/));
@@ -722,6 +740,7 @@ try {
 // Real WebGPU. Pipelines: [name, vertex, fragment | undefined, push group].
 const pipelines: [string, string, string | undefined][] = [
 	["cube", "cube.vert", "cube.frag"],
+	["layer", "layerout.vert", "layer.frag"],
 	["push+spec", "push.vert", "spec.frag"],
 	["mrt", "mrt.vert", "mrt.frag"],
 	["lit", "lit.vert", "lit.frag"],

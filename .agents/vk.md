@@ -587,7 +587,9 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
 
 ## Unsupported and open (2026-11-24)
 
-- Not offered: geometry and tessellation shaders,
+- Not offered: geometry and tessellation shaders (a pass-through
+  geometry stage that only selects gl_Layer is emulated: Layered
+  rendering below),
   1D-array storage images (WGSL has none), linear-tiling images,
   robustBufferAccess, logicOp, fillModeNonSolid, wide
   lines, large points, shaderInt16/Int64/Float64, pipeline statistics
@@ -694,8 +696,32 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   of triangle fans drawn as lists (indexed fans are rewritten as lists
   before their render pass), CLAMP_TO_BORDER as clamp-to-edge,
   unnormalizedCoordinates ignored, timestamps inside render passes read 0,
-  layered rendering to layer 0 only. Not logged: events set by a command
+  multiview rendering to layer 0 only. Not logged: events set by a command
   buffer never reach vkGetEventStatus.
+- Layered rendering (2026-12-15): WebGPU renders to one layer per pass
+  and has no geometry stage or gl_Layer. A render pass whose framebuffer
+  (or vkCmdBeginRendering's layerCount) has more than one layer, as many
+  as every attachment's view has, is drawn one layer at a time: its first
+  use clears every layer (layers 1 and up by passes of their own, before
+  layer 0's; refused over a partial render area), a draw of a pipeline
+  whose geometry stage chose the layer runs once per layer (a new WebGPU
+  pass each, loading), other draws go to layer 0, vkCmdClearAttachments
+  clears each layer of its rects. The only geometry stage made
+  (`js/core/vk-layer.ts`) is a pass-through that copies every input of
+  vertex i to its output for the i-th of three EmitVertex and an integer
+  input of one location to gl_Layer (UE 5.0's WriteToSliceGS, which
+  renders the translucency lighting volumes slice by slice: its vertex
+  stage writes the slice from the instance); the pipeline is made without
+  it, its vertex stage translated with `layerOut` (vertices of other
+  layers than the WGSL override `kwvk_layer` moved outside the clip
+  volume; exact when a triangle's vertices agree on the layer) and a
+  variant per layer setting the override; other geometry stages are
+  refused with VK_ERROR_FEATURE_NOT_PRESENT, naming what they do. A
+  fragment stage's gl_Layer reads `kwvk_layer` (0 without such a
+  geometry stage: Vulkan's layer then). Not supported in a layered pass:
+  occlusion queries across layers and framebuffer fetch (refused at the
+  draw, device lost). The ICD still offers no geometryShader and
+  maxFramebufferLayers 1 (UE uses both regardless).
 - Input attachments (2026-12-15): one its subpass also writes (framebuffer
   fetch: a colour attachment, or depth/stencil not in a read-only layout)
   is read from a copy of the attachment, taken before each draw that reads

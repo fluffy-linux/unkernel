@@ -1104,6 +1104,84 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	await loud(renderer, label, shaderBytes);
 	await flipHint(renderer, label, shaderBytes);
 	if (label === "spirv") await framebufferFetch(renderer, label, shaderBytes);
+	if (label === "spirv") await layered(renderer, label, shaderBytes);
+}
+
+// --- layered rendering (js/core/vk-layer.ts): a pass-through geometry
+// stage that only selects gl_Layer (Unreal Engine's WriteToSliceGS), a
+// fragment stage reading gl_Layer, into a 2D array image and a 3D image
+// through a layered framebuffer; other geometry stages refused, named
+async function layered(renderer, label, shaderBytes) {
+	const W = 16, H = 16;
+	const BLUE = "0,0,255,255";
+	// red: gl_Layer / 4, green 0.5 (127 or 128)
+	const near = (got, want) => got.split(",").every((v, i) => Math.abs(Number(v) - want[i]) <= 1);
+	const setup = () => {
+		const cl = new Client(renderer);
+		cl.chunky = false;
+		cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("layer.vert"));
+		cl.post({ op: "vkCreateShaderModule", id: 2 }, shaderBytes("layer.geom"));
+		cl.post({ op: "vkCreateShaderModule", id: 3 }, shaderBytes("layer.frag"));
+		cl.post({ op: "vkCreateShaderModule", id: 4 }, shaderBytes("layerbad.geom"));
+		cl.post({ op: "vkCreatePipelineLayout", id: 5, setLayouts: [], pushConstantRanges: [] });
+		cl.post({ op: "vkCreateRenderPass", id: 6, attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+		return cl;
+	};
+	const pipeline = (cl, id, geom) =>
+		cl.req({
+			op: "vkCreateGraphicsPipelines", id, layout: 5, renderPass: 6, subpass: 0,
+			stages: [{ stage: 1, module: 1, pName: "main" }, ...(geom ? [{ stage: 0x8, module: geom, pName: "main" }] : []), { stage: 0x10, module: 3, pName: "main" }],
+			vertexInputState: {}, inputAssemblyState: { topology: 3 }, rasterizationState: { cullMode: 0 }, multisampleState: { rasterizationSamples: 1 },
+			viewportState: { viewports: [{ x: 0, y: 0, width: W, height: H, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: W, height: H } }] },
+			colorBlendState: { attachments: [{ colorWriteMask: 15 }] },
+		}).then(() => undefined, (e) => e);
+	// draws `instances` triangles (layers 1 to instances) into an image of `n` layers or slices, read back
+	const run = async (cl, is3D, n, geom, instances) => {
+		const perr = await pipeline(cl, 10, geom);
+		if (perr) return { err: perr.message };
+		cl.post({ op: "vkCreateImage", id: 11, flags: is3D ? 0x20 : 0, imageType: is3D ? 2 : 1, format: 37, extent: { width: W, height: H, depth: is3D ? n : 1 }, mipLevels: 1, arrayLayers: is3D ? 1 : n, samples: 1, usage: 0x10 | 0x1 });
+		cl.post({ op: "vkCreateImageView", id: 12, image: 11, viewType: 5, format: 37, subresourceRange: { aspectMask: 1, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: n } });
+		cl.post({ op: "vkCreateFramebuffer", id: 13, renderPass: 6, attachments: [12], width: W, height: H, layers: n });
+		cl.post({ op: "vkCreateBuffer", id: 14, size: W * H * 4 * n, usage: 0x2 });
+		const sub = { aspectMask: 1, mipLevel: 0, baseArrayLayer: 0, layerCount: is3D ? 1 : n };
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 6, framebuffer: 13, renderArea: { offset: { x: 0, y: 0 }, extent: { width: W, height: H } }, clearValues: [{ color: { float32: [0, 0, 1, 1] } }] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 10 },
+			{ c: "vkCmdDraw", vertexCount: 3, instanceCount: instances, firstVertex: 0, firstInstance: 0 },
+			{ c: "vkCmdEndRenderPass" },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 11, srcImageLayout: 6, dstBuffer: 14, regions: [{ bufferOffset: 0, bufferRowLength: 0, bufferImageHeight: 0, imageSubresource: sub, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: W, height: H, depth: is3D ? n : 1 } }] },
+		] });
+		try {
+			const o = (await cl.req({ op: "readBuffer", buffer: 14, offset: 0, size: W * H * 4 * n })).bin;
+			// the centre and a corner of each layer
+			const px = (l, x, y) => [...o.subarray(((l * H + y) * W + x) * 4, ((l * H + y) * W + x) * 4 + 4)].join(",");
+			return { layers: Array.from({ length: n }, (_, l) => (px(l, 8, 8) === px(l, 0, 15) ? px(l, 8, 8) : `${px(l, 8, 8)} / ${px(l, 0, 15)}`)) };
+		} catch (e) {
+			return { err: e.message };
+		}
+	};
+	for (const [is3D, n, what] of [[false, 4, "2D array image of 4 layers"], [true, 4, "3D image of 4 slices (a 2D array view)"]]) {
+		const cl = setup();
+		const r = await run(cl, is3D, n, 2, 2);
+		// layers 1 and 2 drawn (red 0.25, 0.5), 0 and 3 cleared only
+		const ok = !r.err && r.layers[0] === BLUE && near(r.layers[1], [64, 128, 0, 255]) && near(r.layers[2], [128, 128, 0, 255]) && r.layers[3] === BLUE;
+		check(`${label} layered rendering into a ${what}: a pass-through geometry stage picks the layer, gl_Layer read, every layer cleared`, ok && !cl.lost, `${r.err ?? r.layers.join(" | ")}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+	{
+		// no geometry stage: every primitive goes to layer 0, where gl_Layer is 0
+		const cl = setup();
+		const r = await run(cl, false, 3, 0, 2);
+		const ok = !r.err && near(r.layers[0], [0, 128, 0, 255]) && r.layers[1] === BLUE && r.layers[2] === BLUE;
+		check(`${label} layered framebuffer without a geometry stage: drawn to layer 0 (gl_Layer 0), the others cleared`, ok && !cl.lost, `${r.err ?? r.layers.join(" | ")}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+	{
+		const cl = setup();
+		const err = await pipeline(cl, 10, 4);
+		check(`${label} a geometry stage that is not a pass-through: refused, named (VK_ERROR_FEATURE_NOT_PRESENT)`, /geometry stage of shader module 4: geometry shaders are unsupported.*opcode 142/.test(err?.message) && err.result === -8, err ? `${err.message} (${err.result})` : "created");
+		cl.conn.close();
+	}
 }
 
 /**
