@@ -168,7 +168,7 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   the translator on `test/vk/guest/double.comp` (skipped without
   `kwvk-naga.wasm`).
 - `node test/vk/host/check.mjs`: the host renderer alone in headless Chrome
-  with a fake client (156 cases, the failures that must reach the guest
+  with a fake client (171 cases, the failures that must reach the guest
   included: refused and unusable pipelines, lost devices; a pipeline made
   with its read-only buffers kept and dispatched with them in a buffer it
   also writes; a 512-wide shared-memory reduction on 256 invocations;
@@ -286,7 +286,11 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   vulkan-tools, libudev, which SDL 2's joystick code needs), the ICD built
   for x86-64 glibc, a user and `/usr/bin/runas` (Unreal Engine refuses
   root), GAMEDIR at `/game`; about 20 MB from deb.debian.org. No game is in
-  the repository.
+  the repository. With `--wayland` (a disk made by `x86-root.sh --wayland`:
+  SDL 2's Wayland libraries and the pinned aarch64 wlandr) the program
+  gets a window on wland/headless in the page and presents by external
+  buffers; `--every S` saves its frame as `frame-<s>s.png` every S
+  seconds, `--click S:X,Y` clicks it, `--env NAME=VALUE` sets a variable.
 - WebGPU in headless Chrome here: only the Playwright Chromium (the
   scripts take the newest `~/.cache/ms-playwright/chromium-*/`,
   test/chromium.ts, unless `$CHROME` or `--browser` names one) with
@@ -311,9 +315,9 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   RX 9070 XT (RADV, adapter "amd" "rdna-4"): `texture-formats-tier2`,
   `shader-f16`, `subgroups`, 1024 invocations per workgroup, 48 sampled
   textures and 16 storage buffers per stage, no ASTC; transferToImageBitmap
-  keeps the device. host/check.mjs passes 153 of 153 there (156 of 156 on
+  keeps the device. host/check.mjs passes 168 of 168 there (171 of 171 on
   SwiftShader: the 256-invocation refusals and the ASTC copies do not
-  apply), vk/naga/test/run.ts 364 of 364 on both.
+  apply), vk/naga/test/run.ts 399 of 399 there, 393 of 393 on SwiftShader.
 
 ## What runs (2026-11-24, SwiftShader WebGPU)
 
@@ -759,6 +763,14 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   (UE5's mobile renderer reads scene depth so in its second subpass); the
   stencil layout of a separate-layout reference does not reach the host,
   so that stencil counts as written.
+- Unreal Engine 5.0 (IslandScene, `-featureleveles31`, 2026-12-15): its
+  main menu presents the frame native RADV shows, pixel for pixel on the
+  RX 9070 XT, within 2% per channel on SwiftShader; its level beach01
+  runs only with `r.AllowOcclusionQueries 0`: with occlusion queries
+  (UE single-threaded, one guest CPU) it presents 5 frames, then logs
+  "Timed out while waiting for GPU to catch up on occlusion results"
+  every 0.5 s and draws nothing more, where natively on one CPU it runs
+  (cause not found: no vkGetQueryPoolResults is made for the pool).
 - Open in the host (2026-11-28): block-compressed images whose base size
   is not a whole number of blocks (Vulkan allows a 6x6 BC image) fail at
   creation, as WebGPU wants whole blocks; a storage or uniform binding at

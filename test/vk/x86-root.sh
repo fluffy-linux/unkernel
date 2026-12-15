@@ -10,16 +10,24 @@
 # root). With GAMEDIR its contents go to /game (owned by uid 1000).
 # x86-game-check.mjs boots it.
 #
-#   test/vk/x86-root.sh [OUT.ext4] [GAMEDIR]
+#   test/vk/x86-root.sh [--wayland] [OUT.ext4] [GAMEDIR]
 #
+# --wayland: for x86-game-check.mjs --wayland: the Wayland client libraries
+# SDL 2 loads (libwayland-client, -cursor, -egl, libxkbcommon) and wland's
+# relay, the pinned static aarch64 wlandr of guest/distro/debian/pins.sh, at
+# /usr/lib/kw/wlandr (run by the base shell, outside the chroot).
 # Default OUT: $KW_BUILD/vk/x86-root.ext4. Needs curl, xz, ar, mkfs.ext4
 # and zig (kernel/tools/env.sh); downloads about 20 MB from deb.debian.org.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$root/kernel/tools/env.sh"
 need_zig
+wayland=0
+[ "${1:-}" = --wayland ] && { wayland=1; shift; }
 out="${1:-$build/vk/x86-root.ext4}"
 game="${2:-}"
+pkgs=(libc6 libgcc-s1 libstdc++6 libvulkan1 vulkan-tools libudev1)
+[ $wayland = 1 ] && pkgs+=(libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mirror=https://deb.debian.org/debian
@@ -27,7 +35,7 @@ r="$work/root"
 mkdir -p "$r" "$work/debs"
 curl -fsSL "$mirror/dists/trixie/main/binary-amd64/Packages.xz" | xz -d >"$work/Packages"
 # the packages and their Depends/Pre-Depends (first alternative), as pool paths
-python3 -I - "$work/Packages" libc6 libgcc-s1 libstdc++6 libvulkan1 vulkan-tools libudev1 >"$work/list" <<'PY'
+python3 -I - "$work/Packages" "${pkgs[@]}" >"$work/list" <<'PY'
 import re, sys
 pk = {}
 for blk in open(sys.argv[1], encoding="utf-8").read().split("\n\n"):
@@ -87,6 +95,12 @@ int main(int argc, char **argv) {
 }
 C
 "$zig" cc -target x86_64-linux-musl -static -Os -s -o "$r/usr/bin/runas" "$work/runas.c"
+if [ $wayland = 1 ]; then
+	. "$root/guest/distro/debian/pins.sh"
+	fetch_verified "$WLANDR_URL" "$vendor/downloads/$WLANDR_TARBALL" "$WLANDR_SHA256"
+	tar -xzf "$vendor/downloads/$WLANDR_TARBALL" -O wlandr >"$r/usr/lib/kw/wlandr"
+	chmod 755 "$r/usr/lib/kw/wlandr"
+fi
 [ -n "$game" ] && cp -a "$game/." "$r/game/"
 mb=$(( $(du -sm "$r" | cut -f1) * 3 / 2 + 64 ))
 mkdir -p "$(dirname "$out")"

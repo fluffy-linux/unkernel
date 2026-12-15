@@ -12,7 +12,7 @@
 // guest's console go to --out. The SDK runs from its sources (js/), the
 // translator is $KW_BUILD/vk/kwvk-naga.wasm.
 //
-//   node test/vk/x86-game-check.mjs --kernel BUNDLE [--disk FILE] [--secs S] [--mem MIB] [--out DIR] [--browser BIN] [--capture-shaders] -- PROGRAM ARGS...
+//   node test/vk/x86-game-check.mjs --kernel BUNDLE [--disk FILE] [--secs S] [--mem MIB] [--out DIR] [--browser BIN] [--capture-shaders] [--env NAME=VALUE]... [--wayland [--every S] [--click S:X,Y;...]] -- PROGRAM ARGS...
 //
 // PROGRAM is a path in the disk's root, e.g. for Unreal Engine 5.0's
 // IslandScene (x86-root.sh OUT DIR with the game's Linux directory):
@@ -27,6 +27,17 @@
 // --capture-shaders writes every shader the translator or the WGSL compiler
 // refuses to --out: shader-fail-N.spv, .json (the options and the error)
 // and, for the WGSL compiler's refusals, .wgsl (vk-host.ts KWVK_CAPTURE).
+// --wayland (a disk made by x86-root.sh --wayland): the program gets a
+// window and presents: wland/headless on the page serves the relay
+// (/usr/lib/kw/wlandr --external-buffers, started by the base shell outside
+// the chroot; its socket in /run/kwvk-wl), SDL_VIDEODRIVER=wayland, and
+// swapchain images reach the page as external buffers (vm.vk.externalImage);
+// every --every seconds (default 10) the window's last frame goes to --out
+// as frame-<s>s.png (without -RenderOffScreen, which makes no window);
+// --click S:X,Y;... clicks the window at (X, Y) (its pixels) S seconds
+// after the program starts (e.g. a menu's button).
+// --env NAME=VALUE (repeatable) sets a variable for PROGRAM (e.g.
+// KWVK_EXTERNAL=0, KWVK_TRACE=/tmp/trace).
 // Prints the renderer's stats and errors. Exit 0 when the page ran the
 // script, 2 when it did not.
 import { spawn } from "node:child_process";
@@ -67,17 +78,26 @@ if (!program.length) {
 const out = resolve(opt("--out", "") || mkdtempSync("/tmp/kwvk-x86."));
 mkdirSync(out, { recursive: true });
 const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+const wayland = args.includes("--wayland");
+const envs = args.flatMap((a, i) => (a === "--env" && /^\w+=/.test(args[i + 1] || "") ? [args[i + 1]] : []));
 const script = `R=/mnt/r
 mkdir -p $R && mount -t ext4 /dev/wda $R || exit 2
 mount -t proc proc $R/proc; mount -t sysfs sys $R/sys; mount --bind /dev $R/dev; mount -t tmpfs tmp $R/tmp
-export HOME=/home/user KWVK_DEBUG=1
-cd $R/game
+export HOME=/home/user KWVK_DEBUG=1${envs.map((e) => ` ${quote(e)}`).join("")}
+${wayland ? `[ -x $R/usr/lib/kw/wlandr ] || { echo "no /usr/lib/kw/wlandr: a disk made by x86-root.sh --wayland"; exit 2; }
+mount -t tmpfs run $R/run; W=$R/run/kwvk-wl; mkdir -p $W; chmod 755 $W
+XDG_RUNTIME_DIR=$W setsid $R/usr/lib/kw/wlandr --link vsock:2:1023 --display kwvk-w --external-buffers </dev/null >/tmp/wlandr.log 2>&1 &
+i=0; while [ ! -S $W/kwvk-w ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+[ -S $W/kwvk-w ] || { echo "wlandr did not start:"; cat /tmp/wlandr.log; exit 2; }
+chmod 777 $W/kwvk-w
+export XDG_RUNTIME_DIR=/run/kwvk-wl WAYLAND_DISPLAY=kwvk-w SDL_VIDEODRIVER=wayland
+` : ""}cd $R/game
 chroot $R /usr/bin/runas ${program.map(quote).join(" ")} >/tmp/program.log 2>&1 &
 P=$!
 i=0; while kill -0 $P 2>/dev/null && [ $i -lt ${secs} ]; do sleep 1; i=$((i+1)); done
 kill -9 $P 2>/dev/null; wait $P; echo "program status $? after $i s"
 cat /tmp/program.log
-`;
+${wayland ? "echo '--- wlandr'; cat /tmp/wlandr.log\n" : ""}`;
 writeFileSync(join(out, "run.sh"), script);
 const WEBGPU_FLAGS = webgpuFlags();
 const pageLog = join(out, "page.log"), consoleLog = join(out, "console.log");
@@ -120,6 +140,10 @@ const server = createServer(async (req, res) => {
 	if (p === "/img/x86-root.ext4") return sendFile(req, res, disk, "application/octet-stream");
 	if (p === "/img/run.sh") return sendFile(req, res, join(out, "run.sh"), "text/plain");
 	if (p === "/js/kwvk-naga.wasm") return sendFile(req, res, naga, "application/wasm");
+	if (p.startsWith("/wland/") && /^[\w.-]+$/.test(p.slice(7))) {
+		const file = join(root, "web/node_modules/wland/dist", p.slice(7));
+		if (existsSync(file)) return sendFile(req, res, file, file.endsWith(".wasm") ? "application/wasm" : file.endsWith(".mjs") ? "text/javascript" : "application/octet-stream");
+	}
 	if (p === "/test/x86-game.html" || p === "/test/x86-game-page.js") return sendFile(req, res, join(here, p.slice(6)), p.endsWith(".js") ? "text/javascript" : "text/html");
 	if (p.startsWith("/js/")) {
 		const rel = normalize(p.slice(1)), file = join(root, rel);
@@ -137,7 +161,7 @@ const server = createServer(async (req, res) => {
 	res.end();
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
-const pageUrl = `http://127.0.0.1:${server.address().port}/test/x86-game.html?t=${secs + 120}&mem=${opt("--mem", "3072")}${args.includes("--capture-shaders") ? "&capture=1" : ""}`;
+const pageUrl = `http://127.0.0.1:${server.address().port}/test/x86-game.html?t=${secs + 120}&mem=${opt("--mem", "3072")}${args.includes("--capture-shaders") ? "&capture=1" : ""}${wayland ? `&wayland=1&every=${opt("--every", "10")}&click=${encodeURIComponent(opt("--click", ""))}` : ""}`;
 console.log(`== ${pageUrl}\n   output in ${out}`);
 const chrome = spawn(browser, [...WEBGPU_FLAGS, "--no-first-run", `--user-data-dir=${join(out, "chromium-profile")}`, pageUrl], { stdio: ["ignore", "ignore", "pipe"] });
 let chromeErr = "";
@@ -166,7 +190,12 @@ if (res.error) {
 const output = existsSync(join(out, "output.txt")) ? readFileSync(join(out, "output.txt"), "utf8") : "";
 console.log(output.split("\n")[0]);
 const r = res.stats?.renderer ?? {};
-console.log(`renderer: ${res.status?.state}; submits ${r.submits}, draws ${r.draws}, dispatches ${r.dispatches}, presents ${r.presents}, pipelines ${r.pipelines}, errors ${r.errors}, lost ${r.lost}`);
+console.log(`renderer: ${res.status?.state}; submits ${r.submits}, draws ${r.draws}, dispatches ${r.dispatches}, presents ${r.presents} (external ${r.externalPresents}), bytes read ${r.bytesRead}, pipelines ${r.pipelines}, errors ${r.errors}, lost ${r.lost}`);
+if (res.wayland) {
+	const { frames = [], ...wl } = res.wayland;
+	console.log(`wayland: ${JSON.stringify(wl)}`);
+	for (const f of frames) console.log(`  ${f.name}: ${f.width}x${f.height}, ${f.colours} colours, ${(f.black * 100).toFixed(1)}% black, mean ${f.mean}`);
+}
 for (const line of new Set(readFileSync(pageLog, "utf8").split("\n").map((l) => l.replace(/^\[[\d.]+\] /, "")).filter((l) => l.startsWith("[vk]")))) console.log(line);
 console.log(`output in ${out}`);
 process.exit(0);
