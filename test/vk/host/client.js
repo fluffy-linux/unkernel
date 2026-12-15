@@ -1195,6 +1195,77 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	if (label === "spirv") await layered(renderer, label, shaderBytes);
 	if (label === "spirv") await storageAcrossStages(renderer, label, shaderBytes);
 	if (label === "spirv") await attachmentless(renderer, label, shaderBytes);
+	if (label === "spirv") await indirectWritable(renderer, label, shaderBytes);
+}
+
+// --- indirect arguments in a buffer the same dispatch or render pass binds
+// writable (one usage scope in WebGPU): read from copies
+async function indirectWritable(renderer, label, shaderBytes) {
+	{
+		const cl = new Client(renderer);
+		cl.chunky = false;
+		cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("dispind.comp"));
+		cl.post({ op: "vkCreateDescriptorSetLayout", id: 2, bindings: [{ binding: 0, descriptorType: 7, descriptorCount: 1, stageFlags: 0x20 }] });
+		cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [2] });
+		const perr = await cl.req({ op: "vkCreateComputePipelines", id: 4, layout: 3, stage: { stage: 0x20, module: 1, pName: "main" } }).then(() => "", (e) => e.message);
+		cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 5, layout: 2 }] });
+		cl.post({ op: "vkCreateBuffer", id: 6, size: 32, usage: 0x20 | 0x100 | 0x2 | 0x1 });
+		cl.post({ op: "writeBuffer", buffer: 6, offset: 0 }, u8(new Uint32Array([3, 2, 1, 0, 0, 0, 0, 0])));
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 5, dstBinding: 0, descriptorType: 7, bufferInfo: [{ buffer: 6, offset: 0, range: -1 }] }] });
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 4 },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 3, firstSet: 0, descriptorSets: [5] },
+			{ c: "vkCmdDispatchIndirect", buffer: 6, offset: 0 },
+			{ c: "vkCmdDispatchIndirect", buffer: 6, offset: 0 },
+		] });
+		let got = perr;
+		try {
+			if (!got) got = [...new Uint32Array((await cl.req({ op: "readBuffer", buffer: 6, offset: 0, size: 20 })).bin.slice().buffer)].join(",");
+		} catch (e) {
+			got = e.message;
+		}
+		check(`${label} indirect dispatches whose arguments the dispatch binds writable: 2 x 3x2x1 workgroups`, got === "3,2,1,0,12" && !cl.lost, `${got} (want 3,2,1,0,12); lost ${cl.lost}`);
+		cl.conn.close();
+	}
+	{
+		// an indirect draw whose record (at 16) lies in the buffer its fragment stage writes (at 0), in a pass without attachments
+		const cl = new Client(renderer);
+		cl.chunky = false;
+		cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("fs.vert"));
+		cl.post({ op: "vkCreateShaderModule", id: 2 }, shaderBytes("noatt.frag"));
+		cl.post({ op: "vkCreateDescriptorSetLayout", id: 3, bindings: [{ binding: 0, descriptorType: 7, descriptorCount: 1, stageFlags: 0x10 }] });
+		cl.post({ op: "vkCreatePipelineLayout", id: 4, setLayouts: [3] });
+		cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 5, layout: 3 }] });
+		cl.post({ op: "vkCreateBuffer", id: 6, size: 32, usage: 0x20 | 0x100 | 0x2 | 0x1 });
+		cl.post({ op: "writeBuffer", buffer: 6, offset: 0 }, u8(new Uint32Array([0, 0, 0, 0, 3, 1, 0, 0])));
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 5, dstBinding: 0, descriptorType: 7, bufferInfo: [{ buffer: 6, offset: 0, range: -1 }] }] });
+		cl.post({ op: "vkCreateRenderPass", id: 7, attachments: [], subpasses: [{ colorAttachments: [] }] });
+		cl.post({ op: "vkCreateFramebuffer", id: 8, renderPass: 7, attachments: [], width: 8, height: 4, layers: 1 });
+		const perr = await cl.req({
+			op: "vkCreateGraphicsPipelines", id: 9, layout: 4, renderPass: 7, subpass: 0,
+			stages: [{ stage: 1, module: 1, pName: "main" }, { stage: 0x10, module: 2, pName: "main" }],
+			vertexInputState: {}, inputAssemblyState: { topology: 3 }, rasterizationState: { cullMode: 0 }, multisampleState: { rasterizationSamples: 1 },
+			viewportState: { viewports: [{ x: 0, y: 0, width: 8, height: 4, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: 8, height: 4 } }] },
+			colorBlendState: { attachments: [] },
+		}).then(() => "", (e) => e.message);
+		const c0 = renderer.stats.indirectCopies;
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 7, framebuffer: 8, renderArea: { offset: { x: 0, y: 0 }, extent: { width: 8, height: 4 } }, clearValues: [] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 9 },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 0, layout: 4, firstSet: 0, descriptorSets: [5] },
+			{ c: "vkCmdDrawIndirect", buffer: 6, offset: 16, drawCount: 1, stride: 16 },
+			{ c: "vkCmdEndRenderPass" },
+		] });
+		let got = perr;
+		try {
+			if (!got) got = [...new Uint32Array((await cl.req({ op: "readBuffer", buffer: 6, offset: 0, size: 12 })).bin.slice().buffer)].join(",");
+		} catch (e) {
+			got = e.message;
+		}
+		const copies = renderer.stats.indirectCopies - c0;
+		check(`${label} an indirect draw whose record its fragment stage's buffer holds: drawn from a copy`, got === "32,7,3" && copies === 1 && !cl.lost, `${got} (want 32,7,3); ${copies} copies; lost ${cl.lost}`);
+		cl.conn.close();
+	}
 }
 
 // --- subpasses without attachments (Vulkan allows them; WebGPU wants one):

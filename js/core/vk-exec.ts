@@ -49,6 +49,18 @@ function scratchTarget(c: Conn, w: number, h: number, samples: number): any {
 	return t.createView();
 }
 
+/**
+ * An indirect draw's records: drawCount records `stride` bytes apart
+ * (multiDrawIndirect), one WebGPU indirect draw each; stride is unused (may
+ * be 0) at one. Only whole records inside the buffer are drawn (Vulkan's rule).
+ */
+function indirectRecords(k: any, size: number): { n: number; stride: number; rec: number } {
+	const rec = k.c === "vkCmdDrawIndexedIndirect" ? 20 : 16;
+	const stride = Math.max(4, k.stride || rec);
+	const n = Math.max(0, Math.min(k.drawCount ?? 1, Math.floor((size - (k.offset || 0) - rec) / stride) + 1));
+	return { n, stride, rec };
+}
+
 const DRAWS = new Set(["vkCmdDraw", "vkCmdDrawIndexed", "vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect"]);
 
 // commands that cannot change which pipeline variant a draw uses (the draw lookup memo survives them)
@@ -320,7 +332,10 @@ class Exec {
 				break;
 			}
 		}
-		if (!resume) this.prepareFans();
+		if (!resume) {
+			this.prepareFans();
+			this.argsAside();
+		}
 		this.pass = this.enc.beginRenderPass(desc);
 		this.passKind = "render";
 		this.bound = { groups: [], vbs: [] };
@@ -544,6 +559,48 @@ class Exec {
 	 * (vkCmdDrawIndexed); the index data is what the draw sees, as no
 	 * transfer runs inside a render pass.
 	 */
+	/** indirect draws of the current subpass whose records are read from copies (argsAside), by command index */
+	drawArgs = new Map<number, { buf: any; off: number }>();
+
+	/**
+	 * A render pass is one usage scope in WebGPU: a buffer that holds
+	 * indirect draw records and is bound writable to any draw of the pass
+	 * is refused, where Vulkan allows it. The records of every indirect
+	 * draw of the subpass whose buffer has storage usage are copied before
+	 * the pass begins (records the pass itself writes are not seen, as a
+	 * Vulkan pass without a barrier inside it may not see them either).
+	 */
+	argsAside(): void {
+		this.drawArgs.clear();
+		const jobs: { i: number; buf: any; off: number; size: number }[] = [];
+		for (let i = this.index + 1; i < this.cmds.length; i++) {
+			const k = this.cmds[i];
+			const kc = k?.c;
+			if (typeof kc !== "string" || kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
+			if (kc !== "vkCmdDrawIndirect" && kc !== "vkCmdDrawIndexedIndirect") continue;
+			const b = this.c.objs.get(k.buffer);
+			if (b?.t !== "buffer" || !b.buf || !(b.buf.usage & BU.STORAGE)) continue;
+			const r = indirectRecords(k, b.size);
+			if (!r.n || (k.offset || 0) % 4) continue;
+			const size = alignUp((r.n - 1) * r.stride + r.rec, 4);
+			jobs.push({ i, buf: b.buf, off: k.offset || 0, size });
+		}
+		if (!jobs.length) return;
+		let total = 0;
+		const at = jobs.map((j) => {
+			const o = total;
+			total += alignUp(j.size, 4);
+			return o;
+		});
+		const out = this.dev.createBuffer({ size: Math.max(16, total), usage: BU.INDIRECT | BU.COPY_DST, label: "kwvk indirect records" });
+		this.scratch.push(out);
+		jobs.forEach((j, n) => {
+			this.enc.copyBufferToBuffer(j.buf, j.off, out, at[n]!, j.size);
+			this.drawArgs.set(j.i, { buf: out, off: at[n]! });
+		});
+		this.c.stats.indirectCopies += jobs.length;
+	}
+
 	prepareFans(): void {
 		this.fanLists.clear();
 		let p = this.gfx.pipeline;
@@ -656,6 +713,19 @@ class Exec {
 			this.bound.push = undefined;
 		}
 		this.bindSets(this.pass, refined || p.layout, this.gfx, over);
+		// a vertex or index buffer the draw also binds writable: one usage scope in WebGPU, which a render pass cannot copy aside
+		if ((refined || p.layout).writable !== false) {
+			const lay = refined || p.layout;
+			lay.writable ??= lay.sets.some((slot: any) => slot.entries.some((e: any) => e.buffer?.type === "storage"));
+			if (lay.writable) {
+				for (const b of p.buffers) {
+					const vb = this.vbs.get(b.binding);
+					if (vb && this.bindsWritable(lay, this.gfx, vb.buf)) throw new Error(`a draw reads vertex binding ${b.binding} from a buffer it also binds as writable storage: unsupported`);
+				}
+				const ib0 = ibOverride || this.ib;
+				if (indexed && ib0 && this.bindsWritable(lay, this.gfx, ib0.buf)) throw new Error("a draw reads its indices from a buffer it also binds as writable storage: unsupported");
+			}
+		}
 		// the draw may write what a later draw reads
 		if (sp.feedback?.size) for (const f of this.fbCopies.values()) f.dirty = true;
 		p.buffers.forEach((b: any, slot: number) => {
@@ -758,7 +828,11 @@ class Exec {
 		return this.pass;
 	}
 
-	flushDispatch(): any {
+	/** the indirect arguments of the dispatch flushDispatch set up: the app's, or their copy (argsAside) */
+	indirect?: { buf: any; off: number };
+	indirectScratch?: any;
+
+	flushDispatch(ind?: { buf: any; off: number }): any {
 		let p = this.comp.pipeline;
 		if (!p) throw new Error("no compute pipeline bound");
 		this.c.stats.dispatches++;
@@ -767,6 +841,23 @@ class Exec {
 		// copies aside (outside the pass) before the pass and pipeline are set
 		this.imageWordsIn(refined || p.layout, this.comp);
 		const over = this.aliasFix(refined || p.layout, this.comp);
+		// WebGPU refuses a buffer used for the indirect arguments and bound
+		// writable in one dispatch (Vulkan allows it: UE 5.0 reads the
+		// arguments its pass also writes elsewhere in the buffer): the
+		// arguments are read from a copy made just before
+		if (ind) {
+			this.indirect = ind;
+			if (this.bindsWritable(refined || p.layout, this.comp, ind.buf)) {
+				if (this.passKind === "compute") this.endPass();
+				if (!this.indirectScratch) {
+					this.indirectScratch = this.dev.createBuffer({ size: 16, usage: BU.INDIRECT | BU.COPY_DST, label: "kwvk indirect arguments" });
+					this.scratch.push(this.indirectScratch);
+				}
+				this.enc.copyBufferToBuffer(ind.buf, ind.off, this.indirectScratch, 0, 12);
+				this.indirect = { buf: this.indirectScratch, off: 0 };
+				this.c.stats.indirectCopies++;
+			}
+		}
 		const pass = this.computePass();
 		const gpu = computeVariant(this.c, p, refined);
 		if (this.bound.pipe !== gpu) {
@@ -777,6 +868,20 @@ class Exec {
 		}
 		this.bindSets(pass, refined || p.layout, this.comp, over);
 		return pass;
+	}
+
+	/** Whether the sets bound for `layout` bind GPU buffer `buf` as writable storage (a storage or storage texel buffer). */
+	bindsWritable(layout: any, st: { sets: any[]; dyn: number[][] }, buf: any): boolean {
+		return layout.sets.some((slot: any, s: number) => {
+			const set = st.sets[s];
+			if (!set) return false;
+			return slot.entries.some((e: any) => {
+				if (e.buffer?.type !== "storage" || e.kwTexel === "params" || e.kwImg) return false;
+				const [vkb, el] = slot.src?.get(e.binding) || [e.binding >> 1, 0];
+				const d = set.desc.get(dkey(vkb, el));
+				return !!d?.buffer && this.c.objs.get(d.buffer)?.buf === buf;
+			});
+		});
 	}
 
 	/** alias copies of this submit by index within a dispatch (destroyed with the submit's scratch) */
@@ -1610,17 +1715,16 @@ class Exec {
 			case "vkCmdDrawIndexedIndirect": {
 				const indexed = k.c === "vkCmdDrawIndexedIndirect";
 				this.flushDraw(indexed);
-				const b = this.buffer(k.buffer).buf;
-				// drawCount records `stride` bytes apart (multiDrawIndirect), one
-				// WebGPU indirect draw each; stride is unused (may be 0) at one.
-				// Only whole records inside the buffer are drawn (Vulkan's rule)
-				const rec = indexed ? 20 : 16;
-				const stride = Math.max(4, k.stride || rec);
-				const n = Math.max(0, Math.min(k.drawCount ?? 1, Math.floor((b.size - (k.offset || 0) - rec) / stride) + 1));
+				const ab = this.buffer(k.buffer);
+				const { n, stride } = indirectRecords(k, ab.size);
+				// the records' copy made before the pass (argsAside), else the app's buffer
+				const aside = this.drawArgs.get(this.index);
+				const b = aside ? aside.buf : ab.buf;
+				const base = aside ? aside.off : k.offset || 0;
 				if (this.fan()) this.c.log("kwvk: indirect draws of triangle fans are unsupported (drawn as lists)");
 				for (let i = 0; i < n; i++) {
-					if (indexed) this.pass.drawIndexedIndirect(b, (k.offset || 0) + i * stride);
-					else this.pass.drawIndirect(b, (k.offset || 0) + i * stride);
+					if (indexed) this.pass.drawIndexedIndirect(b, base + i * stride);
+					else this.pass.drawIndirect(b, base + i * stride);
 				}
 				break;
 			}
@@ -1635,7 +1739,12 @@ class Exec {
 			case "vkCmdDispatchIndirect":
 				// the group counts live in GPU memory and cannot be scaled: 1/k of the work would run
 				if (this.comp.pipeline?.stage?.res?.dispatchScale) throw new Error("vkCmdDispatchIndirect of a pipeline whose workgroup was split to fit the device (dispatchScale) is unsupported");
-				this.flushDispatch().dispatchWorkgroupsIndirect(this.buffer(k.buffer).buf, k.offset || 0);
+				{
+					const b = this.buffer(k.buffer);
+					if (!((k.offset || 0) % 4 === 0 && (k.offset || 0) + 12 <= b.size)) throw new Error(`vkCmdDispatchIndirect: offset ${k.offset} out of range`);
+					const pass = this.flushDispatch({ buf: b.buf, off: k.offset || 0 });
+					pass.dispatchWorkgroupsIndirect(this.indirect!.buf, this.indirect!.off);
+				}
 				this.copyBack();
 				break;
 			case "vkCmdCopyBuffer": {

@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Counts its workgroups into the buffer that also holds its indirect
+// dispatch arguments (words 0-2), bound writable as a whole
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer B { uint args[4]; uint count; } b;
+void main() { atomicAdd(b.count, 1u); }

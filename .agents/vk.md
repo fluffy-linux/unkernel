@@ -190,7 +190,10 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   immutable samplers; multi-draw indirect at strides past the record;
   indexed fans with primitive restart; storage bindings at offsets 4480
   and 6146; image atomics on a mip-1 view and a 2D array view by a
-  dispatch and an indirect one, every texel read back; texel buffers: the hello's formats, fetches of 12 view formats
+  dispatch and an indirect one, every texel read back; indirect
+  arguments in a buffer the dispatch, or a fragment stage of the render
+  pass, binds writable (read from copies; values and the copy count
+  compared); texel buffers: the hello's formats, fetches of 12 view formats
   at offsets off the storage alignment (4496, 272, 8176, ...), a storage
   texel buffer written by compute and read back, a format refused at view
   creation and one refused as a storage texel buffer, a compute stage
