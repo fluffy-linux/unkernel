@@ -864,10 +864,13 @@ class Exec {
 		const imgH = r.bufferImageHeight || h;
 		const [lw, lh] = levelBlocks(img, sub.mipLevel || 0);
 		if (!(w >= 1 && h >= 1 && d >= 1 && w <= lw && h <= lh && d <= Math.max(img.layers, img.depth))) throw new Error(`copy extent ${w}x${h}x${d} out of range`);
-		const bytesPerRow = Math.ceil(rowLen / info.bw) * info.bpb;
-		const rowsPerImage = Math.ceil(imgH / info.bh);
 		let aspect = "all";
 		if (hasDepth(img.format) || hasStencil(img.format)) aspect = sub.aspectMask & 4 ? (hasDepth(img.format) ? "stencil-only" : "all") : hasStencil(img.format) ? "depth-only" : "all";
+		// one aspect of a depth-stencil format is packed in the buffer as Vulkan
+		// lays it out: stencil one byte a texel, depth32float's four
+		const bpb = aspect === "stencil-only" ? 1 : aspect === "depth-only" ? 4 : info.bpb;
+		const bytesPerRow = Math.ceil(rowLen / info.bw) * bpb;
+		const rowsPerImage = Math.ceil(imgH / info.bh);
 		const base = r.bufferOffset || 0;
 		const copy = (offset: number, bpr: number | undefined, rows: number | undefined, x: number, y: number, z: number, cw: number, ch: number, cd: number) => {
 			const layout: any = { buffer: b.buf, offset };

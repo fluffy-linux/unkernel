@@ -1450,6 +1450,27 @@ async function framebufferFetch(renderer, label, shaderBytes) {
 		check(`${label} framebuffer fetch of a multisampled attachment: refused, device lost`, /input attachment while the subpass writes it, and it is multisampled/.test(cl.lost) && serr !== "answered", `lost ${cl.lost} | sync ${serr}`);
 		cl.conn.close();
 	}
+
+	// the stencil aspect of a D24S8 image copied to a buffer: one byte a texel (Vulkan's layout)
+	{
+		const cl = await setup("depthin.frag");
+		cl.post({ op: "vkCreateImage", id: 20, imageType: 1, format: 129, extent: { width: 256, height: 2, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x20 | 0x1 | 0x2 });
+		cl.post({ op: "vkCreateBuffer", id: 30, size: 512, usage: 0x2 });
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdClearDepthStencilImage", image: 20, imageLayout: 7, depthStencil: { depth: 1, stencil: 5 }, ranges: [{ aspectMask: 6, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: 1 }] },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 20, dstBuffer: 30, regions: [{ bufferOffset: 0, bufferRowLength: 0, imageSubresource: { aspectMask: 4, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 256, height: 2, depth: 1 } }] },
+		] });
+		let got = "no reply";
+		try {
+			const st = (await cl.req({ op: "readBuffer", buffer: 30, offset: 0, size: 512 })).bin;
+			got = st.every((v) => v === 5) ? "ok" : `${st[0]} ${st[300]}`;
+		} catch (e) {
+			got = e.message;
+		}
+		check(`${label} stencil aspect of D24S8 copied to a buffer, a byte a texel`, got === "ok" && !cl.lost, `${got}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+
 }
 
 async function flipHint(renderer, label, shaderBytes) {
