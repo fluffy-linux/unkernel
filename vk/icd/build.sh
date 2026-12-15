@@ -10,6 +10,12 @@
 #                            programs (vk-compute, vk-triangle, ...)
 #   vk/icd/build.sh native   this host (x86_64): $build/vk/native/, with
 #                            kw_icd.json pointing at the absolute path there
+#   vk/icd/build.sh x86_64   x86-64 glibc, for x86-64 programs on the
+#                            kernel's x86 front end with an amd64 loader
+#                            (the Debian image's /usr/lib/kw/x86_64/):
+#                            $build/vk/x86_64/libvulkan_kw.so and kw_icd.json
+#                            (library_path /usr/lib/kw/x86_64/libvulkan_kw.so);
+#                            no test programs
 #
 # Native tests against the page's renderer in headless Chrome (KWVK_DEBUG=1
 # logs the ICD's errors, KWVK_DUMP=FILE writes each presented frame):
@@ -43,12 +49,17 @@ native)
 	cc=(cc)
 	libpath="$out/libvulkan_kw.so"
 	;;
-*) echo "usage: $0 [guest|native]" >&2; exit 2 ;;
+x86_64)
+	out="$build/vk/x86_64"
+	cc=("$zig" cc -target x86_64-linux-gnu.2.36 "-ffile-prefix-map=$root/=")
+	libpath=/usr/lib/kw/x86_64/libvulkan_kw.so
+	;;
+*) echo "usage: $0 [guest|native|x86_64]" >&2; exit 2 ;;
 esac
 mkdir -p "$out"
 flags=(-O2 -g0 -Wall -Wextra -Wno-unused-parameter -fPIC -fvisibility=hidden -I "$work/inc" -D_GNU_SOURCE)
 strip=()
-[ "$mode" = guest ] && strip=(-s)
+[ "$mode" != native ] && strip=(-s)
 "${cc[@]}" "${flags[@]}" "${strip[@]}" -shared -Wl,-soname,libvulkan_kw.so -o "$out/libvulkan_kw.so" \
 	"$src/icd.c" "$src/link.c" "$src/spirv.c" "$src/wsi.c" -lpthread -ldl -lm
 cat >"$out/kw_icd.json" <<EOF
@@ -60,6 +71,10 @@ cat >"$out/kw_icd.json" <<EOF
     }
 }
 EOF
+if [ "$mode" = x86_64 ]; then
+	ls -l "$out"
+	exit 0
+fi
 # test programs: every test/vk/guest/vk-*.c
 progs=()
 for t in "$tests"/vk-*.c; do progs+=("$(basename "$t" .c)"); done

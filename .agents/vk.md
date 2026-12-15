@@ -54,6 +54,11 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   environment variables); `guest/base/build.sh` runs `vk/icd/build.sh`
   (`KW_VK=0` leaves it out; about 110 KB of the layer). kernel/guest.md,
   The kw layer. Debian only (it links glibc); programs need `libvulkan1`.
+  The Debian image also carries the ICD built for x86-64 glibc
+  (`vk/icd/build.sh x86_64`, `/usr/lib/kw/x86_64/libvulkan_kw.so` and its
+  `kw_icd.json`, outside the loader's search path) for x86-64 programs on
+  the x86 front end with an amd64 loader, which name it with
+  `VK_DRIVER_FILES` (the page's `ue.sh`, web.md).
 - **Host** (`js/core/vk-host.ts`, `vk-exec.ts`, `vk-formats.ts`, MIT):
   implements the objects and the command stream on one GPUDevice.
   Swapchain images are read back at present (the `present` reply carries
