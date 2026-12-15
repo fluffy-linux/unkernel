@@ -2535,15 +2535,106 @@ async function imageCases(device, adapter) {
 		cl.conn.close();
 	};
 	await rg11(renderer, "on this device");
+	await clearByCopy(renderer, "on this device");
 	// a device without the feature: the caps say no colour attachment
 	if (adapter.features.has("rg11b10ufloat-renderable")) {
 		const a2 = await navigator.gpu.requestAdapter();
 		const desc = vkDeviceDescriptor(a2);
 		desc.requiredFeatures = desc.requiredFeatures.filter((f) => f !== "rg11b10ufloat-renderable");
 		const d2 = await a2.requestDevice(desc);
-		await rg11(new VkRenderer({ device: d2, adapter: a2, shaders: fakeTranslator, log: (l) => log(`[image] ${l}`) }), "on a device without the feature");
+		const r2 = new VkRenderer({ device: d2, adapter: a2, shaders: fakeTranslator, log: (l) => log(`[image] ${l}`) });
+		await rg11(r2, "on a device without the feature");
+		await clearByCopy(r2, "on a device without rg11b10ufloat-renderable", [122]);
 		d2.destroy();
 	}
+}
+
+// vkCmdClearColorImage of images WebGPU cannot render to (formats without
+// RENDER_ATTACHMENT on the device: snorm, E5B9G9R9, B10G11R11 without its
+// feature; 1D images): the value is encoded per texel and copied in, every
+// level, layer and 3D slice of the ranges and no other; compared by bytes.
+// A compressed image cannot be cleared: the device is lost, named.
+async function clearByCopy(renderer, label, only) {
+	const le = (n, bytes) => Array.from({ length: bytes }, (_, i) => Number((BigInt(n >>> 0) >> BigInt(8 * i)) & 0xffn));
+	const rg11 = (0x3c0 | (0x380 << 11) | (0x1a0 << 22)) >>> 0; // (1, 0.5, 0.25)
+	const e5 = (256 | (128 << 9) | (64 << 18) | (16 << 27)) >>> 0; // (1, 0.5, 0.25): exponent 16, mantissas 256, 128, 64
+	const a2 = (1023 | (0 << 10) | (256 << 20) | (1 << 30)) >>> 0; // (1, 0, 0.25, 1/3)
+	// format, image type, extent, levels, layers, clears ({ value, range }), texel bytes the clear writes
+	const cases = [
+		{ fmt: 38, name: "R8G8B8A8_SNORM", w: 6, h: 5, mips: 2, layers: 2, color: { float32: [1, -1, 0.25, 0] }, texel: [127, 129, 32, 0] },
+		{ fmt: 10, name: "R8_SNORM", w: 6, h: 5, mips: 2, layers: 2, color: { float32: [-0.25, 0, 0, 0] }, texel: [224] },
+		{ fmt: 17, name: "R8G8_SNORM", w: 6, h: 5, mips: 2, layers: 2, color: { float32: [1, -1, 0, 0] }, texel: [127, 129] },
+		{ fmt: 123, name: "E5B9G9R9_UFLOAT", w: 6, h: 5, mips: 2, layers: 2, color: { float32: [1, 0.5, 0.25, 1] }, texel: le(e5, 4) },
+		{ fmt: 122, name: "B10G11R11_UFLOAT", w: 6, h: 5, mips: 2, layers: 2, color: { float32: [1, 0.5, 0.25, 1] }, texel: le(rg11, 4) },
+		{ fmt: 38, name: "R8G8B8A8_SNORM 3D", type: 2, w: 4, h: 4, d: 4, mips: 2, layers: 1, color: { float32: [-1, 1, 0, -0.25] }, texel: [129, 127, 0, 224] },
+		{ fmt: 37, name: "R8G8B8A8_UNORM 1D", type: 0, w: 7, h: 1, mips: 1, layers: 1, color: { float32: [1, 0, 0.25, 1] }, texel: [255, 0, 64, 255] },
+		{ fmt: 43, name: "R8G8B8A8_SRGB 1D", type: 0, w: 7, h: 1, mips: 1, layers: 1, color: { float32: [1, 0, 0.5, 0.25] }, texel: [255, 0, 188, 64] },
+		{ fmt: 44, name: "B8G8R8A8_UNORM 1D", type: 0, w: 7, h: 1, mips: 1, layers: 1, color: { float32: [1, 0, 0.25, 1] }, texel: [64, 0, 255, 255] },
+		{ fmt: 96, name: "R16G16B16A16_SINT 1D", type: 0, w: 5, h: 1, mips: 1, layers: 1, color: { int32: [-2, 3, 32767, -32768] }, texel: [...le(-2, 2), ...le(3, 2), ...le(32767, 2), ...le(-32768, 2)] },
+		{ fmt: 98, name: "R32_UINT 1D", type: 0, w: 5, h: 1, mips: 1, layers: 1, color: { uint32: [0xdeadbeef, 0, 0, 0] }, texel: le(0xdeadbeef, 4) },
+		{ fmt: 97, name: "R16G16B16A16_SFLOAT 1D", type: 0, w: 5, h: 1, mips: 1, layers: 1, color: { float32: [1, -2, 0.5, 65504] }, texel: [...le(0x3c00, 2), ...le(0xc000, 2), ...le(0x3800, 2), ...le(0x7bff, 2)] },
+		{ fmt: 64, name: "A2B10G10R10_UNORM_PACK32 1D", type: 0, w: 5, h: 1, mips: 1, layers: 1, color: { float32: [1, 0, 0.25, 1 / 3] }, texel: le(a2, 4) },
+	].filter((k) => !only || only.includes(k.fmt));
+	for (const k of cases) {
+		const cl = new Client(renderer);
+		cl.chunky = false;
+		const caps = (await cl.req({ op: "hello", version: 1 })).json.formats[String(k.fmt)] ?? 0;
+		if (!caps) {
+			log(`skip clear of ${k.name}: not offered here`);
+			cl.conn.close();
+			continue;
+		}
+		const bpt = k.texel.length;
+		const d = k.d || 1;
+		cl.post({ op: "vkCreateImage", id: 1, imageType: k.type ?? 1, format: k.fmt, extent: { width: k.w, height: k.h, depth: d }, mipLevels: k.mips, arrayLayers: k.layers, samples: 1, usage: 0x4 | 0x1 | 0x2 });
+		// the subresources one buffer holds: (level, layer) each its texels, tightly packed
+		const subs = [];
+		let size = 0;
+		for (let m = 0; m < k.mips; m++)
+			for (let l = 0; l < k.layers; l++) {
+				const w = Math.max(1, k.w >> m), h = Math.max(1, k.h >> m), dd = Math.max(1, d >> m);
+				subs.push({ m, l, w, h, dd, off: size });
+				size += w * h * dd * bpt;
+			}
+		cl.post({ op: "vkCreateBuffer", id: 2, size, usage: 0x1 | 0x2 });
+		// the last level of the last layer (every slice of a 3D level), then the first level of the first layer
+		const ranges = k.mips > 1 || k.layers > 1 ? [{ aspectMask: 1, baseMipLevel: k.mips - 1, levelCount: 1, baseArrayLayer: k.layers - 1, layerCount: 1 }] : [{ aspectMask: 1, baseMipLevel: 0, levelCount: -1, baseArrayLayer: 0, layerCount: -1 }];
+		const cleared = (s) => (k.mips > 1 || k.layers > 1 ? s.m === k.mips - 1 && s.l === k.layers - 1 : true);
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdClearColorImage", image: 1, imageLayout: 7, color: k.color, ranges },
+			...subs.map((s) => ({ c: "vkCmdCopyImageToBuffer", srcImage: 1, srcImageLayout: 6, dstBuffer: 2, regions: [{ bufferOffset: s.off, bufferRowLength: 0, bufferImageHeight: 0, imageSubresource: { aspectMask: 1, mipLevel: s.m, baseArrayLayer: s.l, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: s.w, height: s.h, depth: s.dd } }] })),
+		] });
+		let got = "no reply";
+		const bad = [];
+		try {
+			const o = (await cl.req({ op: "readBuffer", buffer: 2, offset: 0, size })).bin;
+			for (const s of subs) {
+				const want = cleared(s) ? k.texel : k.texel.map(() => 0);
+				for (let t = 0; t < s.w * s.h * s.dd && bad.length < 4; t++) {
+					const px = [...o.subarray(s.off + t * bpt, s.off + (t + 1) * bpt)];
+					if (px.join() !== want.join()) bad.push(`level ${s.m} layer ${s.l} texel ${t}: ${px} != ${want}`);
+				}
+			}
+			got = bad.join("; ") || "ok";
+		} catch (e) {
+			got = e.message;
+		}
+		check(`vkCmdClearColorImage of ${k.name} ${label} (caps ${caps}): the ranges' texels by value, the rest untouched`, got === "ok" && !cl.lost, `${got}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+	if (only) return;
+	// a block-compressed image: Vulkan clears none (its features lack the clear); refused, named
+	const cl = new Client(renderer);
+	cl.chunky = false;
+	const h = (await cl.req({ op: "hello", version: 1 })).json;
+	const bc = h.formats["131"] ? 131 : h.formats["147"] ? 147 : 0;
+	if (bc) {
+		cl.post({ op: "vkCreateImage", id: 1, imageType: 1, format: bc, extent: { width: 8, height: 8, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x4 | 0x1 | 0x2 });
+		cl.post({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdClearColorImage", image: 1, imageLayout: 7, color: { float32: [1, 0, 0, 1] }, ranges: [{ aspectMask: 1, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: 1 }] }] });
+		const serr = await cl.req({ op: "sync" }).then(() => "answered", (e) => e.message);
+		check(`vkCmdClearColorImage of a block-compressed image (format ${bc}): device lost, named`, /vkCmdClearColorImage.*compressed/.test(cl.lost) && serr !== "answered", `lost ${cl.lost} | sync ${serr}`);
+	}
+	cl.conn.close();
 }
 
 async function deviceLoss() {

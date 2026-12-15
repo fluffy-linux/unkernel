@@ -10,7 +10,7 @@
 // than being skipped.
 
 import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, type Conn } from "./vk-host.ts";
-import { hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
+import { encodeClear, hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
 
 const ALIGN = 256;
 
@@ -998,6 +998,9 @@ class Exec {
 
 	clearImage(imgId: number, ranges: any[], color: any, ds: any): void {
 		const img = this.c.get(imgId, "image");
+		// an image WebGPU cannot render to (a format without RENDER_ATTACHMENT on
+		// this device, a 1D image): the value encoded and copied in
+		if (!ds && (!(img.tex.usage & TU.RENDER_ATTACHMENT) || img.tex.dimension === "1d")) return this.clearByCopy(img, ranges, color);
 		for (const r of ranges || [{}]) {
 			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
 			const layers = Math.min(isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - (r.baseArrayLayer || 0) : r.layerCount ?? 1, img.layers);
@@ -1020,6 +1023,44 @@ class Exec {
 					this.enc.beginRenderPass(desc).end();
 				}
 			}
+		}
+	}
+
+	/**
+	 * vkCmdClearColorImage of an image that cannot be a render target: one
+	 * texel of the value in the image's format (encodeClear), repeated over
+	 * a scratch buffer as large as the biggest level cleared, copied into
+	 * every level, layer and 3D slice of the ranges.
+	 */
+	clearByCopy(img: any, ranges: any[], color: any): void {
+		const texel = encodeClear(img.format, clearColorOf(color, img.format));
+		if (!texel || texel.length !== img.info.bpb || img.info.bw > 1) throw new Error(`vkCmdClearColorImage: image of format ${img.format} cannot be cleared (block-compressed, or no texel encoding)`);
+		if (img.samples > 1) throw new Error(`vkCmdClearColorImage: multisampled image of format ${img.format} that cannot be a render target`);
+		const subs: [number, number, number, number, number][] = []; // mip, first layer or slice, count, width, height
+		let rowBytes = 0;
+		let rows = 0;
+		for (const r of ranges || [{}]) {
+			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
+			const layers = Math.min(isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - (r.baseArrayLayer || 0) : r.layerCount ?? 1, img.layers);
+			for (let m = 0; m < levels; m++) {
+				const mip = (r.baseMipLevel || 0) + m;
+				if (mip >= img.mipLevels) break;
+				const w = Math.max(1, img.width >> mip);
+				const h = img.tex.dimension === "1d" ? 1 : Math.max(1, img.height >> mip);
+				subs.push(img.is3D ? [mip, 0, Math.max(1, img.depth >> mip), w, h] : [mip, r.baseArrayLayer || 0, layers, w, h]);
+				rowBytes = Math.max(rowBytes, alignUp(w * texel.length, 256));
+				rows = Math.max(rows, h);
+			}
+		}
+		if (!subs.length) return;
+		const buf = this.dev.createBuffer({ size: rowBytes * rows, usage: BU.COPY_SRC, mappedAtCreation: true, label: "kwvk clear by copy" });
+		const map = new Uint8Array(buf.getMappedRange());
+		for (let i = 0; i < map.length; i += texel.length) map.set(texel, i);
+		buf.unmap();
+		this.scratch.push(buf);
+		for (const [mip, z0, n, w, h] of subs) {
+			// a slice or layer at a time: the buffer holds one level's image
+			for (let z = 0; z < n; z++) this.enc.copyBufferToTexture({ buffer: buf, offset: 0, bytesPerRow: rowBytes, rowsPerImage: h }, { texture: img.tex, mipLevel: mip, origin: [0, 0, z0 + z] }, [w, h, 1]);
 		}
 	}
 

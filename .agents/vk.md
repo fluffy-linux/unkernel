@@ -177,7 +177,11 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   every level and one slice cleared and drawn through a 2D view as an
   attachment (a 3D view with that `depthSlice`); B10G11R11_UFLOAT cleared
   as a render target where the device has `rg11b10ufloat-renderable`, and
-  copied only on a device without it, whose caps say so; unwritten textures and samplers, unwritten
+  copied only on a device without it, whose caps say so;
+  vkCmdClearColorImage of images WebGPU cannot render to (snorm,
+  E5B9G9R9, B10G11R11 without that feature, 1D images: the value encoded
+  per texel and copied in, compared by bytes; block-compressed ones
+  refused, named); unwritten textures and samplers, unwritten
   immutable samplers; multi-draw indirect at strides past the record;
   indexed fans with primitive restart; storage bindings at offsets 4480
   and 6146; texel buffers: the hello's formats, fetches of 12 view formats
