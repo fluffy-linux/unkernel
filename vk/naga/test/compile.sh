@@ -15,6 +15,6 @@ for f in *.vert *.frag *.comp; do
 	spirv-opt -O "$f.spv" -o "$f.opt.spv"
 done
 for f in *.spvasm; do
-	spirv-as --target-env vulkan1.0 -o "${f%.spvasm}.spv" "$f"
+	spirv-as --preserve-numeric-ids --target-env vulkan1.0 -o "${f%.spvasm}.spv" "$f"
 	spirv-opt -O "${f%.spvasm}.spv" -o "${f%.spvasm}.opt.spv"
 done

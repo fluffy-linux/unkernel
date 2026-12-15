@@ -605,7 +605,7 @@ const texelRun = (() => {
 })();
 
 // Every shader again as spirv-opt -O output: translates and (below) compiles.
-for (const f of readdirSync(here).filter((f) => f.endsWith(".opt.spv") && !f.startsWith("barrierneg") && !f.startsWith("builtinneg") && !f.startsWith("subgroup") && !f.startsWith("texelw") && !f.startsWith("storagerw"))) {
+for (const f of readdirSync(here).filter((f) => f.endsWith(".opt.spv") && !f.startsWith("barrierneg") && !f.startsWith("builtinneg") && !f.startsWith("subgroup") && !f.startsWith("texelw") && !f.startsWith("storagerw") && !f.startsWith("entryids"))) {
 	const stage = f.includes(".vert.") ? "vertex" : f.includes(".frag.") ? "fragment" : "compute";
 	const spec: Record<number, number> = f.startsWith("specwg") ? { 0: 64, 1: 8 } : f.startsWith("fastdiv") ? { 0: 128 } : {};
 	const arrays = f.startsWith("gtkish") ? { "0.0": { base: 0, count: 3 } } : arraysAll;

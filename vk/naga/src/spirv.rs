@@ -358,7 +358,7 @@ pub fn split_combined_samplers(words: Vec<u32>, fixed: &HashMap<u32, u32>) -> Re
 			}
 			OP_ENTRY_POINT if version >= 0x0001_0400 => {
 				let mut ops = a.to_vec();
-				for x in a.iter() {
+				for x in a[entry_interface(&a)..].iter() {
 					if let Some(c) = combined.get(x) {
 						ops.push(c.sampler_var);
 					}
@@ -1933,8 +1933,9 @@ pub fn flatten_descriptor_arrays(words: Vec<u32>, arrays: &[(u32, u32, u32, u32)
 				}
 			}
 			OP_ENTRY_POINT if version >= 0x0001_0400 => {
-				let mut ops = Vec::new();
-				for &x in &a {
+				let k = entry_interface(&a);
+				let mut ops = a[..k].to_vec();
+				for &x in &a[k..] {
 					match targets.get(&x) {
 						Some(t) => ops.extend(&t.elems),
 						None => ops.push(x),
@@ -2497,8 +2498,9 @@ pub fn flatten_io_arrays(words: Vec<u32>) -> Result<Vec<u32>, String> {
 		}
 		match o {
 			OP_ENTRY_POINT => {
-				let mut ops = Vec::new();
-				for &x in &a {
+				let k = entry_interface(&a);
+				let mut ops = a[..k].to_vec();
+				for &x in &a[k..] {
 					match targets.get(&x) {
 						Some(t) => ops.extend(&t.elems),
 						None => ops.push(x),
@@ -3715,7 +3717,8 @@ pub fn merge_aliased_buffers(words: Vec<u32>) -> Vec<u32> {
 			OP_VARIABLE if redirect.contains_key(&a[1]) => {}
 			OP_DECORATE | OP_NAME if redirect.contains_key(&a[0]) => {}
 			OP_ENTRY_POINT => {
-				let ops: Vec<u32> = a.iter().copied().filter(|x| !redirect.contains_key(x)).collect();
+				let k = entry_interface(a);
+				let ops: Vec<u32> = a[..k].iter().copied().chain(a[k..].iter().copied().filter(|x| !redirect.contains_key(x))).collect();
 				out.extend(inst(o, &ops));
 			}
 			OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if redirect.contains_key(&a[2]) && a.len() >= 5 => {
@@ -3779,6 +3782,14 @@ pub fn merge_aliased_buffers(words: Vec<u32>) -> Vec<u32> {
 	let _ = int_types;
 	out[3] = bound;
 	out
+}
+
+/// OpEntryPoint's operands (execution model, function, name, interface...):
+/// where its interface ids start. Passes that map or filter ids must leave
+/// the model, the function and the name's words alone: a model or a word of
+/// the name can equal a variable's id.
+pub fn entry_interface(a: &[u32]) -> usize {
+	(2 + a.get(2..).unwrap_or(&[]).iter().position(|w| w.to_le_bytes().contains(&0)).map_or(a.len().saturating_sub(2), |p| p + 1)).min(a.len())
 }
 
 pub fn read_string_pub(w: &[u32]) -> String {

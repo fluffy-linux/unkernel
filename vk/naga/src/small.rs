@@ -335,9 +335,10 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 				body.extend(inst(o, &[a[0], a[1], half_to_f32(a[2] & 0xffff)]));
 			}
 			OP_ENTRY_POINT => {
-				let mut ops = Vec::new();
+				let k = crate::spirv::entry_interface(&a);
+				let mut ops = a[..k].to_vec();
 				let mut seen = Vec::new();
-				for &x in &a {
+				for &x in &a[k..] {
 					match lowered.get(&x) {
 						Some(&g) => {
 							if !seen.contains(&g) {
