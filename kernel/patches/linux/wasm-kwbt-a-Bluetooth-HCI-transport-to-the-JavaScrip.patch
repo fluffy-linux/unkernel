@@ -47,7 +47,7 @@ WASM_IRQ_BT on CPU 0, whose handler sends it.
 diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
 --- a/drivers/bluetooth/Kconfig
 +++ b/drivers/bluetooth/Kconfig
-@@ -472,4 +472,15 @@ config BT_INTEL_PCIE
+@@ -486,4 +486,15 @@ config BT_INTEL_PCIE
  
  	  Say Y here to compiler support for Intel Bluetooth PCIe device into
  	  the kernel or say M to compile it as module (btintel_pcie)

@@ -1106,7 +1106,7 @@ GPL-2.0-or-later). [THIRD-PARTY.md](THIRD-PARTY.md), in the package and on
 the page at `/licenses.md`, lists what is not unkernel's, with the notices
 its licenses ask for. The distro images it downloads hold the distributions'
 packages, which keep their own licenses. The
-kernel's source is Linux 7.3.8 plus
+kernel's source is Linux 7.4-rc7 plus
 [kernel/patches/linux](kernel/patches/linux) (`arch/wasm` is based on
 linux-wasm's). Those patches and
 `kernel/tools/fake-llvm` are GPL-2.0-only, and the patches in

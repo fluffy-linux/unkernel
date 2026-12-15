@@ -13,8 +13,8 @@ built, is at <https://github.com/pithings/unkernel>.
 
 ## The kernel bundle (`unkernel.wasm`)
 
-- **Linux** 7.3, GPL-2.0 ([LICENSE](LICENSE) has the text). The source is
-  the stable tag from kernel.org plus [kernel/patches/linux](kernel/patches/linux),
+- **Linux** 7.4, GPL-2.0 ([LICENSE](LICENSE) has the text). The source is
+  its tag from kernel.org plus [kernel/patches/linux](kernel/patches/linux),
   whose `arch/wasm` grew from [linux-wasm](https://github.com/joelseverin/linux-wasm)
   by Joel Severin.
 - **BusyBox** 1.37.0, GPL-2.0: Alpine Linux's `busybox-static` package

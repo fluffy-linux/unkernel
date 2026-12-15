@@ -1,7 +1,7 @@
 Welcome to unkernel
 ===================
 
-This is a Linux 7.3 kernel compiled to WebAssembly, running in a web
+This is a Linux 7.4 kernel compiled to WebAssembly, running in a web
 page or in Node.js on your machine; nothing runs on a server. The kernel
 is native wasm, and the programs are unmodified aarch64 Linux binaries,
 run by kwemu, an aarch64 CPU that is linked into the kernel.

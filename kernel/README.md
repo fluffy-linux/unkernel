@@ -1,6 +1,6 @@
 # kernel/
 
-Linux 7.3 built as one wasm module (`arch/wasm`, grown from Joel Severin's
+Linux 7.4 built as one wasm module (`arch/wasm`, grown from Joel Severin's
 linux-wasm port), with the kwemu aarch64 CPU (`src/`, contract in
 `include/kw_emu.h`) linked in to run unmodified aarch64 user space, and the
 bundle that carries it with the base initramfs (the guest side is in the
@@ -11,7 +11,7 @@ reference for changing anything here is in `.agents/` (start at
 | Path | What |
 | --- | --- |
 | `build.sh` | every kernel-side build step (below) |
-| `patches/linux/` | the kernel series on Linux v7.3.8 (`5c986616994`), applied as branch `kw-arm64-user` in `vendor/src/linux-wasm-kernel` (.agents/kernel.md, Tree and patch workflow) |
+| `patches/linux/` | the kernel series on Linux v7.4-rc7 (`0c2bc7e77f8`), applied as branch `kw-arm64-user` in `vendor/src/linux-wasm-kernel` (.agents/kernel.md, Tree and patch workflow) |
 | `patches/llvm/` | the wasm-ld patches (.agents/toolchain.md) |
 | `tools/` | `bundle.mjs` (the bundle), `kwdiff.mjs` (the UP-to-SMP patch), `kwsparse.mjs`, `fake-llvm/` (Kbuild's toolchain wrapper), `env.sh` (host tools and the build helpers) |
 
