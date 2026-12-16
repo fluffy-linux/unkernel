@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toushun <toushun@hare.here>
+Date: Wed, 16 Dec 2026 11:16:28 -0500
+Subject: [PATCH] btrfs: add park points to the cleaner and transaction
+ kthreads
+
+A btrfs file system mounted read-write runs two kernel threads of its
+own, btrfs-cleaner (cleaner_kthread) and btrfs-transaction
+(transaction_kthread), and neither had a park point: every park cycle,
+and so every snapshot, of a machine with a btrfs root ended with -EBUSY
+naming one of them ("btrfs-cleaner[37]:R did not park").
+
+Each parks at the top of its loop. There the cleaner holds nothing (its
+running bit was cleared before it last slept, so a waiter for it does
+not wait on a parked thread), and the transaction thread holds nothing
+and has no timer on its stack (schedule_timeout()'s is gone once it
+returns). Both loops sleep interruptibly, so the wakeup that asks them
+to park brings them to the loop's top, and re-entering the loop function
+is all a resume needs: neither has one-time setup before its loop.
+---
+ fs/btrfs/disk-io.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -9,6 +9,7 @@
+ #include <linux/writeback.h>
+ #include <linux/workqueue.h>
+ #include <linux/kthread.h>
++#include <linux/kw_park.h>
+ #include <linux/slab.h>
+ #include <linux/migrate.h>
+ #include <linux/ratelimit.h>
+@@ -1464,6 +1465,12 @@ static int cleaner_kthread(void *arg)
+ 	int again;
+ 
+ 	while (1) {
++		/*
++		 * Nothing held and nothing on the stack (the running bit was
++		 * cleared before the last sleep): re-entering the loop is all.
++		 */
++		kw_park_point(cleaner_kthread, arg);
++
+ 		again = 0;
+ 
+ 		set_bit(BTRFS_FS_CLEANER_RUNNING, &fs_info->flags);
+@@ -1551,6 +1558,12 @@ static int transaction_kthread(void *arg)
+ 	bool cannot_commit;
+ 
+ 	do {
++		/*
++		 * Nothing held, and the last sleep's timer is gone: re-entering
++		 * the loop is all.
++		 */
++		kw_park_point(transaction_kthread, arg);
++
+ 		cannot_commit = false;
+ 		delay = secs_to_jiffies(fs_info->commit_interval);
+ 		mutex_lock(&fs_info->transaction_kthread_mutex);
