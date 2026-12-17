@@ -52,8 +52,9 @@ What it covers beyond syscalls:
   STADD, SWP, CAS, CASP) on B, H, W and X.
 - `fp:` each FPCR.RMode for FDIV, FSQRT, FRINTI and SCVTF; each FPSR flag
   and their accumulation; FZ on denormal input and output; DN with NaN
-  payloads; FPCR/FPSR read back 0x07c00000 and 0x0800009f after writing
-  all ones; fork keeps FPCR and FPSR, exec clears them.
+  payloads; FPCR/FPSR read back 0x07c00000 (0x07c80000 with `fphp`: FZ16)
+  and 0x0800009f after writing all ones; fork keeps FPCR and FPSR, exec
+  clears them.
 - `vregs:` V0..V31, FPCR, FPSR, x9..x18 and TPIDR_EL0 kept across a signal
   at an SVC, across 1 ms SIGALRMs in a spin, and in two processes that
   ping-pong over pipes and then spin side by side on one CPU (each must

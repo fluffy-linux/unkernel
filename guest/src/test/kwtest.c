@@ -1563,11 +1563,15 @@ static void fp_checks(char *self)
 	}
 	CHECK(!bad, "fp: FPSR flags (IOC, DZC, OFC, UFC, IXC, IDC, sticky), FZ and DN: %d wrong", bad);
 
-	/* What FPCR and FPSR keep (.agents/a64/isa.md: AHP, DN, FZ, RMode; QC, IDC, IXC..IOC). */
+	/*
+	 * What FPCR and FPSR keep (.agents/a64/isa.md: AHP, DN, FZ, RMode, and
+	 * FZ16 with fphp; QC, IDC, IXC..IOC).
+	 */
+	unsigned long fpcr_want = 0x07c00000 | (getauxval(AT_HWCAP) & (1UL << 9) ? 1UL << 19 : 0);
 	__asm__ volatile("msr fpcr, %2\n\tmrs %0, fpcr\n\tmsr fpcr, %3\n\tmsr fpsr, %2\n\tmrs %1, fpsr\n\tmsr fpsr, xzr"
 			 : "=&r"(fpcr_rb), "=&r"(fpsr_rb) : "r"(~0UL), "r"(old));
-	CHECK(fpcr_rb == 0x07c00000 && fpsr_rb == 0x0800009f, "fp: FPCR reads back %#lx (want 0x7c00000), FPSR %#lx (want 0x800009f)",
-	      fpcr_rb, fpsr_rb);
+	CHECK(fpcr_rb == fpcr_want && fpsr_rb == 0x0800009f, "fp: FPCR reads back %#lx (want %#lx), FPSR %#lx (want 0x800009f)",
+	      fpcr_rb, fpcr_want, fpsr_rb);
 
 	/* fork copies FPCR and FPSR; exec starts with both 0. */
 	int st_fork = -1, st_exec = -1;
