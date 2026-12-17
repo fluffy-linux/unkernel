@@ -124,7 +124,8 @@ a patch re-export.
   release whose number is not this one (web.md, The page's kernel).
 - ISA extensions: `kw_cpu_init` enables every one kwemu implements; `tlb.c`
   then calls `kw_isa_init()` (cpu.c), which calls `kw_set_isa()` once with
-  what `kw.isa=` leaves on and advertises exactly the set it returns.
+  what `kw.isa=` leaves on (by default every feature but FP16, arm64 user
+  ABI) and advertises exactly the set it returns.
   `kw_set_isa()` drops all decoded code, so it is for boot only.
 - `kw_host_reset()` is for a restored snapshot (`__kw_resume`, and each
   other CPU's `kw_secondary_restart()` on SMP): the memory
@@ -427,7 +428,13 @@ MTE, PAC, BTI, GCS or POE.
   kwemu keeps SHA512 only with SHA2, so `-sha2` turns both off; `lrcpc`
   and `ilrcpc` are one feature, so either turns both off. A masked
   feature raises SIGILL like an unimplemented instruction. Every feature
-  kwemu implements starts on.
+  kwemu implements starts on except FP16, which stays off until it is
+  measured (kwemu runs half precision as interpreter calls, and glibc,
+  BLAS, ML runtimes or JS engines may take FP16 paths from HWCAP_FPHP or
+  HWCAP_ASIMDHP that would then run slower): `kw.isa=+fp16` turns it on
+  (`--append "kw.isa=+fp16"` with js/cli.ts). Off, `fphp` and `asimdhp`
+  are not listed, ID_AA64PFR0_EL1 reads 0x11, FPCR.FZ16 is RES0 and every
+  FP16 instruction raises SIGILL.
 - Address space: user page tables keep the Sv48 format, and TASK_SIZE is
   1 << 48 (256 TiB), arm64's 48-bit VA: all four levels' index bits, with
   no sign-extended upper half (kwemu faults any address at or above

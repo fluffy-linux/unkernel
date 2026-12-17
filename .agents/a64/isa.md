@@ -79,7 +79,9 @@ FP16 (`KW_ISA_FP16`, bit 11) is the half-precision
 arithmetic of FEAT_FP16, scalar and AdvSIMD (Half precision, below). It
 is one feature with two HWCAPs, FPHP (bit 9) and ASIMDHP (bit 10), and its
 ID fields are ID_AA64PFR0_EL1.FP and .AdvSIMD (1 when enabled). While it
-is off FPCR.FZ16 is RES0 and every FP16 encoding ILLEGAL.
+is off FPCR.FZ16 is RES0 and every FP16 encoding ILLEGAL. kwemu implements
+it, but the kernel starts with it off until it is measured; `kw.isa=+fp16`
+turns it on (kernel.md, arm64 user ABI).
 
 The architecture has no SHA-512 without SHA-256, so `kw_set_isa` keeps
 SHA512 only with SHA2: `kw.isa=-sha2` turns both off, `kw.isa=-sha512`
@@ -344,7 +346,8 @@ Behind FP16, every encoding of FEAT_FP16, all through `fparith.zig` with
   classes and U = 0 scalar pairwise), so the tier and JIT need nothing
   else. Programs that pick half-precision paths from HWCAP_FPHP/ASIMDHP
   (llama.cpp's and ggml's fp16 kernels, OpenCV, XNNPACK) then run them as
-  interpreter calls; `kw.isa=-fp16` keeps the armv8.0 behaviour.
+  interpreter calls, which is why the kernel leaves FP16 off unless
+  `kw.isa=+fp16` asks for it.
 
 Tests: `fparith.zig` (add, sub, mul, div, sqrt and fused multiply-add on
 halves against an exact f128 reference under every rounding mode, FZ16

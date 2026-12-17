@@ -65,7 +65,9 @@ vDSO:
   or a task switch fails and an LDXR/STXR loop retries.
 - features: AT_HWCAP is FP | ASIMD | CPUID | the KW_ISA_* features kwemu
   implements (AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, FPHP, ASIMDHP,
-  JSCVT, LRCPC, SHA3, ASIMDDP, SHA512, ILRCPC).
+  JSCVT, LRCPC, SHA3, ASIMDDP, SHA512, ILRCPC), FPHP and ASIMDHP only
+  with kw.isa=+fp16: kwemu runs half precision as interpreter calls, so
+  FP16 starts off.
   kwemu answers the MRS of the ID registers itself, so the kernel
   emulates none. /proc/cpuinfo is in arm64's format for kwemu's MIDR_EL1,
   with the Features line in HWCAP bit order. kw.isa= takes armv8, -feat
@@ -244,7 +246,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/Makefile                |   31 +
  arch/wasm/kernel/Makefile.syscalls       |    6 +
  arch/wasm/kernel/asm-offsets.c           |   20 +
- arch/wasm/kernel/cpu.c                   |  206 ++++
+ arch/wasm/kernel/cpu.c                   |  215 ++++
  arch/wasm/kernel/entry.S                 |  174 +++
  arch/wasm/kernel/head.S                  |   45 +
  arch/wasm/kernel/irq.c                   |  387 +++++++
@@ -279,7 +281,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  183 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10890 insertions(+)
+ 106 files changed, 10899 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -5211,7 +5213,7 @@ diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/cpu.c
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,215 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/bits.h>
@@ -5273,8 +5275,15 @@ new file mode 100644
 +	{ "ilrcpc",	HWCAP_ILRCPC,	KW_ISA_LRCPC },	/* the same bit as lrcpc */
 +};
 +
-+/* The KW_ISA_* features the command line leaves on (all of them). */
-+static u64 kw_isa_want __initdata = ~(u64)0;
++/*
++ * The KW_ISA_* features the command line leaves on: all of them but FP16,
++ * which starts off until it is measured (kwemu runs half precision as
++ * interpreter calls, so a library that picks its FP16 code from AT_HWCAP
++ * may get slower); kw.isa=+fp16 turns it on. Off, it is not listed,
++ * ID_AA64PFR0_EL1 says no half precision, FPCR.FZ16 is RES0 and every
++ * FP16 instruction raises SIGILL.
++ */
++static u64 kw_isa_want __initdata = ~KW_ISA_FP16;
 +/* What user space sees; the defaults are ARMv8.0-A with FP and AdvSIMD. */
 +static char kw_isa_str[128] __ro_after_init = "fp asimd";
 +unsigned long kw_elf_hwcap __ro_after_init = HWCAP_FP | HWCAP_ASIMD;
@@ -5286,14 +5295,16 @@ new file mode 100644
 +}
 +
 +/*
-+ * kw.isa=LIST: a comma-separated list applied from left to right. "armv8"
++ * kw.isa=LIST: a comma-separated list applied from left to right, from
++ * every feature but FP16 on (kw_isa_want). "armv8"
 + * turns every optional feature off (ARMv8.0-A with FP and AdvSIMD only),
 + * "-feat" turns one off, "+feat" (or "feat") turns one back on if kwemu
 + * implements it; the names are those of the Features line (aes, pmull,
 + * sha1, sha2, crc32, atomics, fphp, asimdhp, jscvt, lrcpc, sha3, asimddp,
 + * sha512, ilrcpc; "lse" is atomics, "dotprod" asimddp and "fp16" fphp
 + * too). For example
-+ * kw.isa=armv8, kw.isa=-pmull, kw.isa=-lse or kw.isa=armv8,+crc32.
++ * kw.isa=armv8, kw.isa=-pmull, kw.isa=-lse, kw.isa=armv8,+crc32 or
++ * kw.isa=+fp16.
 + * kwemu runs SHA512 only together with SHA2 (kw_set_isa drops it
 + * otherwise), so -sha2 turns both off; lrcpc and ilrcpc are one KW_ISA_*
 + * feature (LDAPUR, STLUR: ID_AA64ISAR1_EL1.LRCPC = 2), so either name

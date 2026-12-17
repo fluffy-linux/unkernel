@@ -370,9 +370,13 @@ static void isa_checks(void)
 	read_line("/proc/cpuinfo", "Features", 1, feats, sizeof(feats));
 	read_line("/proc/cmdline", "", 0, cmdline, sizeof(cmdline));
 
-	/* What should be listed: kind 2, then kw.isa= from left to right. */
+	/*
+	 * What should be listed: kind 2, not fphp and asimdhp (FP16 starts off
+	 * until it is measured: only kw.isa=+fp16 turns it on), then kw.isa=
+	 * from left to right.
+	 */
 	for (int i = 0; i < NFEAT; i++)
-		want[i] = a64_feats[i].kind == 2 ? 1 : -1; /* -1: either */
+		want[i] = a64_feats[i].kind == 2 ? 1 : a64_feats[i].hwcap & (3UL << 9) ? 0 : -1; /* -1: either */
 	p = strstr(cmdline, "kw.isa=");
 	if (p && (p == cmdline || p[-1] == ' ')) {
 		p += 7;
@@ -462,9 +466,18 @@ static void isa_checks(void)
 	}
 	/*
 	 * FP16 (fphp and asimdhp, always together): ID_AA64PFR0_EL1.FP and
-	 * .AdvSIMD are 1 (half precision) with it, 0 without.
+	 * .AdvSIMD are 1 (half precision) with it, 0 without, and FPCR.FZ16
+	 * is RES0 without it.
 	 */
 	CHECK(!(hwcap & (1UL << 9)) == !(hwcap & (1UL << 10)), "AT_HWCAP: fphp and asimdhp together");
+	{
+		unsigned long f0, f1;
+
+		__asm__ volatile("mrs %0, fpcr\n\tmsr fpcr, %2\n\tmrs %1, fpcr\n\tmsr fpcr, %0"
+				 : "=&r"(f0), "=&r"(f1) : "r"(1UL << 19));
+		CHECK(!(f1 & (1UL << 19)) == !(hwcap & (1UL << 9)), "FPCR.FZ16 reads back %lu (want %d: fphp)",
+		      (f1 >> 19) & 1, !!(hwcap & (1UL << 9)));
+	}
 	if (hwcap & (1UL << 11)) {
 		unsigned long pfr0 = MRS(id_aa64pfr0_el1);
 		unsigned long want_pfr0 = hwcap & (1UL << 9) ? 0x110011UL : 0x11UL;
