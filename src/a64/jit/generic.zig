@@ -362,34 +362,16 @@ fn isNan(e: *Emit, r: u8, double: bool) void {
     fp(e, r, double);
     e.op(if (double) W.f64_ne else 0x5c); // f32.ne
 }
-/// Push the i32 "operand is a signalling NaN" (NaN with quiet bit clear).
-fn isSnan(e: *Emit, r: u8, double: bool) void {
+/// Push the i32 "operand is a signalling NaN": a NaN whose quiet bit,
+/// shifted up to bit 63, is clear (`nan`: the operand is known to be one).
+fn isSnan(e: *Emit, r: u8, double: bool, nan: bool) void {
+    if (!nan) isNan(e, r, double);
     cm.get(e, vlo(r));
-    if (double) {
-        e.k64(0x7fff_ffff_ffff_ffff);
-        e.op(W.i64_and);
-        e.tee(cm.l_t);
-        e.k64(0x7ff0_0000_0000_0000);
-        e.op(W.i64_gt_u);
-        e.get(cm.l_t);
-        e.k64(0x0008_0000_0000_0000);
-        e.op(W.i64_and);
-        e.op(W.i64_eqz);
-        e.op(W.i32_and);
-    } else {
-        e.op(W.i32_wrap);
-        e.k32(0x7fff_ffff);
-        e.op(W.i32_and);
-        e.op(W.i64_ext_u);
-        e.tee(cm.l_t);
-        e.k64(0x7f80_0000);
-        e.op(W.i64_gt_u);
-        e.get(cm.l_t);
-        e.k64(0x0040_0000);
-        e.op(W.i64_and);
-        e.op(W.i64_eqz);
-        e.op(W.i32_and);
-    }
+    e.k64(if (double) 12 else 41);
+    e.op(W.i64_shl);
+    e.k64(0);
+    e.op(W.i64_ge_s);
+    if (!nan) e.op(W.i32_and);
 }
 
 pub const fpcr_off = cm.off(ops.nzcv_slot) + 4;
@@ -525,22 +507,23 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
                 e.op(W.i32_or);
             }
             e.open(W.@"if", W.void_t);
-            if (f.op == 1) {
-                e.k64(c.FPSR_IOC);
-                e.set(cm.l_t);
-                orFpsr(e, cm.l_t);
-            } else {
-                isSnan(e, f.n, dbl);
+            // FPSR.IOC (bit 0) always for the E forms, else for a
+            // signalling NaN; ORing in 0 needs no branch.
+            comptime std.debug.assert(c.FPSR_IOC == 1);
+            e.get(jc.l_x);
+            e.addr();
+            e.get(jc.l_x);
+            e.addr();
+            e.mem(W.i32_load, 2, fpsr_off);
+            if (f.op == 1) e.k32(c.FPSR_IOC) else {
+                isSnan(e, f.n, dbl, f.zero);
                 if (!f.zero) {
-                    isSnan(e, f.m, dbl);
+                    isSnan(e, f.m, dbl, false);
                     e.op(W.i32_or);
                 }
-                e.open(W.@"if", W.void_t);
-                e.k64(c.FPSR_IOC);
-                e.set(cm.l_t);
-                orFpsr(e, cm.l_t);
-                e.close();
             }
+            e.op(W.i32_or);
+            e.mem(W.i32_store, 2, fpsr_off);
             e.k64(c.C | c.V);
             e.set(cm.l_nzcv);
             e.op(W.@"else");
