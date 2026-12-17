@@ -1514,6 +1514,119 @@ test "a64 jit: vector loads that miss the data TLB in their page fill it and run
     }
 }
 
+test "a64 jit: vector loads with writeback that fill the data TLB or fault in compiled code match the reference" {
+    // Every addressing form that writes its base back, each load on a page
+    // of its own (a flushed TLB misses each). In turn each page is unmapped
+    // or execute-only: the loads before it fill and run on, the one on it
+    // faults with the reference's event, registers (no writeback) and count.
+    const words = [_]u32{
+        0x3cc1_04a0, // ldr q0, [x5], #16
+        0x3cc1_0cc1, // ldr q1, [x6, #16]!
+        0xacc1_0ce2, // ldp q2, q3, [x7], #32
+        0x4cdf_7164, // ld1 {v4.16b}, [x11], #16
+        0x4ddf_c186, // ld1r {v6.16b}, [x12], #1
+        0xfc6d_7928, // ldr d8, [x9, x13, lsl #3]
+        0x4ccf_a9ca, // ld1 {v10.4s, v11.4s}, [x14], x15
+        0x6dff_360c, // ldp d12, d13, [x16, #-16]!
+        0x3ced_da2e, // ldr q14, [x17, w13, sxtw #4]
+        svc,
+    };
+    const regs = [_]struct { r: u5, v: u64 }{
+        .{ .r = 5, .v = 0x40100 },  .{ .r = 6, .v = 0x411f0 },  .{ .r = 7, .v = 0x42300 },
+        .{ .r = 11, .v = 0x43100 }, .{ .r = 12, .v = 0x44fff }, .{ .r = 9, .v = 0x45000 },
+        .{ .r = 13, .v = 2 },       .{ .r = 14, .v = 0x46100 }, .{ .r = 15, .v = 0x40 },
+        .{ .r = 16, .v = 0x47210 }, .{ .r = 17, .v = 0x48100 },
+    };
+    const pages = 9;
+    // bad == pages: every page readable.
+    for (0..pages + 1) |bad| {
+        for ([_]bool{ false, true }) |exec_only| {
+            if (bad == pages and exec_only) continue;
+            var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.mapData(0x40000, pages);
+                for (0..pages * 4096) |i| m.at(0x40000 + i)[0] = @truncate(i *% 13 +% 5);
+                if (bad < pages) {
+                    const va = 0x40000 + bad * 4096;
+                    if (exec_only) m.map(va, m.paOf(va), 8) else m.unmap(va); // 8: X
+                }
+                m.code(0x10000, &words);
+            }
+            for (0..3) |_| {
+                for (&ms) |*m| {
+                    m.regs.pc = 0x10000;
+                    for (regs) |x| m.regs.x[x.r] = x.v;
+                    m.cpu.flushAll();
+                }
+                const et = ms[0].run(100);
+                const er = ms[1].runRef(100);
+                try t.expectEqual(er, et);
+                try t.expectEqual(@as(u32, if (bad == pages) mach.EV_SYSCALL else mach.EV_FAULT), et);
+                try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].cpu.ev), std.mem.asBytes(&ms[1].cpu.ev)));
+                try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+                try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+            }
+            if (jc.enabled and jc.table_ok) {
+                const st = jitStats(&ms[0]);
+                try t.expect(st.entries >= 1);
+                if (bad == pages) try t.expectEqual(@as(u64, 0), st.handbacks) else try t.expect(st.handbacks >= 1);
+            }
+        }
+    }
+}
+
+test "a64 jit: a vector load's TLB fill that evicts a hoisted base's entry leaves the loop exact" {
+    // ldr x1, [x20] has a loop-invariant base, checked once before the loop
+    // (l_hoist); ldr q0, [x21] moves a page per pass, and its middle page
+    // takes the read-TLB entry of x20's page (dtlb_n pages apart), filled
+    // by jitLoadSplit while the loop runs on. The loop then still reads
+    // x20's page through the hoisted host address, which stays the page's.
+    const alias: u64 = kwemu.dtlb_n * 4096;
+    const words = [_]u32{
+        0xf940_0281, // ldr x1, [x20]
+        0x8b01_0042, // add x2, x2, x1
+        0x3dc0_02a0, // ldr q0, [x21]
+        0x9140_06b5, // add x21, x21, #1, lsl #12
+        0xf900_02c2, // str x2, [x22]
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff41, // b.ne 0x10000
+        svc,
+    };
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, 2);
+        m.mapData(0x40000 + alias - 4096, 3);
+        m.mapData(0x40000 + 2 * alias - 4096, 3);
+        m.at(0x40000)[0] = 7;
+        for (0..3) |i| {
+            m.at(0x40000 + alias - 4096 + i * 4096)[0] = @truncate(i + 1);
+            m.at(0x40000 + 2 * alias - 4096 + i * 4096)[0] = @truncate(i + 9);
+        }
+        m.code(0x10000, &words);
+    }
+    for (0..6) |round| {
+        for (&ms) |*m| {
+            m.regs.pc = 0x10000;
+            m.regs.x[0] = 3;
+            m.regs.x[20] = 0x40000;
+            m.regs.x[21] = (if (round & 1 == 0) alias else 2 * alias) + 0x40000 - 4096;
+            m.regs.x[22] = 0x41000;
+            // Stores into x20's page in between: the next pass must see them.
+            m.at(0x40000)[0] +%= 3;
+        }
+        const et = ms[0].run(10_000);
+        const er = ms[1].runRef(10_000);
+        try t.expectEqual(er, et);
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), et);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        try t.expectEqualSlices(u8, ms[1].at(0x41000)[0..8], ms[0].at(0x41000)[0..8]);
+    }
+    if (jc.enabled and jc.table_ok) try t.expect(jitStats(&ms[0]).entries >= 1);
+}
+
 test "a64 jit: checkedEntry stop must not inherit previous member's pending AES state" {
     if (!jc.enabled or !jc.simd_ok) return error.SkipZigTest;
 
