@@ -2736,3 +2736,339 @@ test "a64 jit: a UXTW index of a 64-bit add wraps inside a page window's page" {
         }
     }.f, 100_000);
 }
+
+/// FP self-loops over strided memory: page windows (mem.zig `loopHead`)
+/// and FP entry checks (emit.zig `fpEntry`) in one module. Data pages are
+/// mapped on first touch (a fault, then the program goes on) to frames that
+/// are not neighbours in host memory, each page's words its own.
+const FpStride = struct {
+    const load_va: u64 = 0x100000; // x20 + 8 * x2
+    const store_va: u64 = 0x200000; // x21 + 8 * x3, x21 + 16 * x3
+    const q_va: u64 = 0x300000; // x22, post-indexed by 16
+    const region_pages = 64;
+    const loads = [_]u32{
+        0xfc62_7a81, // ldr d1, [x20, x2, lsl #3]
+        0xf862_7a85, // ldr x5, [x20, x2, lsl #3]
+        0x3cc1_06c3, // ldr q3, [x22], #16
+        0xfd40_068e, // ldr d14, [x20, #8] (a hoisted base)
+    };
+    const stores = [_]u32{
+        0xfc23_7aa0, // str d0, [x21, x3, lsl #3]
+        0x3ca3_7aa4, // str q4, [x21, x3, lsl #4]
+    };
+    const fp = [_]u32{
+        0x1e61_2800, // fadd d0, d0, d1
+        0x1e66_0824, // fmul d4, d1, d6
+        0x1e61_18c7, // fdiv d7, d6, d1
+        0x1f46_0020, // fmadd d0, d1, d6, d0
+        0x6e69_dc68, // fmul v8.2d, v3.2d, v9.2d
+        0x4e63_d54a, // fadd v10.2d, v10.2d, v3.2d
+        0x1e61_c02b, // fsqrt d11, d1
+        0x1e61_384c, // fsub d12, d2, d1
+        0x1e62_402d, // fcvt s13, d1
+        0x1e2d_09b0, // fmul s16, s13, s13
+        0x1e66_882f, // fnmul d15, d1, d6
+        0x9e67_00a2, // fmov d2, x5
+    };
+    const steps = [_]i64{ 1, 3, -1, -2, 7, 64, 255 };
+    const fpcrs = [_]u32{ 0, 0, 0, 0, c.FPCR_FZ, 2 << c.FPCR_RMODE_SHIFT, c.FPCR_DN };
+    const fpsrs = [_]u32{ c.FPSR_IXC, c.FPSR_IXC, c.FPSR_CUMULATIVE, c.FPSR_CUMULATIVE, 0, c.FPSR_CUMULATIVE & ~c.FPSR_UFC, c.FPSR_CUMULATIVE & ~c.FPSR_IXC, c.FPSR_IXC | c.FPSR_QC | c.FPSR_IDC };
+    const counts = [_]u64{ 1, 2, 5, 7, 9, 40, 300, 1100, 3000 };
+    const budgets = [_]u64{ 1_000_000, 1_000_000, 977, 4093, 50_000 };
+
+    /// A program: the loop at 0x10000, its SVC, and SVC behind it.
+    const Prog = struct { words: [1024]u32, n: usize, step: i64, s_down: bool };
+
+    fn program(r: std.Random) Prog {
+        var p: Prog = .{ .words = @splat(svc), .n = 0, .step = steps[r.uintLessThan(usize, steps.len)], .s_down = r.uintLessThan(u32, 4) == 0 };
+        const w = &p.words;
+        var n: usize = 0;
+        // Op 0: a window site or an FP op.
+        w[n] = if (r.boolean()) loads[r.uintLessThan(usize, 2)] else fp[r.uintLessThan(usize, fp.len)];
+        n += 1;
+        const body = 2 + r.uintLessThan(usize, 8);
+        var x5 = w[0] == loads[1];
+        for (0..body) |_| {
+            switch (r.uintLessThan(u32, 10)) {
+                0, 1, 2 => w[n] = loads[r.uintLessThan(usize, loads.len)],
+                3, 4 => w[n] = stores[r.uintLessThan(usize, stores.len)],
+                5 => if (x5 and r.uintLessThan(u32, 3) == 0) {
+                    w[n] = 0xb400_2005; // cbz x5, +1024: a side exit into SVC
+                } else {
+                    w[n] = fp[r.uintLessThan(usize, fp.len)];
+                },
+                else => w[n] = fp[r.uintLessThan(usize, fp.len)],
+            }
+            if (w[n] == loads[1]) x5 = true;
+            n += 1;
+        }
+        // The index steps, anywhere after op 0.
+        const k = @abs(p.step);
+        const at = 1 + r.uintLessThan(usize, n);
+        std.mem.copyBackwards(u32, w[at + 2 .. n + 2], w[at..n]);
+        w[at] = (if (p.step > 0) @as(u32, 0x9100_0042) else 0xd100_0042) | (@as(u32, @intCast(k)) << 10); // add/sub x2, x2, #k
+        w[at + 1] = if (p.s_down) 0xd100_0463 else 0x9100_0463; // sub/add x3, x3, #1
+        n += 2;
+        w[n] = 0xf100_0400; // subs x0, x0, #1
+        n += 1;
+        w[n] = 0x5400_0001 | (@as(u32, @truncate((0 -% n) & 0x7ffff)) << 5); // b.ne 0x10000
+        n += 1;
+        p.n = n;
+        return p;
+    }
+
+    /// Bits of the double word at va: in [0.5, 2), and on one page in four
+    /// now and then a zero, a huge or tiny value, a NaN or an infinity (FP
+    /// hand-backs, which end a window early).
+    fn word(va: u64, salt: u64) u64 {
+        const h = std.hash.int(va ^ salt);
+        const edgy = std.hash.int((va >> 12) ^ salt) & 3 == 0;
+        return switch (if (edgy) h & 63 else 63) {
+            0 => 0,
+            1 => 0x7e37_e43c_8800_759c, // 1e300
+            2 => 0x01a5_6e1f_c2f8_f359, // 1e-300
+            3 => 0x7ff8_0000_0000_1234,
+            4 => 0x7ff0_0000_0000_0000,
+            else => (@as(u64, 0x3fe + (h >> 7 & 1)) << 52) | (h >> 12 & ((1 << 52) - 1)),
+        };
+    }
+
+    fn inRegion(va: u64) bool {
+        for ([_]u64{ load_va, store_va, q_va }) |base| if (va >= base and va < base + region_pages * 4096) return true;
+        return false;
+    }
+
+    /// Maps the page at va to a fresh frame, with a frame of other bytes
+    /// after it, and fills it.
+    fn mapPage(m: *Machine, va: u64, salt: u64) void {
+        const pa = m.frame();
+        @memset(m.bytes(m.frame()), 0xa5);
+        m.map(va, pa, 2 | 4);
+        const page = m.bytes(pa);
+        for (0..512) |i| std.mem.writeInt(u64, page[8 * i ..][0..8], word(va + 8 * i, salt), .little);
+    }
+
+    fn vreg(r: std.Random) u128 {
+        const d = [_]u64{ 0x3ff8_0000_0000_0000, 0x3fe0_0000_0000_0001, 0x4008_0000_0000_0000, 0, 0x7e37_e43c_8800_759c, 0x01a5_6e1f_c2f8_f359, 0xbff0_0000_0000_0000 };
+        const lo = if (r.uintLessThan(u32, 4) == 0) d[r.uintLessThan(usize, d.len)] else d[0];
+        const hi = if (r.uintLessThan(u32, 4) == 0) d[r.uintLessThan(usize, d.len)] else d[2];
+        return @as(u128, hi) << 64 | lo;
+    }
+
+    /// One entry's registers: counts and positions that keep every stream
+    /// in its region, FP state and FP operands.
+    fn entry(r: std.Random, p: *const Prog, regs: *c.Regs, fresh: bool) void {
+        regs.fpcr = fpcrs[r.uintLessThan(usize, fpcrs.len)];
+        regs.fpsr = fpsrs[r.uintLessThan(usize, fpsrs.len)];
+        if (!fresh) return; // stopped by the budget: go on with the loop
+        const k: u64 = @abs(p.step);
+        const words: u64 = region_pages * 512 - 2;
+        const n: u64 = @min(counts[r.uintLessThan(usize, counts.len)], words / k - 1, region_pages * 256 - 2);
+        regs.pc = 0x10000;
+        regs.x[0] = n;
+        const x2 = r.uintLessThan(u64, words - n * k);
+        regs.x[2] = if (p.step > 0) x2 else x2 + n * k;
+        const x3 = r.uintLessThan(u64, region_pages * 256 - 1 - n);
+        regs.x[3] = if (p.s_down) x3 + n else x3;
+        regs.x[20] = load_va;
+        regs.x[21] = store_va;
+        regs.x[22] = q_va + 16 * r.uintLessThan(u64, region_pages * 256 - n - 1);
+        regs.v[0] = vreg(r);
+        regs.v[6] = vreg(r);
+        regs.v[9] = vreg(r);
+        regs.v[10] = vreg(r);
+    }
+};
+
+test "a64 jit: FP self-loops over strided loads and stores match the interpreter at every FP level, across window misses, faults and FPCR/FPSR changes" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_f00d);
+    const r = prng.random();
+    var levels = [3]bool{ false, false, false };
+    for (0..64) |round| {
+        const p = FpStride.program(r);
+        const salt = r.int(u64);
+        var ms = [2]Machine{ try Machine.initSize(t.allocator, 4 << 20), try Machine.initSize(t.allocator, 4 << 20) };
+        defer for (&ms) |*m| m.deinit();
+        // Pages mapped on first touch, per machine: the same ones.
+        var mapped: [2][3 * FpStride.region_pages]u64 = undefined;
+        var nmapped = [2]usize{ 0, 0 };
+        for (&ms) |*m| m.code(0x10000, &p.words);
+        // Some pages mapped up front, the rest on first touch.
+        for ([_]u64{ FpStride.load_va, FpStride.store_va, FpStride.q_va }) |base| for (0..FpStride.region_pages) |pg| {
+            if (r.uintLessThan(u32, 3) != 0) continue;
+            for (&ms, 0..) |*m, i| {
+                FpStride.mapPage(m, base + 4096 * pg, salt);
+                mapped[i][nmapped[i]] = base + 4096 * pg;
+                nmapped[i] += 1;
+            }
+        };
+        // Some programs count down first, so short loops keep their
+        // per-access checks (jc.iv_trip_min).
+        if (jc.enabled and round % 3 == 0) ms[0].cpu.priv.jit.threshold = 200;
+        var regs: c.Regs = .{};
+        var fresh = true;
+        for (0..12) |e| {
+            FpStride.entry(r, &p, &regs, fresh);
+            if (e < 2) {
+                // Compile at level 1 or 2.
+                regs.fpcr = 0;
+                regs.fpsr = if (round % 2 == 0) c.FPSR_IXC else c.FPSR_CUMULATIVE;
+            }
+            const budget = FpStride.budgets[r.uintLessThan(usize, FpStride.budgets.len)];
+            var evs: [2]u32 = undefined;
+            for (&ms, 0..) |*m, i| {
+                m.regs = regs;
+                var faults: usize = 0;
+                while (true) {
+                    const ev = if (i == 0) m.run(budget) else m.runRef(budget);
+                    if (ev != mach.EV_FAULT) {
+                        evs[i] = ev;
+                        break;
+                    }
+                    const va = m.cpu.priv.fault_addr & ~@as(u64, 4095);
+                    try t.expect(FpStride.inRegion(va));
+                    faults += 1;
+                    try t.expect(faults <= 3 * FpStride.region_pages);
+                    FpStride.mapPage(m, va, salt);
+                    mapped[i][nmapped[i]] = va;
+                    nmapped[i] += 1;
+                }
+            }
+            if (jc.enabled and e == 0) levels[jitStats(&ms[0]).fp_emit_level] = true;
+            if (evs[0] != evs[1] or !std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)) or ms[0].cpu.icount != ms[1].cpu.icount) {
+                std.debug.print("round {d} entry {d}: event {d} (ref {d}), icount {d} (ref {d}), fpcr {x} fpsr {x} (ref {x})\n", .{ round, e, evs[0], evs[1], ms[0].cpu.icount, ms[1].cpu.icount, regs.fpcr, ms[0].regs.fpsr, ms[1].regs.fpsr });
+                for (p.words[0..p.n]) |x| std.debug.print("  {x:0>8}\n", .{x});
+                return error.TestUnexpectedResult;
+            }
+            try t.expect(evs[1] == mach.EV_SYSCALL or evs[1] == mach.EV_BUDGET);
+            regs = ms[1].regs;
+            fresh = evs[1] == mach.EV_SYSCALL;
+        }
+        try t.expectEqualSlices(u64, mapped[1][0..nmapped[1]], mapped[0][0..nmapped[0]]);
+        for (mapped[1][0..nmapped[1]]) |va| try t.expectEqualSlices(u8, ms[1].at(va)[0..4096], ms[0].at(va)[0..4096]);
+    }
+    if (jc.enabled and jc.simd_ok) try t.expect(levels[1] and levels[2]);
+}
+
+/// A loop of 4 passes over x20 + 8 * x2 whose op 0, the load, is a window
+/// site and whose FADD is behind the FP entry check.
+const short_fp_loop = [_]u32{
+    0xf862_7a85, // ldr x5, [x20, x2, lsl #3]
+    0x8b05_0129, // add x9, x9, x5
+    0x1e61_2800, // fadd d0, d0, d1
+    0x9100_0442, // add x2, x2, #1
+    0xf100_0400, // subs x0, x0, #1
+    0x54ff_ff61, // b.ne the ldr
+    svc,
+};
+
+test "a64 jit: failed FP entry checks at a short loop's window site do not count toward giving it page windows" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    if (!jc.simd_ok or !jc.table_ok) return error.SkipZigTest;
+    m.code(0x10000, &short_fp_loop);
+    m.mapData(0x40000, 24);
+    // Count 4 passes per entry before the compile: no windows, op 0 is a
+    // window site (State.iv_sites).
+    m.cpu.priv.jit.threshold = 100;
+    var page: u64 = 0;
+    for (0..12) |_| {
+        m.regs.pc = 0x10000;
+        m.regs.x[0] = 4;
+        m.regs.x[2] = 0;
+        m.regs.x[20] = 0x40000;
+        m.regs.fpcr = 0;
+        m.regs.fpsr = c.FPSR_CUMULATIVE;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1000));
+    }
+    const st = jitStats(&m);
+    try t.expectEqual(@as(u64, 1), st.compiles);
+    try t.expectEqual(@as(u8, 2), st.fp_emit_level);
+    try t.expectEqual(@as(u64, 0), jc.ivFields(st, 0x10000) & jc.iv_force);
+    // 8 entries whose FP check fails at op 0 (FPSR.UFC clear), each one pass,
+    // and 8 whose load misses the TLB at op 0 (a page not touched before),
+    // alternating: only the misses count (jc.ivHandBack), 8 of iv_up_limit.
+    for (0..16) |i| {
+        m.regs.pc = 0x10000;
+        m.regs.x[0] = 1;
+        m.regs.x[2] = 0;
+        m.regs.fpcr = 0;
+        if (i % 2 == 0) {
+            m.regs.x[20] = 0x40000;
+            m.regs.fpsr = c.FPSR_CUMULATIVE & ~c.FPSR_UFC;
+        } else {
+            page += 1;
+            m.regs.x[20] = 0x40000 + 4096 * page;
+            m.regs.fpsr = c.FPSR_CUMULATIVE;
+        }
+        const hb = st.handbacks;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1000));
+        try t.expectEqual(hb + 1, st.handbacks);
+    }
+    try t.expectEqual(@as(u64, 0), jc.ivFields(st, 0x10000) & jc.iv_force);
+    try t.expectEqual(@as(u64, 1), st.compiles);
+    try t.expectEqual(@as(u64, 0), st.frees);
+}
+
+test "a64 jit: page-window hand-backs do not lower a module's FP level, and FP and window failures bound its recompiles" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Two streams dtlb_n pages apart evict each other's TLB entry at every
+    // probe (the windows hand back), and an FADD behind the entry check.
+    const words = [_]u32{
+        0xf863_7ac6, // ldr x6, [x22, x3, lsl #3]
+        0xf863_7ae7, // ldr x7, [x23, x3, lsl #3]
+        0x9e67_00e1, // fmov d1, x7
+        0x1e61_2800, // fadd d0, d0, d1
+        0x8b06_0129, // add x9, x9, x6
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff21, // b.ne the first ldr
+        svc,
+    };
+    const apart: u64 = kwemu.dtlb_n * 4096;
+    for ([_]bool{ false, true }) |fp_fails| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &words);
+            m.mapData(0x40000, 2);
+            m.mapData(0x40000 + apart, 2);
+            for (0..1024) |i| {
+                std.mem.writeInt(u64, m.at(0x40000 + 8 * i)[0..8], i *% 7 +% 1, .little);
+                std.mem.writeInt(u64, m.at(0x40000 + apart + 8 * i)[0..8], @as(u64, @bitCast(@as(f64, @floatFromInt(i)) * 0.25 + 1.0)), .little);
+            }
+        }
+        // 200 entries of 900 passes; with fp_fails every third one enters
+        // with FPSR.IXC clear, so its FP entry check fails.
+        for (0..200) |e| {
+            for (&ms) |*m| {
+                m.regs.pc = 0x10000;
+                m.regs.x[0] = 900;
+                m.regs.x[3] = 0;
+                m.regs.x[22] = 0x40000;
+                m.regs.x[23] = 0x40000 + apart;
+                m.regs.fpcr = 0;
+                m.regs.fpsr = if (fp_fails and e % 3 == 2) 0 else c.FPSR_CUMULATIVE;
+            }
+            try t.expectEqual(ms[1].runRef(100_000), ms[0].run(100_000));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        }
+        if (!jc.simd_ok or !jc.table_ok) continue;
+        const st = jitStats(&ms[0]);
+        try t.expect(jc.ivFields(st, 0x10000) & jc.iv_no != 0);
+        if (!fp_fails) {
+            // Hundreds of window hand-backs, no failed FP check.
+            try t.expect(st.handbacks >= jc.iv_miss_limit);
+            try t.expectEqual(@as(u8, 2), jc.fpCap(ms[0].cpu, 0x10000));
+            try t.expectEqual(@as(u64, 1), st.frees);
+        } else {
+            try t.expect(jc.fpCap(ms[0].cpu, 0x10000) < 2);
+            // One free per step down of the FP level (2 to 1, 1 to 0) and
+            // one when the windows go: neither count undoes the other's
+            // step, so the loop's module is compiled at most 4 times.
+            try t.expect(st.frees <= 3);
+        }
+    }
+}
