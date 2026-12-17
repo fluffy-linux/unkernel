@@ -2526,3 +2526,52 @@ test "a64 jit: scalar fused FMADD at FP level 1: overflow, underflow, inexact ze
         try fpLevelCase(&.{ 0x1f02_0c20, svc }, c.FPSR_IXC, 1, x.handback, &S.setS); // fmadd s0, s1, s2, s3
     }
 }
+
+fn blockAt(m: *Machine, pc: u64) ?*kwemu.Block {
+    for (&m.cpu.priv.blocks) |*blk| if (blk.pc == pc and blk.n != 0) return blk;
+    return null;
+}
+
+test "a64 jit: passes per entry counted before a self-loop's compile: long, short and mostly one-pass loops; other blocks marked once" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const words = [_]u32{
+        0xf862_7a85, // ldr x5, [x20, x2, lsl #3]
+        0x9100_0442, // add x2, x2, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ffa1, // b.ne the ldr
+        svc,
+    };
+    const Case = struct { passes: u64, long_every: u64, long: u64, lo: u64, hi: u64 };
+    const cases = [_]Case{
+        .{ .passes = 100, .long_every = 0, .long = 0, .lo = 95, .hi = 100 }, // long
+        .{ .passes = 3, .long_every = 0, .long = 0, .lo = 2, .hi = 3 }, // short
+        .{ .passes = 1, .long_every = 8, .long = 30, .lo = 1, .hi = jc.iv_trip_min - 1 }, // one pass, now and then 30
+    };
+    for (cases) |x| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        if (!jc.simd_ok) return error.SkipZigTest;
+        m.code(0x10000, &words);
+        m.mapData(0x40000, 1);
+        // Count down, as a host that compiles at a threshold does (the
+        // unit tests' host compiles every block at its first entry).
+        m.cpu.priv.jit.threshold = 4000;
+        var e: u64 = 0;
+        while (e < 4000) : (e += 1) {
+            m.regs.pc = 0x10000;
+            m.regs.x[0] = if (x.long_every != 0 and e % x.long_every == x.long_every - 1) x.long else x.passes;
+            m.regs.x[2] = 0;
+            m.regs.x[20] = 0x40000;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100_000));
+            // The SVC's block is no self-loop: marked at its first entry.
+            try t.expectEqual(jc.iv_not_loop, blockAt(&m, 0x10010).?.jx.hits);
+            if (blockAt(&m, 0x10000).?.jx.st >= jc.compiled) break;
+        }
+        try t.expect(e >= 2 and e < 4000);
+        const trips = jc.ivFields(jitStats(&m), 0x10000) & jc.iv_passes;
+        if (trips < x.lo or trips > x.hi) {
+            std.debug.print("{d} passes per entry: counted {d} after {d} entries\n", .{ x.passes, trips, e + 1 });
+            return error.TestUnexpectedResult;
+        }
+    }
+}

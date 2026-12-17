@@ -213,17 +213,37 @@ pub inline fn ivFields(st: *State, pc: u64) u64 {
 /// entries (low 10 bits) and the instructions they ran, self-loop passes
 /// included (high 22 bits), both halved when either would overflow, so that
 /// their quotient stays (`insns` per call: no division in the interpreter).
+/// The entry count stays at least 1 once counted (it is halved rounding
+/// up), so `iv_not_loop`, whose low 10 bits are 0, is no count.
 pub inline fn ivCount(b: *Block, entries: u32, insns: u64) void {
     var v: u64 = b.jx.hits & 1023;
     var p: u64 = b.jx.hits >> 10;
     while (v + entries > 1023 or p + insns > (1 << 22) - 1) {
-        if (v == 0 and p == 0) break;
-        v >>= 1;
+        if (v <= 1 and p == 0) break;
+        v = (v + 1) >> 1;
         p >>= 1;
     }
     v += entries;
     p = @min(p + insns, (1 << 22) - 1);
     b.jx.hits = @intCast(p << 10 | v);
+}
+/// `hits` of a block counting towards the threshold that is no self-loop:
+/// decided at its first interpreted entry (`ivEnter`), so that later entries
+/// of a block that is not a loop cost one compare of a word that `run` has
+/// loaded anyway, not a look at its last op.
+pub const iv_not_loop: u32 = 0xffff_fc00;
+/// An interpreted entry of b while it counts towards the threshold (with
+/// SIMD, for page windows): counted if b is a self-loop (`is_loop` of its
+/// last op in `ops`, the ISA's, asked only while `hits` is 0: not yet
+/// decided).
+pub inline fn ivEnter(b: *Block, comptime is_loop: anytype, ops: anytype) void {
+    const h = b.jx.hits;
+    if (h == iv_not_loop) return;
+    if (h == 0 and !is_loop(ops[b.n - 1], b)) {
+        b.jx.hits = iv_not_loop;
+        return;
+    }
+    ivCount(b, 1, b.ninsn);
 }
 /// Most blocks in one compiled region (see "regions" below).
 pub const max_members = 16;

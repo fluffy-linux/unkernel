@@ -413,8 +413,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 }
             } else if (blk.jx.st != jc.never) {
                 cap = @min(left, blk.jx.st);
-                // A self-loop's passes per entry, for page windows (SIMD).
-                if (jc.simd_ok and jit.selfLoop(first[blk.n - 1], blk)) jc.ivCount(blk, 1, blk.ninsn);
+                // A self-loop's passes per entry, for page windows (SIMD);
+                // a block that is none pays one compare (jc.ivEnter).
+                if (jc.simd_ok) jc.ivEnter(blk, jit.selfLoop, first);
                 if (kwemu.stats_on) axReason(cpu, Ax.countdown);
             }
         }
@@ -424,7 +425,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const passes = cap - r.left;
         left -= passes;
         if (jc.enabled and passes != 0) {
-            if (jc.simd_ok and blk.jx.st != jc.never and blk.jx.st < jc.compiled) jc.ivCount(blk, 0, passes);
+            if (jc.simd_ok and blk.jx.st != jc.never and blk.jx.st < jc.compiled and blk.jx.hits != jc.iv_not_loop) jc.ivCount(blk, 0, passes);
             jc.loopDone(blk, passes);
         }
         if (kwemu.stats_on and jc.enabled) countdownHist(cpu, blk, passes);

@@ -329,7 +329,8 @@ miss in a region's guest copy of the loop or in a module without
 `env.table`. A loop counted at fewer than 8 passes per entry
 (`jc.iv_trip_min`), as the interpreter counted its passes while it
 counted down to the threshold (`jc.ivCount`, in `hits`; at least 2
-entries), keeps its per-access checks; one without a count takes
+entries; a block that is no self-loop is marked so at its first entry,
+`jc.ivEnter`, and its later entries cost one compare), keeps its per-access checks; one without a count takes
 windows. 16 hand-backs in one module that per-access checks would not
 have (two groups evicting each other, a vector load's group across the
 end of a readable page) compile it again without windows (a fault does
