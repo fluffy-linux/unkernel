@@ -2277,3 +2277,97 @@ test "a64 jit mem: strided self-loop accesses (page windows)" {
     try kt.kind(.ldr64_r, genIvLoop, .{ .words = 1, .rounds = 400, .budget = 200_000, .seed = 5 });
     try kt.kind(.ldr64_r, genIvLoop, .{ .words = 1, .rounds = 400, .budget = 200_000, .seed = 6, .warm_tlb = true });
 }
+
+/// Strided self-loops at the edges of page windows: strides up to 2048
+/// bytes and past it, either way, not powers of two; unaligned and vector
+/// loads off a byte index (a group's span across a page end); a store pair
+/// with writeback; SP as a base; a store into the read-only page; a base
+/// that moves by a register or by loaded data (no window); a side exit with
+/// accesses behind it; and, with `rwx_code`, stores into the loop's own
+/// code page (decoded code: windows must leave them to the interpreter).
+fn genIvEdge(r: std.Random, out: []u32, pc: u64) usize {
+    _ = pc;
+    var n: usize = 0;
+    const counts = [_]u32{ 1, 2, 5, 9, 40, 300, 1100, 4000 };
+    out[n] = 0xd280_0000 | (counts[r.uintLessThan(usize, counts.len)] << 5); // movz x0, #count
+    n += 1;
+    for ([_]u32{ 2, 3 }) |x| {
+        const op: u32 = if (r.boolean()) 0xd280_0000 else 0x9280_0000; // movz / movn
+        out[n] = op | (r.uintLessThan(u32, 512) << 5) | x;
+        n += 1;
+    }
+    out[n] = 0xd280_0000 | (r.uintLessThan(u32, 24) << 5) | 9; // movz x9, #small
+    n += 1;
+    const loop = n;
+    out[n] = 0xf862_7a85; // ldr x5, [x20, x2, lsl #3]
+    n += 1;
+    if (r.boolean()) {
+        out[n] = 0xfc63_7aa1; // ldr d1, [x21, x3, lsl #3]
+        n += 1;
+    }
+    if (r.boolean()) {
+        out[n] = 0x8b02_02ca; // add x10, x22, x2
+        out[n + 1] = 0xf840_0000 | (r.uintLessThan(u32, 512) << 12) | (10 << 5) | 6; // ldur x6, [x10, #simm9]
+        n += 2;
+    }
+    if (r.boolean()) {
+        out[n] = 0x8b03_028b; // add x11, x20, x3
+        out[n + 1] = if (r.boolean()) 0x3dc0_0160 else 0x4c40_7162; // ldr q0, [x11] / ld1 {v2.16b}, [x11]
+        n += 2;
+    }
+    if (r.boolean()) {
+        const imm7: u32 = if (r.boolean()) 2 else 0x7e;
+        out[n] = 0xa880_0000 | (imm7 << 15) | (6 << 10) | (21 << 5) | 5; // stp x5, x6, [x21], #16 or #-16
+        n += 1;
+    }
+    if (r.boolean()) {
+        out[n] = 0xf823_7be5; // str x5, [sp, x3, lsl #3]
+        n += 1;
+    }
+    if (r.uintLessThan(u32, 8) == 0) {
+        out[n] = 0xf822_7b05; // str x5, [x24, x2, lsl #3] (read-only page)
+        n += 1;
+    }
+    if (r.boolean()) {
+        out[n] = 0x927d_20ac; // and x12, x5, #0xff8
+        out[n + 1] = 0xf86c_6a87; // ldr x7, [x20, x12]
+        n += 2;
+    }
+    if (r.boolean()) {
+        out[n] = 0xf840_8ec8; // ldr x8, [x22, #8]!
+        n += 1;
+    }
+    if (r.uintLessThan(u32, 4) == 0) {
+        out[n] = 0x3ca2_6ac0; // str q0, [x22, x2]
+        n += 1;
+    }
+    if (r.uintLessThan(u32, 3) == 0) {
+        out[n] = 0xb400_0005 | (256 << 5); // cbz x5, +1024: a side exit into the SVC behind the program
+        out[n + 1] = 0xf862_7aae; // ldr x14, [x21, x2, lsl #3]
+        n += 2;
+    }
+    if (r.uintLessThan(u32, 3) == 0) {
+        out[n] = 0xb823_7a6d; // str w13, [x19, x3, lsl #2] (the code pages)
+        n += 1;
+    }
+    const steps = [_]u32{ 1, 2, 3, 8, 24, 255, 256, 300 };
+    for ([_]u32{ 2, 3 }) |x| {
+        const add_sub: u32 = if (r.boolean()) 0x9100_0000 else 0xd100_0000;
+        out[n] = add_sub | (steps[r.uintLessThan(usize, steps.len)] << 10) | (x << 5) | x; // add/sub xN, xN, #step
+        n += 1;
+    }
+    if (r.uintLessThan(u32, 4) == 0) {
+        out[n] = 0x8b09_0042; // add x2, x2, x9
+        n += 1;
+    }
+    out[n] = 0xf100_0400; // subs x0, x0, #1
+    n += 1;
+    const back: u32 = @truncate((@as(u64, loop) -% @as(u64, n)) & 0x7ffff);
+    out[n] = 0x5400_0001 | (back << 5); // b.ne loop
+    return n + 1;
+}
+test "a64 jit mem: strided self-loops at the edges of page windows" {
+    try kt.kind(.ldr64_r, genIvEdge, .{ .words = 1, .rounds = 500, .budget = 200_000, .seed = 11 });
+    try kt.kind(.ldr64_r, genIvEdge, .{ .words = 1, .rounds = 500, .budget = 200_000, .seed = 12, .warm_tlb = true });
+    try kt.kind(.ldr64_r, genIvEdge, .{ .words = 1, .rounds = 300, .budget = 200_000, .seed = 13, .rwx_code = true });
+}

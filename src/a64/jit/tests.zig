@@ -1790,6 +1790,76 @@ test "a64 jit: page windows probe no access behind a side exit (an array that en
     }
 }
 
+test "a64 jit: a page window's store stream into decoded code is left to the interpreter, which sees the new code run" {
+    // The function at 0x11000 (16 x movz x7, #1; ret) runs, so its page
+    // holds decoded code; the loop then overwrites it with movz x7, #2 by a
+    // strided store (a page window), and the function runs again.
+    const words = [_]u32{
+        0x9400_0400, // bl 0x11000
+        0xb823_7aa5, // loop: str w5, [x21, x3, lsl #2]
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ffa1, // b.ne loop
+        0x9400_03fb, // bl 0x11000
+        svc,
+    };
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(0x10000, &words);
+        m.map(0x11000, m.frame(), 2 | 4 | 8); // R, W, X
+        const f = m.at(0x11000);
+        for (0..16) |i| std.mem.writeInt(u32, f[4 * i ..][0..4], 0xd280_0027, .little); // movz x7, #1
+        std.mem.writeInt(u32, f[64..68], 0xd65f_03c0, .little); // ret
+        m.regs.x[0] = 16;
+        m.regs.x[3] = 0;
+        m.regs.x[5] = 0xd280_0047; // movz x7, #2
+        m.regs.x[21] = 0x11000;
+    }
+    const et = ms[0].run(100_000);
+    const er = ms[1].runRef(100_000);
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), er);
+    try t.expectEqual(er, et);
+    try t.expectEqual(@as(u64, 2), ms[1].regs.x[7]);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+}
+
+test "a64 jit: a vector load stream that straddles page ends drops its page windows and runs on through jitLoadSplit" {
+    // ldr q0, [x20], #34 (Q8_0-like rows): about every other page end a
+    // load straddles, which a window hands back (Cpu.jitWindowFill) while
+    // the per-access check runs on; after jc.iv_miss_limit of them the loop
+    // is compiled again without windows.
+    const words = [_]u32{
+        0x3cc2_2680, // ldr q0, [x20], #34
+        0x4e20_8421, // add v1.16b, v1.16b, v0.16b
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ffa1, // b.ne the ldr
+        svc,
+    };
+    const pages = 96;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, pages);
+        for (0..pages * 4096) |i| m.at(0x40000 + i)[0] = @truncate(i *% 5 +% 1);
+        m.code(0x10000, &words);
+        m.regs.x[0] = (pages * 4096 - 16) / 34;
+        m.regs.x[20] = 0x40000;
+    }
+    const et = ms[0].run(1_000_000);
+    const er = ms[1].runRef(1_000_000);
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), er);
+    try t.expectEqual(er, et);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    if (jc.enabled and jc.simd_ok and jc.table_ok) {
+        const st = jitStats(&ms[0]);
+        try t.expect(jc.ivFields(st, 0x10000) & jc.iv_no != 0);
+        try t.expect(st.handbacks <= jc.iv_miss_limit + 2);
+    }
+}
+
 test "a64 jit: checkedEntry stop must not inherit previous member's pending AES state" {
     if (!jc.enabled or !jc.simd_ok) return error.SkipZigTest;
 
