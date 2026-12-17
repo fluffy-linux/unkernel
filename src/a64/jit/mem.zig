@@ -2371,3 +2371,97 @@ test "a64 jit mem: strided self-loops at the edges of page windows" {
     try kt.kind(.ldr64_r, genIvEdge, .{ .words = 1, .rounds = 500, .budget = 200_000, .seed = 12, .warm_tlb = true });
     try kt.kind(.ldr64_r, genIvEdge, .{ .words = 1, .rounds = 300, .budget = 200_000, .seed = 13, .rwx_code = true });
 }
+
+/// Self-loops whose index registers move by 64-bit and 32-bit
+/// adds, shifted and LSR-shifted register adds, MOV and MOV W copies,
+/// flag-setting adds, CSEL and loads into the index; address forms by
+/// register (LSL, UXTW, SXTW), immediate off a computed base, post/pre
+/// index, pairs, Q and B/H/S/D loads; side exits; stores into code pages;
+/// sometimes an outer loop around it (region guest copies, chaining).
+fn genIvMixed(r: std.Random, out: []u32, pc: u64) usize {
+    _ = pc;
+    var n: usize = 0;
+    const counts = [_]u32{ 1, 2, 9, 40, 300, 700, 1100, 4000 };
+    const outer = r.uintLessThan(u32, 3) == 0;
+    out[n] = 0xd280_0000 | (counts[r.uintLessThan(usize, counts.len)] << 5); // movz x0, #count
+    n += 1;
+    if (outer) {
+        out[n] = 0xd280_0000 | ((1 + r.uintLessThan(u32, 5)) << 5) | 15; // movz x15, #rounds
+        n += 1;
+    }
+    for ([_]u32{ 2, 3 }) |x| {
+        out[n] = switch (r.uintLessThan(u32, 4)) {
+            0 => 0xd280_0000 | (r.uintLessThan(u32, 4096) << 5) | x, // movz xN
+            1 => 0x9280_0000 | (r.uintLessThan(u32, 512) << 5) | x, // movn xN (negative)
+            2 => 0x1280_0000 | (r.uintLessThan(u32, 64) << 5) | x, // movn wN: just below 2^32
+            else => 0xd280_0000 | (r.uintLessThan(u32, 64) << 5) | x,
+        };
+        n += 1;
+    }
+    out[n] = 0xd280_0000 | ((1 + r.uintLessThan(u32, 40)) << 5) | 9; // movz x9, #small
+    n += 1;
+    const loop = n;
+    const body = 2 + r.uintLessThan(u32, 7);
+    for (0..body) |_| {
+        switch (r.uintLessThan(u32, 30)) {
+            0 => out[n] = 0xf862_7a85, // ldr x5, [x20, x2, lsl #3]
+            1 => out[n] = 0xf862_6a85, // ldr x5, [x20, x2]
+            2 => out[n] = 0xb862_5a85, // ldr w5, [x20, w2, uxtw #2]
+            3 => out[n] = 0xf862_da85, // ldr x5, [x20, w2, sxtw #3]
+            4 => out[n] = 0x3862_6a85, // ldrb w5, [x20, x2]
+            5 => out[n] = 0x7862_7a85, // ldrh w5, [x20, x2, lsl #1]
+            6 => out[n] = 0xbc63_7aa1, // ldr s1, [x21, x3, lsl #2]
+            7 => out[n] = 0xfc63_6aa1, // ldr d1, [x21, x3]
+            8 => out[n] = 0x3ce2_6a80, // ldr q0, [x20, x2]
+            9 => out[n] = 0xa8c1_1aa5 | (if (r.boolean()) @as(u32, 0) else @as(u32, 0x7d << 15) ^ (0x01 << 15)), // ldp x5, x6, [x21], #16 / #-16
+            10 => out[n] = 0xa9bf_1ac5 | (if (r.boolean()) @as(u32, 0) else @as(u32, 0x03 << 15) ^ (0x7f << 15)), // stp x5, x6, [x22, #-16]! / #+16
+            11 => out[n] = 0xf840_86c7, // ldr x7, [x22], #8
+            12 => out[n] = 0xf85f_86c7, // ldr x7, [x22], #-8
+            13 => out[n] = 0xf823_7be5, // str x5, [sp, x3, lsl #3]
+            14 => out[n] = 0x3822_6aa5, // strb w5, [x21, x2]
+            15 => out[n] = 0xb823_7aa5, // str w5, [x21, x3, lsl #2]
+            16 => out[n] = 0xb823_7a65, // str w5, [x19, x3, lsl #2] (code pages)
+            17 => out[n] = 0x1100_0000 | ((1 + r.uintLessThan(u32, 16)) << 10) | (2 << 5) | 2, // add w2, w2, #k
+            18 => out[n] = 0x8b09_0042 | (if (r.boolean()) @as(u32, 1 << 22) | (1 << 10) else @as(u32, 2 << 10)), // add x2, x2, x9, lsr #1 / lsl #2
+            19 => out[n] = 0x0b09_0063, // add w3, w3, w9
+            20 => out[n] = 0xaa02_03ea, // mov x10, x2
+            21 => out[n] = 0x2a02_03ea, // mov w10, w2
+            22 => out[n] = 0xf940_0000 | (r.uintLessThan(u32, 8) << 10) | (10 << 5) | 6, // ldr x6, [x10, #imm*8]
+            23 => out[n] = 0x8b02_0e8a, // add x10, x20, x2, lsl #3
+            24 => out[n] = 0xb100_0442, // adds x2, x2, #1
+            25 => out[n] = 0x9a83_1042, // csel x2, x2, x3, ne
+            26 => out[n] = 0xb400_0005 | (200 << 5), // cbz x5, side exit far ahead (SVC)
+            27 => out[n] = 0xcb03_0042, // sub x2, x2, x3
+            28 => out[n] = 0x8b03_0e8b, // add x11, x20, x3, lsl #3
+            else => out[n] = 0xd100_0000 | ((1 + r.uintLessThan(u32, 300)) << 10) | (3 << 5) | 3, // sub x3, x3, #k
+        }
+        n += 1;
+    }
+    const steps = [_]u32{ 1, 2, 3, 8, 24, 255, 256, 300 };
+    for ([_]u32{ 2, 3 }) |x| {
+        if (r.uintLessThan(u32, 5) == 0) continue;
+        const add_sub: u32 = if (r.boolean()) 0x9100_0000 else 0xd100_0000;
+        out[n] = add_sub | (steps[r.uintLessThan(usize, steps.len)] << 10) | (x << 5) | x; // add/sub xN, xN, #step
+        n += 1;
+    }
+    out[n] = 0xf100_0400; // subs x0, x0, #1
+    n += 1;
+    var back: u32 = @truncate((@as(u64, loop) -% @as(u64, n)) & 0x7ffff);
+    out[n] = 0x5400_0001 | (back << 5); // b.ne loop
+    n += 1;
+    if (outer) {
+        out[n] = 0xd280_0000 | (counts[r.uintLessThan(usize, counts.len)] << 5); // movz x0, #count
+        out[n + 1] = 0xf100_05ef; // subs x15, x15, #1
+        n += 2;
+        back = @truncate((@as(u64, loop) -% @as(u64, n)) & 0x7ffff);
+        out[n] = 0x5400_0001 | (back << 5); // b.ne loop
+        n += 1;
+    }
+    return n;
+}
+test "a64 jit mem: page windows under index updates they must not model, address forms, side exits and outer loops" {
+    var seed: u64 = 100;
+    while (seed < 106) : (seed += 1) {
+        try kt.kind(.ldr64_r, genIvMixed, .{ .words = 1, .rounds = 400, .budget = 300_000, .seed = seed, .warm_tlb = seed & 1 == 0, .rwx_code = seed % 3 == 0, .translated = false });
+    }
+}

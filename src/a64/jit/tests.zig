@@ -2575,3 +2575,164 @@ test "a64 jit: passes per entry counted before a self-loop's compile: long, shor
         }
     }
 }
+
+/// Runs `words` at 0x10000 on the JIT and the reference with `setup`, which
+/// maps data and sets registers; the event, all registers and icount must
+/// match.
+fn windowLockstep(words: []const u32, setup: *const fn (m: *Machine) void, budget: u64) !void {
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(0x10000, words);
+        setup(m);
+        m.regs.pc = 0x10000;
+    }
+    const et = ms[0].run(budget);
+    const er = ms[1].runRef(budget);
+    try t.expectEqual(er, et);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+}
+
+/// Maps `pages` RW pages at va onto frames in reverse order with a gap
+/// frame between them, so that neighbouring pages are not neighbours in
+/// host memory (a wrong page's addend then reads other data).
+fn mapScattered(m: *Machine, va: u64, pages: usize, mul: u8) void {
+    var fr: [64]u64 = undefined;
+    for (0..pages) |i| {
+        fr[i] = m.frame();
+        _ = m.frame();
+    }
+    for (0..pages) |i| m.map(va + i * 4096, fr[pages - 1 - i], 2 | 4);
+    for (0..pages * 4096) |i| m.at(va + i)[0] = @truncate(i *% mul +% (i >> 12) *% 41 +% (va >> 12) *% 101 +% 7);
+}
+
+test "a64 jit: a 32-bit index add wraps inside a page window's page" {
+    // ldr x5, [x20, x2]; add x9, x9, x5; add w2, w2, #8: the address jumps
+    // back by 4 GiB after 32 passes, mid-page (x20 not page aligned).
+    const words = [_]u32{ 0xf862_6a85, 0x8b05_0129, 0x1100_2042, 0xf100_0400, 0x54ff_ff81, svc };
+    try windowLockstep(&words, struct {
+        fn f(m: *Machine) void {
+            mapScattered(m, 0x40000, 2, 13);
+            mapScattered(m, 0x1_0004_0000, 2, 29);
+            m.regs.x[0] = 64;
+            m.regs.x[2] = 0xffff_ff00;
+            m.regs.x[20] = 0x40800;
+        }
+    }.f, 100_000);
+}
+
+test "a64 jit: a MOV W copy of a 64-bit index wraps inside a page window's page" {
+    // mov w10, w2; ldr x5, [x20, x10]; add x9, x9, x5; add x2, x2, #8
+    const words = [_]u32{ 0x2a02_03ea, 0xf86a_6a85, 0x8b05_0129, 0x9100_2042, 0xf100_0400, 0x54ff_ff61, svc };
+    try windowLockstep(&words, struct {
+        fn f(m: *Machine) void {
+            mapScattered(m, 0x40000, 2, 13);
+            mapScattered(m, 0x1_0004_0000, 2, 29);
+            m.regs.x[0] = 64;
+            m.regs.x[2] = 0xffff_ff00;
+            m.regs.x[20] = 0x40800;
+        }
+    }.f, 100_000);
+}
+
+test "a64 jit: an index set from another moving register is not a stride of its own" {
+    // ldr x5, [x20, x2]; add x9, x9, x5; add x3, x3, #16; add x2, x3, #8
+    const words = [_]u32{ 0xf862_6a85, 0x8b05_0129, 0x9100_4063, 0x9100_2062, 0xf100_0400, 0x54ff_ff61, svc };
+    try windowLockstep(&words, struct {
+        fn f(m: *Machine) void {
+            mapScattered(m, 0x40000, 4, 13);
+            m.regs.x[0] = 100;
+            m.regs.x[2] = 0;
+            m.regs.x[3] = 0x1000;
+            m.regs.x[20] = 0x40000;
+        }
+    }.f, 100_000);
+}
+
+test "a64 jit: LSR-shifted, 32-bit and SUB register forms give an address no page window" {
+    // add x10, x20, x2, lsr #1 / add w10, w20, w2 / sub x10, x20, x2; ldr x5, [x10]; add x9, x9, x5; add x2, x2, #8
+    for ([_]u32{ 0x8b42_068a, 0x0b02_028a, 0xcb02_028a }) |form| {
+        const words = [_]u32{ form, 0xf940_0145, 0x8b05_0129, 0x9100_2042, 0xf100_0400, 0x54ff_ff61, svc };
+        try windowLockstep(&words, struct {
+            fn f(m: *Machine) void {
+                mapScattered(m, 0x40000, 8, 13);
+                m.regs.x[0] = 300;
+                m.regs.x[2] = 0x2000;
+                m.regs.x[20] = 0x44000;
+            }
+        }.f, 100_000);
+    }
+}
+
+test "a64 jit: a store window over the loop's own code page rewrites the loop" {
+    // loop: str w5, [x19, x3, lsl #2]; sub x3, x3, #1; add x7, x7, #1; subs x0, x0, #1; b.ne loop
+    // x3 counts down from 40 to the add x7 (and then the sub): w5 = add x7, x7, #2.
+    const words = [_]u32{ 0xb823_7a65, 0xd100_0463, 0x9100_04e7, 0xf100_0400, 0x54ff_ff81, svc };
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.map(0x10000, m.frame(), 2 | 4 | 8);
+        for (0..1024) |i| std.mem.writeInt(u32, m.at(0x10000 + 4 * i)[0..4], svc, .little);
+        for (words, 0..) |w, i| std.mem.writeInt(u32, m.at(0x10000 + 4 * i)[0..4], w, .little);
+        m.regs.x[0] = 200;
+        m.regs.x[3] = 40;
+        m.regs.x[5] = 0x9100_08e7; // add x7, x7, #2
+        m.regs.x[19] = 0x10000;
+        m.regs.pc = 0x10000;
+    }
+    const et = ms[0].run(100_000);
+    const er = ms[1].runRef(100_000);
+    try t.expectEqual(er, et);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    try t.expect(std.mem.eql(u8, ms[0].at(0x10000)[0..4096], ms[1].at(0x10000)[0..4096]));
+}
+
+test "a64 jit: page windows of two store groups and a load group, the second store's pages faulting in" {
+    // ldr x6, [x22, x3, lsl #3]; str x6, [x21, x3, lsl #3]; str x3, [x23, x3, lsl #4]; add x3, x3, #1
+    const words = [_]u32{ 0xf863_7ac6, 0xf823_7aa6, 0xf823_7ae3 | (0 << 12), 0x9100_0463, 0xf100_0400, 0x54ff_ff61, svc };
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    var evs: [2]u32 = undefined;
+    for (&ms, 0..) |*m, i| {
+        mapScattered(m, 0x40000, 4, 13);
+        m.mapData(0x50000, 4);
+        m.code(0x10000, &words);
+        m.regs.x[0] = 1500;
+        m.regs.x[3] = 3;
+        m.regs.x[21] = 0x50008;
+        m.regs.x[22] = 0x40010;
+        m.regs.x[23] = 0x80004;
+        var faults: usize = 0;
+        while (true) {
+            const ev = if (i == 0) m.run(1_000_000) else m.runRef(1_000_000);
+            if (ev != mach.EV_FAULT) {
+                evs[i] = ev;
+                break;
+            }
+            faults += 1;
+            try t.expect(faults < 64);
+            m.mapData(m.cpu.priv.fault_addr & ~@as(u64, 4095), 1);
+        }
+    }
+    try t.expectEqual(evs[1], evs[0]);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    for (0..4) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x50000 + 4096 * pg)[0..4096], ms[1].at(0x50000 + 4096 * pg)[0..4096]));
+    for (0..3) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x80000 + 4096 * pg)[0..4096], ms[1].at(0x80000 + 4096 * pg)[0..4096]));
+}
+
+test "a64 jit: a UXTW index of a 64-bit add wraps inside a page window's page" {
+    // ldr x5, [x20, w2, uxtw]; add x9, x9, x5; add x2, x2, #8
+    const words = [_]u32{ 0xf862_4a85, 0x8b05_0129, 0x9100_2042, 0xf100_0400, 0x54ff_ff81, svc };
+    try windowLockstep(&words, struct {
+        fn f(m: *Machine) void {
+            mapScattered(m, 0x40000, 2, 13);
+            mapScattered(m, 0x1_0004_0000, 2, 29);
+            m.regs.x[0] = 64;
+            m.regs.x[2] = 0xffff_ff00;
+            m.regs.x[20] = 0x40800;
+        }
+    }.f, 100_000);
+}
