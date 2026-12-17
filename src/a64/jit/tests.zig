@@ -497,6 +497,173 @@ test "a64 jit: a run of grouped .4s FP ops behind the FP entry check matches the
     }
 }
 
+/// Bytes of the modules `m`'s CPU has installed.
+fn moduleBytes(m: *Machine) u64 {
+    const st = jitStats(m);
+    var n: u64 = 0;
+    for (st.owner, st.size) |o, z| n += if (o != 0) z else 0;
+    return n;
+}
+
+test "a64 jit: scalar FP ops behind the FP entry check emit only their result test" {
+    if (!jc.enabled) return error.SkipZigTest;
+    {
+        var probe = try Machine.init(t.allocator); // sets jc.simd_ok
+        probe.deinit();
+    }
+    if (!jc.simd_ok) return error.SkipZigTest;
+    // Scalar FADD to FSQRT run in the V registers (fpDomain): at level 0
+    // each keeps FPCR/FPSR in its guard and an inline cold path (TwoSum,
+    // the exact product, the interpreter call); behind the entry check only
+    // the result test and a hand-back remain.
+    const words = [_]u32{
+        0x1e62_2820, // fadd d0, d1, d2
+        0x1e62_3823, // fsub d3, d1, d2
+        0x1e62_0824, // fmul d4, d1, d2
+        0x1e62_8825, // fnmul d5, d1, d2
+        0x1e62_1826, // fdiv d6, d1, d2
+        0x1e61_c027, // fsqrt d7, d1
+        0x1e2d_2988, // fadd s8, s12, s13
+        0x1e2d_0989, // fmul s9, s12, s13
+        0x1e2d_198a, // fdiv s10, s12, s13
+        0x1e21_c18b, // fsqrt s11, s12
+        svc,
+    };
+    var bytes: [3]u64 = undefined;
+    for ([_]u32{ 0, c.FPSR_IXC, c.FPSR_CUMULATIVE }, 0..) |fpsr, level| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &words);
+            m.regs.fpsr = fpsr;
+            m.regs.v[1] = @as(u64, @bitCast(@as(f64, 1.75)));
+            m.regs.v[2] = @as(u64, @bitCast(@as(f64, 0.375)));
+            m.regs.v[12] = @as(u32, @bitCast(@as(f32, 1.75)));
+            m.regs.v[13] = @as(u32, @bitCast(@as(f32, 0.375)));
+        }
+        try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        const st = jitStats(&ms[0]);
+        try t.expectEqual(@as(u8, @intCast(level)), st.fp_emit_level);
+        try t.expectEqual(@as(u64, 0), st.handbacks);
+        bytes[level] = moduleBytes(&ms[0]);
+    }
+    // 2026-12-17: 4001, 1482 and 1043 bytes at levels 0, 1 and 2 (4345,
+    // 1826 and 1387 with chaining). Ops that kept their level 0 guard and
+    // cold path behind the entry check would leave level 1 near level 0.
+    try t.expect(bytes[1] + 100 * words.len < bytes[0]);
+    try t.expect(bytes[2] + 100 * words.len < bytes[0]);
+}
+
+test "a64 jit: FMULX .2d behind the FP entry check hands 0 x inf back; FRECPS, FRSQRTS keep their own guard" {
+    // fmulx .2d shares FMUL's x = 2 (vec.zig threeSameFp) and so its checked
+    // form; FRECPS and FRSQRTS (x = 5, 6) are not checked.
+    const fmulx: u32 = 0x4e65_dc83; // fmulx v3.2d, v4.2d, v5.2d
+    const frecps: u32 = 0x4e65_fc86; // frecps v6.2d, v4.2d, v5.2d
+    const frsqrts: u32 = 0x4ee5_fc87; // frsqrts v7.2d, v4.2d, v5.2d
+    if (jc.enabled) {
+        var probe = try Machine.init(t.allocator); // sets jc.simd_ok, jc.fma_ok
+        probe.deinit();
+        if (jc.simd_ok) {
+            const vec = @import("vec.zig");
+            try t.expect(vec.fpCheckable(vec.decode(fmulx) orelse return error.TestUnexpectedResult));
+            if (vec.decode(frecps)) |v| try t.expect(!vec.fpCheckable(v));
+            if (vec.decode(frsqrts)) |v| try t.expect(!vec.fpCheckable(v));
+        }
+    }
+    const words = [_]u32{ 0x1e62_2820, fmulx, frecps, frsqrts, svc }; // fadd d0, d1, d2 first
+    const inf = std.math.inf(f64);
+    const S = struct {
+        var n: [2]f64 = undefined;
+        var m: [2]f64 = undefined;
+        fn set(mc: *Machine) void {
+            mc.regs.v[1] = @as(u64, @bitCast(@as(f64, 1.5)));
+            mc.regs.v[2] = @as(u64, @bitCast(@as(f64, 2.25)));
+            mc.regs.v[4] = @bitCast(n);
+            mc.regs.v[5] = @bitCast(m);
+        }
+    };
+    const cases = [_]struct { n: [2]f64, m: [2]f64, handback: bool }{
+        .{ .n = .{ 1.5, -3.0 }, .m = .{ 0.25, 0.75 }, .handback = false },
+        .{ .n = .{ 0.0, 2.0 }, .m = .{ 5.0, -0.0 }, .handback = false }, // exact zeros
+        .{ .n = .{ 0.0, inf }, .m = .{ inf, -0.0 }, .handback = true }, // FMULX: +-2.0
+        .{ .n = .{ -0.0, 1.0 }, .m = .{ -inf, 1.0 }, .handback = true },
+    };
+    for (cases) |x| {
+        S.n = x.n;
+        S.m = x.m;
+        try fpLevelCase(&words, c.FPSR_IXC, 1, x.handback, &S.set);
+        try fpLevelCase(&words, c.FPSR_CUMULATIVE, 2, x.handback, &S.set);
+    }
+}
+
+test "a64 jit: FP entry checks across calls that write FPCR and FPSR (chained modules, region loops)" {
+    // A loop whose checked FP ops sit before and after a call into another
+    // page that runs MSR FPCR and MSR FPSR with values the loop toggles: the
+    // return enters the caller's module again (from run, or chained), whose
+    // members must check FPCR and FPSR afresh.
+    const loop = [_]u32{
+        0x1e61_2800, // fadd d0, d0, d1
+        0x9400_03ff, // bl 0x11000
+        0x1e62_2800, // fadd d0, d0, d2
+        0x1e61_0803, // fmul d3, d0, d1
+        0x1f41_1004, // fmadd d4, d0, d1, d4
+        0x4e61_d4a5, // fadd v5.2d, v5.2d, v1.2d
+        0xca06_0042, // eor x2, x2, x6
+        0xca08_00e7, // eor x7, x7, x8
+        0xf100_04a5, // subs x5, x5, #1
+        0x54ff_fee1, // b.ne 0x10000
+        svc,
+    };
+    const callee = [_]u32{
+        0xd51b_4402, // msr fpcr, x2
+        0xd51b_4427, // msr fpsr, x7
+        0xd65f_03c0, // ret
+    };
+    // FPSR at the start, then the values toggled into FPCR (x6) and FPSR (x8).
+    const cases = [_]struct { fpsr: u32, x6: u64, x8: u64 }{
+        .{ .fpsr = c.FPSR_IXC, .x6 = 0, .x8 = 0 },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .x6 = 0, .x8 = 0 },
+        .{ .fpsr = c.FPSR_IXC, .x6 = 2 << c.FPCR_RMODE_SHIFT, .x8 = 0 },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .x6 = 3 << c.FPCR_RMODE_SHIFT, .x8 = 0 },
+        .{ .fpsr = c.FPSR_IXC, .x6 = c.FPCR_FZ, .x8 = 0 },
+        .{ .fpsr = c.FPSR_IXC, .x6 = 0, .x8 = c.FPSR_IXC },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .x6 = 0, .x8 = c.FPSR_UFC },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .x6 = c.FPCR_DN, .x8 = c.FPSR_CUMULATIVE },
+    };
+    var top: u8 = 0;
+    for (cases) |x| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x11000, &callee);
+            m.code(0x10000, &loop);
+        }
+        for (0..6) |pass| {
+            for (&ms) |*m| {
+                m.regs.pc = 0x10000;
+                m.regs.fpcr = 0;
+                m.regs.fpsr = x.fpsr;
+                m.regs.x[2] = 0;
+                m.regs.x[5] = 40;
+                m.regs.x[6] = x.x6;
+                m.regs.x[7] = x.fpsr;
+                m.regs.x[8] = x.x8;
+                m.regs.v[0] = @as(u64, @bitCast(@as(f64, 0.1)));
+                m.regs.v[1] = @as(u64, @bitCast(@as(f64, 1.0 / 3.0))) | (@as(u128, @as(u64, @bitCast(@as(f64, 0x1p-1030)))) << 64);
+                m.regs.v[2] = @as(u64, @bitCast(@as(f64, 0.7 + @as(f64, @floatFromInt(pass)))));
+                m.regs.v[4] = @as(u64, @bitCast(@as(f64, 2.5)));
+                m.regs.v[5] = @bitCast([2]f64{ 1.0, 0x1p-1022 });
+            }
+            try t.expectEqual(ms[1].runRef(5000), ms[0].run(5000));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (jc.enabled) top = @max(top, jitStats(&ms[0]).fp_emit_level);
+        }
+    }
+    // The caller's modules were compiled behind entry checks.
+    if (jc.enabled and jc.simd_ok) try t.expect(top == 2);
+}
+
 test "a64 jit: vector FADDP preserves pair order and clears inactive lanes" {
     const cases = [_]struct { word: u32, n: u128, m: u128, result: u128 }{
         .{ // faddp v1.2s, v1.2s, v2.2s, with a subnormal and NaN in inactive lanes
@@ -1469,9 +1636,13 @@ test "a64 jit: scalar FP lane stores and double fmaFused zero high lane" {
 test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores match the interpreter" {
     // Loads (S and D; immediate, register, post- and pre-index), FADD, FSUB,
     // FMUL, FNMUL, FDIV, FSQRT, the four FMAs, FMULX, FRECPS, FRSQRTS (scalar,
-    // vector, by element), stores (STR, STP; every addressing form), with Vd
-    // aliasing Vn, Vm and Va, and v20 a Q register whose upper lanes reach
-    // scalar FMAs and FADD as operands.
+    // vector, by element), FADD and FMLA .2d, FMLA .4s, stores (STR, STP;
+    // every addressing form), with Vd aliasing Vn, Vm and Va, and v20 a Q
+    // register whose upper lanes reach scalar FMAs and FADD as operands. The
+    // machines start afresh every 24 rounds, with FPSR.IXC, all five
+    // cumulative flags or none, so that the module is compiled at FP levels
+    // 1, 2 and 0 (FP entry checks), then entered under other FPCR and FPSR
+    // values until failed checks lower it.
     const prog = [_]u32{
         0xfd40_0001, // ldr d1, [x0]
         0xfd40_0402, // ldr d2, [x0, #0x8]
@@ -1506,6 +1677,9 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         0x0ea5_ff13, // frsqrts v19.2s, v24.2s, v5.2s
         0x7f85_909e, // fmulx s30, s4, v5.s[0]
         0x6f8c_909f, // fmulx v31.4s, v4.4s, v12.s[0]
+        0x4e25_cc92, // fmla v18.4s, v4.4s, v5.4s
+        0x4e62_d435, // fadd v21.2d, v1.2d, v2.2d
+        0x4e62_ce35, // fmla v21.2d, v17.2d, v2.2d
         0x1e79_3ae1, // fsub d1, d23, d25
         0x1e2d_0b05, // fmul s5, s24, s13
         0x6c81_2420, // stp d0, d9, [x1], #0x10
@@ -1518,6 +1692,7 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         0xbd00_1025, // str s5, [x1, #0x10]
         0xfd00_0c3b, // str d27, [x1, #0x18]
         0x3d80_0831, // str q17, [x1, #0x20]
+        0x3d80_0c35, // str q21, [x1, #0x30]
         svc,
     };
     const ed = [_]u64{
@@ -1533,13 +1708,18 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
     const fpcrs = [_]u32{ 0, c.FPCR_FZ, 3 << 22, 1 << 25 };
     var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
     defer for (&ms) |*m| m.deinit();
-    for (&ms) |*m| {
-        m.mapData(0x40000, 1);
-        m.code(0x10000, &prog);
-    }
+    var levels = [3]bool{ false, false, false };
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const r = prng.random();
     for (0..600) |round| {
+        if (round % 24 == 0) for (&ms) |*m| {
+            if (round != 0) {
+                m.deinit();
+                m.* = try Machine.init(t.allocator);
+            }
+            m.mapData(0x40000, 1);
+            m.code(0x10000, &prog);
+        };
         // Mostly random normal numbers (the hot paths), else edge values.
         var d: [5]u64 = undefined;
         var s: [4]u32 = undefined;
@@ -1552,7 +1732,8 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         else
             es[r.uintLessThan(usize, es.len)];
         const fpcr = fpcrs[round % fpcrs.len];
-        const fpsr: u32 = if ((round / fpcrs.len) % 2 == 0) c.FPSR_IXC else 0;
+        const fpsrs = [_]u32{ c.FPSR_IXC, c.FPSR_CUMULATIVE, 0 };
+        const fpsr: u32 = fpsrs[(round / 24 + (round / fpcrs.len) % 2) % fpsrs.len];
         // Single: random bits 32..127; double: random bits 64..127.
         const v20: u128 = if (r.boolean())
             (@as(u128, r.int(u96)) << 32) | s[3]
@@ -1581,6 +1762,7 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         }
         try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[1].runRef(1000));
         try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[0].run(1000));
+        if (jc.enabled) levels[jitStats(&ms[0]).fp_emit_level] = true;
         try t.expectEqualSlices(u8, ms[1].at(0x40000)[0..0x200], ms[0].at(0x40000)[0..0x200]);
         try t.expectEqual(ms[1].regs.fpsr, ms[0].regs.fpsr);
         try t.expectEqualSlices(u64, ms[1].regs.x[0..4], ms[0].regs.x[0..4]);
@@ -1590,4 +1772,5 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         };
     }
     if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles >= 1);
+    if (jc.enabled and jc.simd_ok) try t.expect(levels[0] and levels[1] and levels[2]);
 }
