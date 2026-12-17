@@ -1938,3 +1938,358 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
     if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles >= 1);
     if (jc.enabled and jc.simd_ok) try t.expect(levels[0] and levels[1] and levels[2]);
 }
+
+/// Random programs for the FP entry checks: scalar, .2d, .4s/.2s, by-element
+/// and fused FP ops, conversions, compares, stores and integer ops on edge
+/// values (subnormals, the smallest normal, huge values, NaNs, infinities),
+/// with blocks split by a conditional branch, calls that write FPCR and FPSR
+/// and MSR of them in the block, entered again and again under FPCR and
+/// FPSR states that change between entries.
+const FpFuzz = struct {
+    const T = struct { base: u32, kind: u8 }; // kind: 0 d,n,m; 1 d,n,m,a; 2 d,n; 3 byelem D; 4 byelem S; 5 fcmp n,m; 6 x<-d (fcvtzs); 7 d<-x (scvtf); 8 str d; 9 str q; 10 int
+    const tmpl = [_]T{
+        // scalar double
+        .{ .base = 0x1e602800, .kind = 0 },  .{ .base = 0x1e603800, .kind = 0 },  .{ .base = 0x1e600800, .kind = 0 },
+        .{ .base = 0x1e608800, .kind = 0 },  .{ .base = 0x1e601800, .kind = 0 },  .{ .base = 0x1e61c000, .kind = 2 },
+        .{ .base = 0x1f400000, .kind = 1 },  .{ .base = 0x1f408000, .kind = 1 },  .{ .base = 0x1f600000, .kind = 1 },
+        .{ .base = 0x1f608000, .kind = 1 },
+        // scalar single
+         .{ .base = 0x1e202800, .kind = 0 },  .{ .base = 0x1e203800, .kind = 0 },
+        .{ .base = 0x1e200800, .kind = 0 },  .{ .base = 0x1e208800, .kind = 0 },  .{ .base = 0x1e201800, .kind = 0 },
+        .{ .base = 0x1e21c000, .kind = 2 },  .{ .base = 0x1f000000, .kind = 1 },  .{ .base = 0x1f008000, .kind = 1 },
+        .{ .base = 0x1f200000, .kind = 1 },  .{ .base = 0x1f208000, .kind = 1 },
+        // vector .2d
+         .{ .base = 0x4e60d400, .kind = 0 },
+        .{ .base = 0x4ee0d400, .kind = 0 },  .{ .base = 0x6e60dc00, .kind = 0 },  .{ .base = 0x6e60fc00, .kind = 0 },
+        .{ .base = 0x4e60dc00, .kind = 0 },  .{ .base = 0x4e60cc00, .kind = 0 },  .{ .base = 0x4ee0cc00, .kind = 0 },
+        .{ .base = 0x6ee0d400, .kind = 0 },
+        // vector .4s / .2s
+         .{ .base = 0x4e20d400, .kind = 0 },  .{ .base = 0x4ea0d400, .kind = 0 },
+        .{ .base = 0x6e20dc00, .kind = 0 },  .{ .base = 0x4e20cc00, .kind = 0 },  .{ .base = 0x4ea0cc00, .kind = 0 },
+        .{ .base = 0x0e20cc00, .kind = 0 },  .{ .base = 0x4e20d400, .kind = 0 },  .{ .base = 0x4e20cc00, .kind = 0 },
+        .{ .base = 0x4e20cc00, .kind = 0 },
+        // by element
+         .{ .base = 0x4fc01000, .kind = 3 },  .{ .base = 0x4fc05000, .kind = 3 },
+        .{ .base = 0x4fc09000, .kind = 3 },  .{ .base = 0x4f801000, .kind = 4 },  .{ .base = 0x4f805000, .kind = 4 },
+        // scalar by element (FMLA d, FMLA s)
+        .{ .base = 0x5fc01000, .kind = 3 },
+        // conversions, compares, integer, stores
+         .{ .base = 0x1e602000, .kind = 5 },  .{ .base = 0x1e202000, .kind = 5 },
+        .{ .base = 0x9e78000a, .kind = 6 },  .{ .base = 0x9e620140, .kind = 7 },  .{ .base = 0x1e624000, .kind = 2 },
+        .{ .base = 0x1e22c000, .kind = 2 },  .{ .base = 0xfd000020, .kind = 8 },  .{ .base = 0x3d800020, .kind = 9 },
+        .{ .base = 0xab0b014a, .kind = 10 }, .{ .base = 0x9a8b014b, .kind = 10 },
+    };
+    fn r5(r: std.Random) u32 {
+        return r.uintLessThan(u32, 8);
+    }
+    fn op(r: std.Random) u32 {
+        const x = tmpl[r.uintLessThan(usize, tmpl.len)];
+        return switch (x.kind) {
+            0 => x.base | r5(r) | r5(r) << 5 | r5(r) << 16,
+            1 => x.base | r5(r) | r5(r) << 5 | r5(r) << 16 | r5(r) << 10,
+            2 => x.base | r5(r) | r5(r) << 5,
+            3 => x.base | r5(r) | r5(r) << 5 | r5(r) << 16 | @as(u32, r.uintLessThan(u32, 2)) << 11,
+            4 => x.base | r5(r) | r5(r) << 5 | r5(r) << 16 | @as(u32, r.uintLessThan(u32, 2)) << 11 | @as(u32, r.uintLessThan(u32, 2)) << 21,
+            5 => x.base | r5(r) << 5 | r5(r) << 16,
+            6 => x.base | r5(r) << 5,
+            7 => x.base | r5(r),
+            8 => x.base | r5(r) | r.uintLessThan(u32, 16) << 10,
+            9 => x.base | r5(r) | r.uintLessThan(u32, 8) << 10,
+            else => x.base,
+        };
+    }
+    const d_edge = [_]u64{
+        0,                  1 << 63,            0x3ff0000000000000, 0xbff0000000000000, 0x3ff8000000000000, 0x4008000000000000,
+        0x3fd5555555555555, 1,                  0x000fffffffffffff, 0x0010000000000000, 0x0010000000000001, 0x001fffffffffffff,
+        0x2000000000000000, 0x1ff0000000000000, 0x1ff8000000000000, 0x1fffffffffffffff, 0x1ff6a09e667f3bcd, 0x2006a09e667f3bcd,
+        0x7fefffffffffffff, 0x7fe0000000000000, 0x5ff0000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000001234,
+        0x7ff0000000005678, 0xfff8000000000abc, 0x0020000000000000, 0x3ca0000000000000, 0xbca0000000000000, 0x7fdfffffffffffff,
+        0x3fefffffffffffff, 0x3ff0000000000001, 0x3fe0000000000001, 0x7fe0000000000001,
+    };
+    const s_edge = [_]u32{
+        0,          1 << 31,    0x3f800000, 0xbf800000, 0x3fc00000, 0x40400000, 0x3eaaaaab, 1,          0x007fffff, 0x00800000,
+        0x00800001, 0x00ffffff, 0x20000000, 0x1f800000, 0x1fc00000, 0x1fffffff, 0x1fb504f3, 0x7f7fffff, 0x7f000000, 0x5f800000,
+        0x7f800000, 0xff800000, 0x7fc01234, 0x7f805678, 0x01000000, 0x33800000, 0x7effffff, 0x3f7fffff, 0x3f800001, 0x3f000001,
+        0x7f000001,
+    };
+    fn dval(r: std.Random) u64 {
+        return switch (r.uintLessThan(u32, 4)) {
+            0, 1 => d_edge[r.uintLessThan(usize, d_edge.len)],
+            2 => (@as(u64, r.uintLessThan(u64, 40) + 1003) << 52) | (r.int(u64) & ((1 << 52) - 1)) | (@as(u64, r.int(u1)) << 63),
+            else => r.int(u64),
+        };
+    }
+    fn sval(r: std.Random) u32 {
+        return switch (r.uintLessThan(u32, 4)) {
+            0, 1 => s_edge[r.uintLessThan(usize, s_edge.len)],
+            2 => (@as(u32, r.uintLessThan(u32, 20) + 117) << 23) | (r.int(u32) & ((1 << 23) - 1)) | (@as(u32, r.int(u1)) << 31),
+            else => r.int(u32),
+        };
+    }
+    fn vreg(r: std.Random) u128 {
+        const mode = r.uintLessThan(u32, 3);
+        if (mode == 0) return @as(u128, dval(r)) | (@as(u128, dval(r)) << 64);
+        var v: u128 = 0;
+        for (0..4) |i| {
+            const x: u32 = if (mode == 1) sval(r) else if (r.uintLessThan(u32, 8) == 0) 0 else (@as(u32, r.uintLessThan(u32, 50) + 102) << 23) | (r.int(u32) & ((1 << 23) - 1)) | (@as(u32, r.int(u1)) << 31);
+            v |= @as(u128, x) << @intCast(32 * i);
+        }
+        return v;
+    }
+    const fpcrs = [_]u32{ 0, 0, 0, 0, c.FPCR_DN, c.FPCR_FZ, 1 << 22, 2 << 22, 3 << 22, c.FPCR_AHP };
+    const fpsrs = [_]u32{
+        0,                               c.FPSR_IXC,                      c.FPSR_IXC,                      c.FPSR_CUMULATIVE,               c.FPSR_CUMULATIVE,
+        c.FPSR_CUMULATIVE & ~c.FPSR_UFC, c.FPSR_CUMULATIVE & ~c.FPSR_IOC, c.FPSR_CUMULATIVE & ~c.FPSR_DZC, c.FPSR_CUMULATIVE & ~c.FPSR_OFC, c.FPSR_IXC | c.FPSR_QC | c.FPSR_IDC,
+        c.FPSR_CUMULATIVE & ~c.FPSR_IXC, c.FPSR_MASK,
+    };
+    // Program: chunk1; cbz x9, skip; bl callee (msr fpcr x12; msr fpsr x13; ret); skip: chunk2;
+    // eor x12,x12,x14; eor x13,x13,x15; eor x9,x9,x16; subs x5,x5,#1; b.ne top; svc
+    fn program(r: std.Random, buf: []u32, msr: bool, selfloop: bool) usize {
+        var n: usize = 0;
+        const k1 = 1 + r.uintLessThan(usize, 10);
+        for (0..k1) |_| {
+            buf[n] = op(r);
+            n += 1;
+        }
+        if (r.boolean()) {
+            // a groupable .4s run: factors v0..v3, destinations v4..v7 (not factors)
+            const run_t = [_]u32{ 0x4e20d400, 0x4ea0d400, 0x4e20cc00, 0x4e20cc00 };
+            const k = 3 + r.uintLessThan(usize, 4);
+            for (0..k) |_| {
+                buf[n] = run_t[r.uintLessThan(usize, run_t.len)] | (4 + r.uintLessThan(u32, 4)) | r.uintLessThan(u32, 4) << 5 | r.uintLessThan(u32, 4) << 16;
+                n += 1;
+            }
+            buf[n] = op(r);
+            n += 1;
+        }
+        if (!selfloop) {
+            if (msr) {
+                buf[n] = 0xb4000009 | (2 << 5); // cbz x9, +2
+                n += 1;
+                const off: u32 = @intCast((0x12000 - (0x10000 + 4 * n)) / 4);
+                buf[n] = 0x94000000 | off;
+                n += 1;
+            } else {
+                // a conditional branch to split blocks: cbz x9, +1 (next insn either way)
+                buf[n] = 0xb4000009 | (1 << 5);
+                n += 1;
+            }
+            const k2 = 1 + r.uintLessThan(usize, 10);
+            for (0..k2) |_| {
+                buf[n] = op(r);
+                n += 1;
+            }
+            if (r.uintLessThan(u32, 4) == 0) {
+                buf[n] = if (r.boolean()) 0xd51b440c else 0xd51b442d; // msr fpcr, x12 / msr fpsr, x13 in the block
+                n += 1;
+                buf[n] = op(r);
+                n += 1;
+            }
+            buf[n] = 0xca0e018c;
+            buf[n + 1] = 0xca0f01ad;
+            buf[n + 2] = 0xca100129;
+            n += 3;
+        }
+        buf[n] = 0xf10004a5; // subs x5, x5, #1
+        n += 1;
+        const back: i32 = -@as(i32, @intCast(n));
+        buf[n] = 0x54000001 | ((@as(u32, @bitCast(back)) & 0x7ffff) << 5);
+        n += 1;
+        buf[n] = svc;
+        n += 1;
+        return n;
+    }
+    fn setState(m: *Machine, r: std.Random, iters: u64) void {
+        m.regs.pc = 0x10000;
+        m.regs.fpcr = fpcrs[r.uintLessThan(usize, fpcrs.len)];
+        m.regs.fpsr = fpsrs[r.uintLessThan(usize, fpsrs.len)];
+        for (0..8) |i| m.regs.v[i] = vreg(r);
+        m.regs.x[1] = 0x40000;
+        m.regs.x[5] = iters;
+        m.regs.x[9] = r.uintLessThan(u64, 2);
+        m.regs.x[10] = r.int(u64);
+        m.regs.x[11] = r.int(u64);
+        m.regs.x[12] = m.regs.fpcr;
+        m.regs.x[13] = m.regs.fpsr;
+        m.regs.x[14] = fpcrs[r.uintLessThan(usize, fpcrs.len)];
+        m.regs.x[15] = fpsrs[r.uintLessThan(usize, fpsrs.len)];
+        m.regs.x[16] = r.uintLessThan(u64, 2);
+    }
+};
+
+fn fpFuzz(seed: u64, programs: usize) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    var buf: [96]u32 = undefined;
+    var levels = [3]u32{ 0, 0, 0 };
+    var hb: u64 = 0;
+    var grows: u64 = 0;
+    var frees: u64 = 0;
+    for (0..programs) |p| {
+        const msr = p % 3 == 0;
+        const selfloop = p % 5 == 1;
+        const n = FpFuzz.program(r, &buf, msr, selfloop);
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, 1);
+            m.code(0x12000, &.{ 0xd51b_440c, 0xd51b_442d, 0xd65f_03c0 });
+            m.code(0x10000, buf[0..n]);
+        }
+        if (jc.enabled) {
+            const js = &ms[0].cpu.priv.jit;
+            js.grow_threshold = if (r.boolean()) 1 else 1 + r.uintLessThan(u32, 8);
+            js.region_max = 1 + r.uintLessThan(u32, jc.max_members);
+        }
+        const passes = 4 + r.uintLessThan(usize, 40);
+        for (0..passes) |pass| {
+            const st = r.int(u64);
+            const iters = 1 + r.uintLessThan(u64, 6);
+            for (&ms) |*m| {
+                var q = std.Random.DefaultPrng.init(st);
+                FpFuzz.setState(m, q.random(), iters);
+                if (pass < 2) {
+                    m.regs.fpcr = 0;
+                    m.regs.fpsr = if (p % 2 == 0) c.FPSR_IXC else c.FPSR_CUMULATIVE;
+                    m.regs.x[12] = 0;
+                    m.regs.x[13] = m.regs.fpsr;
+                }
+            }
+            const er = ms[1].runRef(100000);
+            const et = ms[0].run(100000);
+            if (jc.enabled and pass == 0) levels[jitStats(&ms[0]).fp_emit_level] += 1;
+            const same_regs = std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs));
+            const same_mem = std.mem.eql(u8, ms[0].at(0x40000)[0..0x100], ms[1].at(0x40000)[0..0x100]);
+            if (er != et or !same_regs or !same_mem) {
+                std.debug.print("MISMATCH seed {x} program {d} pass {d} ev {d}/{d}\n", .{ seed, p, pass, et, er });
+                for (buf[0..n]) |w| std.debug.print("  {x:0>8}\n", .{w});
+                std.debug.print("fpcr {x}/{x} fpsr {x}/{x}\n", .{ ms[0].regs.fpcr, ms[1].regs.fpcr, ms[0].regs.fpsr, ms[1].regs.fpsr });
+                for (0..32) |i| if (ms[0].regs.v[i] != ms[1].regs.v[i]) std.debug.print("  v{d} jit {x:0>32} ref {x:0>32}\n", .{ i, ms[0].regs.v[i], ms[1].regs.v[i] });
+                for (0..32) |i| if (ms[0].regs.x[i] != ms[1].regs.x[i]) std.debug.print("  x{d} jit {x} ref {x}\n", .{ i, ms[0].regs.x[i], ms[1].regs.x[i] });
+                if (ms[0].regs.nzcv != ms[1].regs.nzcv) std.debug.print("  nzcv jit {x} ref {x}\n", .{ ms[0].regs.nzcv, ms[1].regs.nzcv });
+                return error.TestUnexpectedResult;
+            }
+        }
+        if (jc.enabled) {
+            hb += jitStats(&ms[0]).handbacks;
+            grows += jitStats(&ms[0]).grows + jitStats(&ms[0]).exit_grows;
+            frees += jitStats(&ms[0]).frees;
+        }
+    }
+}
+
+test "a64 jit: FP entry checks on random FP programs under changing FPCR and FPSR" {
+    for ([_]u64{ 0xa11ce, 0xb0b, 0xc0ffee }) |seed| try fpFuzz(seed, 300);
+}
+
+test "a64 jit: checked FP results that round up to the smallest normal hand back at level 1, one op per program" {
+    const words = [_]u32{
+        0x1e62_0820, // fmul d0, d1, d2
+        0x1f43_0823, // fmadd d3, d1, d2, d3 (d3 = 0)
+        0x6e62_dc24, // fmul v4.2d, v1.2d, v2.2d
+        0x4e62_cc25, // fmla v5.2d, v1.2d, v2.2d (v5 = 0)
+        0x1e27_0906, // fmul s6, s8, s7
+        0x4e27_cd09, // fmla v9.4s, v8.4s, v7.4s (v9 = 0)
+        0x4fc2_182a, // fmla v10.2d, v1.2d, v2.d[1] (v10 = 0)
+        svc,
+    };
+    const S = struct {
+        var which: u32 = 0;
+        fn set(m: *Machine) void {
+            const big: u64 = if (which == 0) 0x3fef_ffff_ffff_ffff else 0x3ff0_0000_0000_0000;
+            m.regs.v[1] = @as(u128, big) | (@as(u128, big) << 64);
+            m.regs.v[2] = @as(u128, 0x0010_0000_0000_0000) | (@as(u128, 0x0010_0000_0000_0000) << 64);
+            m.regs.v[3] = 0;
+            m.regs.v[5] = 0;
+            m.regs.v[10] = 0;
+            const bs: u32 = if (which == 0) 0x3f7f_ffff else 0x3f80_0000;
+            m.regs.v[8] = @bitCast([4]u32{ bs, bs, bs, bs });
+            m.regs.v[7] = @bitCast([4]u32{ 0x0080_0000, 0x0080_0000, 0x0080_0000, 0x0080_0000 });
+            m.regs.v[9] = 0;
+        }
+    };
+    for ([_]u32{ 0, 1 }) |w| {
+        S.which = w;
+        try fpLevelCase(&words, c.FPSR_IXC, 1, true, &S.set); // E = 1 results always go back
+        // One op per program: a hand-back by an earlier op would hide the later ones.
+        for (words[0 .. words.len - 1]) |word| try fpLevelCase(&.{ word, svc }, c.FPSR_IXC, 1, true, &S.set);
+        // Level 2 (UFC already set): the result is IEEE's, no hand-back needed.
+        for (words[0 .. words.len - 1]) |word| try fpLevelCase(&.{ word, svc }, c.FPSR_CUMULATIVE, 2, false, &S.set);
+    }
+}
+
+test "a64 jit: a module compiled at FP level 2 entered with one cumulative flag clear hands the op back" {
+    const Case = struct { word: u32, n: f64, m: f64, missing: u32 };
+    const cases = [_]Case{
+        .{ .word = 0x1e62_0820, .n = 1e308, .m = 10.0, .missing = c.FPSR_OFC }, // fmul d0, d1, d2: overflow
+        .{ .word = 0x1e62_0820, .n = 1e-300, .m = 1e-300, .missing = c.FPSR_UFC }, // underflow
+        .{ .word = 0x1e62_1820, .n = 1.0, .m = 0.0, .missing = c.FPSR_DZC }, // fdiv d0, d1, d2: x / 0
+        .{ .word = 0x1f42_0c20, .n = 1e308, .m = 10.0, .missing = c.FPSR_OFC }, // fmadd d0, d1, d2, d3
+        .{ .word = 0x1f42_0c20, .n = 1e-300, .m = 1e-300, .missing = c.FPSR_UFC },
+        .{ .word = 0x6e62_dc20, .n = 1e308, .m = 10.0, .missing = c.FPSR_OFC }, // fmul v0.2d
+        .{ .word = 0x6e62_fc20, .n = 1.0, .m = 0.0, .missing = c.FPSR_DZC }, // fdiv v0.2d
+        .{ .word = 0x4e62_cc20, .n = 1e-300, .m = 1e-300, .missing = c.FPSR_UFC }, // fmla v0.2d
+    };
+    for (cases) |x| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &.{ x.word, svc });
+        for (0..3) |pass| {
+            for (&ms) |*m| {
+                m.regs.pc = 0x10000;
+                m.regs.fpcr = 0;
+                m.regs.fpsr = if (pass == 0) c.FPSR_CUMULATIVE else c.FPSR_CUMULATIVE & ~x.missing;
+                const n: u64 = @bitCast(if (pass == 0) @as(f64, 1.5) else x.n);
+                const mm: u64 = @bitCast(if (pass == 0) @as(f64, 2.5) else x.m);
+                m.regs.v[1] = @as(u128, n) | (@as(u128, n) << 64);
+                m.regs.v[2] = @as(u128, mm) | (@as(u128, mm) << 64);
+                m.regs.v[3] = 0;
+                m.regs.v[0] = 0;
+            }
+            try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (jc.enabled and jc.simd_ok and pass == 0 and (x.word & 0xff00_0000 != 0x1f00_0000 or jc.fma_ok)) try t.expectEqual(@as(u8, 2), jitStats(&ms[0]).fp_emit_level);
+        }
+    }
+}
+
+test "a64 jit: scalar fused FMADD at FP level 1: overflow, underflow, inexact zeros, exact cancellation" {
+    const Case = struct { n: f64, m: f64, a: f64, handback: bool };
+    const cases = [_]Case{
+        .{ .n = 1e308, .m = 10.0, .a = 0.0, .handback = true }, // overflow
+        .{ .n = 1e-160, .m = 1e-160, .a = 0.0, .handback = true }, // subnormal result
+        .{ .n = 1e-200, .m = 1e-200, .a = 0.0, .handback = true }, // inexact zero (UFC, IXC)
+        .{ .n = 1e-200, .m = 1e-200, .a = -0.0, .handback = true }, // inexact -0 + 0
+        .{ .n = 3.0, .m = 0.5, .a = -1.5, .handback = false }, // exact cancellation (fineProduct)
+        .{ .n = 1.5, .m = 2.0, .a = 1.0, .handback = false },
+    };
+    const S = struct {
+        var x: Case = undefined;
+        fn set(m: *Machine) void {
+            m.regs.v[1] = @as(u64, @bitCast(x.n));
+            m.regs.v[2] = @as(u64, @bitCast(x.m));
+            m.regs.v[3] = @as(u64, @bitCast(x.a));
+        }
+        fn setS(m: *Machine) void {
+            m.regs.v[1] = @as(u32, @bitCast(@as(f32, @floatCast(x.n))));
+            m.regs.v[2] = @as(u32, @bitCast(@as(f32, @floatCast(x.m))));
+            m.regs.v[3] = @as(u32, @bitCast(@as(f32, @floatCast(x.a))));
+        }
+    };
+    for (cases) |x| {
+        S.x = x;
+        try fpLevelCase(&.{ 0x1f42_0c20, svc }, c.FPSR_IXC, 1, x.handback, &S.set); // fmadd d0, d1, d2, d3
+    }
+    const single = [_]Case{
+        .{ .n = 1e30, .m = 1e10, .a = 0.0, .handback = true }, // overflow
+        .{ .n = 1e-25, .m = 1e-20, .a = 0.0, .handback = true }, // subnormal
+        .{ .n = 1e-30, .m = 1e-25, .a = 0.0, .handback = true }, // inexact zero
+        .{ .n = 1e-30, .m = 1e-25, .a = -0.0, .handback = true },
+        .{ .n = 3.0, .m = 0.5, .a = -1.5, .handback = false },
+        .{ .n = 1.5, .m = 2.0, .a = 1.0, .handback = false },
+    };
+    for (single) |x| {
+        S.x = x;
+        try fpLevelCase(&.{ 0x1f02_0c20, svc }, c.FPSR_IXC, 1, x.handback, &S.setS); // fmadd s0, s1, s2, s3
+    }
+}
