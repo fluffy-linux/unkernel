@@ -3117,3 +3117,96 @@ test "a64 jit: FCMP/FCMPE/FCCMP/FCCMPE NaNs and FZ subnormal interaction" {
         }
     }
 }
+
+/// The low 64 (double) or 32 (single) bits of v are a denormal.
+fn fpDenormal(v: u64, dbl: bool) bool {
+    return if (dbl) v << 1 >> 53 == 0 and v << 1 != 0 else v << 33 >> 56 == 0 and v << 33 != 0;
+}
+/// The low 64 (double) or 32 (single) bits of v are a NaN.
+fn fpNan(v: u64, dbl: bool) bool {
+    return if (dbl) v << 1 > 0xffe0_0000_0000_0000 else v << 33 > 0xff00_0000_0000_0000;
+}
+
+test "a64 jit: inline FCMP/FCCMP NaN compares match the interpreter and hand back only FZ denormals" {
+    // Executed compares with a NaN operand stay inline (NZCV = 0011; IOC for
+    // the E forms or a signalling NaN); with FPCR.FZ a denormal operand hands
+    // back, so that the interpreter raises IDC. Single operands carry other
+    // bits above bit 31, which the compare must ignore.
+    const Insn = struct { w: [6]u32, dbl: bool, zero: bool = false, cond: bool = false };
+    const one = struct {
+        fn of(w: u32, dbl: bool, zero: bool, cond: bool) Insn {
+            return .{ .w = .{ w, svc, 0, 0, 0, 0 }, .dbl = dbl, .zero = zero, .cond = cond };
+        }
+    }.of;
+    const insns = [_]Insn{
+        one(0x1e22_2020, false, false, false), // fcmp s1, s2
+        one(0x1e22_2030, false, false, false), // fcmpe s1, s2
+        one(0x1e20_2028, false, true, false), // fcmp s1, #0.0
+        one(0x1e20_2038, false, true, false), // fcmpe s1, #0.0
+        one(0x1e62_2020, true, false, false), // fcmp d1, d2
+        one(0x1e62_2030, true, false, false), // fcmpe d1, d2
+        one(0x1e60_2028, true, true, false), // fcmp d1, #0.0
+        one(0x1e60_2038, true, true, false), // fcmpe d1, #0.0
+        one(0x1e61_2020, true, false, false), // fcmp d1, d1
+        one(0x1e22_0425, false, false, true), // fccmp s1, s2, #5, eq
+        one(0x1e22_0435, false, false, true), // fccmpe s1, s2, #5, eq
+        one(0x1e62_0425, true, false, true), // fccmp d1, d2, #5, eq
+        one(0x1e62_0435, true, false, true), // fccmpe d1, d2, #5, eq
+        // fcmp d1, d2; cset x3, vs; fcmpe d2, #0.0; cset x4, hi; mrs x5, nzcv
+        .{ .w = .{ 0x1e62_2020, 0x9a9f_77e3, 0x1e60_2058, 0x9a9f_97e4, 0xd53b_4205, svc }, .dbl = true },
+    };
+    const vals_s = [_]u32{
+        0, 0x8000_0000, 1, 0x007f_ffff, 0x0080_0000, 0x3f80_0000, 0xbfc0_0000, 0x7f7f_ffff, // zeros, denormals, normals
+        0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x7fc1_2345, 0xffc0_0001, // infinities, quiet NaNs
+        0x7f80_0001, 0x7fbf_ffff, 0xff80_4321, // signalling NaNs
+    };
+    const vals_d = [_]u64{
+        0,                     0x8000_0000_0000_0000, 1,                     0x000f_ffff_ffff_ffff,
+        0x0010_0000_0000_0000, 0x3ff0_0000_0000_0000, 0xbff8_0000_0000_0000, 0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x7ff8_0000_0000_0000, 0x7ff8_0000_1234_5678,
+        0xfff8_0000_0000_0001, 0x7ff0_0000_0000_0001, 0x7ff7_ffff_ffff_ffff, 0xfff0_0000_8765_4321,
+    };
+    const hi: u128 = 0x0123_4567_89ab_cdef_0000_0000_0000_0000;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    var inline_nan: u64 = 0;
+    for (insns, 0..) |in, idx| {
+        const pc = 0x10000 + @as(u64, @intCast(idx)) * 0x1000;
+        for (&ms) |*m| m.code(pc, &in.w);
+        const n = if (in.dbl) vals_d.len else vals_s.len;
+        for ([_]u32{ 0, c.FPCR_FZ, c.FPCR_FZ | c.FPCR_DN | (1 << c.FPCR_RMODE_SHIFT), 3 << c.FPCR_RMODE_SHIFT }) |fpcr| {
+            for ([_]u32{ 0, c.FPSR_IXC | c.FPSR_UFC, c.FPSR_IOC }) |fpsr| {
+                for ([_]u32{ 0, c.Z }) |nzcv| {
+                    if (nzcv != 0 and !in.cond) continue;
+                    for (0..n) |i| for (0..if (in.zero or idx == 8) 1 else n) |j| {
+                        const x: u64 = if (in.dbl) vals_d[i] else @as(u64, vals_s[i]) | 0xdead_beef_0000_0000;
+                        const y: u64 = if (in.dbl) vals_d[j] else @as(u64, vals_s[j]) | 0x0000_0001_0000_0000;
+                        for (&ms) |*m| {
+                            m.regs = std.mem.zeroes(@TypeOf(m.regs));
+                            m.regs.pc = pc;
+                            m.regs.fpcr = fpcr;
+                            m.regs.fpsr = fpsr;
+                            m.regs.nzcv = nzcv;
+                            m.regs.v[1] = hi | x;
+                            m.regs.v[2] = hi | y;
+                        }
+                        const entries, const handbacks = if (jc.enabled) .{ jitStats(&ms[0]).entries, jitStats(&ms[0]).handbacks } else .{ 0, 0 };
+                        const et = ms[0].run(100);
+                        try t.expectEqual(ms[1].runRef(100), et);
+                        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+                        if (!jc.enabled) continue;
+                        // A compare runs unless FCCMP's condition (EQ) fails.
+                        const runs = !in.cond or nzcv == c.Z;
+                        const ym = if (in.zero) 0 else if (idx == 8) x else y;
+                        const fz_back = fpcr & c.FPCR_FZ != 0 and (fpDenormal(x, in.dbl) or fpDenormal(ym, in.dbl));
+                        const st = jitStats(&ms[0]);
+                        try t.expect(st.entries > entries);
+                        try t.expectEqual(@as(u64, @intFromBool(runs and fz_back)), st.handbacks - handbacks);
+                        if (runs and !fz_back and (fpNan(x, in.dbl) or fpNan(ym, in.dbl))) inline_nan += 1;
+                    };
+                }
+            }
+        }
+    }
+    if (jc.enabled) try t.expect(inline_nan > 1000);
+}
