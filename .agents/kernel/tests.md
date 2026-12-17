@@ -26,17 +26,19 @@ when it is mounted, else they are made in `/tmp` (as `/init` it makes
 What it covers beyond syscalls:
 
 - **Features and the arm64 ABI**, reading `kw.isa=` from `/proc/cmdline`:
-  the cpuinfo `Features` line (names, HWCAP order, what must be listed)
-  against AT_HWCAP (no bit outside the table), AT_HWCAP2/3 0, AT_PLATFORM,
+  the cpuinfo `Features` line (names, HWCAP order, what must be listed:
+  `fphp` and `asimdhp` only with `kw.isa=+fp16`) against AT_HWCAP (no bit outside the table), AT_HWCAP2/3 0, AT_PLATFORM,
   no vDSO, AT_MINSIGSTKSZ 4720, the cpuinfo MIDR fields, the EL0 system
   registers (CTR_EL0, DCZID_EL0, TPIDRRO_EL0, MIDR_EL1, TPIDR_EL0), DC ZVA,
   misaligned LDR/STR of X, W, D and LDP/STP within and across pages, UDF
   (SIGILL, ILL_ILLOPC) and BRK (SIGTRAP, TRAP_BRKPT), one probe instruction
   per feature (`a64_feats`) that must raise SIGILL exactly when the
-  feature is not listed, the signal frame (fpsimd record and terminator,
+  feature is not listed, ID_AA64PFR0_EL1 and FPCR.FZ16 against `fphp`,
+  the signal frame (fpsimd record and terminator,
   V8 and FPCR as at the SVC, sigreturn loading V9 and FPCR), the return to
   `sa_restorer` and to `[sigpage]`, and `clock_gettime` without a vDSO.
-  Run it with `kw.isa=armv8` too after a feature change.
+  Run it with `kw.isa=armv8` and `kw.isa=+fp16` too after a feature
+  change.
 - **ISA results** (`isa <feature>:`; also pass under `qemu-aarch64 -cpu
   cortex-a53`, except the FPCR/FPSR read-back and the exec check): known
   answers for each optional feature in AT_HWCAP and SIGILL for each one
