@@ -389,8 +389,8 @@ needed), chosen from a stats kernel's counts: FMOV between general and FP
 registers (W/S, X/D, X/V.D[1]), UMOV, INS (general) of a 64-bit lane, DUP
 (general), MOVI/MVNI (and FMOV vector immediate), AND/BIC/ORR/ORN/EOR
 (vector), MRS of FPCR, FPSR, NZCV and DCZID_EL0, FCMP/FCMPE and
-FCCMP/FCCMPE (an executed comparison hands back on a NaN operand or a
-subnormal operand with FPCR.FZ set). musl's soft long double in printf and its
+FCCMP/FCCMPE (an executed comparison hands back on a subnormal operand
+with FPCR.FZ set; NaN operands are handled inline). musl's soft long double in printf and its
 memset are the main users. SVC (any immediate) leaves with pc past it and
 `jc.code_syscall` (How compiled code runs), no call and no hand-back.
 

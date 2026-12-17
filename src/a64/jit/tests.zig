@@ -3072,3 +3072,48 @@ test "a64 jit: page-window hand-backs do not lower a module's FP level, and FP a
         }
     }
 }
+
+test "a64 jit: FCMP/FCMPE/FCCMP/FCCMPE NaNs and FZ subnormal interaction" {
+    // Compare S/D pairs across qNaN, sNaN, subnormal, normal, zero with FPCR=0 and FPCR_FZ.
+    const insns = [_]u32{
+        0x1e22_2020, // fcmp s1, s2
+        0x1e22_2030, // fcmpe s1, s2
+        0x1e20_2028, // fcmp s1, #0.0
+        0x1e20_2038, // fcmpe s1, #0.0
+        0x1e62_2020, // fcmp d1, d2
+        0x1e62_2030, // fcmpe d1, d2
+        0x1e22_0425, // fccmp s1, s2, #5, eq
+        0x1e22_0435, // fccmpe s1, s2, #5, eq
+        0x1e62_0425, // fccmp d1, d2, #5, eq
+        0x1e62_0435, // fccmpe d1, d2, #5, eq
+    };
+    const vals_s = [_]u32{ 0, 1, 0x3f80_0000, 0x7fc0_0001, 0x7f80_0001 };
+    const vals_d = [_]u64{ 0, 1, 0x3ff0_0000_0000_0000, 0x7ff8_0000_0000_0001, 0x7ff0_0000_0000_0001 };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    for (insns, 0..) |insn, idx| {
+        const dbl = (insn >> 22) & 1 != 0;
+        const pc = 0x10000 + @as(u64, @intCast(idx)) * 0x1000;
+        m.code(pc, &.{ insn, svc });
+        for ([_]u32{ 0, c.FPCR_FZ }) |fpcr| {
+            for ([_]u32{ 0, c.Z }) |nzcv| {
+                const nvals = if (dbl) vals_d.len else vals_s.len;
+                for (0..nvals) |i| for (0..nvals) |j| {
+                    m.regs = std.mem.zeroes(@TypeOf(m.regs));
+                    m.regs.pc = pc;
+                    m.regs.fpcr = fpcr;
+                    m.regs.nzcv = nzcv;
+                    m.regs.v[1] = if (dbl) vals_d[i] else vals_s[i];
+                    m.regs.v[2] = if (dbl) vals_d[j] else vals_s[j];
+                    const saved = m.regs;
+                    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+                    const expected = m.regs;
+                    m.regs = saved;
+                    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+                    try t.expectEqual(expected.nzcv, m.regs.nzcv);
+                    try t.expectEqual(expected.fpsr, m.regs.fpsr);
+                };
+            }
+        }
+    }
+}
