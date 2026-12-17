@@ -516,10 +516,11 @@ exactly that meaning.
   FMLA/FMLS accepts zero multiplicands with zero addends after checking
   the result and FZ inputs.
   Other input ranges and FP modes execute the individual checked operations.
-  The same paths run FABD (FSUB's guard), FACGE/FACGT (FCMGE/FCMGT of
+  The same paths run FABD (FSUB's guard), FMULX (FMUL's guard, which
+  keeps 0 times infinity, 2.0 on Arm, on the call), FACGE/FACGT (FCMGE/FCMGT of
   absolute values), FMAXP, FMINP, FMAXNMP, FMINNMP (FMAX's guard over the
   pairs), and the scalar forms FCMEQ, FCMGE, FCMGT (register and #0),
-  FCMLE/FCMLT #0, FACGE, FACGT, FABD, FMUL/FMLA/FMLS by element, FADDP,
+  FCMLE/FCMLT #0, FACGE, FACGT, FABD, FMULX, FMUL/FMULX/FMLA/FMLS by element, FADDP,
   FMAXP, FMINP, FMAXNMP, FMINNMP (S, D) with lane 0 broadcast to every lane
   and only lane 0 kept. FMAXV, FMINV, FMAXNMV, FMINNMV reduce by halving
   when no lane is a NaN (FZ: a denormal). FRINTN/M/P/Z (wasm

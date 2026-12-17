@@ -1122,3 +1122,129 @@ test "a64 jit: scalar FP lane stores and double fmaFused zero high lane" {
         try t.expectEqualSlices(u128, fms[1].regs.v[0..8], fms[0].regs.v[0..8]);
     }
 }
+
+test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores match the interpreter" {
+    // Loads (S and D; immediate, register, post- and pre-index), FADD, FSUB,
+    // FMUL, FNMUL, FDIV, FSQRT, the four FMAs, FMULX, FRECPS, FRSQRTS (scalar,
+    // vector, by element), stores (STR, STP; every addressing form), with Vd
+    // aliasing Vn, Vm and Va, and v20 a Q register whose upper lanes reach
+    // scalar FMAs and FADD as operands.
+    const prog = [_]u32{
+        0xfd40_0001, // ldr d1, [x0]
+        0xfd40_0402, // ldr d2, [x0, #0x8]
+        0xfd40_0803, // ldr d3, [x0, #0x10]
+        0xbd40_1804, // ldr s4, [x0, #0x18]
+        0xbd40_1c05, // ldr s5, [x0, #0x1c]
+        0xfc62_7817, // ldr d23, [x0, x2, lsl #3]
+        0xbc40_4478, // ldr s24, [x3], #0x4
+        0xfc40_4c79, // ldr d25, [x3, #0x4]!
+        0x1e62_2820, // fadd d0, d1, d2
+        0x1e63_0806, // fmul d6, d0, d3
+        0x1e61_88c6, // fnmul d6, d6, d1
+        0x1e62_18c7, // fdiv d7, d6, d2
+        0x1e61_c028, // fsqrt d8, d1
+        0x1f42_00e9, // fmadd d9, d7, d2, d0
+        0x1f63_a529, // fnmsub d9, d9, d3, d9
+        0x1f41_8a9a, // fmsub d26, d20, d1, d2
+        0x1f74_0c3b, // fnmadd d27, d1, d20, d3
+        0x1e25_388a, // fsub s10, s4, s5
+        0x1e24_894b, // fnmul s11, s10, s4
+        0x1f05_116c, // fmadd s12, s11, s5, s4
+        0x1f24_169c, // fnmadd s28, s20, s4, s5
+        0x1e21_c08d, // fsqrt s13, s4
+        0x1e25_1884, // fdiv s4, s4, s5
+        0x1e24_2a96, // fadd s22, s20, s4
+        0x1e61_883d, // fnmul d29, d1, d1
+        0x5e62_dc2e, // fmulx d14, d1, d2
+        0x5e62_fc2f, // frecps d15, d1, d2
+        0x5ea5_fc90, // frsqrts s16, s4, s5
+        0x4e62_dc31, // fmulx v17.2d, v1.2d, v2.2d
+        0x4e25_fc92, // frecps v18.4s, v4.4s, v5.4s
+        0x0ea5_ff13, // frsqrts v19.2s, v24.2s, v5.2s
+        0x7f85_909e, // fmulx s30, s4, v5.s[0]
+        0x6f8c_909f, // fmulx v31.4s, v4.4s, v12.s[0]
+        0x1e79_3ae1, // fsub d1, d23, d25
+        0x1e2d_0b05, // fmul s5, s24, s13
+        0x6c81_2420, // stp d0, d9, [x1], #0x10
+        0xbc00_4c2c, // str s12, [x1, #0x4]!
+        0xfd00_0426, // str d6, [x1, #0x8]
+        0x2d02_2c24, // stp s4, s11, [x1, #0x10]
+        0xfd00_0c2e, // str d14, [x1, #0x18]
+        0xbc22_7830, // str s16, [x1, x2, lsl #2]
+        0x6d82_7421, // stp d1, d29, [x1, #0x20]!
+        0xbd00_1025, // str s5, [x1, #0x10]
+        0xfd00_0c3b, // str d27, [x1, #0x18]
+        0x3d80_0831, // str q17, [x1, #0x20]
+        svc,
+    };
+    const ed = [_]u64{
+        0,                     0x8000_0000_0000_0000, 0x3ff0_0000_0000_0000, 0xbff8_0000_0000_0000,
+        0x4000_0000_0000_0000, 0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x7ff8_0000_0000_0001,
+        0x7ff0_0000_0000_0001, 1,                     0x000f_ffff_ffff_ffff, 0x0010_0000_0000_0000,
+        0x7fef_ffff_ffff_ffff, 0x3fb9_9999_9999_999a, 0xc00c_cccc_cccc_cccd, 0x3fe0_0000_0000_0001,
+    };
+    const es = [_]u32{
+        0,           0x8000_0000, 0x3f80_0000, 0xbfc0_0000, 0x4000_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0001,
+        0x7f80_0001, 1,           0x007f_ffff, 0x0080_0000, 0x7f7f_ffff, 0x3dcc_cccd, 0xc066_6666, 0x3f00_0001,
+    };
+    const fpcrs = [_]u32{ 0, c.FPCR_FZ, 3 << 22, 1 << 25 };
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, 1);
+        m.code(0x10000, &prog);
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    for (0..600) |round| {
+        // Mostly random normal numbers (the hot paths), else edge values.
+        var d: [5]u64 = undefined;
+        var s: [4]u32 = undefined;
+        for (&d) |*x| x.* = if (r.uintLessThan(u8, 3) != 0)
+            @bitCast(@as(f64, (r.float(f64) * 8 - 4)) * std.math.pow(f64, 2, @floatFromInt(r.intRangeAtMost(i32, -8, 8))))
+        else
+            ed[r.uintLessThan(usize, ed.len)];
+        for (&s) |*x| x.* = if (r.uintLessThan(u8, 3) != 0)
+            @bitCast(@as(f32, @floatCast(r.float(f64) * 8 - 4)))
+        else
+            es[r.uintLessThan(usize, es.len)];
+        const fpcr = fpcrs[round % fpcrs.len];
+        const fpsr: u32 = if ((round / fpcrs.len) % 2 == 0) c.FPSR_IXC else 0;
+        // Single: random bits 32..127; double: random bits 64..127.
+        const v20: u128 = if (r.boolean())
+            (@as(u128, r.int(u96)) << 32) | s[3]
+        else
+            (@as(u128, r.int(u64)) << 64) | d[4];
+        for (&ms) |*m| {
+            const mem = m.at(0x40000);
+            @memset(mem[0..0x200], 0xa5);
+            @memcpy(mem[0..8], std.mem.asBytes(&d[0]));
+            @memcpy(mem[8..16], std.mem.asBytes(&d[1]));
+            @memcpy(mem[16..24], std.mem.asBytes(&d[2]));
+            @memcpy(mem[24..28], std.mem.asBytes(&s[0]));
+            @memcpy(mem[28..32], std.mem.asBytes(&s[1]));
+            @memcpy(mem[40..48], std.mem.asBytes(&d[3]));
+            @memcpy(mem[0x40..0x44], std.mem.asBytes(&s[2]));
+            @memcpy(mem[0x48..0x50], std.mem.asBytes(&d[4]));
+            m.regs.pc = 0x10000;
+            m.regs.x[0] = 0x40000;
+            m.regs.x[1] = 0x40100;
+            m.regs.x[2] = 5;
+            m.regs.x[3] = 0x40040;
+            for (&m.regs.v, 0..) |*v, i| v.* = ~@as(u128, 0) / 0xff * @as(u128, @intCast(i + 1));
+            m.regs.v[20] = v20;
+            m.regs.fpcr = fpcr;
+            m.regs.fpsr = fpsr;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[1].runRef(1000));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[0].run(1000));
+        try t.expectEqualSlices(u8, ms[1].at(0x40000)[0..0x200], ms[0].at(0x40000)[0..0x200]);
+        try t.expectEqual(ms[1].regs.fpsr, ms[0].regs.fpsr);
+        try t.expectEqualSlices(u64, ms[1].regs.x[0..4], ms[0].regs.x[0..4]);
+        for (0..32) |i| if (ms[1].regs.v[i] != ms[0].regs.v[i]) {
+            std.debug.print("round {d} fpcr {x} fpsr {x}: v{d} {x:0>32} (ref {x:0>32})\n", .{ round, fpcr, fpsr, i, ms[0].regs.v[i], ms[1].regs.v[i] });
+            return error.TestUnexpectedResult;
+        };
+    }
+    if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles >= 1);
+}
