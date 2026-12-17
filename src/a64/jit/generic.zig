@@ -496,17 +496,23 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             // Denormals flushed by FZ need the interpreter for IDC before NaN
             // handling (FPCompare flushes inputs first). NaN operands are
             // handled inline (unordered = C|V, IOC on FCMPE/FCCMPE or sNaN).
+            // One branch leaves the ordered case, as before NaNs were inline.
             fzOk(e, if (f.zero) &.{f.n} else &.{ f.n, f.m }, dbl, null, .registers);
-            e.op(W.i32_eqz);
-            e.open(W.@"if", W.void_t);
-            e.handBack(at.k, at.pc);
-            e.close();
+            e.op(W.i64_ext_u);
+            e.tee(cm.l_t);
+            e.op(W.i64_eqz);
             isNan(e, f.n, dbl);
             if (!f.zero) {
                 isNan(e, f.m, dbl);
                 e.op(W.i32_or);
             }
+            e.op(W.i32_or);
             e.open(W.@"if", W.void_t);
+            e.get(cm.l_t);
+            e.op(W.i64_eqz);
+            e.open(W.@"if", W.void_t);
+            e.handBack(at.k, at.pc);
+            e.close();
             // FPSR.IOC (bit 0) always for the E forms, else for a
             // signalling NaN; ORing in 0 needs no branch.
             comptime std.debug.assert(c.FPSR_IOC == 1);
