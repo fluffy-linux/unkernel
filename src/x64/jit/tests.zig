@@ -6843,3 +6843,32 @@ test "x64 jit: ADC and SBB read both a newly produced carry and the one DEC kept
         if (jc.enabled) try t.expect(ms[0].cpu.priv.jit.entries != 0);
     }
 }
+
+test "x64 jit: regression for opposite signs in FCOM and FCOMI" {
+    for ([_]bool{ false, true }) |compat| {
+        for ([_]bool{ false, true }) |integer_flags| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                // fld [ebx]; fld [ebx+4]; fcom(i) st1; fstp st0; fstp st0; jmp start
+                m.code(0x10000, &.{ 0xd9, 0x03, 0xd9, 0x43, 4, if (integer_flags) 0xdb else 0xd8, if (integer_flags) 0xf1 else 0xd1, 0xdd, 0xd8, 0xdd, 0xd8, 0xeb, 0xf3 });
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RBX] = 0x20000;
+            }
+            for ([_][2]f32{ .{ 1, -1 }, .{ -1, 1 }, .{ -1, -1 }, .{ 0, -0.0 }, .{ -0.0, 0 } }) |pair| {
+                for (&ms) |*m| {
+                    const data = m.mapPage(0x20000, PTE_R | PTE_W);
+                    std.mem.writeInt(u32, data[0..4], @bitCast(pair[0]), .little);
+                    std.mem.writeInt(u32, data[4..8], @bitCast(pair[1]), .little);
+                }
+                const budget = 6 * 512;
+                const ev = ms[0].run(budget);
+                try expectEqMachines(&ms[0], &ms[1], ev, ms[1].runRef(budget));
+                const flags = if (integer_flags) ms[0].regs.rflags else ms[0].regs.fpu_sw >> 8;
+                const expected: u64 = if (pair[1] == pair[0]) 0x40 else if (pair[1] < pair[0]) 1 else 0;
+                try t.expectEqual(expected, flags & 0x45);
+            }
+            if (jc.enabled) try t.expect(jitStats(&ms[0]).entries != 0);
+        }
+    }
+}
