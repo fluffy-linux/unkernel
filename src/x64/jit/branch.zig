@@ -201,7 +201,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             }
             e.set(cm.l_npc);
             checkTarget(e, at, cm.l_npc);
-            mem.advanceStack(e, @intCast(step));
+            mem.advanceStack(e, @intCast(step + o.imm));
             e.k64(jc.code_done);
             e.set(cm.l_code);
         },
