@@ -23,13 +23,13 @@ compile (kwemu's jit_busy), which flushes before it next runs user code.
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/cacheflush.h  |  22 ++
- arch/wasm/include/asm/kw_emu.h      | 284 +++++++++++++++
+ arch/wasm/include/asm/kw_emu.h      | 284 ++++++++++++++
  arch/wasm/include/asm/kwcpu.h       |  34 ++
  arch/wasm/include/asm/mmu_context.h |  33 ++
  arch/wasm/include/asm/tlbflush.h    |  30 ++
  arch/wasm/kernel/kwemu_stub.c       |  52 +++
- arch/wasm/mm/tlb.c                  | 541 ++++++++++++++++++++++++++++
- 7 files changed, 996 insertions(+)
+ arch/wasm/mm/tlb.c                  | 554 ++++++++++++++++++++++++++++
+ 7 files changed, 1009 insertions(+)
  create mode 100644 arch/wasm/include/asm/cacheflush.h
  create mode 100644 arch/wasm/include/asm/kw_emu.h
  create mode 100644 arch/wasm/include/asm/kwcpu.h
@@ -527,7 +527,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/tlb.c
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,554 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU: one per kernel CPU. Its translation cache plays
@@ -769,6 +769,11 @@ new file mode 100644
 +static DEFINE_PER_CPU(int, kw_tlb_lazy);
 +static DEFINE_PER_CPU(int, kw_tlb_stale);
 +
++/*
++ * The callers' smp_mb__after_spinlock() (__schedule(), exit_mm(),
++ * kthread_unuse_mm()) orders this CPU's user stores before the mark, for
++ * kw_flush_later().
++ */
 +void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
 +{
 +	if (mm != &init_mm)
@@ -818,25 +823,23 @@ new file mode 100644
 +		}
 +		return;
 +	}
-+	/* In use from here: a flusher that sees the mask bit below waits. */
++	/*
++	 * In the mask and in use before the page table is loaded: a flusher
++	 * either sees both and waits for this CPU, or changed the table before
++	 * the smp_mb() (which pairs with those of kw_flush_cpus() and
++	 * kw_flush_later()), so that this CPU's walks see the change;
++	 * kw_set_pgd() drops everything older. The previous mm is still
++	 * referenced (lazy TLB refcount), and nothing of it stays cached here.
++	 */
++	cpumask_set_cpu(smp_processor_id(), mm_cpumask(next));
 +	this_cpu_write(kw_tlb_lazy, 0);
 +	smp_mb();
 +	this_cpu_write(kw_tlb_stale, 0);
-+#else
-+	if (next == kw_loaded_mm)
-+		return;
-+#endif
-+#ifdef CONFIG_SMP
-+	/*
-+	 * In the mask before the page table is loaded: a flush from now on
-+	 * reaches this CPU, and kw_set_pgd() drops everything older. The
-+	 * previous mm is still referenced (lazy TLB refcount), and nothing of
-+	 * it stays cached here.
-+	 */
-+	cpumask_set_cpu(smp_processor_id(), mm_cpumask(next));
 +	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
 +	cpumask_clear_cpu(smp_processor_id(), mm_cpumask(kw_loaded_mm));
 +#else
++	if (next == kw_loaded_mm)
++		return;
 +	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
 +#endif
 +	kw_loaded_mm = next;
@@ -871,9 +874,11 @@ new file mode 100644
 + *   flusher:  flush_all = 1; smp_mb();      jit_busy (acquire)?  skip : IPI
 + *   kwemu:    jit_busy = 0;  full barrier;  flush_all (xchg 0)?  flush
 + * The acquires pair with kwemu's release store of jit_busy = 1 (and with
-+ * kw_yield_to_host()'s of kw_tlb_lazy), so the user stores that CPU made
-+ * before are visible here before the caller frees or reuses their pages
-+ * (as csd_unlock() makes them when the CPU answers). A flush of a range becomes a flush of everything there.
++ * kw_yield_to_host()'s of kw_tlb_lazy, or the barrier before
++ * enter_lazy_tlb()'s), so the user stores that CPU made before are visible
++ * here before the caller frees or reuses their pages (as csd_unlock() makes
++ * them when the CPU answers). A flush of a range becomes a flush of
++ * everything there.
 + */
 +static bool kw_flush_later(int cpu)
 +{
@@ -904,10 +909,18 @@ new file mode 100644
 +	cpumask_t wait;
 +
 +	kw_flush_local(f);
-+	cpumask_clear(&wait);
-+	for_each_cpu(cpu, mask ?: cpu_online_mask) {
-+		if (cpu != self && !kw_flush_later(cpu))
-+			__cpumask_set_cpu(cpu, &wait);
++	/*
++	 * The caller's page table change before the read of the mask: pairs
++	 * with switch_mm(), which adds its CPU and then walks the table. The
++	 * acquire pairs with the removal of a CPU that used the mm before: its
++	 * user stores are visible here, as in kw_flush_later().
++	 */
++	smp_mb();
++	BUILD_BUG_ON(NR_CPUS > BITS_PER_LONG);
++	wait.bits[0] = smp_load_acquire(&(mask ?: cpu_online_mask)->bits[0]);
++	for_each_cpu(cpu, &wait) {
++		if (cpu == self || kw_flush_later(cpu))
++			__cpumask_clear_cpu(cpu, &wait);
 +	}
 +	if (!cpumask_empty(&wait))
 +		smp_call_function_many(&wait, kw_flush_local, f, true);

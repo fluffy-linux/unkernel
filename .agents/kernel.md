@@ -48,6 +48,8 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   LLVM, the mm changes (`VMALLOC_FLAT`, FUSE readdir replies of one page
   with it, percpu-km with it, BPF arena
   maps left out with it, erofs's lz4 through a bounce buffer with it,
+  packet rings without a vmalloc fallback with it, zram's table from
+  `alloc_contig_pages()` with it,
   the `folio_ref_add()` skip, `drop_caches()` for callers in the
   kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
   device filters only), 9p `metatimeout` and
@@ -238,7 +240,11 @@ a patch re-export.
   with the P4D folded; kwemu walks them like hardware.
 - vmalloc returns direct-mapped memory (`mm/vmalloc-flat.c`), so `vmap()`
   of scattered pages returns NULL (FUSE readdir and erofs's lz4 avoid it
-  with VMALLOC_FLAT; nothing else in this config hits it).
+  with VMALLOC_FLAT; nothing else in this config hits it). It is a
+  kmalloc: at most 4 MiB, in one free block (zram takes its table, 16
+  bytes a page, from `alloc_contig_pages()` instead), and its pages have
+  no refcount, so `vm_insert_page()` refuses them (packet rings do not
+  fall back to it).
   There is no `VMAP_STACK` and no stack guard; per-cpu memory is
   `percpu-km`. Kernel stacks are 16 KiB shadow stacks; overflow is not
   detected.
@@ -449,8 +455,10 @@ MTE, PAC, BTI, GCS or POE.
   with an fpsimd_context record (FPSR, FPCR, V0..V31) and the null
   terminator in `__reserved`, and a frame record {x29, x30} above it that
   x29 points to; no ESR record. x30 is `sa_restorer` when SA_RESTORER is
-  set (musl and glibc always set it), else the `[sigpage]` page (`mov x8,
-  #139; svc #0`). sigreturn checks the records as arm64 does (one FPSIMD
+  set (musl always sets it), else the `[sigpage]` page (`mov x8, #139;
+  svc #0`), which is where glibc's handlers return: its `sigaction()`
+  sets no restorer of its own. A debugger's breakpoint in `[sigpage]` goes
+  to the process's own copy. sigreturn checks the records as arm64 does (one FPSIMD
   record of the right size, ESR ignored, anything else invalid), keeps
   NZCV of pstate, refuses a non-EL0t mode, and masks FPCR and FPSR to the
   bits kwemu keeps.

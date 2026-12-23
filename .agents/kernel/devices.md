@@ -31,7 +31,9 @@ gzip -9; 2026-11-29, config.md).
 
 `drivers/tty/hvc/hvc_wasm.c`, `console=hvc0`, on WASI fd 1 (output) and fd
 0 (input, read only after a zero-timeout `poll_oneoff`, so it never
-blocks). The size comes from `wasm_driver_console_size()` (`rows << 16 |
+blocks). Input that nothing reads (the tty throttled or not open, or the
+SMP FIFO full) stays in the host, and the idle loop leaves stdin out of its
+`poll_oneoff` until the next read, or it would spin. The size comes from `wasm_driver_console_size()` (`rows << 16 |
 cols`, 0 = unknown): set on the tty when it is opened and re-read on each
 input poll; the host raises IRQ 1 after a resize, and programs get
 SIGWINCH. The images set `TERM=xterm-256color` for the console shell
@@ -91,8 +93,8 @@ ARGB8888 with the kernel parameter `kwfb.alpha=1`), write and mmap.
   pixels is divided by the smallest integer that fits (1920x1032 becomes
   960x516); if the allocation still fails, the size is halved.
   `FBIOPUT_VSCREENINFO` changes the size only while the caller's file is
-  the only one open and nothing is mapped (EBUSY otherwise);
-  `line_length` is always 4 * xres.
+  the only one open, nothing is mapped and no `read()` or `write()` is
+  under way (EBUSY otherwise); `line_length` is always 4 * xres.
 - One program has the display at a time: a user open fails with EBUSY
   while another user open file exists (kernel opens, `user == 0`, are not
   refused; there is no fbcon). The claim is the file's, so it lasts

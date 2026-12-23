@@ -27,8 +27,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/random.c          |  19 ++
  arch/wasm/kernel/reboot.c          |  46 ++++
  arch/wasm/kernel/setup.c           |  72 ++++++
- arch/wasm/kernel/wasi.c            | 382 +++++++++++++++++++++++++++++
- 10 files changed, 872 insertions(+)
+ arch/wasm/kernel/wasi.c            | 389 +++++++++++++++++++++++++++++
+ 10 files changed, 879 insertions(+)
  create mode 100644 arch/wasm/include/asm/panic.h
  create mode 100644 arch/wasm/include/asm/random.h
  create mode 100644 arch/wasm/include/asm/wasi.h
@@ -579,7 +579,7 @@ diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/wasi.c
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,389 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Host services through WASI preview 1: clocks, the console (fds 0-2), idle
@@ -643,6 +643,13 @@ new file mode 100644
 + * answer a zero-timeout poll_oneoff with the clock event alone, without
 + * looking at ready descriptors, so re-probing before the read would never
 + * see the input the idle poll just reported.
++ *
++ * That report raised the console interrupt, and until the read nothing asks
++ * about stdin again: input can wait for long (the tty is throttled or not
++ * open, or hvc_wasm's FIFO is full), and an idle poll that includes it would
++ * return at once each time. What ends the wait reads by itself: opening or
++ * unthrottling the tty kicks khvcd, and room in the FIFO raises the
++ * interrupt.
 + */
 +static bool wasi_stdin_readable;
 +
@@ -814,7 +821,7 @@ new file mode 100644
 +{
 +	unsigned int n = 0;
 +
-+	if (!wasi_stdin_gone)
++	if (!wasi_stdin_gone && !wasi_stdin_readable)
 +		wasi_sub_stdin(&wasi_subs[n++]);
 +	if (timeout_ns >= 0)
 +		wasi_sub_clock(&wasi_subs[n++], timeout_ns);
@@ -835,7 +842,7 @@ new file mode 100644
 +		return;
 +#endif
 +	/* A host that cannot raise WASM_IRQ_CONSOLE by itself (plain WASI). */
-+	if (wasi_stdin_ready())
++	if (!wasi_stdin_readable && wasi_stdin_ready())
 +		wasi_raise_console_irq();
 +}
 +

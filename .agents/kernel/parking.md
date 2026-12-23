@@ -136,12 +136,19 @@ kernel (SMP, below).
 - **Caches**: a snapshot the host asks for with IRQ 11 (drop caches) set
   together with IRQ 8 (`SnapshotOptions.dropCaches`: by default one the
   machine stops at, `stop` or `commit`; js.md) does not save the file
-  cache. kwparkd first calls `ksys_sync()` while everything still runs
-  (dirty pages cannot be dropped; with the user tasks parked a FUSE daemon
-  would never answer), and once the user tasks are parked, with the kernel
-  threads still running, `drop_caches(3)` (fs/drop_caches.c: clean page
-  cache, unused dentries and inodes), whose pages are free at the snapshot
-  point. Neither counts against the cycle's 2 s. A kernel without the IRQ
+  cache. While everything still runs, kwparkd calls `ksys_sync()` (dirty
+  pages cannot be dropped) and has a work item call `drop_caches(3)`
+  (fs/drop_caches.c: clean page cache, unused dentries and inodes): with
+  the user tasks parked a FUSE daemon or a 9p server in the guest would
+  never answer, and dropping a 9p dentry waits for the server to answer
+  the clunk of its fid. Once the user tasks are parked, with the kernel
+  threads still running, `drop_caches(1)` drops the pages read meanwhile,
+  before the settling, since it starts work items. All of it is free at
+  the snapshot point, and none of it counts against the cycle's 2 s.
+  kwparkd waits at most 30 s for the work item. One stuck at a 9p server
+  that does not answer then makes this cycle and later ones, also those
+  that drop nothing, end -EBUSY naming its kworker, until the server
+  answers or the connection ends. A kernel without the IRQ
   ignores the bit. It gains nothing with the initramfs root, whose files
   are tmpfs (28.6 MiB with `drop_caches` against 28.4 MiB without,
   2026-11-15). Debian with an overlay root on a data disk, 2048 MiB, Node,

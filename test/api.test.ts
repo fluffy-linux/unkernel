@@ -2595,6 +2595,26 @@ console.log(stdout.trim());
 		await vm.exited;
 	});
 
+	test("console input that no program reads leaves the kernel idle, and arrives once one does", async (t) => {
+		const vm = await boot(t, { vsock: false, log: () => {} });
+		assert.ok(vm instanceof sdk.KernelInstance);
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		vm.write("stty raw -echo; echo rea''dy; sleep 3; head -c 24000 | md5sum; stty sane; echo pas''ted\n");
+		await a.waitFor(/ready/);
+		// The first write fills the tty, which is then throttled: the rest waits in the host (on SMP, once the FIFO is full too).
+		const data = "0123456789abcde\n".repeat(1500);
+		for (const at of [0, 8000, 16000]) {
+			vm.write(data.slice(at, at + 8000));
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		const { yields } = vm.kernel.stats;
+		await new Promise((r) => setTimeout(r, 1000));
+		assert.ok(vm.kernel.stats.yields - yields < 10, `${vm.kernel.stats.yields - yields} yields in 1 s of idle: the idle loop spins`);
+		await a.waitFor(/pasted/);
+		assert.ok(a.s.text.includes(createHash("md5").update(data).digest("hex")), a.s.text.slice(-300));
+	});
+
 	test("snapshot() of a running machine, resumed by createKernel({ restore }) in a new instance (console only)", async (t) => {
 		const vm = await boot(t, { vsock: false, log: () => {} });
 		assert.ok(vm instanceof sdk.KernelInstance);

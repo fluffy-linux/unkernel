@@ -12,8 +12,8 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/kernel/signal.c | 324 ++++++++++++++++++++++++++++++++++++++
- arch/wasm/mm/sigpage.c    |  63 ++++++++
- 2 files changed, 387 insertions(+)
+ arch/wasm/mm/sigpage.c    |  76 +++++++++
+ 2 files changed, 400 insertions(+)
  create mode 100644 arch/wasm/kernel/signal.c
  create mode 100644 arch/wasm/mm/sigpage.c
 
@@ -35,9 +35,9 @@ new file mode 100644
 + * syndrome). With nothing else in __reserved[] the frame has a fixed size.
 + *
 + * There is no vDSO: a handler returns (x30) to sa_restorer when SA_RESTORER
-+ * is set (musl and glibc always set it), else to the [sigpage] trampoline
-+ * mapped into every process at exec ("mov x8, #139; svc #0",
-+ * arch/wasm/mm/sigpage.c).
++ * is set (musl always sets it, glibc only passes on the caller's), else to
++ * the [sigpage] trampoline mapped into every process at exec ("mov x8, #139;
++ * svc #0", arch/wasm/mm/sigpage.c).
 + */
 +
 +#include <linux/signal.h>
@@ -350,7 +350,7 @@ diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/sigpage.c
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,76 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * The signal return trampoline page (there is no vDSO). Mapped read+exec
@@ -367,9 +367,17 @@ new file mode 100644
 +
 +static struct page *sigpage;
 +
++static int sigpage_mremap(const struct vm_special_mapping *sm,
++			  struct vm_area_struct *new_vma)
++{
++	current->mm->context.sigpage = new_vma->vm_start;
++	return 0;
++}
++
 +static const struct vm_special_mapping sigpage_mapping = {
 +	.name = "[sigpage]",
 +	.pages = &sigpage,
++	.mremap = sigpage_mremap,
 +};
 +
 +static int __init sigpage_init(void)
@@ -402,8 +410,13 @@ new file mode 100644
 +		goto out;
 +	}
 +
++	/*
++	 * VM_MAYWRITE lets a debugger set a breakpoint here, as in arm64's
++	 * vDSO: the mapping is private, so the write goes to a copy.
++	 */
 +	vma = _install_special_mapping(mm, addr, PAGE_SIZE,
-+				       VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYEXEC,
++				       VM_READ | VM_EXEC |
++				       VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
 +				       &sigpage_mapping);
 +	if (IS_ERR(vma)) {
 +		ret = PTR_ERR(vma);

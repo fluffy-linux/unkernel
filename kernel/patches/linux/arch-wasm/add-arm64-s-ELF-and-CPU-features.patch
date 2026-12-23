@@ -22,10 +22,10 @@ and bisecting.
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/include/asm/elf.h   |  71 +++++++++++
+ arch/wasm/include/asm/elf.h   |  73 ++++++++++++
  arch/wasm/include/asm/hwcap.h |  25 ++++
  arch/wasm/kernel/cpu.c        | 219 ++++++++++++++++++++++++++++++++++
- 3 files changed, 315 insertions(+)
+ 3 files changed, 317 insertions(+)
  create mode 100644 arch/wasm/include/asm/elf.h
  create mode 100644 arch/wasm/include/asm/hwcap.h
  create mode 100644 arch/wasm/kernel/cpu.c
@@ -34,7 +34,7 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/elf.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,73 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_ELF_H
@@ -102,8 +102,10 @@ new file mode 100644
 +	__d->pstate = (regs)->user.nzcv;				\
 +} while (0);
 +
-+#define SET_PERSONALITY(ex) \
-+	set_personality(PER_LINUX | (current->personality & (~PER_MASK)))
++#define SET_PERSONALITY(ex)						\
++({									\
++	current->personality &= ~READ_IMPLIES_EXEC;			\
++})
 +
 +#endif /* _ASM_WASM_ELF_H */
 diff --git a/arch/wasm/include/asm/hwcap.h b/arch/wasm/include/asm/hwcap.h

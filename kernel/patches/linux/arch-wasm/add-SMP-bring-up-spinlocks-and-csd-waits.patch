@@ -29,10 +29,10 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/smp.h      |  73 +++++++
- arch/wasm/include/asm/spinlock.h |  96 ++++++++++
+ arch/wasm/include/asm/spinlock.h | 102 ++++++++++
  arch/wasm/kernel/smp.c           | 314 +++++++++++++++++++++++++++++++
  arch/wasm/kernel/wait.c          | 272 ++++++++++++++++++++++++++
- 4 files changed, 755 insertions(+)
+ 4 files changed, 761 insertions(+)
  create mode 100644 arch/wasm/include/asm/smp.h
  create mode 100644 arch/wasm/include/asm/spinlock.h
  create mode 100644 arch/wasm/kernel/smp.c
@@ -120,7 +120,7 @@ diff --git a/arch/wasm/include/asm/spinlock.h b/arch/wasm/include/asm/spinlock.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/spinlock.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,102 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_SPINLOCK_H
@@ -213,6 +213,12 @@ new file mode 100644
 +	return (s16)((val >> 16) - (val & 0xffff)) > 1;
 +}
 +#define arch_spin_is_contended arch_spin_is_contended
++
++/*
++ * The lock is an RMW, which without LSE lets a later load pass an earlier
++ * store on arm64 hosts (asm/barrier.h).
++ */
++#define smp_mb__after_spinlock()	smp_mb()
 +
 +#include <asm/qrwlock.h>
 +

@@ -30,8 +30,8 @@ restore notifiers and resumes the tasks.
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/park.h |   74 ++
- arch/wasm/kernel/park.c      | 1312 ++++++++++++++++++++++++++++++++++
- 2 files changed, 1386 insertions(+)
+ arch/wasm/kernel/park.c      | 1351 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 1425 insertions(+)
  create mode 100644 arch/wasm/include/asm/park.h
  create mode 100644 arch/wasm/kernel/park.c
 
@@ -118,7 +118,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/park.c
-@@ -0,0 +1,1312 @@
+@@ -0,0 +1,1351 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Parking: bring every task to a point where all of its state is in guest
@@ -178,10 +178,11 @@ new file mode 100644
 + *
 + * Caches: a snapshot the host asked for with WASM_IRQ_DROP_CACHES too (one
 + * it stores and stops the machine at) first writes back what is dirty
-+ * (sync, before anything parks: a parked FUSE daemon would never answer)
-+ * and, once the user tasks are parked and write nothing more, drops the
-+ * clean page cache and the unused dentries and inodes, which are then free
-+ * pages the host leaves out. A resumed machine reads them again.
++ * (sync) and drops the clean page cache and the unused dentries and inodes,
++ * before anything parks: a parked FUSE daemon or 9p server would never
++ * answer. Once the user tasks are parked and read nothing more, it drops
++ * the page cache they read meanwhile. All that is then free pages the host
++ * leaves out. A resumed machine reads them again.
 + *
 + * SMP: a parked task stays held on its CPU (migrate_disable() from its
 + * first run, process.c), so it resumes there and keeps that one hold.
@@ -246,6 +247,7 @@ new file mode 100644
 +#include <linux/tick.h>
 +#include <linux/timekeeping.h>
 +#include <linux/wait.h>
++#include <linux/workqueue.h>
 +#include <asm/entry.h>
 +#include <asm/irq.h>
 +#include <asm/kw_emu.h>
@@ -256,6 +258,8 @@ new file mode 100644
 +#include <asm/wasm.h>
 +
 +#define KW_PARK_TIMEOUT	(2 * HZ)
++/* For a server to answer while the caches are dropped, and nothing is parked. */
++#define KW_PARK_DROP_TIMEOUT	(30 * HZ)
 +
 +int kw_park_users;
 +int kw_park_kthreads;
@@ -621,17 +625,47 @@ new file mode 100644
 +	kw_park_finish(-EBUSY);
 +}
 +
++/* kw_park_drop_work is queued or runs. */
++static bool kw_park_dropping;
++
++static void kw_park_drop_fn(struct work_struct *work)
++{
++	drop_caches(3);
++	WRITE_ONCE(kw_park_dropping, false);
++	wake_up(&kw_park_wait);
++}
++static DECLARE_WORK(kw_park_drop_work, kw_park_drop_fn);
++
 +/*
-+ * A snapshot that drops the caches, with the user tasks parked and the
-+ * kernel threads running: nothing dirties or reads a file meanwhile. The
-+ * cycle's time limit and its time (kw_park_t0) do not count this.
++ * A snapshot that drops the caches, before anything parks. Dropping a 9p
++ * dentry waits for the server to answer the clunk of its fid: the server
++ * may be a guest process, so it must run, and one that does not answer at
++ * all must not hold up kwparkd for good, so a work item drops them. One
++ * that is stuck there makes this cycle and later ones fail, which name its
++ * worker, until the server answers or the connection ends.
 + */
-+static unsigned long kw_park_drop_caches(unsigned long deadline)
++static void kw_park_drop_unparked(void)
++{
++	if (READ_ONCE(kw_park_dropping))
++		return;
++	WRITE_ONCE(kw_park_dropping, true);
++	queue_work(system_dfl_long_wq, &kw_park_drop_work);
++	wait_event_idle_timeout(kw_park_wait, !READ_ONCE(kw_park_dropping),
++				KW_PARK_DROP_TIMEOUT);
++}
++
++/*
++ * Then, with the user tasks parked and the kernel threads running, the
++ * pages the user tasks read meanwhile: nothing dirties or reads a file
++ * now, and dropping clean pages asks no server. The cycle's time limit and
++ * its time (kw_park_t0) do not count this.
++ */
++static unsigned long kw_park_drop_parked(unsigned long deadline)
 +{
 +	unsigned long j = jiffies;
 +	u64 t = ktime_get_ns();
 +
-+	drop_caches(3);
++	drop_caches(1);
 +	t = ktime_get_ns() - t;
 +	kw_park_t0 += t;
 +	kw_park_drop_us += div_u64(t, NSEC_PER_USEC);
@@ -683,7 +717,7 @@ new file mode 100644
 + * an idle kthread_worker sleeps with no item under way or queued; wait until
 + * every worker is idle, at most HZ/2 and never past the cycle's deadline.
 + */
-+static int kw_park_settle_work(unsigned long deadline)
++static void kw_park_settle_work(unsigned long deadline)
 +{
 +	unsigned long until = min(deadline, jiffies + HZ / 2);
 +
@@ -705,7 +739,7 @@ new file mode 100644
 +			break;
 +		schedule_timeout_idle(1);
 +	}
-+	return 0;	/* never fails the cycle: the phase below names a blocker */
++	/* This never fails the cycle: the phase that follows names a blocker. */
 +}
 +
 +static void kw_park_cycle(void)
@@ -719,6 +753,7 @@ new file mode 100644
 +		/* While everything runs, as sync(2): dirty pages cannot be dropped. */
 +		kw_park_t0 = ktime_get_ns();
 +		ksys_sync();
++		kw_park_drop_unparked();
 +		kw_park_drop_us = div_u64(ktime_get_ns() - kw_park_t0, NSEC_PER_USEC);
 +	}
 +	deadline = jiffies + KW_PARK_TIMEOUT;
@@ -726,10 +761,13 @@ new file mode 100644
 +	kw_park_nr_users = kw_park_nr_kthreads = 0;
 +	kw_park_nr_free = 0;	/* /proc/kwpark: this cycle's snapshot's */
 +	kw_park_wiped = 0;
-+	if (!kw_park_phase(&kw_park_users, false, deadline) &&
-+	    !kw_park_settle_work(deadline) &&
-+	    !kw_park_phase(&kw_park_kthreads, true,
-+			   kw_park_drop ? kw_park_drop_caches(deadline) : deadline)) {
++	if (kw_park_phase(&kw_park_users, false, deadline))
++		goto abort;
++	/* Before the settling: this starts work items too. */
++	if (kw_park_drop)
++		deadline = kw_park_drop_parked(deadline);
++	kw_park_settle_work(deadline);
++	if (!kw_park_phase(&kw_park_kthreads, true, deadline)) {
 +		strscpy(kw_park_blocker, "-");
 +		kw_park_self(kw_parkd_fn, NULL);	/* the idle loop finishes */
 +#ifdef CONFIG_SMP
@@ -737,6 +775,7 @@ new file mode 100644
 +		WRITE_ONCE(kw_park_aborted, 0);
 +#endif
 +	}
++abort:
 +	kw_park_abort();
 +}
 +

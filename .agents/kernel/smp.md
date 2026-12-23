@@ -282,11 +282,12 @@ times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
 
 ## MM
 
-- `switch_mm()` adds the CPU to `mm_cpumask(next)` before `kw_set_pgd()`
-  and removes it from the previous mm (still referenced: lazy TLB
-  refcount). `flush_tlb_*()` runs `kw_flush_tlb_*` here and, through
-  `smp_call_function_many()` with wait, on every other CPU in the mask
-  that uses the mm.
+- `switch_mm()` adds the CPU to `mm_cpumask(next)` before `kw_set_pgd()` and
+  removes it from the previous mm (still referenced: lazy TLB refcount). An
+  `smp_mb()` after the addition pairs with one between the flusher's PTE
+  change and its read of the mask. `flush_tlb_*()` runs `kw_flush_tlb_*`
+  here and, through `smp_call_function_many()` with wait, on every other CPU
+  in the mask that uses the mm.
 - New code: a guest's IC IVAU on one CPU reaches every CPU at its next
   block boundary through kwemu's code epoch; the kernel does nothing
   (kw_emu.h; a64/tier.md, Coherence).
@@ -503,13 +504,14 @@ barriers atomic (a64/isa.md, Exclusives).
 2026-11-16, i7-10700K, Node 24, interpreter only (riscv64 guest; the
 mechanisms are the same):
 
-- Each atomic RMW, cmpxchg or seq_cst store is a locked instruction in V8
-  on x86-64, about 4.3 ns more than the plain op, and `atomic.fence`
-  (`smp_mb()`, `smp_rmb()`, `smp_wmb()`, `smp_mb__{before,after}_atomic()`)
-  about 8.9 ns. `smp_load_acquire()` and `smp_store_release()` are wasm's own
-  seq_cst load (a plain load on x86-64) and store, and acquire and release
-  RMWs take no fence (asm/barrier.h, asm/atomic.h). A fork and its exit take
-  about 4 locked ops per mapped page (folio refcount and mapcount).
+- Each atomic RMW, cmpxchg or seq_cst store is a locked instruction in V8 on
+  x86-64, about 4.3 ns more than the plain op, and `atomic.fence`
+  (`smp_mb()`, `smp_rmb()`, `smp_wmb()`, `smp_mb__{before,after}_atomic()`,
+  `smp_mb__after_spinlock()`) about 8.9 ns. `smp_load_acquire()` and
+  `smp_store_release()` are wasm's own seq_cst load (a plain load on x86-64)
+  and store, and acquire and release RMWs take no fence (asm/barrier.h,
+  asm/atomic.h). A fork and its exit take about 4 locked ops per mapped page
+  (folio refcount and mapcount).
 - A wakeup that has to wake a sleeping host thread costs about 12 µs more
   than one on the same CPU when the target is a secondary
   (`memory.atomic.wait32`) and 20 µs more for CPU 0 (its host's

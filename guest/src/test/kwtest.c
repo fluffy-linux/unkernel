@@ -2188,7 +2188,9 @@ static void landlock_checks(void)
  * dropped); syscall stops with x0 the first argument, a syscall changed and
  * one skipped through NT_ARM_SYSTEM_CALL, and the first argument changed
  * through x0; a BRK written over compiled code through /proc/self/mem and
- * by PTRACE_POKETEXT, then the original put back, twice on one page;
+ * by PTRACE_POKETEXT, then the original put back, twice on one page; a BRK
+ * written to a child's [sigpage] at a signal handler's return, which other
+ * processes must not see;
  * PTRACE_SINGLESTEP over a branch and an SVC (reported at its exit),
  * through a compiled loop, and into a signal handler.
  */
@@ -2526,6 +2528,53 @@ static void pt_poke_checks(void)
 	      sm == 0 ? "ok" : "BAD", sm, stops, rc);
 }
 
+/*
+ * A breakpoint where a handler without SA_RESTORER returns, as a debugger's
+ * "finish" sets: the tracee gets its own copy of [sigpage], and the page
+ * that all processes map keeps its two instructions.
+ */
+static void pt_sigpage_checks(void)
+{
+	unsigned long start = 0, end = 0;
+	struct k_sigaction_ ksa = { on_sigpage, SA_SIGINFO, NULL, 0 };
+	int have = find_map("[sigpage]", &start, &end), poked = 0, hit = 0, back = 0, rc;
+	const volatile uint32_t *page = (const uint32_t *)start;
+	uint32_t want[2] = { 0xd2801168, 0xd4000001 }, orig = 0;	/* mov x8, #139; svc #0 */
+	int shared_ok;
+	struct pt_gpr g;
+	pid_t pid = have ? fork() : -1;
+
+	if (pid == 0) {
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		fr_ran = 0;
+		syscall(SYS_rt_sigaction, SIGUSR2, &ksa, NULL, 8);
+		raise(SIGSTOP);
+		syscall(SYS_kill, getpid(), SIGUSR2);
+		syscall(SYS_kill, getpid(), SIGUSR2);
+		_exit(fr_ran == 2 && fr_lr == start ? 0 : 1);
+	}
+	if (pid < 0) {
+		CHECK(0, "ptrace [sigpage]: no page or no child");
+		return;
+	}
+	if (pt_wait(pid) == SIGSTOP) {
+		orig = pt_peek32(pid, start);
+		poked = pt_poke32(pid, start, PT_BRK(9)) == 0;
+	}
+	/* Other processes' page: mapped here, untouched. */
+	shared_ok = page[0] == want[0] && page[1] == want[1];
+	if (poked && pt_cont(PTRACE_CONT, pid, 0) == SIGUSR2 && pt_cont(PTRACE_CONT, pid, SIGUSR2) == SIGTRAP &&
+	    pt_regset(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g)) == sizeof(g))
+		hit = g.pc == start;
+	if (hit)
+		back = pt_poke32(pid, start, orig) == 0 && pt_cont(PTRACE_CONT, pid, 0) == SIGUSR2 &&
+		       ptrace(PTRACE_CONT, pid, 0, (void *)(long)SIGUSR2) == 0;
+	rc = pt_reap(pid, !back);
+	CHECK(orig == want[0] && poked && shared_ok && hit && back && rc == 0,
+	      "ptrace [sigpage]: BRK written %s, not in other processes %s, trapped at the handler's return %s, child %#x",
+	      poked ? "ok" : "BAD", shared_ok ? "ok" : "BAD", hit ? "ok" : "BAD", rc);
+}
+
 static volatile int pt_usr1;
 static void pt_on_usr1(int sig)
 {
@@ -2702,6 +2751,7 @@ static void ptrace_checks(void)
 	pt_regs_checks();
 	pt_syscall_checks();
 	pt_poke_checks();
+	pt_sigpage_checks();
 	pt_step_checks();
 	core_checks();
 }
@@ -3670,12 +3720,93 @@ static void fb_race_check(const char *node)
 }
 
 /*
+ * A mode change while a write() or read() of /dev/fb0 through the same open
+ * file sleeps in the fault of its user page (a userfaultfd page, supplied
+ * after the attempt) must fail with EBUSY: it would free the buffer under
+ * the copy. Afterwards the copy is whole and the mode changes.
+ */
+static struct {
+	int fd, write;
+	char *page;
+	ssize_t n;
+} fb_io;
+
+static void *fb_io_thread(void *arg)
+{
+	(void)arg;
+	fb_io.n = fb_io.write ? pwrite(fb_io.fd, fb_io.page, 4096, 0) : pread(fb_io.fd, fb_io.page, 4096, 0);
+	return NULL;
+}
+
+static void fb_io_check(const char *node)
+{
+	struct uffdio_api api = { .api = UFFD_API };
+	struct uffdio_register reg = { .mode = UFFDIO_REGISTER_MODE_MISSING };
+	struct fb_var_screeninfo orig, v;
+	int uffd = syscall(SYS_userfaultfd, O_CLOEXEC), during[2] = { -1, -1 }, after[2] = { -1, -1 }, i;
+	ssize_t n[2] = { -1, -1 };
+	char src[4096], back[4096], *area;
+	int same = 0;
+
+	fb_io.fd = open(node, O_RDWR);
+	area = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	reg.range.start = (unsigned long)area;
+	reg.range.len = 2 * 4096;
+	memset(src, 'w', sizeof(src));
+	if (uffd >= 0 && fb_io.fd >= 0 && area != MAP_FAILED && !ioctl(uffd, UFFDIO_API, &api) &&
+	    !ioctl(uffd, UFFDIO_REGISTER, &reg) && !ioctl(fb_io.fd, FBIOGET_VSCREENINFO, &orig)) {
+		v = orig;
+		v.xres = v.xres_virtual = 128;
+		v.yres = v.yres_virtual = 128;
+		for (i = 0; i < 2; i++) {
+			struct pollfd pfd = { .fd = uffd, .events = POLLIN };
+			struct uffdio_copy cp = {
+				.dst = (unsigned long)area + i * 4096, .src = (unsigned long)src, .len = 4096,
+			};
+			struct fb_var_screeninfo t = v;
+			struct uffd_msg msg;
+			pthread_t th;
+
+			fb_io.write = !i;
+			fb_io.page = area + i * 4096;
+			fb_io.n = -1;
+			if (pthread_create(&th, NULL, fb_io_thread, NULL))
+				break;
+			/* The thread is now asleep in the fault. */
+			if (poll(&pfd, 1, 5000) == 1 && read(uffd, &msg, sizeof(msg)) == sizeof(msg))
+				during[i] = ioctl(fb_io.fd, FBIOPUT_VSCREENINFO, &t) ? errno : 0;
+			ioctl(uffd, UFFDIO_COPY, &cp);
+			pthread_join(th, NULL);
+			n[i] = fb_io.n;
+			if (pread(fb_io.fd, back, sizeof(back), 0) == sizeof(back))
+				same += !memcmp(back, i ? area + 4096 : src, sizeof(back));
+			t = v;
+			after[i] = ioctl(fb_io.fd, FBIOPUT_VSCREENINFO, &t) ? errno : 0;
+			t = orig;
+			ioctl(fb_io.fd, FBIOPUT_VSCREENINFO, &t);
+		}
+	}
+	if (area != MAP_FAILED)
+		munmap(area, 2 * 4096);
+	if (uffd >= 0)
+		close(uffd);
+	if (fb_io.fd >= 0)
+		close(fb_io.fd);
+	CHECK(during[0] == EBUSY && during[1] == EBUSY && n[0] == 4096 && n[1] == 4096 && same == 2 && !after[0] &&
+	      !after[1],
+	      "kwfb: mode change during a write() %d, a read() %d (EBUSY is %d); they return %zd and %zd, %d/2 whole; "
+	      "mode change after them %d, %d",
+	      during[0], during[1], EBUSY, n[0], n[1], same, after[0], after[1]);
+}
+
+/*
  * kwfb (drivers/video/fbdev/kwfb.c): /dev/fb0 (char 29:0; chrdev_node)
  * exists only with a host display (CLI --display). One program at a time:
  * while an open file exists a second open fails with EBUSY, also once its
  * opener has closed it but a forked child still holds the shared file, and
  * while a mapping outlives close(); when the last reference is gone (the
- * child's exit, munmap) the device opens again. Then fb_race_check().
+ * child's exit, munmap) the device opens again. Then fb_race_check()
+ * and fb_io_check().
  */
 static void fb_checks(void)
 {
@@ -3736,6 +3867,7 @@ static void fb_checks(void)
 	      map != MAP_FAILED ? "ok" : "FAILED", busy_map ? strerror(busy_map) : "allowed?",
 	      after_map ? strerror(after_map) : "ok");
 	fb_race_check(node);
+	fb_io_check(node);
 	if (made)
 		unlink(node);
 }

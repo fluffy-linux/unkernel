@@ -84,7 +84,9 @@ What it covers beyond syscalls:
   after the child's exit and after `munmap`. 200 mmaps beside a thread
   (on another CPU when there is one) that changes the mode with
   `FBIOPUT_VSCREENINFO` must each map the current buffer (a tag stored
-  through it reads back with `pread()`) and keep the mode (EBUSY).
+  through it reads back with `pread()`) and keep the mode (EBUSY). A
+  `write()` and a `read()` of the device that sleep in the fault of their
+  user page (userfaultfd) must keep the mode too, and return whole.
 - `uaccess:` `read()` from a pipe into a userfaultfd page whose handler
   signals the reader before it supplies the page must return the data; a
   `FUTEX_WAKE_OP` add beside an LDXR/STXR add on the same word (on another
@@ -147,7 +149,9 @@ before a libc does and is the only test that sees the registers exec leaves
 init and for a process that execs itself with all of them set). It also
 checks the auxv, `personality(PER_LINUX32)`, an unaligned `mmap` offset,
 the signal frame and sigreturn (x19 from the frame, the {x29, x30} record),
-`sa_restorer` and `[sigpage]`, EINTR and SA_RESTART restarts (a child
+`sa_restorer` and `[sigpage]` (also after `mremap()` moved it), the heap
+and the stack not executable (unless `personality(READ_IMPLIES_EXEC)`,
+which exec clears), EINTR and SA_RESTART restarts (a child
 writes after 100 ms, past the parent's 20 ms alarm, whatever the CPU's
 speed), and raw `clone()` (fork's x0, CLONE_SETTLS). Its header has the
 build command. Boot it like kwtest with `rdinit=/usr/bin/abitest`

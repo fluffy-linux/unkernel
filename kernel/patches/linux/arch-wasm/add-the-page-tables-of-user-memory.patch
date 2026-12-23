@@ -13,12 +13,12 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/mmu.h     |  10 +
- arch/wasm/include/asm/page.h    |  78 +++++
+ arch/wasm/include/asm/page.h    |  83 +++++
  arch/wasm/include/asm/pgalloc.h |  42 +++
- arch/wasm/include/asm/pgtable.h | 535 ++++++++++++++++++++++++++++++++
+ arch/wasm/include/asm/pgtable.h | 546 ++++++++++++++++++++++++++++++++
  arch/wasm/include/asm/vmalloc.h |   6 +
  arch/wasm/mm/init.c             |  47 +++
- 6 files changed, 718 insertions(+)
+ 6 files changed, 734 insertions(+)
  create mode 100644 arch/wasm/include/asm/mmu.h
  create mode 100644 arch/wasm/include/asm/page.h
  create mode 100644 arch/wasm/include/asm/pgalloc.h
@@ -45,7 +45,7 @@ diff --git a/arch/wasm/include/asm/page.h b/arch/wasm/include/asm/page.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/page.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,83 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PAGE_H
@@ -71,6 +71,8 @@ new file mode 100644
 +#define ARCH_PFN_OFFSET		(0UL)
 +
 +#ifndef __ASSEMBLER__
++
++#include <linux/personality.h> /* for READ_IMPLIES_EXEC */
 +
 +#define clear_page(page)	memset((page), 0, PAGE_SIZE)
 +#define copy_page(to, from)	memcpy((to), (from), PAGE_SIZE)
@@ -117,6 +119,9 @@ new file mode 100644
 +
 +#define virt_addr_valid(kaddr)	((unsigned long)(kaddr) >= memory_start && \
 +				 (unsigned long)(kaddr) < memory_end)
++
++/* The heap and the stack execute only with READ_IMPLIES_EXEC, as on arm64. */
++#define VMA_DATA_DEFAULT_FLAGS	VMA_DATA_FLAGS_TSK_EXEC
 +
 +#include <asm-generic/memory_model.h>
 +#include <asm-generic/getorder.h>
@@ -175,7 +180,7 @@ diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/pgtable.h
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,546 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PGTABLE_H
@@ -439,8 +444,19 @@ new file mode 100644
 +	return pte_val(pte) & (_PAGE_PRESENT | _PAGE_PROT_NONE);
 +}
 +
-+#define pte_accessible(mm, pte) \
-+	(pte_val(pte) & _PAGE_PRESENT)
++/*
++ * Whether a TLB may hold the PTE: also one just made PROT_NONE whose flush
++ * is still to come (mprotect() drops the PTE lock before it).
++ */
++#define pte_accessible pte_accessible
++static inline bool pte_accessible(struct mm_struct *mm, pte_t pte)
++{
++	if (pte_val(pte) & _PAGE_PRESENT)
++		return true;
++
++	return (pte_val(pte) & _PAGE_PROT_NONE) &&
++	       atomic_read(&mm->tlb_flush_pending);
++}
 +
 +static inline int pte_none(pte_t pte)
 +{
