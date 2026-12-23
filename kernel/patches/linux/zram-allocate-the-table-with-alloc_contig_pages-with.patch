@@ -23,7 +23,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
 --- a/drivers/block/zram/zram_drv.c
 +++ b/drivers/block/zram/zram_drv.c
-@@ -1983,6 +1983,43 @@ static ssize_t debug_stat_show(struct device *dev,
+@@ -1984,6 +1984,43 @@ static ssize_t debug_stat_show(struct device *dev,
  	return ret;
  }
  
@@ -67,7 +67,7 @@ diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
  static void zram_meta_free(struct zram *zram, u64 disksize)
  {
  	unsigned long num_pages = disksize >> PAGE_SHIFT;
-@@ -1996,7 +2033,7 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
+@@ -1997,7 +2034,7 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
  		slot_free(zram, index);
  
  	zs_destroy_pool(zram->mem_pool);
@@ -76,7 +76,7 @@ diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
  	zram->table = NULL;
  	lockdep_unregister_key(&zram->table_lock_key);
  }
-@@ -2006,13 +2043,13 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
+@@ -2007,13 +2044,13 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
  	unsigned long num_pages;
  
  	num_pages = disksize >> PAGE_SHIFT;

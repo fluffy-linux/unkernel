@@ -39,7 +39,7 @@ reservation on such a CPU.
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -9026,7 +9026,15 @@ int sched_cpu_activate(unsigned int cpu)
+@@ -8966,7 +8966,15 @@ int sched_cpu_activate(unsigned int cpu)
  	 * When going up, increment the number of cores with SMT present.
  	 */
  	sched_smt_present_inc(cpu);

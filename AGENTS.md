@@ -1,6 +1,6 @@
 # AGENTS.md
 
-unkernel runs Linux 7.3, compiled to a single wasm module (`arch/wasm` with an
+unkernel runs Linux 7.4, compiled to a single wasm module (`arch/wasm` with an
 MMU), in Node 24 or a browser with JSPI. User space is unmodified aarch64
 Linux ELF (ARMv8.0-A with FP, AdvSIMD and the crypto, CRC32, LSE, JSCVT,
 dot product and RCpc extensions; a64/isa.md), run by kwemu, a software CPU in Zig

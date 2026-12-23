@@ -162,7 +162,8 @@
 - A Kubernetes node, in `kw_smp.config` only (k3s does not start without
   the cpuset controller, which needs SMP), so the UP kernel stays as it
   is: the cgroup v2 memory, CPU and cpuset controllers with CPU limits
-  (MEMCG, CGROUP_SCHED, CFS_BANDWIDTH, CPUSETS); BPF_CGDEV_ONLY, a bpf(2)
+  (MEMCG, CGROUP_SCHED, CFS_BANDWIDTH, CPUSETS; MEMCG selects BLK_CGROUP
+  since 7.4, which adds an io controller without limits); BPF_CGDEV_ONLY, a bpf(2)
   for runc's device filter and nothing else (a generic patch: cgroup
   device programs on the interpreter, with a verifier of their own, no
   maps or helpers; BPF_SYSCALL with CGROUP_BPF instead costs 938 KB more,

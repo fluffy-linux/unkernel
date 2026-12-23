@@ -331,9 +331,10 @@ times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
 - The uaccess walk and copy (`kw_user_addr()`) have no poll point between
   them, and pages and page tables are freed only after the mmu_gather
   flush, which waits for every CPU that uses the mm, so a CPU never copies
-  into a freed page (gup-fast's argument; the default mmu_gather, without
-  `MMU_GATHER_RCU_TABLE_FREE`, frees page tables in the same batch). The
-  walk takes no lock (munmap frees page tables under the mmap read lock),
+  into a freed page (gup-fast's argument; `tlb_remove_table()` flushes the
+  same way and then frees page tables after an RCU grace period). The
+  walk takes no lock (munmap frees page tables under the mmap read lock, and
+  so does `MADV_DONTNEED` those it empties, `PT_RECLAIM`),
   so it reads each level once and follows that value, as gup-fast does.
 - User code on other CPUs updates futex words with exclusives, so the
   kernel's futex ops on them (`FUTEX_WAKE_OP`, PI, robust futex death) are

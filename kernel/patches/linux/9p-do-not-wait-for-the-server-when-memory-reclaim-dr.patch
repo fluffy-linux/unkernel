@@ -46,7 +46,7 @@ diff --git a/include/net/9p/client.h b/include/net/9p/client.h
   * @proto_version: 9P protocol version to use
   * @trans_mod: module API instantiated with this client
 @@ -100,6 +101,8 @@ struct p9_req_t {
-  * @trans: tranport instance state and API
+  * @trans: transport instance state and API
   * @fids: All active FID handles
   * @reqs: All active requests.
 + * @clunk_list: fids that memory reclaim dropped, for @clunk_work to clunk
@@ -54,7 +54,7 @@ diff --git a/include/net/9p/client.h b/include/net/9p/client.h
   * @name: node name used as client id
   *
   * The client structure is used to keep track of various per-client
-@@ -129,6 +132,9 @@ struct p9_client {
+@@ -133,6 +136,9 @@ struct p9_client {
  	struct idr fids;
  	struct idr reqs;
  
@@ -76,7 +76,7 @@ diff --git a/net/9p/client.c b/net/9p/client.c
  static int apply_client_options(struct p9_client *clnt, struct fs_context *fc)
  {
  	struct v9fs_context *ctx = fc->fs_private;
-@@ -875,6 +877,8 @@ struct p9_client *p9_client_create(struct fs_context *fc)
+@@ -878,6 +880,8 @@ struct p9_client *p9_client_create(struct fs_context *fc)
  	spin_lock_init(&clnt->lock);
  	idr_init(&clnt->fids);
  	idr_init(&clnt->reqs);
@@ -85,7 +85,7 @@ diff --git a/net/9p/client.c b/net/9p/client.c
  
  	err = apply_client_options(clnt, fc);
  	if (err)
-@@ -952,6 +956,9 @@ void p9_client_destroy(struct p9_client *clnt)
+@@ -955,6 +959,9 @@ void p9_client_destroy(struct p9_client *clnt)
  
  	p9_debug(P9_DEBUG_MUX, "clnt %p\n", clnt);
  
@@ -95,7 +95,7 @@ diff --git a/net/9p/client.c b/net/9p/client.c
  	if (clnt->trans_mod)
  		clnt->trans_mod->close(clnt);
  
-@@ -1316,7 +1323,7 @@ int p9_client_fsync(struct p9_fid *fid, int datasync)
+@@ -1319,7 +1326,7 @@ int p9_client_fsync(struct p9_fid *fid, int datasync)
  }
  EXPORT_SYMBOL(p9_client_fsync);
  
@@ -104,7 +104,7 @@ diff --git a/net/9p/client.c b/net/9p/client.c
  {
  	int err = 0;
  	struct p9_client *clnt;
-@@ -1350,6 +1357,40 @@ int p9_client_clunk(struct p9_fid *fid)
+@@ -1353,6 +1360,40 @@ int p9_client_clunk(struct p9_fid *fid)
  	}
  	return err;
  }

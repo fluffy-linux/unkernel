@@ -82,7 +82,7 @@ diff --git a/kernel/signal.c b/kernel/signal.c
  #include <linux/audit.h>
  #include <linux/sysctl.h>
  #include <uapi/linux/pidfd.h>
-@@ -2965,8 +2966,23 @@ bool get_signal(struct ksignal *ksig)
+@@ -2966,8 +2967,23 @@ bool get_signal(struct ksignal *ksig)
  			if (current->jobctl & JOBCTL_TRAP_MASK) {
  				do_jobctl_trap();
  				spin_unlock_irq(&sighand->siglock);

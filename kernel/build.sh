@@ -111,11 +111,11 @@ jobs="${JOBS:-$(nproc)}"
 what="${1:-all}"
 use_real_host_tools
 
-# Kernel base: Linux v7.3.8 from kernel.org, fetched by exact commit (shallow).
+# Kernel base: Linux v7.4 from kernel.org, fetched by exact commit (shallow).
 # arch/wasm is based on Joel Severin's linux-wasm (joelseverin/linux, branch
 # wasm-7.0); see .agents/kernel.md.
 LINUX_REPO="${LINUX_REPO:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}"
-LINUX_BASE=5c986616994475d0e5f56f22dfddd2fadcd2c07b
+LINUX_BASE=87b69755cfd30f028f8f8822a7f1ea88036f7d88
 LLVM_REPO=https://github.com/llvm/llvm-project.git
 LLVM_TAG=llvmorg-22.1.8
 LLVM_COMMIT=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1

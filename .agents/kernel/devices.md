@@ -499,11 +499,11 @@ There is no udev: the kw layer's rc gives `card*` to video (0660) and
   counts the host's idles), then an idle guest has no periodic timer.
   No kthreads (its work items run on the system workqueue), so parking
   needs nothing new.
-- A DIRTYFB transfers its rectangle only: the series backports
-  a9cc9905ddb7 ("drm/virtio: Recalculate ignore_damage_clips on every
-  update", 7.4), without which the flag sticks after the first commit that
+- A DIRTYFB transfers its rectangle only: upstream since 7.4
+  (a9cc9905ddb7, "drm/virtio: Recalculate ignore_damage_clips on every
+  update", without which the flag sticks after the first commit that
   changes the framebuffer, and 730f8554f35c, which keeps a rendered
-  resource's damage clips across page flips.
+  resource's damage clips across page flips).
 - DRM_IOCTL_VIRTGPU_GET_CAPS waits up to 30 s for a capset the kernel has
   not cached, killably (patch 0048, "drm/virtio: wait up to 30 s for a
   capset"; upstream 5 s, then -EBUSY): the host loads its 3D renderer on

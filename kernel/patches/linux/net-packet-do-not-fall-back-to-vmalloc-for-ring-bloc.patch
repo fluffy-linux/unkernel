@@ -24,7 +24,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 diff --git a/net/packet/af_packet.c b/net/packet/af_packet.c
 --- a/net/packet/af_packet.c
 +++ b/net/packet/af_packet.c
-@@ -4513,10 +4513,16 @@ static char *alloc_one_pg_vec_page(unsigned long order)
+@@ -4523,10 +4523,16 @@ static char *alloc_one_pg_vec_page(unsigned long order)
  	if (buffer)
  		return buffer;
  
