@@ -482,9 +482,10 @@ MSR FPSR. So a module with a level has no MSR of them, and inside one
 call of it nothing changes FPCR or clears an FPSR flag: interpreter calls
 only OR flags in, and the kernel runs only after the module returns. A member with FADD,
 FSUB, FMUL, FNMUL, FDIV, FSQRT, fused FMADD/FMSUB/FNMADD/FNMSUB (where
-`jc.fma_ok`), FADD, FSUB, FMUL, FMULX, FDIV .2d or fused FMLA/FMLS (vector and
-by element, Q = 1) checks the level's FPCR and FPSR bits once where it
-starts (`fpEntry`: one load and branch; a failure hands op 0 back), and those
+`jc.fma_ok`), FADD, FSUB, FMUL, FMULX, FDIV .4s or .2d or fused FMLA/FMLS
+(FMUL, FMULX, FMLA and FMLS vector and by element, Q = 1) checks the
+level's FPCR and FPSR bits once where it starts (`fpEntry`: one load and
+branch; a failure hands op 0 back), and those
 ops then test only their result: at level 1 a result in range or an
 exact zero (fused FMADD also an exact cancellation, as in `fmaFused`;
 FMLA: in every lane, a zero from a zero addend and a zero factor), at

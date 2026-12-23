@@ -508,6 +508,100 @@ test "a64 jit: a run of grouped .4s FP ops behind the FP entry check matches the
     }
 }
 
+test "a64 jit: .4s and by-element FP ops behind the FP entry check match the interpreter at levels 1 and 2" {
+    // No three groupable ops in a row (vec.zig `emitFpRun`): each op takes
+    // its own checked form.
+    const sum = [_]u32{
+        0x4e2c_d56e, // fadd v14.4s, v11.4s, v12.4s
+        0x4eac_d570, // fsub v16.4s, v11.4s, v12.4s
+        svc,
+    };
+    const mul = [_]u32{
+        0x6e2c_dd6f, // fmul v15.4s, v11.4s, v12.4s
+        0x4fac_916d, // fmul v13.4s, v11.4s, v12.s[1]
+        svc,
+    };
+    const mulx = [_]u32{
+        0x4e2c_dd72, // fmulx v18.4s, v11.4s, v12.4s
+        0x6fac_916e, // fmulx v14.4s, v11.4s, v12.s[1]
+        svc,
+    };
+    const div = [_]u32{ 0x6e2c_fd71, svc }; // fdiv v17.4s, v11.4s, v12.4s
+    const mul_d = [_]u32{
+        0x4fcc_996f, // fmul v15.2d, v11.2d, v12.d[1]
+        0x6fcc_9970, // fmulx v16.2d, v11.2d, v12.d[1]
+        svc,
+    };
+    if (jc.enabled) {
+        var probe = try Machine.init(t.allocator); // sets jc.simd_ok
+        probe.deinit();
+        if (jc.simd_ok) {
+            const vec = @import("vec.zig");
+            for ([_][]const u32{ &sum, &mul, &mulx, &div, &mul_d }) |words| for (words[0 .. words.len - 1]) |w|
+                try t.expect(vec.fpCheckable(vec.decode(w) orelse return error.TestUnexpectedResult));
+            // Q = 0 keeps its own guard: fmul v15.2s, v11.2s, v12.2s
+            try t.expect(!vec.fpCheckable(vec.decode(0x2e2c_dd6f) orelse return error.TestUnexpectedResult));
+        }
+    }
+    const inf = std.math.inf(f64);
+    const S = struct {
+        var n: f64 = 0;
+        var m: f64 = 0;
+        // Lane 1 holds the case, the other lanes are in range for every op.
+        fn setSingle(mc: *Machine) void {
+            mc.regs.v[11] = @bitCast([4]f32{ 1.5, @floatCast(n), 1.5, 3.0 });
+            mc.regs.v[12] = @bitCast([4]f32{ 0.25, @floatCast(m), 0.25, 5.0 });
+        }
+        fn setDouble(mc: *Machine) void {
+            mc.regs.v[11] = @bitCast([2]f64{ 1.5, n });
+            mc.regs.v[12] = @bitCast([2]f64{ 0.25, m });
+        }
+    };
+    // `l1`/`l2`: a hand-back at level 1/2.
+    const Case = struct { words: []const u32, n: f64, m: f64, l1: bool, l2: bool };
+    const cases = [_]Case{
+        .{ .words = &sum, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
+        .{ .words = &sum, .n = 2.0, .m = 2.0, .l1 = false, .l2 = false }, // cancels to an exact zero
+        .{ .words = &sum, .n = -0.0, .m = 0.0, .l1 = false, .l2 = false },
+        .{ .words = &sum, .n = 0x1.8p-126, .m = 0x1p-126, .l1 = true, .l2 = false }, // fsub: subnormal
+        .{ .words = &sum, .n = 0x1.8p127, .m = 0x1p127, .l1 = true, .l2 = false }, // fadd overflows
+        .{ .words = &sum, .n = inf, .m = inf, .l1 = true, .l2 = true }, // fsub: a NaN
+        .{ .words = &mul, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
+        .{ .words = &mul, .n = -0.0, .m = 3.0, .l1 = false, .l2 = false }, // a zero factor in Vn
+        .{ .words = &mul, .n = 3.0, .m = 0.0, .l1 = false, .l2 = false }, // in Vm, and the selected element
+        .{ .words = &mul, .n = 0x1p-80, .m = 0x1p-60, .l1 = true, .l2 = false }, // subnormal
+        .{ .words = &mul, .n = 0x1.8p-63, .m = 0x1p-63, .l1 = true, .l2 = false }, // biased exponent 1
+        .{ .words = &mul, .n = 0x1p-80, .m = 0x1p-80, .l1 = true, .l2 = false }, // underflows to zero
+        .{ .words = &mul, .n = 0x1p127, .m = 1.5, .l1 = true, .l2 = false }, // top binade
+        .{ .words = &mul, .n = 0.0, .m = inf, .l1 = true, .l2 = true }, // a NaN
+        .{ .words = &mulx, .n = 1.5, .m = 0.0, .l1 = false, .l2 = false },
+        .{ .words = &mulx, .n = 0.0, .m = inf, .l1 = true, .l2 = true }, // FMULX: 2.0
+        .{ .words = &div, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
+        .{ .words = &div, .n = -0.0, .m = 3.0, .l1 = false, .l2 = false }, // an exact zero quotient
+        .{ .words = &div, .n = 1.0, .m = inf, .l1 = true, .l2 = false }, // a zero the result test cannot explain
+        .{ .words = &div, .n = 1.0, .m = 0.0, .l1 = true, .l2 = false }, // x / 0
+        .{ .words = &div, .n = 0.0, .m = 0.0, .l1 = true, .l2 = true }, // a NaN
+    };
+    for (cases) |x| {
+        S.n = x.n;
+        S.m = x.m;
+        try fpLevelCase(x.words, c.FPSR_IXC, 1, x.l1, &S.setSingle);
+        try fpLevelCase(x.words, c.FPSR_CUMULATIVE, 2, x.l2, &S.setSingle);
+    }
+    const double = [_]Case{
+        .{ .words = &mul_d, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
+        .{ .words = &mul_d, .n = 2.0, .m = -0.0, .l1 = false, .l2 = false },
+        .{ .words = &mul_d, .n = 0x1p-600, .m = 0x1p-600, .l1 = true, .l2 = false }, // underflows to zero
+        .{ .words = &mul_d, .n = 0.0, .m = inf, .l1 = true, .l2 = true },
+    };
+    for (double) |x| {
+        S.n = x.n;
+        S.m = x.m;
+        try fpLevelCase(x.words, c.FPSR_IXC, 1, x.l1, &S.setDouble);
+        try fpLevelCase(x.words, c.FPSR_CUMULATIVE, 2, x.l2, &S.setDouble);
+    }
+}
+
 /// Bytes of the modules `m`'s CPU has installed.
 fn moduleBytes(m: *Machine) u64 {
     var n: u64 = 0;
