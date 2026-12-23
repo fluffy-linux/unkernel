@@ -33,9 +33,9 @@ process exit always reaches.
 
 A program may set its own size with FBIOPUT_VSCREENINFO (32 bpp; other
 depths are adjusted to 32). The buffer is reallocated in set_par, which
-is allowed only while the caller's file is the only open one and nothing
-is mapped (mappings are counted with vm_ops open/close); otherwise a
-size change fails with -EBUSY. line_length (4 * xres) and smem_len
+is allowed only while the caller's file is the only open one, nothing is
+mapped (mappings are counted with vm_ops open/close) and no read() or
+write() is under way; otherwise a size change fails with -EBUSY. line_length (4 * xres) and smem_len
 follow the mode.
 fbdev's mmap holds info->mm_lock, not info->lock, so set_par checks the
 mappings, allocates and switches the buffer under mm_lock (and
@@ -48,7 +48,9 @@ pixels. A larger size is divided by the smallest integer that fits (the
 host scales it back up by that integer, so pixels stay sharp), and if
 the allocation fails at open, the size is halved until it succeeds.
 
-read() and write() use the sysmem helpers. mmap() inserts the pages
+read() and write() use the sysmem helpers, whose user copy may sleep in a
+fault with no lock held, so the driver counts them under mm_lock, and
+set_par does not free the buffer under them. mmap() inserts the pages
 directly: kwemu walks the page tables to the same linear memory.
 Neither import suspends. No fbcon (VT stays off), no drawing helpers.
 

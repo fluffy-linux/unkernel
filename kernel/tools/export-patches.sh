@@ -33,7 +33,7 @@ mkdir "$tmp/raw" "$tmp/out"
 # Every option that would otherwise come from the user's git config.
 git -C "$tree" format-patch -q -o "$tmp/raw" \
 	--no-numbered --zero-commit --no-signature --no-cover-letter --no-thread \
-	--default-prefix --no-renames --diff-algorithm=myers "$range"
+	--subject-prefix=PATCH --default-prefix --no-renames --diff-algorithm=myers "$range"
 
 : >"$tmp/out/series"
 for f in "$tmp/raw"/*.patch; do
