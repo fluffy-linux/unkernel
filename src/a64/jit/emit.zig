@@ -416,6 +416,7 @@ pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
     fpFail(e);
     e.handBack(0, b.pc);
     e.close();
+    if (e.x.fp_level == 1) vec.fpConsts(e, o);
 }
 
 /// A failed FP guard that hands its op back (`fpEntry`, the ops of a checked

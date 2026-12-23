@@ -86,8 +86,8 @@ pc, result code, data address, TLB entry), 8..11 region state, 12 NZCV,
 X0..X30 and SP (slot
 s: 37 + s), 69 TPIDR_EL0, 70 `l_vtmp`, 71..78 `l_u` (vec.zig scratch).
 Without SIMD the V halves follow as i64 (79..142, slot 36 + j: 79 + j);
-with SIMD a v128 group (79..110 V0..V31, 111..118 `l_q`) and an i32 group
-(119..134 `l_w`), then a second i64 group (135..143 `l_iv`: a self-loop's
+with SIMD a v128 group (79..110 V0..V31, 111..118 `l_q`, 119..121 `l_fpk`) and an i32 group
+(122..137 `l_w`), then a second i64 group (138..146 `l_iv`: a self-loop's
 page windows, Memory). A module declares locals only up to the highest index
 its code uses (each group's count is a padded LEB patched after the body;
 a group needed after another makes that one full), which is why the rare
@@ -498,12 +498,19 @@ FSUB, FMUL, FNMUL, FDIV, FSQRT, fused FMADD/FMSUB/FNMADD/FNMSUB (where
 (FMUL, FMULX, FMLA and FMLS vector and by element, Q = 1) checks the
 level's FPCR and FPSR bits once where it starts (`fpEntry`: one load and
 branch; a failure hands op 0 back), and those
-ops then test only their result: at level 1 a result in range or an
-exact zero (fused FMADD also an exact cancellation, as in `fmaFused`;
-FMLA: in every lane, a zero from a zero addend and a zero factor), at
+ops then test only their result: at level 1 that no flag but IXC can have
+been raised (a sum or root: it is finite; the others: in range, or exact
+because a factor or the dividend is zero, scalar fused FMADD also an exact
+cancellation as in `fmaFused`), at
 level 2 that it is no NaN (Arm's payload); scalar FADD to FSQRT keep
 `fpDomain`'s V-register form and fused FMADD `fmaFused`'s, without their
-FPCR/FPSR test and cold paths. Anything else hands the op back. A run of grouped .4s ops
+FPCR/FPSR test and cold paths. Anything else hands the op back. The
+vector forms test all of it in one mask without a branch on zero lanes
+(`noFlagMask`): Geekbench's Object Remover squares pixel differences that
+are zero at random, and with such a branch its loop ran 1.3 times slower at
+level 1 than at level 0. Its constants are locals (`cm.l_fpk`, `fpConsts`), since
+a `v128.const` takes 18 bytes and larger code leaves loops of several
+blocks split over modules. A run of grouped .4s ops
 (`emitFpRun`) in such a member skips its FPCR and FPSR.IXC test. FPSR is
 exact at every point: nothing is deferred.
 

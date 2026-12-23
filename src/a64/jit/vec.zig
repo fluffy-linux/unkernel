@@ -3077,13 +3077,40 @@ fn emitFpRun(e: *Emit, first: V, at: At) bool {
     return true;
 }
 
+/// Push the level 1 mask of the result lanes in local r that raised no flag
+/// but IXC: finite, and, where tiny results may be inexact (`factors`: the
+/// locals of a product's factors or of a quotient's dividend), with a biased
+/// exponent of at least 2 unless a factor is zero (the result is then exact:
+/// zero, or a multiply-add's addend). No branch on zero lanes: image and
+/// matrix data has them at random places, and mispredicting them made level 1
+/// slower than level 0. Uses local tmp.
+fn noFlagMask(e: *Emit, r: u32, factors: []const u32, dbl: bool, tmp: u32) void {
+    e.get(r);
+    e.vop(if (dbl) cm.S.f64x2_abs else cm.S.f32x4_abs);
+    if (factors.len != 0) {
+        e.tee(tmp);
+        if (dbl) k64x2(e, 2 << 52) else e.get(cm.l_fpk + 1);
+        for (factors, 0..) |l, i| {
+            e.get(l);
+            e.get(cm.l_fpk);
+            e.vop(if (dbl) cm.S.f64x2_eq else cm.S.f32x4_eq);
+            if (i != 0) e.vop(v128_or);
+        }
+        e.vop(cm.S.v128_andnot);
+        e.vop(if (dbl) cm.S.f64x2_ge else cm.S.f32x4_ge);
+        e.get(tmp);
+    }
+    if (dbl) k64x2(e, 0x7ff << 52) else e.get(cm.l_fpk + 2);
+    e.vop(if (dbl) cm.S.f64x2_lt else cm.S.f32x4_lt);
+    if (factors.len != 0) e.vop(v128_and);
+}
+
 /// FADD, FSUB, FMUL, FMULX, FDIV .4s and .2d (FMUL, FMULX also by element)
 /// in a member behind an FP entry check (emit.zig `fpEntry`): FPCR and FPSR
-/// hold e.x.fp_level's state, so at level 1 every result lane with a biased
-/// exponent of 2..253 (.2d: 2..2045), or a zero that is exact (a sum; a
-/// product with a zero factor; a quotient of a zero), raises nothing new,
-/// and at level 2 everything but a NaN lane (Arm's payload) is exact. Any
-/// other result hands the op back.
+/// hold e.x.fp_level's state, so at level 1 every lane that `noFlagMask`
+/// accepts (a sum is exact when it is tiny) raises nothing new, and at level
+/// 2 everything but a NaN lane (Arm's payload) is exact. Any other result
+/// hands the op back.
 fn emitFpBinChecked(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
     const r_loc = lq + 2;
@@ -3104,33 +3131,33 @@ fn emitFpBinChecked(e: *Emit, v: V, at: At) void {
         e.handBack(at.k, at.pc);
         e.close();
     } else {
-        // Every lane in range on the hot path; exact zeros behind it.
-        inRangeMask(e, r_loc, dbl);
-        e.tee(mask_loc);
-        e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
-        e.op(W.i32_eqz);
-        e.open(W.@"if", W.void_t);
-        e.get(mask_loc);
-        isZeroMask(e, r_loc, dbl);
-        if (v.x >= 2) {
-            isZeroMask(e, cm.vloc(v.n & 31), dbl);
-            if (v.x == 2) {
-                isZeroMask(e, if (v.bc) m_loc else cm.vloc(v.m & 31), dbl);
-                e.vop(v128_or);
-            }
-            e.vop(v128_and);
-        }
-        e.vop(v128_or);
+        const n_loc = cm.vloc(v.n & 31);
+        const vm = if (v.bc) m_loc else cm.vloc(v.m & 31);
+        const factors: []const u32 = if (v.x < 2) &.{} else if (v.x == 3 or vm == n_loc) &.{n_loc} else &.{ n_loc, vm };
+        noFlagMask(e, r_loc, factors, dbl, mask_loc);
         e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
         e.op(W.i32_eqz);
         e.open(W.@"if", W.void_t);
         jit.fpFail(e);
         e.handBack(at.k, at.pc);
         e.close();
-        e.close();
     }
     e.get(r_loc);
     cm.setV(e, v.d);
+}
+
+/// Where a member behind an FP entry check at level 1 starts: set the .4s
+/// constants of `noFlagMask` if one of its ops uses them.
+pub fn fpConsts(e: *Emit, o: anytype) void {
+    for (o) |x| {
+        if (x.h != .generic) continue;
+        const v = decode(@truncate(x.aux())) orelse continue;
+        if (v.size == 2 and fpCheckable(v)) break;
+    } else return;
+    k32x4(e, 2 << 23);
+    e.set(cm.l_fpk + 1);
+    k32x4(e, 0xff << 23);
+    e.set(cm.l_fpk + 2);
 }
 
 pub fn fpCheckable(v: V) bool {
@@ -3368,9 +3395,8 @@ fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
     if (e.x.fp_checked and fpCheckable(v)) {
         // The member's entry check (emit.zig `fpEntry`): RMode nearest, FZ
         // clear and FPSR.IXC set (level 2: all five flags), so a fused
-        // result whose lanes are all normal, or exact zeros (a zero addend
-        // and a zero factor; level 2: no lane a NaN), raises nothing new
-        // and is Arm's. Anything else hands the op back. Vn, Vd and a
+        // result whose lanes `noFlagMask` accepts (level 2: no lane a
+        // NaN) raises nothing new and is Arm's. Anything else hands the op back. Vn, Vd and a
         // vector Vm keep their values until Vd is written.
         const r_loc = lq;
         const mask_loc = lq + 1;
@@ -3392,29 +3418,15 @@ fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
             e.handBack(at.k, at.pc);
             e.close();
         } else {
-            // Every lane in range (biased exponent 2..253 / 2..2045) on the
-            // hot path; exact zeros behind it.
             e.set(r_loc);
-            inRangeMask(e, r_loc, dbl);
-            e.tee(mask_loc);
-            e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
-            e.op(W.i32_eqz);
-            e.open(W.@"if", W.void_t);
-            e.get(mask_loc);
-            isZeroMask(e, r_loc, dbl);
-            isZeroMask(e, cm.vloc(v.d & 31), dbl);
-            e.vop(v128_and);
-            isZeroMask(e, cm.vloc(v.n & 31), dbl);
-            isZeroMask(e, if (v.bc) m_loc else cm.vloc(v.m & 31), dbl);
-            e.vop(v128_or);
-            e.vop(v128_and);
-            e.vop(v128_or);
+            const n_loc = cm.vloc(v.n & 31);
+            const vm = if (v.bc) m_loc else cm.vloc(v.m & 31);
+            noFlagMask(e, r_loc, if (vm == n_loc) &.{n_loc} else &.{ n_loc, vm }, dbl, mask_loc);
             e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
             e.op(W.i32_eqz);
             e.open(W.@"if", W.void_t);
             jit.fpFail(e);
             e.handBack(at.k, at.pc);
-            e.close();
             e.close();
         }
         e.get(r_loc);

@@ -1227,30 +1227,37 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
 
 /// fpDomain in a member behind an FP entry check (emit.zig `fpEntry`):
 /// FPCR and FPSR hold e.x.fp_level's state and nothing in the module
-/// changes them, so at level 1 a result in range raises nothing new, nor
-/// does an exact zero (a sum; a product with a zero factor; a quotient or
-/// root of a zero), and at level 2 only a NaN result (whose payload is
-/// Arm's, not wasm's) needs the interpreter. Anything else hands the op
-/// back. t0 holds the result's bits, vr the result as a v128 (other lanes
-/// zero); the operands are read only for a zero result.
+/// changes them, so at level 1 a finite sum or root raises nothing new, nor
+/// does a product or quotient in range or an exact zero (a product with a
+/// zero factor; a quotient of a zero), and at level 2 only a NaN result
+/// (whose payload is Arm's, not wasm's) needs the interpreter. Anything else
+/// hands the op back. t0 holds the result's bits, vr the result as a v128
+/// (other lanes zero); the operands are read only for a zero result.
 fn fpCheckedResult(e: *Emit, f: Fast, at: At, dbl: bool, t0: u32, vr: u32) void {
     if (e.x.fp_level == 2) {
         pushF(e, t0, dbl);
         pushF(e, t0, dbl);
         fop(e, dbl, Fo.f64_ne, Fo.f32_ne);
+    } else if (f.kind != .farith or f.op > 1) {
+        // A sum is exact when it is tiny and a root never is, so a finite
+        // result raised nothing but IXC (no branch on a zero, as in vec.zig
+        // `noFlagMask`).
+        e.get(t0);
+        e.k64(if (dbl) 1 else 33);
+        e.op(W.i64_shl);
+        e.k64(@as(u64, if (dbl) 0x7ff else 0xff) << (if (dbl) 53 else 56));
+        e.op(W.i64_ge_u);
     } else {
         inRange(e, t0, dbl);
         e.op(W.i32_eqz);
         e.open(W.@"if", W.i32_t);
         isZero(e, t0, dbl);
-        if (f.kind == .farith and f.op <= 1) {
-            isZero(e, srcLocal(e, vlo(f.n), cm.l_t + 4), dbl);
-            if (f.op == 0) {
-                isZero(e, srcLocal(e, vlo(f.m), cm.l_t + 5), dbl);
-                e.op(W.i32_or);
-            }
-            e.op(W.i32_and);
+        isZero(e, srcLocal(e, vlo(f.n), cm.l_t + 4), dbl);
+        if (f.op == 0) {
+            isZero(e, srcLocal(e, vlo(f.m), cm.l_t + 5), dbl);
+            e.op(W.i32_or);
         }
+        e.op(W.i32_and);
         e.op(W.i32_eqz);
         e.op(W.@"else");
         e.k32(0);

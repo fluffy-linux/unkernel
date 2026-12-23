@@ -439,6 +439,137 @@ test "a64 jit: a module that could not be raised is still lowered when its FP ch
     try t.expectEqual(@as(?u8, 0), fpLevelNow(&m));
 }
 
+test "a64 jit: every checked FP op matches the interpreter on edge operands at levels 1 and 2" {
+    // Rd = 0, Rn = 1, Rm = 2, Ra = 3 (FMLA, FMLS: the addend is Rd).
+    const Op1 = struct { w: u32, dbl: bool, lanes: u8, a: enum { none, d, r3 } = .none, elem: bool = false };
+    const list = [_]Op1{
+        .{ .w = 0x4e22_d420, .dbl = false, .lanes = 4 }, // fadd .4s
+        .{ .w = 0x4ea2_d420, .dbl = false, .lanes = 4 }, // fsub
+        .{ .w = 0x6e22_dc20, .dbl = false, .lanes = 4 }, // fmul
+        .{ .w = 0x6e21_dc20, .dbl = false, .lanes = 4 }, // fmul v0, v1, v1
+        .{ .w = 0x4e22_dc20, .dbl = false, .lanes = 4 }, // fmulx
+        .{ .w = 0x6e22_fc20, .dbl = false, .lanes = 4 }, // fdiv
+        .{ .w = 0x4f82_9020, .dbl = false, .lanes = 4, .elem = true }, // fmul v2.s[0]
+        .{ .w = 0x6f82_9020, .dbl = false, .lanes = 4, .elem = true }, // fmulx v2.s[0]
+        .{ .w = 0x4e62_d420, .dbl = true, .lanes = 2 }, // fadd .2d
+        .{ .w = 0x4ee2_d420, .dbl = true, .lanes = 2 }, // fsub
+        .{ .w = 0x6e62_dc20, .dbl = true, .lanes = 2 }, // fmul
+        .{ .w = 0x4e62_dc20, .dbl = true, .lanes = 2 }, // fmulx
+        .{ .w = 0x6e62_fc20, .dbl = true, .lanes = 2 }, // fdiv
+        .{ .w = 0x4fc2_9020, .dbl = true, .lanes = 2, .elem = true }, // fmul v2.d[0]
+        .{ .w = 0x6fc2_9020, .dbl = true, .lanes = 2, .elem = true }, // fmulx v2.d[0]
+        .{ .w = 0x1e22_2820, .dbl = false, .lanes = 1 }, // fadd s
+        .{ .w = 0x1e22_3820, .dbl = false, .lanes = 1 }, // fsub s
+        .{ .w = 0x1e22_0820, .dbl = false, .lanes = 1 }, // fmul s
+        .{ .w = 0x1e22_8820, .dbl = false, .lanes = 1 }, // fnmul s
+        .{ .w = 0x1e22_1820, .dbl = false, .lanes = 1 }, // fdiv s
+        .{ .w = 0x1e21_c020, .dbl = false, .lanes = 1 }, // fsqrt s
+        .{ .w = 0x1e62_2820, .dbl = true, .lanes = 1 }, // fadd d
+        .{ .w = 0x1e62_3820, .dbl = true, .lanes = 1 }, // fsub d
+        .{ .w = 0x1e62_0820, .dbl = true, .lanes = 1 }, // fmul d
+        .{ .w = 0x1e62_8820, .dbl = true, .lanes = 1 }, // fnmul d
+        .{ .w = 0x1e62_1820, .dbl = true, .lanes = 1 }, // fdiv d
+        .{ .w = 0x1e61_c020, .dbl = true, .lanes = 1 }, // fsqrt d
+        .{ .w = 0x4e22_cc20, .dbl = false, .lanes = 4, .a = .d }, // fmla .4s
+        .{ .w = 0x4ea2_cc20, .dbl = false, .lanes = 4, .a = .d }, // fmls
+        .{ .w = 0x4f82_1020, .dbl = false, .lanes = 4, .a = .d, .elem = true }, // fmla v2.s[0]
+        .{ .w = 0x4f82_5020, .dbl = false, .lanes = 4, .a = .d, .elem = true }, // fmls v2.s[0]
+        .{ .w = 0x4e62_cc20, .dbl = true, .lanes = 2, .a = .d }, // fmla .2d
+        .{ .w = 0x4ee2_cc20, .dbl = true, .lanes = 2, .a = .d }, // fmls
+        .{ .w = 0x4fc2_1020, .dbl = true, .lanes = 2, .a = .d, .elem = true }, // fmla v2.d[0]
+        .{ .w = 0x4fc2_5020, .dbl = true, .lanes = 2, .a = .d, .elem = true }, // fmls v2.d[0]
+        .{ .w = 0x1f02_0c20, .dbl = false, .lanes = 1, .a = .r3 }, // fmadd s
+        .{ .w = 0x1f02_8c20, .dbl = false, .lanes = 1, .a = .r3 }, // fmsub s
+        .{ .w = 0x1f22_0c20, .dbl = false, .lanes = 1, .a = .r3 }, // fnmadd s
+        .{ .w = 0x1f22_8c20, .dbl = false, .lanes = 1, .a = .r3 }, // fnmsub s
+        .{ .w = 0x1f42_0c20, .dbl = true, .lanes = 1, .a = .r3 }, // fmadd d
+        .{ .w = 0x1f42_8c20, .dbl = true, .lanes = 1, .a = .r3 }, // fmsub d
+        .{ .w = 0x1f62_0c20, .dbl = true, .lanes = 1, .a = .r3 }, // fnmadd d
+        .{ .w = 0x1f62_8c20, .dbl = true, .lanes = 1, .a = .r3 }, // fnmsub d
+    };
+    // Zeros, subnormals, the lowest normal binades, factors whose products
+    // land around them, the ordinary, the top binade, infinity, quiet and
+    // signalling NaNs with payloads; each also negated.
+    const s_edges = [_]u64{
+        0, 1, 0x0040_0001, 0x007f_ffff, 0x0080_0000, 0x0080_0001, 0x00ff_ffff, 0x0100_0000, 0x1fff_ffff,
+        0x2000_0000, 0x2040_0001, 0x3f00_0000, 0x3f7f_ffff, 0x3f80_0000, 0x3f80_0001, 0x4040_0000,
+        0x5f7f_ffff, 0x5f80_0000, 0x7e80_0000, 0x7eff_ffff, 0x7f00_0000, 0x7f7f_ffff, 0x7f80_0000, 0x7fc0_1234, 0x7f80_1234,
+    };
+    const d_edges = [_]u64{
+        0, 1, 0x0008_0000_0000_0001, 0x000f_ffff_ffff_ffff, 0x0010_0000_0000_0000, 0x0010_0000_0000_0001,
+        0x001f_ffff_ffff_ffff, 0x0020_0000_0000_0000, 0x1fff_ffff_ffff_ffff, 0x2000_0000_0000_0000,
+        0x2008_0000_0000_0001, 0x3fe0_0000_0000_0000, 0x3fef_ffff_ffff_ffff, 0x3ff0_0000_0000_0000,
+        0x3ff0_0000_0000_0001, 0x4008_0000_0000_0000, 0x5fef_ffff_ffff_ffff, 0x5ff0_0000_0000_0000,
+        0x7fd0_0000_0000_0000, 0x7fdf_ffff_ffff_ffff, 0x7fe0_0000_0000_0000, 0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000, 0x7ff8_0000_0000_1234, 0x7ff0_0000_0000_1234,
+    };
+    const S = struct {
+        /// x in lane `lane` (all ones: every lane), `rest` in the others.
+        fn put(dbl: bool, lanes: u8, lane: usize, x: u64, rest: f64) u128 {
+            var v: u128 = 0;
+            const bits: u7 = if (dbl) 64 else 32;
+            for (0..lanes) |i| {
+                const f: u64 = if (dbl) @bitCast(rest) else @as(u32, @bitCast(@as(f32, @floatCast(rest))));
+                const y = if (i == lane or lane == ~@as(usize, 0)) x else f;
+                v |= @as(u128, y) << @intCast(i * bits);
+            }
+            return v;
+        }
+    };
+    var probe = try Machine.init(t.allocator); // sets jc.simd_ok, jc.fma_ok
+    probe.deinit();
+    for (list) |x| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &.{ x.w, svc });
+        const edges: []const u64 = if (x.dbl) &d_edges else &s_edges;
+        const sign: u64 = if (x.dbl) 1 << 63 else 1 << 31;
+        const checked = jc.enabled and jc.simd_ok and (x.a == .none or jc.fma_ok);
+        for ([_]u32{ c.FPSR_IXC, c.FPSR_CUMULATIVE }, 1..) |fpsr, level| {
+            // Compiled anew at this level.
+            if (jc.enabled) jc.releaseAll(ms[0].cpu);
+            const before = if (jc.enabled) jitStats(&ms[0]).handbacks else 0;
+            var cases: u64 = 0;
+            const n_a: usize = if (x.a == .none) 1 else edges.len;
+            for (0..n_a) |ia| for (edges, 0..) |en, in| for (edges, 0..) |em, im| {
+                // Two of the eight sign combinations per triple.
+                for (0..2) |k| {
+                    const h = ia * 5 + in * 3 + im + k * 3;
+                    const lane = h % x.lanes;
+                    const n = S.put(x.dbl, x.lanes, lane, en ^ (if (h & 1 != 0) sign else 0), 1.0);
+                    const vm = S.put(x.dbl, x.lanes, if (x.elem) ~@as(usize, 0) else lane, em ^ (if (h & 2 != 0) sign else 0), 1.0);
+                    const va = S.put(x.dbl, x.lanes, lane, edges[ia] ^ (if (h & 4 != 0) sign else 0), 3.0);
+                    for (&ms) |*m| {
+                        m.regs.pc = 0x10000;
+                        m.regs.fpcr = 0;
+                        m.regs.fpsr = fpsr;
+                        m.regs.v[0] = if (x.a == .d) va else 0;
+                        m.regs.v[1] = n;
+                        m.regs.v[2] = vm;
+                        m.regs.v[3] = va;
+                    }
+                    if (jc.enabled) for (jc.pool(ms[0].cpu)) |*e| {
+                        e.fp_miss = 0; // stay at this level
+                    };
+                    try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+                    if (!std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs))) {
+                        std.debug.print("word {x} level {d}: n {x} m {x} a {x}: {x} fpsr {x}, reference {x} fpsr {x}\n", .{
+                            x.w, level, n, vm, va, ms[0].regs.v[0], ms[0].regs.fpsr, ms[1].regs.v[0], ms[1].regs.fpsr,
+                        });
+                        return error.TestUnexpectedResult;
+                    }
+                    cases += 1;
+                }
+            };
+            if (checked) {
+                try t.expectEqual(@as(?u8, @intCast(level)), fpLevelNow(&ms[0]));
+                const hb = jitStats(&ms[0]).handbacks - before;
+                try t.expect(hb > 0 and hb < cases); // both paths ran
+            }
+        }
+    }
+}
+
 test "a64 jit: failed FP entry checks and zero results of non-zero operands hand back at level 1" {
     const inf = std.math.inf(f64);
     const Case = struct { in: [4]f64, v11: [2]f64, v12: [2]f64 };
@@ -590,13 +721,14 @@ test "a64 jit: fused FMLA/FMLS behind the FP entry check match the interpreter a
         .{ .n = -0.0, .m = 3.0, .a = 0.0, .l1 = false, .l2 = false }, // signed zeros, exact
         .{ .n = 0.0, .m = inf, .a = 0.0, .l1 = true, .l2 = true }, // 0 x inf: a NaN
         .{ .n = 2.0, .m = 1.0, .a = -2.0, .l1 = true, .l2 = false }, // FMLA cancels to an exact zero
+        .{ .n = 0.0, .m = 3.0, .a = 0x1p-140, .l1 = false, .l2 = false }, // a zero factor: the addend, tiny in single
         .{ .n = 0x1p-80, .m = 0x1p-60, .a = 0.0, .l1 = true, .l2 = false }, // single: subnormal
         .{ .n = 0x1.8p-63, .m = 0x1p-63, .a = 0.0, .l1 = true, .l2 = false }, // single: biased exponent 1
-        .{ .n = 0x1p127, .m = 1.5, .a = 0.0, .l1 = true, .l2 = false }, // single: top binade
+        .{ .n = 0x1p127, .m = 1.5, .a = 0.0, .l1 = false, .l2 = false }, // single: top binade
         .{ .n = 0x1p-80, .m = 0x1p-80, .a = 0.0, .l1 = true, .l2 = false }, // single: underflow to zero
         .{ .n = 0x1p-530, .m = 0x1p-540, .a = 0.0, .l1 = true, .l2 = false }, // double: subnormal
         .{ .n = 0x1.8p-511, .m = 0x1p-511, .a = 0.0, .l1 = true, .l2 = false }, // double: biased exponent 1
-        .{ .n = 0x1p1023, .m = 1.5, .a = 0.0, .l1 = true, .l2 = false }, // double: top binade
+        .{ .n = 0x1p1023, .m = 1.5, .a = 0.0, .l1 = false, .l2 = false }, // double: top binade
         .{ .n = 0x1p-600, .m = 0x1p-600, .a = 0.0, .l1 = true, .l2 = false }, // double: underflow to zero
     };
     const S = struct {
@@ -614,9 +746,9 @@ test "a64 jit: fused FMLA/FMLS behind the FP entry check match the interpreter a
     };
     for (cases, 0..) |case, i| {
         S.case = case;
-        // Rows 4..7 are single-only, 8..11 double-only magnitudes.
-        const in_single = i < 8;
-        const in_double = i < 4 or i >= 8;
+        // Rows 5..8 are single-only, 9..12 double-only magnitudes.
+        const in_single = i < 9;
+        const in_double = i < 5 or i >= 9;
         if (in_single) {
             try fpLevelCase(&single, c.FPSR_IXC, 1, case.l1, &S.setSingle);
             try fpLevelCase(&single, c.FPSR_CUMULATIVE, 2, case.l2, &S.setSingle);
@@ -769,7 +901,7 @@ test "a64 jit: .4s and by-element FP ops behind the FP entry check match the int
         .{ .words = &sum, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
         .{ .words = &sum, .n = 2.0, .m = 2.0, .l1 = false, .l2 = false }, // cancels to an exact zero
         .{ .words = &sum, .n = -0.0, .m = 0.0, .l1 = false, .l2 = false },
-        .{ .words = &sum, .n = 0x1.8p-126, .m = 0x1p-126, .l1 = true, .l2 = false }, // fsub: subnormal
+        .{ .words = &sum, .n = 0x1.8p-126, .m = 0x1p-126, .l1 = false, .l2 = false }, // fsub: subnormal, exact
         .{ .words = &sum, .n = 0x1.8p127, .m = 0x1p127, .l1 = true, .l2 = false }, // fadd overflows
         .{ .words = &sum, .n = inf, .m = inf, .l1 = true, .l2 = true }, // fsub: a NaN
         .{ .words = &mul, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
@@ -778,7 +910,7 @@ test "a64 jit: .4s and by-element FP ops behind the FP entry check match the int
         .{ .words = &mul, .n = 0x1p-80, .m = 0x1p-60, .l1 = true, .l2 = false }, // subnormal
         .{ .words = &mul, .n = 0x1.8p-63, .m = 0x1p-63, .l1 = true, .l2 = false }, // biased exponent 1
         .{ .words = &mul, .n = 0x1p-80, .m = 0x1p-80, .l1 = true, .l2 = false }, // underflows to zero
-        .{ .words = &mul, .n = 0x1p127, .m = 1.5, .l1 = true, .l2 = false }, // top binade
+        .{ .words = &mul, .n = 0x1p127, .m = 1.5, .l1 = false, .l2 = false }, // top binade
         .{ .words = &mul, .n = 0.0, .m = inf, .l1 = true, .l2 = true }, // a NaN
         .{ .words = &mulx, .n = 1.5, .m = 0.0, .l1 = false, .l2 = false },
         .{ .words = &mulx, .n = 0.0, .m = inf, .l1 = true, .l2 = true }, // FMULX: 2.0
@@ -3070,6 +3202,46 @@ test "a64 jit: scalar fused FMADD at FP level 1: overflow, underflow, inexact ze
     for (single) |x| {
         S.x = x;
         try fpLevelCase(&.{ 0x1f02_0c20, svc }, c.FPSR_IXC, 1, x.handback, &S.setS); // fmadd s0, s1, s2, s3
+    }
+}
+
+test "a64 jit: scalar FADD, FSUB and FSQRT at FP level 1 hand back only what is not finite" {
+    const Case = struct { n: f64, m: f64, word: u32, handback: bool };
+    const add_d = 0x1e62_2820; // fadd d0, d1, d2
+    const sub_d = 0x1e62_3820; // fsub d0, d1, d2
+    const add_s = 0x1e22_2820; // fadd s0, s1, s2
+    const sub_s = 0x1e22_3820; // fsub s0, s1, s2
+    const sqrt_d = 0x1e61_c020; // fsqrt d0, d1
+    const sqrt_s = 0x1e21_c020; // fsqrt s0, s1
+    const inf = std.math.inf(f64);
+    const cases = [_]Case{
+        .{ .word = sub_d, .n = 0x1.8p-1022, .m = 0x1p-1022, .handback = false }, // subnormal, exact
+        .{ .word = sub_d, .n = 1.5, .m = 1.5, .handback = false }, // an exact zero
+        .{ .word = add_d, .n = 0x1p1022, .m = 0x1p1022, .handback = false }, // top binade
+        .{ .word = add_d, .n = 0x1p1023, .m = 0x1p1023, .handback = true }, // overflow
+        .{ .word = sub_d, .n = inf, .m = inf, .handback = true }, // a NaN
+        .{ .word = sub_s, .n = 0x1.8p-126, .m = 0x1p-126, .handback = false },
+        .{ .word = sub_s, .n = 1.5, .m = 1.5, .handback = false },
+        .{ .word = add_s, .n = 0x1p126, .m = 0x1p126, .handback = false },
+        .{ .word = add_s, .n = 0x1p127, .m = 0x1p127, .handback = true },
+        .{ .word = add_s, .n = -inf, .m = 1.0, .handback = true },
+        .{ .word = sqrt_d, .n = -0.0, .m = 0.0, .handback = false },
+        .{ .word = sqrt_d, .n = 0x1p-1070, .m = 0.0, .handback = false },
+        .{ .word = sqrt_d, .n = -1.0, .m = 0.0, .handback = true },
+        .{ .word = sqrt_s, .n = 0x1p-140, .m = 0.0, .handback = false },
+        .{ .word = sqrt_s, .n = -1.0, .m = 0.0, .handback = true },
+    };
+    const S = struct {
+        var x: Case = undefined;
+        fn set(m: *Machine) void {
+            const dbl = x.word & (1 << 22) != 0;
+            m.regs.v[1] = if (dbl) @as(u64, @bitCast(x.n)) else @as(u32, @bitCast(@as(f32, @floatCast(x.n))));
+            m.regs.v[2] = if (dbl) @as(u64, @bitCast(x.m)) else @as(u32, @bitCast(@as(f32, @floatCast(x.m))));
+        }
+    };
+    for (cases) |x| {
+        S.x = x;
+        try fpLevelCase(&.{ x.word, svc }, c.FPSR_IXC, 1, x.handback, &S.set);
     }
 }
 

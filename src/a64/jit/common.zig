@@ -42,8 +42,9 @@ const W = jc.W;
 //   with SIMD: i64 up to 78, then v128 and i32 locals:
 //   79..110  V0..V31 (v128)
 //   111..118 l_q + 0..7: v128 scratch of one op's code
-//   119..134 l_w + 0..15: i32 scratch of one op's code
-//   135..143 l_iv + 0..8: with SIMD, i64 again: mem.zig's page windows of a
+//   119..121 l_fpk + 0..2: v128 constants of FP level 1 (emit.zig `fpEntry`)
+//   122..137 l_w + 0..15: i32 scratch of one op's code
+//   138..146 l_iv + 0..8: with SIMD, i64 again: mem.zig's page windows of a
 //            self-loop (their addends and pass count, `ivPlan`) and its TLB
 //            fill request at the exit (`fillExit`)
 //
@@ -80,7 +81,12 @@ pub const n_locals: u32 = l_vbase + 64;
 /// and one past them.
 pub const l_q: u32 = l_vbase + 32;
 pub const n_q = 8;
-pub const l_w: u32 = l_q + n_q;
+/// The constants of vec.zig `noFlagMask` (a v128.const takes 18 bytes): zero
+/// (never written: a local starts as zero), then, set where a member that
+/// needs them starts, the smallest magnitude with a biased exponent of 2 and
+/// infinity, .4s.
+pub const l_fpk: u32 = l_q + n_q;
+pub const l_w: u32 = l_fpk + 3;
 pub const n_w = 16;
 pub const n_locals_simd: u32 = l_w + n_w;
 /// With SIMD, a fourth group (i64): only a self-loop with page windows
