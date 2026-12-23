@@ -290,19 +290,23 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     defer if (jc.enabled) {
         cpu.priv.jit.run_regs = 0;
     };
+    if (jc.enabled) jit.C.fpRelevel(cpu);
     const h = &cpu.priv.hart;
     const s: c.St = .{ .r = regs, .h = h, .m = cpu };
     var arena = cpu.opArena(Op);
     // JIT: pool entry of the region entered last, and whether its code left
     // through an exit (not a hand-back) towards the block looked up next.
-    var xs: u32 = 0;
+    var xs: u32 = std.math.maxInt(u32);
     var left_region = false;
     // -Dkwemu-stats: how the last compiled pass left (jit.C.countExit), and
     // from which block, for jit.C.countNext.
     var xk: u32 = 0;
     var xb: *const Block = undefined;
     while (true) {
-        if (left == 0) return stopEvent(cpu, .budget, .budget, 0);
+        if (left == 0) {
+            if (jc.enabled) jit.C.fpSample(cpu, xs);
+            return stopEvent(cpu, .budget, .budget, 0);
+        }
         const b = cpu.lookupIn(Blocks, regs.pc) catch |e| return switch (e) {
             error.Misaligned => event(cpu, .misaligned, 0, regs.pc, 0),
             error.PageFault => event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0),
@@ -403,7 +407,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                         left += blk.ninsn - (code - jc.code_side + 1);
                     }
                     left_region = true;
-                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
+                    if (irq) |p| if (p.* != 0) {
+                        jit.C.fpSample(cpu, xs);
+                        return stopEvent(cpu, .interrupt, .compiled, blk.pc);
+                    };
                     _ = epochCheck(cpu);
                     continue;
                 }
@@ -411,7 +418,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 jc.handedBack(cpu);
                 // A failed FP check is no page-window hand-back, and the
                 // reverse (both may hand op 0 back).
-                const fp_fail = jc.fpHandBack(cpu, xs);
+                const fp_fail = jc.fpHandBack(cpu, xs, cpu.icount +% (start - left));
                 jc.ivHandBack(cpu, xs, blk, code, fp_fail);
                 o = first + code;
                 cap = 0;

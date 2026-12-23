@@ -174,11 +174,44 @@ pub var simd_ok: bool = false;
 /// The host's relaxed multiply-adds are fused (cap_fma, with cap_simd); set
 /// like `table_ok`.
 pub var fma_ok: bool = false;
-/// FP guard hoisting (the ISA's `fpBegin`/`fpEntry`; A64: emit.zig): failed
-/// checks in one module before it is compiled a level lower.
-pub const fp_miss_limit = 16;
+/// FP guard hoisting (the ISA's `fpBegin`/`fpEntry`; A64: emit.zig): a
+/// module is compiled a level lower after this many failed checks within
+/// 2^fp_window_shift retired instructions (of the CPU, not of the module:
+/// what bounds the time all its hand-backs take). One failure per 64K
+/// instructions or fewer costs less than the level gains, and a burst (a
+/// new thread, whose FPSR is clear until its first inexact result) costs
+/// less than compiling again: the engine runs a new module in its slow tier
+/// at first.
+pub const fp_miss_limit = 256;
+pub const fp_window_shift = 24;
+/// A module below the level that the FP state and its blocks' caps allow is
+/// compiled again at that level once the CPU's budget or an interrupt
+/// stopped it this many times (`fpSample`). The kernel's slices are 200,000
+/// instructions, so it ran for about 1.6M, near what a compile costs.
+pub const fp_sample_limit = 8;
 /// Blocks remembered with a lowered FP level (direct-mapped by pc).
 pub const fp_caps = 1024;
+/// A cap holds for 2^(fp_hold_shift + 2 n) instructions, n = 0 at first and
+/// one more (up to fp_backoff_max) each time the block's checks fail again
+/// within as long after the cap ran out as it had held.
+pub const fp_hold_shift = 28;
+pub const fp_backoff_max = 6;
+/// Unit of `FpCap.until` and `PoolEntry.fp_hold`: 2^24 instructions, so that
+/// 32 bits of them last for months.
+pub const fp_time_shift = 24;
+/// PoolEntry.fp_up: the module is never raised (nothing in it relies on a
+/// level, or compiling it again did not give a higher one).
+const fp_no_raise: u8 = 255;
+/// The highest FP level of a block whose module failed its checks.
+pub const FpCap = extern struct {
+    /// ~pc (0: empty).
+    key: u64,
+    /// The cap holds before this time (cpu.icount >> fp_time_shift).
+    until: u32,
+    level: u8,
+    backoff: u8,
+    _: u16 = 0,
+};
 /// Page windows (A64 mem.zig `ivPlan`): a self-loop takes them only with
 /// at least this many passes per entry, as the interpreter counted them
 /// while its block counted towards the threshold (`ivCount`); a shorter
@@ -352,12 +385,20 @@ pub const State = if (enabled) extern struct {
     run_regs: u64,
     /// FP level of the module emitted last (the ISA's `fpBegin`), for `install`.
     fp_emit_level: u8,
+    /// ... whether it has code that a level makes faster and may take one.
+    fp_emit_can: bool,
+    /// ... until when its blocks' caps hold (0: none does).
+    fp_emit_hold: u32,
+    /// Pool entry + 1 of a module to compile again at another FP level
+    /// (`fpHandBack`, `fpSample`), for `fpRelevel` at the start of the next
+    /// `run`.
+    fp_again: u32,
+    /// Modules compiled again at a higher FP level.
+    fp_raises: u32,
     /// Set by a failed FP check before it hands an op back; `fpHandBack`
     /// clears it.
     fp_flag: u32,
-    /// `~pc & ~3 | level`, the highest level of a block whose module failed
-    /// its checks (`fpCap`; 0: empty).
-    fp_cap: [fp_caps]u64,
+    fp_cap: [fp_caps]FpCap,
     /// The self-loop and group whose page-window probe missed and left to
     /// fill the TLB (A64 mem.zig `loopHead`: pc << 4 | 8 | group; 0: none):
     /// a miss there again, or at an earlier group, before every probe of a
@@ -387,12 +428,21 @@ pub const PoolEntry = if (enabled) extern struct {
     owner: u32,
     /// Module size in bytes.
     size: u16,
-    /// FP level (0: each op guarded) and its failed checks (`fpHandBack`).
+    /// Failed FP checks since `fp_since` (`fpHandBack`), and the FP level
+    /// (0: each op guarded).
+    fp_miss: u16,
     fp_level: u8,
-    fp_miss: u8,
     /// Page-window hand-backs, and hand-backs at `iv_sites` (`ivHandBack`).
     iv_miss: u8,
     iv_up: u8,
+    /// Times it was stopped below the FP level it could have (`fpSample`).
+    fp_up: u8,
+    /// Low 32 bits of the instruction count >> 8 at the first failed check
+    /// that `fp_miss` counts.
+    fp_since: u32,
+    /// Not raised before this time (FpCap.until): a copy of its blocks'
+    /// caps, which other blocks may evict.
+    fp_hold: u32,
     /// Block index + 1 of each region member (0: none). A member that was
     /// re-decoded since is dead: its `st` no longer names this entry, and
     /// the region's code never enters it again.
@@ -885,33 +935,80 @@ fn fpCapIdx(pc: u64) usize {
     return @intCast(((pc >> 2) ^ (pc >> 12)) & (fp_caps - 1));
 }
 
-/// Highest FP level a module holding the block at pc may take: 2 unless a
-/// module with it failed its checks. An entry is ~pc | level (0: empty).
-pub fn fpCap(cpu: *Cpu, pc: u64) u8 {
-    const v = cpu.priv.jit.fp_cap[fpCapIdx(pc)];
-    return if (v & ~@as(u64, 3) == ~pc & ~@as(u64, 3)) @intCast(v & 3) else 2;
+fn fpTime(insns: u64) u32 {
+    return @truncate(insns >> fp_time_shift);
 }
 
-/// After a hand-back from pool entry s: a failed FP check counts against its
-/// module; at `fp_miss_limit` the module is freed and its blocks are
-/// compiled again, when hot, one level lower. True if the hand-back was a
-/// failed FP check (which `ivHandBack` must not count: an entry check hands
-/// op 0 back, which may be a page-window site).
-pub fn fpHandBack(cpu: *Cpu, s: u32) bool {
+/// The cap on the FP level of modules that hold the block at pc, if one
+/// holds now (as of the start of this `run`, when icount was last added to).
+fn fpCapOf(cpu: *Cpu, pc: u64) ?*const FpCap {
+    const e = &cpu.priv.jit.fp_cap[fpCapIdx(pc)];
+    return if (e.key == ~pc and fpTime(cpu.icount) < e.until) e else null;
+}
+
+/// Highest FP level a module holding the block at pc may take now: 2 unless
+/// a module with it failed its checks often, not long ago.
+pub fn fpCap(cpu: *Cpu, pc: u64) u8 {
+    return if (fpCapOf(cpu, pc)) |e| e.level else 2;
+}
+
+/// `level` lowered to the cap of the block at pc. `hold` then covers the
+/// cap's end, unless it is the FP state that allows less.
+pub fn fpCapped(cpu: *Cpu, pc: u64, level: u8, hold: *u32) u8 {
+    const e = fpCapOf(cpu, pc) orelse return level;
+    if (e.level <= level) hold.* = @max(hold.*, e.until);
+    return @min(level, e.level);
+}
+
+/// Cap the block at pc at `level`. A cap that ran out and is needed again
+/// soon holds four times as long, so a block whose values keep failing is
+/// compiled a number of times that grows with the logarithm of the time it
+/// runs; one whose last cap ran out longer ago than it held starts afresh.
+fn fpLower(cpu: *Cpu, pc: u64, level: u8, now: u32) void {
+    const e = &cpu.priv.jit.fp_cap[fpCapIdx(pc)];
+    if (e.key != ~pc) {
+        e.* = .{ .key = ~pc, .until = 0, .level = level, .backoff = 0 };
+    } else if (now < e.until) {
+        e.level = @min(e.level, level); // another step down of the same try
+    } else {
+        e.level = level;
+        e.backoff = if (now - e.until > fpHold(e.backoff)) 0 else @min(e.backoff + 1, fp_backoff_max);
+    }
+    e.until = now +| fpHold(e.backoff);
+}
+
+fn fpHold(backoff: u8) u32 {
+    return @as(u32, 1) << @intCast(fp_hold_shift - fp_time_shift + 2 * @as(u32, backoff));
+}
+
+/// After a hand-back from pool entry s, `insns` instructions retired so far:
+/// a failed FP check counts against its module; at `fp_miss_limit` of them
+/// within 2^fp_window_shift instructions its blocks are capped one level
+/// lower (`fpLower`) and it is compiled again at the start of the next `run`
+/// (`fpRelevel`; until then its checks keep handing back). True if the
+/// hand-back was a failed FP check (which `ivHandBack` must not count: an
+/// entry check hands op 0 back, which may be a page-window site).
+pub fn fpHandBack(cpu: *Cpu, s: u32, insns: u64) bool {
     const st = &cpu.priv.jit;
     if (st.fp_flag == 0) return false;
     st.fp_flag = 0;
-    if (pool(cpu)[s].owner == 0 or pool(cpu)[s].fp_level == 0) return true;
-    pool(cpu)[s].fp_miss += 1;
-    if (pool(cpu)[s].fp_miss < fp_miss_limit) return true;
-    const lower = pool(cpu)[s].fp_level - 1;
-    for (pool(cpu)[s].members, pool(cpu)[s].member_op) |m, o| {
+    const p = &pool(cpu)[s];
+    if (p.owner == 0 or p.fp_level == 0) return true;
+    const t: u32 = @truncate(insns >> 8);
+    if (p.fp_miss == 0 or t -% p.fp_since >= 1 << (fp_window_shift - 8)) {
+        p.fp_miss = 0;
+        p.fp_since = t;
+    }
+    p.fp_miss +|= 1;
+    if (p.fp_miss < fp_miss_limit or st.fp_again != 0) return true;
+    const lower = p.fp_level - 1;
+    for (p.members, p.member_op) |m, o| {
         if (m == 0) continue;
         const b = &cpu.blocks()[m - 1];
         if (@as(u16, @truncate(b.op)) != o) continue; // the table entry holds another block now
-        st.fp_cap[fpCapIdx(b.pc)] = (~b.pc & ~@as(u64, 3)) | @min(lower, fpCap(cpu, b.pc));
+        fpLower(cpu, b.pc, lower, fpTime(insns));
     }
-    freeSlot(cpu, s, .other);
+    st.fp_again = s + 1;
     return true;
 }
 
@@ -2391,6 +2488,11 @@ pub fn Jit(comptime I: type) type {
                                     rg.n = @max(min_grow_n, rg.n - 1);
                                     continue;
                                 }
+                                // (`fpRelevel` of a block of its own.)
+                                if (rg.n == 1 and limit > 1) {
+                                    limit = limit * 3 / 4;
+                                    continue;
+                                }
                                 pool(cpu)[g].page |= page_closed;
                                 return;
                             }
@@ -2462,6 +2564,8 @@ pub fn Jit(comptime I: type) type {
             pool(cpu)[i].owner = rg.idx[0] + 1;
             pool(cpu)[i].fp_level = st.fp_emit_level;
             pool(cpu)[i].fp_miss = 0;
+            pool(cpu)[i].fp_up = if (st.fp_emit_can) 0 else fp_no_raise;
+            pool(cpu)[i].fp_hold = st.fp_emit_hold;
             pool(cpu)[i].iv_miss = 0;
             pool(cpu)[i].iv_up = 0;
             pool(cpu)[i].iv_sites = if (@hasDecl(I, "ivSites")) I.ivSites(@ptrCast(&cpu.priv.emit)) else 0;
@@ -2586,6 +2690,75 @@ pub fn Jit(comptime I: type) type {
             return windowClose(cpu) or b.op == kwemu.op_gone;
         }
 
+        /// The budget or an interrupt stopped `run` and the module in pool
+        /// entry s ran last. These stops sample the running code by its
+        /// instructions, so a module that is often here is hot, and what
+        /// follows costs compiled code nothing: below the FP level it could
+        /// have now, it is noted for `fpRelevel` at the fp_sample_limit-th
+        /// stop. (Not compiled here: an interrupt may be waiting.)
+        pub fn fpSample(cpu: *Cpu, s: u32) void {
+            if (!@hasDecl(I, "fpStateLevel") or s >= cpu.priv.lay.npool) return;
+            const p = &pool(cpu)[s];
+            if (p.owner == 0 or p.fp_up == fp_no_raise or p.fp_level >= I.fpStateLevel(cpu)) return;
+            if (fpTime(cpu.icount) < p.fp_hold or cpu.priv.jit.fp_again != 0) return;
+            p.fp_up += 1;
+            if (p.fp_up < fp_sample_limit) return;
+            p.fp_up = 0;
+            cpu.priv.jit.fp_again = s + 1;
+        }
+
+        /// `run` starts: compile the module that `fpHandBack` or `fpSample`
+        /// noted again at the level that the FP state (maybe another task's
+        /// now) and its members' caps allow. It keeps its members: freed
+        /// blocks would run interpreted until each is hot again and then
+        /// gather into other, often smaller, regions.
+        pub inline fn fpRelevel(cpu: *Cpu) void {
+            if (cpu.priv.jit.fp_again != 0) fpRelevelSlot(cpu);
+        }
+
+        noinline fn fpRelevelSlot(cpu: *Cpu) void {
+            @branchHint(.cold);
+            const st = &cpu.priv.jit;
+            const s = st.fp_again - 1;
+            st.fp_again = 0;
+            if (s >= cpu.priv.lay.npool) return; // (the pool never shrinks)
+            const p = &pool(cpu)[s];
+            if (p.owner == 0) return;
+            const old = p.fp_level;
+            const lower = p.fp_miss >= fp_miss_limit;
+            // (A module that could not be raised is still lowered.)
+            if (!lower and p.fp_up == fp_no_raise) return;
+            var level = I.fpStateLevel(cpu);
+            var hold: u32 = 0;
+            var rg: Region = .{ .cpu = cpu };
+            for (p.members, p.member_op) |m, o| {
+                if (m == 0) continue;
+                const b = &cpu.blocks()[m - 1];
+                if (@as(u16, @truncate(b.op)) != o or !usable(cpu, b)) continue; // another block now
+                level = fpCapped(cpu, b.pc, level, &hold);
+                addMember(&rg, m - 1);
+            }
+            if (!lower and level <= old) {
+                p.fp_hold = hold; // a cap from another module with the block
+                return;
+            }
+            const n = st.exit_grows;
+            if (rg.n != 0) {
+                windowOpen(cpu);
+                install(cpu, &rg, p.page & ~page_closed, s, rg.n);
+                // `run` has looked no block up yet.
+                _ = windowClose(cpu);
+            }
+            if (st.exit_grows != n) {
+                st.exit_grows = n; // no added block
+                if (!lower) st.fp_raises += 1;
+            } else if (p.owner != 0 and p.fp_level == old) {
+                // It did not fit (a lower level's code is larger) or the host
+                // refused it.
+                if (lower) freeSlot(cpu, s, .other) else p.fp_up = fp_no_raise;
+            }
+        }
+
         /// A decoded block that may be a region member: a self-loop only as a
         /// guest (compiled in its own module).
         fn usable(cpu: *Cpu, b: *const Block) bool {
@@ -2698,6 +2871,8 @@ pub fn Jit(comptime I: type) type {
             if (u == 0) return error.Unsupported;
             limit.* = u;
             cpu.priv.jit.fp_emit_level = 0;
+            cpu.priv.jit.fp_emit_can = false;
+            cpu.priv.jit.fp_emit_hold = 0;
             const max_m = @min(cpu.priv.jit.region_max, max_members);
             if (rg) |r| if (cpu.priv.jit.caps & cap_v2 != 0) {
                 if (try emitRegionV2(cpu, r, closed or r.n >= max_m)) |len| return len;

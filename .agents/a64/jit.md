@@ -373,11 +373,12 @@ check (FP entry checks, below) counts toward neither, though an entry
 check hands op 0 back, which may be a window site; the entry check comes
 before the preheader and the loop, so a `code_retry` enters through it
 again (FPCR and FPSR cannot have changed: nothing ran). Neither count
-undoes the other's step (an FP free keeps `iv_trips`' flags, a window
-free keeps `jc.fpCap`), so a loop's module is compiled at most five times
+undoes the other's step (compiling again at another FP level keeps
+`iv_trips`' flags, a window free keeps `jc.fpCap`), so a loop's module is compiled at most five times
 for them (FP levels 2, 1, 0; windows forced on, then off), each step
-after 16 hand-backs that count, unless another pc takes its entry in
-either 1024-entry table. A call that stays
+after the hand-backs that count for it (16 for windows), unless another pc takes its entry in
+either 1024-entry table, and after that only when its FP level is raised
+(FP entry checks, below), ever more rarely if it fails again. A call that stays
 in the loop (a per-access check with a fill call on its cold side) made
 V8 spill the loop's values on the hot path and lost most of the gain
 (2026-12-14). Fills done by `run` instead of the epilogue left axpy and
@@ -486,7 +487,7 @@ sign flipped; the fixed-point forms scale by 2^fbits, which is exact. The slow p
 and loads only what it writes.
 
 **FP entry checks.** A module takes an FP level from the state when it is
-compiled (`fpBegin`): 1 while FPCR has RMode nearest and FZ clear and
+compiled (`fpBegin`, `fpStateLevel`): 1 while FPCR has RMode nearest and FZ clear and
 FPSR holds IXC, 2 if FPSR also holds IOC, DZC, OFC and UFC, else 0; 0
 also without SIMD, in v2 modules and with a member that runs MSR FPCR or
 MSR FPSR. So a module with a level has no MSR of them, and inside one
@@ -503,16 +504,37 @@ FMLA: in every lane, a zero from a zero addend and a zero factor), at
 level 2 that it is no NaN (Arm's payload); scalar FADD to FSQRT keep
 `fpDomain`'s V-register form and fused FMADD `fmaFused`'s, without their
 FPCR/FPSR test and cold paths. Anything else hands the op back. A run of grouped .4s ops
-(`emitFpRun`) in such a member skips its FPCR and FPSR.IXC test. Each
-failure counts against
-the module (`fpFail`, `jc.fpHandBack`); at 16 the module is freed and its
-blocks are compiled again, when hot, one level lower (`jc.fpCap`, 1024
-pcs per CPU, direct-mapped: an evicted cap lets a block start at level 2
-again), down to level 0, where every op keeps its own guard and inline
-cold path. The count never decays: a module whose checks fail rarely is
-also lowered after 16 failures in its life, which costs it the faster
-path but needs no clock or pass count. FPSR is exact at every point:
-nothing is deferred.
+(`emitFpRun`) in such a member skips its FPCR and FPSR.IXC test. FPSR is
+exact at every point: nothing is deferred.
+
+A module's level follows what the guest does:
+
+- **Down.** Each failure counts against the module (`fpFail`,
+  `jc.fpHandBack`). At 256 within 2^24 instructions that the CPU retired
+  (`fp_miss_limit`, `fp_window_shift`) the module is compiled again one
+  level lower at the start of the next `run`, down to level 0, where every
+  op keeps its own guard and inline cold path. Rarer failures and short
+  bursts (a new thread, whose FPSR is clear) lower nothing: compiling
+  again costs more, as the engine runs a new module in its slow tier at
+  first. The module keeps its members (`fpRelevel`): freed blocks would
+  gather into other regions once each is hot again.
+- **Caps.** Lowering caps the level of the module's blocks (`jc.fpCap`,
+  `State.fp_cap`: 1024 pcs per CPU, direct-mapped) for 2^28 instructions.
+  A block that fails again soon after its cap ran out is capped four times
+  as long, up to 2^40 (`fpLower`), so values that always fail cost a
+  number of compiles that grows with the logarithm of the running time.
+  A module keeps the end of its blocks' caps (`PoolEntry.fp_hold`), so an
+  evicted cap does not let it be raised early.
+- **Up.** When the budget or an interrupt stops `run`, the module that ran
+  last is a sample of the hot code (the kernel's slices are 200,000
+  instructions). One found 8 times (`fp_sample_limit`) below the level
+  that the FP state and its caps allow, because it was compiled before
+  the guest's first inexact result or its cap ran out, is compiled again
+  with the same members at the start of the next `run` (`fpSample`,
+  `fpRelevel`). Compiled code has no part in it. Modules without an op that
+  relies on the check, or with an MSR of FPCR or FPSR, are left alone, and
+  so is one whose raise did not work (the host refused the module); it is
+  still lowered when its checks fail.
 
 **CRC32** (`crc.zig`; while the compiling CPU has CRC32 enabled, else a
 call that raises ILLEGAL): slicing-by-8 over `jc.CrcTab` (cpu-relative,

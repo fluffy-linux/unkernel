@@ -359,26 +359,39 @@ fn fpChecked(o: Op) bool {
     return false;
 }
 
-/// The module's FP level, from the FP state now (a level whose checks
-/// would fail at once only costs a recompile): 2 if FPSR holds all five
-/// flags, 1 if it holds IXC, else 0; 0 under a rounding mode or FZ, with a
-/// member that writes FPCR or FPSR, or without SIMD; and no higher than
-/// failed checks recorded for its blocks allow (jc.fpCap).
+/// The FP level that the FP state of the running guest allows: 2 if FPSR
+/// holds all five flags, 1 if it holds IXC, else 0; 0 under a rounding mode
+/// or FZ, or without SIMD.
+pub fn fpStateLevel(cpu: *Cpu) u8 {
+    if (!jc.simd_ok or cpu.priv.jit.run_regs == 0) return 0;
+    const regs: *const state.Regs = @ptrFromInt(@as(usize, @intCast(cpu.priv.jit.run_regs)));
+    if (regs.fpcr & (c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT)) != 0 or regs.fpsr & c.FPSR_IXC == 0) return 0;
+    return if (regs.fpsr & c.FPSR_CUMULATIVE == c.FPSR_CUMULATIVE) 2 else 1;
+}
+
+/// The module's FP level: what the FP state allows now (a level whose checks
+/// would fail at once only costs a recompile), no higher than the caps that
+/// failed checks left on its blocks (jc.fpCapped), and 0 with a member that
+/// writes FPCR or FPSR. A module below the level that its FP ops could use is
+/// raised later (jitcore.zig `fpSample`).
 pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
     e.x.fp_level = 0;
-    if (!e.simd or cpu.priv.jit.run_regs == 0) return;
-    const regs: *const state.Regs = @ptrFromInt(@as(usize, @intCast(cpu.priv.jit.run_regs)));
-    if (regs.fpcr & (c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT)) != 0 or regs.fpsr & c.FPSR_IXC == 0) return;
-    var level: u8 = if (regs.fpsr & c.FPSR_CUMULATIVE == c.FPSR_CUMULATIVE) 2 else 1;
+    if (!e.simd) return;
+    const st = &cpu.priv.jit;
+    var level = fpStateLevel(cpu);
+    var can = false;
     const n = if (rg) |r| r.n else 1;
     for (0..n) |m| {
         const blk = if (rg) |r| r.block(m) else b;
-        level = @min(level, jc.fpCap(cpu, blk.pc));
-        if (level == 0) return;
-        for (ops(cpu, blk)) |o| if (writesFpEnv(o)) return;
+        level = jc.fpCapped(cpu, blk.pc, level, &st.fp_emit_hold);
+        for (ops(cpu, blk)) |o| {
+            if (writesFpEnv(o)) return;
+            can = can or fpChecked(o);
+        }
     }
     e.x.fp_level = level;
-    cpu.priv.jit.fp_emit_level = level;
+    st.fp_emit_level = level;
+    st.fp_emit_can = can;
 }
 
 /// At the start of a member (or of a one-block module, before its loop):

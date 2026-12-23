@@ -166,13 +166,13 @@ const members_extra_ops = if (jc.enabled) jc.npool_default * jc.max_members * 2 
 const xfer_extra_ops = if (jc.enabled) jc.xfer_n + 64 else 0;
 /// Ops given up for the JIT's FP levels (`jc.fp_cap`), so `KW_CPU_SIZE` stays
 /// unchanged.
-const fp_extra_ops = if (jc.enabled) (8 * jc.fp_caps + 16 + 15) / 16 else 0;
+const fp_extra_ops = if (jc.enabled) (@sizeOf(jc.FpCap) * jc.fp_caps + 32 + 15) / 16 else 0;
 /// Ops given up for the JIT's page-window bookkeeping (`jc.iv_trips`), so
 /// `KW_CPU_SIZE` stays unchanged.
 const iv_extra_ops = if (jc.enabled) (8 * jc.iv_trips_n + 32 + 15) / 16 else 0;
 /// Ops given up for what both keep per pool entry (jitcore.zig `PoolEntry`:
-/// 12 bytes, 16 with the padding), so `KW_CPU_SIZE` stays unchanged.
-const pool_extra_ops = if (jc.enabled) 16 * jc.npool_default / @sizeOf(Slot) else 0;
+/// 22 bytes, 24 with the padding), so `KW_CPU_SIZE` stays unchanged.
+const pool_extra_ops = if (jc.enabled) 24 * jc.npool_default / @sizeOf(Slot) else 0;
 /// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
 /// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
 /// KW_CPU_SIZE stays. The nursery shrinks by as much.
@@ -180,7 +180,7 @@ const dtlb_extra_ops = blk: {
     const extra: usize = 2 * (dtlb_n - 1024) * @sizeOf(Tlb) + @sizeOf(DLog) + @sizeOf(WRmap);
     break :blk (extra + 16 * 1024 - 1) / (16 * 1024) * 1024;
 };
-/// The tenured ring's size in ops (the nursery has the rest, 276K): it holds
+/// The tenured ring's size in ops (the nursery has the rest, 275K): it holds
 /// the compiled set of one run of a Bun-based program, and a smaller
 /// nursery made npm slower (a64/performance.md, Tenured ring).
 pub const ten_default = 128 * 1024;

@@ -138,7 +138,7 @@ block is shaped is the ISA's (a64/tier.md).
 
   | Size | Tenured ring | JIT slots | Block table | Nursery |
   | --- | ---: | ---: | ---: | ---: |
-  | 9 MiB (the start) | 128K ops | 1024 | 32K blocks | 276K ops |
+  | 9 MiB (the start) | 128K ops | 1024 | 32K blocks | 275K ops |
   | 12 MiB | 256K | 2048 | 32K | 332K |
   | 16 MiB | 256K | 2048 | 64K | 475K |
   | 24 MiB | 512K | 4096 | 64K | 715K |
@@ -180,12 +180,12 @@ block is shaped is the ISA's (a64/tier.md).
   `KW_CPU_SIZE`'s layout (a larger nursery was no faster: Cache, below).
   `-Dkwemu-cache-grow-after=N` grows every CPU after N compiles
   instead, for tests.
-- **Cache.** 32K block slots, 404K op slots (6.31 MiB of the 9 MiB
+- **Cache.** 32K block slots, 403K op slots (6.31 MiB of the 9 MiB
   `KW_CPU_SIZE`; the data TLBs past 1024 entries each, their fill log
   and the reverse map take 35K, the exec TLB past 256 sets and its fill
   log 3K, the JIT's transfer cache about 2K, its FP levels and page-window
-  bookkeeping 2K, region members as 32-bit indexes 2K). The op arena has a
-  nursery (about 276K slots) where blocks are decoded and a tenured ring (128K, `ten_default`) where a block's ops are copied when
+  bookkeeping 3K, region members as 32-bit indexes 2K). The op arena has a
+  nursery (about 275K slots) where blocks are decoded and a tenured ring (128K, `ten_default`) where a block's ops are copied when
   it is compiled (after its module is emitted and fits, so members cut
   from an overflowing module evict nothing; the checked entries' op
   numbers are patched in then). When the nursery fills, only its ops
