@@ -26,9 +26,9 @@ the series has patches.
 `arch/wasm` grew from Joel Severin's linux-wasm series (`joelseverin/linux`,
 branch `wasm-7.0`); nothing is fetched from that fork. The first two
 patches (the arch panic hook, modpost on Wasm) are his as they were, and
-the arch patch, which keeps about a quarter of its lines from his port,
-names him in a `Co-developed-by` trailer (keep it when rewording that
-patch). The virtio-gpu damage-clip backports keep their upstream author,
+the `arch/wasm:` patches, which keep about a quarter of their lines from
+his port, name him in a `Co-developed-by` trailer where they have such
+lines (keep it when rewording them). The virtio-gpu damage-clip backports keep their upstream author,
 the BPF arena patch is Greg Bell's (from unLAB), the FUSE readdir patch
 is minchenlee's, a patch from another contributor keeps its author too
 (its `From:` line), and every other patch
@@ -60,20 +60,26 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   devices, the switches for
   DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
   damage-clip backports and capset wait); the arch (everything in
-  `arch/wasm` but its configs, with hvc_wasm: UP and SMP, the arm64 user
-  ABI, parking and snapshots, pc sampling); each driver, with its SMP
+  `arch/wasm` but its configs, with hvc_wasm), as the `arch/wasm:` patches
+  in `arch-wasm/`, one per area (build, low-level headers, host interface,
+  page tables, kwemu and TLB, uaccess, the arm64 user ABI in five, tasks,
+  interrupts and time, SMP, parking and snapshots, pc sampling, the
+  console); each driver, with its SMP
   part (kwblk, kwnet, kwfb, kwinput, sysrq, kwsnd, kwcam, kwvsock, kwshm,
   kwvirtio, kwserial, kwbt, kwusb); and last `kw_defconfig` with `kw_smp.config`.
 - A fix or an extension of a piece is a `git commit --fixup` of its patch,
-  autosquashed: an arch, arm64 or kwemu ABI change is a fixup of `wasm:
-  add the Wasm (WebAssembly) architecture`, a config change one of `wasm:
+  autosquashed: an arch change is a fixup of the `arch/wasm:` patch
+  that adds the file (each file is in exactly one of them:
+  `git log --oneline --diff-filter=A -- FILE`; a change across areas is
+  one fixup per patch), a config change one of `wasm:
   add kw_defconfig`. A new piece (a driver, a generic change) is a new
   patch placed with its kind, with a kernel-style subject (`wasm: ...`);
   its config options go in the `kw_defconfig` patch. Each patch need not
   build on its own; the whole series must. Keep the commit messages
   describing what the patch does now, not how it got there.
 - The export is deterministic so that a change shows only in the patch
-  it changes: file names without numbers (the order is `series`), a zero
+  it changes: file names without numbers (the order is `series`; a subject that
+  starts with `arch/wasm: ` puts the patch in `arch-wasm/`), a zero
   commit hash, no git version signature and no `index` lines, with the
   diff options fixed whatever the git config says. Rewording a subject
   renames its file. `export-patches.sh --check TREE BASE..HEAD DIR` exits
