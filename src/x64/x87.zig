@@ -82,6 +82,18 @@ inline fn roundInc80(rm: u32, neg: bool, lsb: u64, rem: u64, half: u64) bool {
     };
 }
 
+/// Whether the normalized significand hi:lo (high bit set) rounds up to the
+/// next power of two at `pc` bits. #U is detected after rounding with an
+/// unbounded exponent, so a result one binade below the smallest normal is
+/// tiny unless this holds: rounding it as a denormal, one bit shorter, can
+/// also give the smallest normal, and that result is tiny.
+fn roundsToPowerOfTwo(s: bool, hi: u64, lo: u64, pc: u8, rm: u32) bool {
+    const kept = ~@as(u64, 0) << @intCast(64 - pc);
+    if ((hi & kept) != kept) return false;
+    const rem = if (pc == 64) lo else (hi << @intCast(pc)) | @intFromBool(lo != 0);
+    return roundInc80(rm, s, 1, rem, 0x8000_0000_0000_0000);
+}
+
 fn roundPack80(s: bool, exp_in: i32, sig_hi_in: u64, sig_lo_in: u64, pc: u8, rm: u32, sw: *u16) F80 {
     return roundPack80Controlled(s, exp_in, sig_hi_in, sig_lo_in, pc, rm, sw, 0x3f);
 }
@@ -96,7 +108,8 @@ fn roundPack80Controlled(s: bool, exp_in: i32, sig_hi_in: u64, sig_lo_in: u64, p
         lo <<= 1;
         exp -= 1;
     }
-    if (exp <= 0 and (control & 0x10) == 0) {
+    const tiny = exp < 0 or (exp == 0 and !roundsToPowerOfTwo(s, hi, lo, pc, rm));
+    if (tiny and (control & 0x10) == 0) {
         sw.* |= 0x10;
         exp += 24576;
         if (exp <= 0) {
@@ -197,7 +210,7 @@ fn roundPack80Controlled(s: bool, exp_in: i32, sig_hi_in: u64, sig_lo_in: u64, p
         const finite_sig: u64 = if (pc == 24) 0xffff_ff00_0000_0000 else if (pc == 53) 0xffff_ffff_ffff_f800 else 0xffff_ffff_ffff_ffff;
         return .{ .sig = finite_sig, .exp = mkExp(s, 0x7ffe) };
     }
-    if (exp == 0 and inexact) sw.* |= 0x10;
+    if (tiny and inexact) sw.* |= 0x10;
     if (c1) sw.* |= 0x0200 else sw.* &= ~@as(u16, 0x0200);
     return .{ .sig = hi, .exp = mkExp(s, @intCast(exp)) };
 }
@@ -560,11 +573,12 @@ fn toF32(x: F80, rm: u32, sw: *u16, control: u16) u32 {
         const inc = roundInc80(rm, s, m & 1, rem, 0x80_0000_0000);
         if (inc) sw.* |= 0x0200;
         const res_m = m + @intFromBool(inc);
-        if (res_m < 0x800000 and (control & 0x10) == 0) {
+        const tiny = ef < 0 or !roundsToPowerOfTwo(s, ux.sig, 0, 24, rm);
+        if (tiny and (control & 0x10) == 0) {
             sw.* = (sw.* & ~@as(u16, 0x220)) | (old_status & 0x20) | 0x10;
             return 0;
         }
-        if (rem != 0) sw.* |= if (res_m < 0x800000) @as(u16, 0x30) else 0x20;
+        if (rem != 0) sw.* |= if (tiny) @as(u16, 0x30) else 0x20;
         return sb | @as(u32, @truncate(res_m));
     }
     var m: u32 = @truncate((ux.sig >> 40) & 0x7f_ffff);
@@ -632,11 +646,12 @@ fn toF64(x: F80, rm: u32, sw: *u16, control: u16) u64 {
         const inc = roundInc80(rm, s, m & 1, rem, 0x400);
         if (inc) sw.* |= 0x0200;
         const res_m = m + @intFromBool(inc);
-        if (res_m < 0x10_0000_0000_0000 and (control & 0x10) == 0) {
+        const tiny = ef < 0 or !roundsToPowerOfTwo(s, ux.sig, 0, 53, rm);
+        if (tiny and (control & 0x10) == 0) {
             sw.* = (sw.* & ~@as(u16, 0x220)) | (old_status & 0x20) | 0x10;
             return 0;
         }
-        if (rem != 0) sw.* |= if (res_m < 0x10_0000_0000_0000) @as(u16, 0x30) else 0x20;
+        if (rem != 0) sw.* |= if (tiny) @as(u16, 0x30) else 0x20;
         return sb | res_m;
     }
     var m: u64 = (ux.sig >> 11) & 0x000f_ffff_ffff_ffff;
