@@ -3933,6 +3933,37 @@ test "x64 jit: generic ops carry their decode exactly" {
     try t.expect(packed_n * 10 >= generic_n * 9);
 }
 
+test "x64 jit: regression for exact and rounded x87 stores in the same block" {
+    for ([_]bool{ false, true }) |wide| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            // fld tbyte [rbx]; fstp dword/qword [rbx+16]; jmp start
+            m.code(0x10000, &.{ 0xdb, 0x2b, if (wide) 0xdd else 0xd9, 0x5b, 16, 0xeb, 0xf9 });
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RBX] = 0x20000;
+        }
+        for (0..4) |rm| {
+            for ([_]u64{ 0x8000000000000000, 0x8000000000000001, 0xffffffffffffffff, 0 }) |sig| {
+                for (&ms) |*m| {
+                    const data = m.mapPage(0x20000, PTE_R | PTE_W);
+                    std.mem.writeInt(u64, data[0..8], sig, .little);
+                    std.mem.writeInt(u16, data[8..10], if (sig == 0) 0x8000 else 0x3fff, .little);
+                    m.regs.fpu_cw = 0x37f | (@as(u16, @intCast(rm)) << 10);
+                    m.regs.fpu_sw = 0;
+                }
+                const budget = 3 * 256;
+                const ev = ms[0].run(budget);
+                try expectEqMachines(&ms[0], &ms[1], ev, ms[1].runRef(budget));
+                const a = ms[0].mapPage(0x20000, PTE_R);
+                const b = ms[1].mapPage(0x20000, PTE_R);
+                try t.expectEqualSlices(u8, b[16..24], a[16..24]);
+            }
+        }
+        if (jc.enabled) try t.expect(jitStats(&ms[0]).entries != 0);
+    }
+}
+
 test "x64 jit: x87 generic ops keep lazy flags and registers around the call" {
     // Each case follows a lazy ADD (which also writes RDX, still unspilled)
     // and precedes flag and register consumers, in a three-iteration loop.

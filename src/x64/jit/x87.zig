@@ -836,7 +836,6 @@ fn toFloat(e: *Emit, bits: u7, slow: u32) void {
     const emax: u64 = if (bits == 32) 0xff else 0x7ff;
     const bias: u64 = if (bits == 32) 127 else 1023;
     const drop: u7 = 63 - mbits;
-    loadField(e, cw_off, l_cw);
     // l_d sign, l_h biased exponent of the format
     e.get(l_b);
     e.k64(15);
@@ -858,19 +857,7 @@ fn toFloat(e: *Emit, bits: u7, slow: u32) void {
     e.op(W.i64_ge_u);
     e.op(W.i32_and);
     slowIf(e, slow);
-    // l_f discarded bits, l_g kept fraction's low bit
-    e.get(l_a);
-    e.k64((@as(u64, 1) << @intCast(drop)) - 1);
-    e.op(W.i64_and);
-    e.set(l_f);
-    e.get(l_a);
-    e.k64(drop);
-    e.op(W.i64_shr_u);
-    e.k64(1);
-    e.op(W.i64_and);
-    e.set(l_g);
-    // l_k = (exponent << mbits | fraction) + inc (a carry runs into the
-    // exponent); a zero: 0
+    // Start with the truncated absolute value. Signed zero has no fraction.
     e.get(l_h);
     e.k64(mbits);
     e.op(W.i64_shl);
@@ -880,41 +867,54 @@ fn toFloat(e: *Emit, bits: u7, slow: u32) void {
     e.k64((@as(u64, 1) << @intCast(mbits)) - 1);
     e.op(W.i64_and);
     e.op(W.i64_or);
-    roundInc(e, @as(u64, 1) << @intCast(drop - 1));
-    e.tee(l_q);
-    e.op(W.i64_add);
     e.k64(0);
     e.get(l_tag);
     e.op(W.i64_eqz);
     e.op(W.select);
     e.set(l_k);
-    // overflow to the format's infinity: slow
-    e.get(l_k);
-    e.k64(mbits);
-    e.op(W.i64_shr_u);
-    e.k64(emax);
-    e.op(W.i64_eq);
-    slowIf(e, slow);
+    // An exact store needs neither the rounding mode nor a status
+    // update. An inexact store may carry into the exponent.
+    e.get(l_a);
+    e.k64((@as(u64, 1) << @intCast(drop)) - 1);
+    e.op(W.i64_and);
+    e.tee(l_f);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.open(W.@"if", W.void_t);
+        loadField(e, cw_off, l_cw);
+        e.get(l_a);
+        e.k64(drop);
+        e.op(W.i64_shr_u);
+        e.k64(1);
+        e.op(W.i64_and);
+        e.set(l_g);
+        e.get(l_k);
+        roundInc(e, @as(u64, 1) << @intCast(drop - 1));
+        e.tee(l_q);
+        e.op(W.i64_add);
+        e.set(l_k);
+        // overflow to the format's infinity: slow
+        e.get(l_k);
+        e.k64(mbits);
+        e.op(W.i64_shr_u);
+        e.k64(emax);
+        e.op(W.i64_eq);
+        slowIf(e, slow);
+        e.get(l_sw);
+        e.k64(0x20);
+        e.op(W.i64_or);
+        e.get(l_q);
+        e.k64(9);
+        e.op(W.i64_shl);
+        e.op(W.i64_or);
+        e.set(l_sw);
+    e.close();
     e.get(l_k);
     e.get(l_d);
     e.k64(bits - 1);
     e.op(W.i64_shl);
     e.op(W.i64_or);
     e.set(l_c);
-    // PE if inexact, C1 if rounded up (a zero is exact: l_f 0, l_q 0)
-    e.get(l_sw);
-    e.get(l_f);
-    e.k64(0);
-    e.op(W.i64_ne);
-    e.op(W.i64_ext_u);
-    e.k64(5);
-    e.op(W.i64_shl);
-    e.op(W.i64_or);
-    e.get(l_q);
-    e.k64(9);
-    e.op(W.i64_shl);
-    e.op(W.i64_or);
-    e.set(l_sw);
 }
 
 /// Slow path unless the tag in l_tag is 0 or 1 (a normal number or a zero).
