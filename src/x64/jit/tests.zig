@@ -4596,6 +4596,39 @@ test "x64 jit: instructions crossing a page end run compiled and see the next pa
     };
 }
 
+test "x64 jit: regression for near RET with unsigned stack adjustment" {
+    for ([_]bool{ false, true }) |compat| {
+        for ([_]u16{ 0, 4, 0x8000, 0xffff }) |pop| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                // mov esp, 0x30000; call callee; jmp start; callee: ret imm16
+                m.code(0x10000, &.{ 0xbc, 0, 0, 3, 0, 0xe8, 2, 0, 0, 0, 0xeb, 0xf4, 0xc2, @truncate(pop), @truncate(pop >> 8) });
+                m.setupStack(0x30000);
+                m.regs.rip = 0x10000;
+            }
+            const budget = 4 * 512 + 3;
+            const ev = ms[0].run(budget);
+            try expectEqMachines(&ms[0], &ms[1], ev, ms[1].runRef(budget));
+            try t.expectEqual(@as(u64, 0x1000a), ms[0].regs.rip);
+            try t.expectEqual(@as(u64, 0x30000) + pop, ms[0].regs.gpr[state.RSP]);
+            const cpu = ms[0].cpu;
+            const blk = try cpu.lookupIn(tier.Blocks, 0x1000c | (@as(u64, @intFromBool(compat)) << 63));
+            const op = cpu.opArena(@import("../ops.zig").Op)[cpu.opIndex(blk.op)];
+            try t.expect(op.h == .ret_op and op.imm == pop);
+
+            // A fault reading the return address must leave SP untouched.
+            for (&ms) |*m| {
+                m.regs.rip = 0x1000c;
+                m.regs.gpr[state.RSP] = 0x50000;
+            }
+            const fault = ms[0].run(1);
+            try expectEqMachines(&ms[0], &ms[1], fault, ms[1].runRef(1));
+            try t.expectEqual(@as(u64, 0x50000), ms[0].regs.gpr[state.RSP]);
+        }
+    }
+}
+
 test "x64 jit: returns to call sites and to pushed addresses inside a region" {
     // 0x10000: loop: call f; add esi, eax; push after; ret (to `after`, not a
     //          call return site); after: dec edi; jnz loop; int3

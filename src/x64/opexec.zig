@@ -2149,7 +2149,7 @@ pub fn runOps(
                 return .{ .next = .done, .op = o, .left = cap };
             },
             .ret_op => {
-                const step: u64 = o[0].sz >> 3;
+                const step: u64 = (o[0].sz >> 3) + o[0].imm;
                 const sp = c.maskVa(r, r.gpr[c.RSP]);
                 if (o[0].sz == 32) {
                     const tgt = c.readMem(s, u32, c.segmentAddress(s, 3, sp)) catch |err| return accessError(s, err, o, cap);

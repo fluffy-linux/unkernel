@@ -1196,9 +1196,15 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .target = tgt,
                 };
             },
-            0xc3 => if (!insn.p_66) {
+            0xc2, 0xc3 => if (!insn.p_66) {
+                // PE32 stdcall uses the same near return, followed by
+                // an unsigned stack adjustment after a successful pop.
                 return .{
-                    .op = .{ .h = .ret_op, .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .off = off },
+                    .op = .{
+                        .h = .ret_op, .sz = if (insn.is_compat) 32 else 64,
+                        .len = insn.len, .off = off,
+                        .imm = if (insn.op == 0xc2) insn.imm & 0xffff else 0,
+                    },
                     .ends = true,
                 };
             },
