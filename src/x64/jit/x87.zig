@@ -937,9 +937,14 @@ fn compare(e: *Emit) void {
     e.k64(0x7fff);
     e.op(W.i64_and);
     e.set(l_k);
-    e.get(l_h);
-    e.get(l_k);
+    // needOrdinary excludes special encodings. Normals must have the
+    // same sign as well as magnitude, but +0 and -0 compare equal.
+    e.get(l_b);
+    e.get(l_d);
     e.op(W.i64_eq);
+    e.get(l_a);
+    e.op(W.i64_eqz);
+    e.op(W.i32_or);
     e.get(l_a);
     e.get(l_c);
     e.op(W.i64_eq);
