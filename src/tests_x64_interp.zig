@@ -330,6 +330,27 @@ test "x64 x87: FPATAN terminates over the whole argument range" {
     }
 }
 
+test "x64 x87: FDIV and FSQRT rounding at the top of the significand range" {
+    const next: F80 = .{ .sig = 0x8000_0000_0000_0001, .exp = 0x3fff };
+    const below_four: F80 = .{ .sig = 0xffff_ffff_ffff_ffff, .exp = 0x4000 };
+    const two: F80 = .{ .sig = 1 << 63, .exp = 0x4000 };
+    for ([_]u16{ 0x037f, 0x077f, 0x0b7f, 0x0f7f }) |cw| {
+        const up = cw == 0x0b7f;
+        // 1/(1+2^-63) is just above 1-2^-63. The first quotient digit
+        // needs correction even though the divisor's high half is exact.
+        const q = try x87Run(one, next, &.{ 0xd8, 0xf1 }, cw);
+        try t.expectEqual(F80{ .sig = @as(u64, 0xffff_ffff_ffff_fffe) + @intFromBool(up), .exp = 0x3ffe }, q.res);
+        try t.expectEqual(@as(u16, if (up) 0x220 else 0x20), q.sw & 0x23f);
+        // sqrt(4-2^-62) is just below the midpoint between 2 and its predecessor.
+        const r = try x87Run(below_four, one, &.{ 0xd9, 0xfa }, cw);
+        try t.expectEqual(if (up) two else F80{ .sig = 0xffff_ffff_ffff_ffff, .exp = 0x3fff }, r.res);
+        try t.expectEqual(@as(u16, if (up) 0x220 else 0x20), r.sw & 0x23f);
+    }
+    const exact = try x87Run(next, next, &.{ 0xd8, 0xf1 }, 0);
+    try t.expectEqual(one, exact.res);
+    try t.expectEqual(@as(u16, 0), exact.sw & 0x23f);
+}
+
 test "x64 x87: FSQRT, FPREM and FCOM edge results" {
     // sqrt(2) rounds to nearest at 64 bits.
     const two: F80 = .{ .sig = 1 << 63, .exp = 0x4000 };
