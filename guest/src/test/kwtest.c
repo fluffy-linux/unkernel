@@ -5494,6 +5494,70 @@ static void mv_park_check(void)
 		waitpid(kid[i], NULL, 0);
 }
 
+/*
+ * sched_setaffinity() on a process that is about to sleep again: pairs of one
+ * that sleeps in pause() and one that wakes it by a signal and then changes
+ * its affinity, which may find it just let go of its CPU and held there again
+ * when the stopper gets to it. The call must not wait for the sleep to end.
+ */
+static void mv_pause_handler(int sig)
+{
+	(void)sig;
+}
+
+static void mv_pause_check(void)
+{
+	enum { PAIRS = 4 };
+	struct { volatile double since; volatile long calls; } *s;
+	pid_t sleeper[PAIRS], waker[PAIRS];
+	int i, stuck = 0;
+	long calls = 0;
+
+	s = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	for (i = 0; i < PAIRS; i++) {
+		sleeper[i] = fork();
+		if (sleeper[i] == 0) {
+			signal(SIGUSR1, mv_pause_handler);
+			for (;;)
+				pause();
+		}
+		waker[i] = fork();
+		if (waker[i])
+			continue;
+		usleep(20000);	/* the handler is set */
+		for (unsigned r = i + 1;; s[i].calls++) {
+			unsigned long mask;
+
+			r = r * 1103515245 + 12345;
+			mask = 1UL << ((r >> 16) % mv.online);
+			kill(sleeper[i], SIGUSR1);
+			for (volatile unsigned k = (r >> 8) % 3000; k; k--)
+				;
+			s[i].since = mono();
+			syscall(SYS_sched_setaffinity, sleeper[i], sizeof(mask), &mask);
+			s[i].since = 0;
+		}
+	}
+	sleep(2);
+	for (i = 0; i < PAIRS; i++) {
+		double t = s[i].since;
+
+		calls += s[i].calls;
+		stuck += t && mono() - t > 1;
+	}
+	for (i = 0; i < PAIRS; i++) {
+		kill(waker[i], SIGKILL);
+		if (!stuck)
+			waitpid(waker[i], NULL, 0);
+	}
+	for (i = 0; i < PAIRS; i++) {
+		kill(sleeper[i], SIGKILL);
+		waitpid(sleeper[i], NULL, 0);
+	}
+	CHECK(!stuck, "move: %ld affinity changes of processes about to sleep in pause(): %d stuck", calls, stuck);
+	munmap(s, 4096);
+}
+
 static void move_checks(void)
 {
 	struct mv_stats a, b;
@@ -5520,6 +5584,7 @@ static void move_checks(void)
 		mv_wake_check(1);
 	mv_exec_check();
 	mv_setaff(0, mv.all);
+	mv_pause_check();
 	mv_park_check();
 	if (mv_stats_read(&b)) {
 		CHECK(0, "move: no /proc/kwmove");
