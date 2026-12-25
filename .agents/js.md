@@ -1251,40 +1251,66 @@ parts that are easy to get wrong.
 
 ## Programs on their task's stack (experimental; `js/core/prog.ts`)
 
-- `createKernel({ wasmPrograms: true })` (CLI `--wasm-programs`) offers the
-  kernel's `/dev/kwprog`: a guest process gives it a WASI preview 1 module
-  and becomes that program, which runs in the kernel's thread on the
-  task's own JSPI stack (the design is at the top of
-  `arch/wasm/kernel/kwprog.c`). Separate from the WASI programs above,
-  which stay the default; no binfmt entry, and the carrier
-  (`guest/src/kwprog.c`) is not in the images. Inline and one CPU only: in
-  worker mode the SDK logs that there is no device, SMP and memory64
-  kernels have none.
+- `createKernel({ wasmPrograms })` (CLI `--wasm-programs[=binfmt]`) offers
+  the kernel's `/dev/kwprog`, to every user: a guest process gives it a
+  WASI module and becomes that program, which runs in the kernel's thread on
+  the task's own JSPI stack (the design is at the top of
+  `arch/wasm/kernel/kwprog.c`). Inline and one CPU only: in worker mode the
+  SDK logs that there is no device, SMP and memory64 kernels have none.
+- The carrier is kwwasi (`direct()` in `guest/src/kwwasi.c`), with all its
+  knobs. `KWWASI_RUN=direct` in a program's environment selects this path,
+  `worker` the other one, which is the default; `wasmPrograms: "binfmt"`
+  adds `kw.wasi=direct` to the command line, for which the kw layer's rc
+  registers `/usr/lib/kw/kwprog` (the same program, direct by default)
+  with binfmt_misc. A program that LOAD or RUN refuses (threads, other
+  imports, no memory, no device) goes to a worker without a word;
+  `KWWASI_RUN=direct-only` makes that an error. `guest/src/kwprog.c` is a
+  minimal carrier for tests, in no image.
 - No JavaScript frame may lie between the kernel and the program, or JSPI
   could not suspend them. So the program's imports are the exports of a
   wasm module, the shim (`prog-shim.wat`), which has the program's memory
   and the kernel's (multi-memory), translates WASI to arm64 system calls,
   copies through the window and calls `kw_prog_syscall` directly. The
   program needs the shim's functions and the shim the program's memory:
-  `prog-tramp.wat` breaks that cycle. `prog-shim.ts` holds both as bytes:
-  after a change to a `.wat`, `node js/core/prog-shim.build.mjs`.
+  `prog-tramp.wat` breaks that cycle. The kernel enters every program
+  through one slot of its function table: `prog-enter.wat`, whose own table
+  grows. `prog-shim.ts` holds the three as bytes: after a change to a
+  `.wat`, `node js/core/prog-shim.build.mjs`, which also makes the
+  trampoline's exports from the shim's signatures (a new function: its name
+  in `EXPORTS`).
+- The shim's rules (its top): kernel addresses are the window's start plus
+  checked offsets, never the program's numbers; program pointers are checked
+  in 64 bits first (EFAULT). A new system call also needs an entry in
+  `kw_prog_allowed()`: none that sets a handler, makes a task, replaces the
+  program or unmaps the window.
 - An exception must not reach the program from the kernel, where a
   `catch_all` would keep a dropped stack running: the shim turns each into
   a trap. A trap of the program itself reaches the `promising` call that
-  started the stack; the host then calls `kw_prog_fault(signo)`, and only
-  that process dies. The shim's `in_kernel` says whose trap it was: one of
-  the kernel's stays fatal.
+  started the stack; the host then puts kwwasi's message in the window and
+  calls `kw_prog_fault(length)`, which writes it to stderr and exits with 134.
+  The shim's `in_kernel` says whose trap it was: one of the kernel's stays
+  fatal.
 - The kernel needs room on the engine's stack that the program may have
-  used up, and an overflow inside it is fatal. The shim touches 64 KiB
-  below the program's frames before each call (`$room`,
-  `KW_PROG_ROOM_DEPTH` times 8 KiB), so the overflow happens there, as the
-  program's. With almost no reserve the kernel does overflow
-  (`test/wasm-programs.ts`, the `deep` checks).
-- Only the WASI calls that need openat, close, lseek, read, write,
-  newfstatat, fcntl, clock_gettime and exit_group work; the others answer
-  ENOSYS, and a module with other imports is ENOEXEC. `kw_prog.poll` (no
-  arguments) is the one extra import: a program that computes without it or
-  a system call stops the guest. A bad pointer traps instead of EFAULT.
+  used up, and an overflow inside it is fatal. The shim touches at least
+  64 KiB below the program's frames before each call (`$room`,
+  `KW_PROG_ROOM_DEPTH` times 8 KiB; TurboFan's frames are larger, about
+  280 KiB in all, of the stack's 984), so the overflow happens there, as the
+  program's. `$room` must stay above V8's inlining limit (500 bytes of
+  code): inlined into its caller it would reserve nothing. The kernel's own
+  need is at most 10 KiB: kwtest, and a load of deep paths, overlayfs, 9p,
+  TCP, swap, OOM kills and exits, pass with every stack cut to that
+  (`node --wasm-stack-switching-stack-size=10`; x86-64, V8 13.6, default
+  tiering, `--liftoff-only` and `--no-liftoff`, 2026-12-25); 8 is too little
+  with `--no-liftoff`. The stress test runs kwtest at 16.
+- Compiled modules are kept as kwwasi's are (WASI programs above,
+  Modules), in a `ModuleCache` of its own: the kernel gives the same
+  identity (`wasm_prog_lookup`).
+- What differs from a worker: a bad pointer is EFAULT (there the program
+  ends, 134) and more than 1024 buffers EINVAL; clocks are the guest's at
+  any moment (`date -s` shows); the engine's stack holds fewer frames; a
+  program that computes must call `kw_prog.poll` (no arguments, the one
+  extra import, which only this path has) or a system call now and then, or
+  the guest stands still; and a snapshot is refused while one runs.
 
 ## vsock (`js/core/vsock.ts`)
 

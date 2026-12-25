@@ -90,8 +90,8 @@ with one floor: an image from before kwbox does not boot on a base with it
 
 - `/usr/bin/kwbox`: the guest tools kwtty, kw9p, kwvsock, kwshm, kwwasi,
   kwcmd and vtest-bridge as one program, `kwbox TOOL ARGS` (Guest tools,
-  below), with `/usr/lib/kw/kwwasi` (binfmt_misc's interpreter, a link to
-  it). The image must not carry them:
+  below), with `/usr/lib/kw/kwwasi` and `/usr/lib/kw/kwprog` (binfmt_misc's
+  interpreter, one or the other, links to it). The image must not carry them:
   kwtty's protocol belongs to the SDK shipped with the kernel. `glimmer` is not in the layer: every distro
   build compiles it into its image (`install_common`, guest/lib/stage.sh),
   so the base shell has none.
@@ -648,7 +648,9 @@ and the tools' messages keep their names. Under any other name kwbox is the
 host command of that name (kwcmd, below), so a host command may be named
 like a tool, but not `kwbox` or `kwcmd`. binfmt_misc cannot pass a TOOL,
 so `/usr/lib/kw/kwwasi` links to it and kwbox runs kwwasi for that exact
-argv[0], the path the layer's rc registers. The old paths
+argv[0], the path the layer's rc registers; with `kw.wasi=direct` on the
+kernel's command line that is `/usr/lib/kw/kwprog`, kwwasi too, which runs
+programs on their task's stack where it can (js.md). The old paths
 (`/usr/bin/kwtty`, `kw9p`, ...) are gone: an image from before kwbox,
 whose init runs `/usr/bin/kwtty login|serve`, gets no console shell and no
 `kwtty serve` on this base, and neither does an image whose inittab or
