@@ -1457,6 +1457,23 @@ export function makePreemptible(bytes: Uint8Array, command = true): Uint8Array<A
 }
 
 /**
+ * Does compiling find an invalid function? JavaScriptCore (WebKit 27.2) looks
+ * at a function's body only when it is first called. Here: one that sets a
+ * local that it does not have.
+ */
+let validates: boolean | undefined;
+function compilingValidates(): boolean {
+	if (validates === undefined) {
+		const invalid = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 8, 1, 6, 0, 65, 0, 33, 4, 11);
+		try {
+			new WebAssembly.Module(invalid);
+			validates = false;
+		} catch { validates = true; }
+	}
+	return validates;
+}
+
+/**
  * Compile a program, made preemptible. The guest runs in this thread: the
  * work here is done in steps of a few ms, with `pause` awaited in between.
  */
@@ -1468,6 +1485,7 @@ export async function compilePreemptible(bytes: Uint8Array<ArrayBuffer>, pause: 
 		const r = run.next();
 		if (r.done) {
 			await valid;
+			if (!compilingValidates() && !WebAssembly.validate(bytes)) throw new UnsupportedModule("not valid"); // in one go, in this thread
 			return compile(r.value);
 		}
 		if (performance.now() - t > 4) {

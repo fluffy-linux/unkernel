@@ -1348,6 +1348,8 @@ parts that are easy to get wrong.
 - The module as it was must be found valid by the engine too
   (`compilePreemptible()`): an index one past its own locals, globals or
   functions is one that the rewriter added, and `$fuel` could be set with it.
+  JavaScriptCore's compile() accepts invalid functions (it looks at each when
+  it is first called), so there `WebAssembly.validate()` is asked as well.
 - After a change to the rewriter: `test/wasm-preempt.ts` runs random control
   flow and counts the instructions between two polls, and
   `test/wasi/attacks.ts` holds the modules written to stall the guest (add
