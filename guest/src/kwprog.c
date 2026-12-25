@@ -11,17 +11,17 @@
  * becomes it: the program's system calls are this process's, direct calls
  * from the program into the kernel, and its exit status or fatal signal is
  * this process's. The device exists only where the host offers it (the
- * SDK's wasmPrograms, the CLI's --wasm-programs; one CPU, no worker mode)
- * and only root may open it. Exit 126 with a message when the program
- * cannot start.
+ * SDK's wasmPrograms, the CLI's --wasm-programs; one CPU, no worker mode).
  *
- * Descriptors 0, 1 and 2 are inherited and 3 is "/", the one preopened
- * directory, so a program finds every path from "/", whatever the cwd.
+ * This is the smallest carrier, for tests and as an example; it is in no
+ * image. kwwasi.c is what runs WASI programs: with KWWASI_RUN=direct it
+ * does the same, with a cwd and all its other knobs, and it falls back to a
+ * worker of the host for a program that cannot run here. This one exits
+ * with 126 and a message then, and its programs find every path from "/",
+ * whatever the cwd: descriptors 0, 1 and 2 are inherited and 3 is "/", the
+ * one preopened directory.
  *
- * kwwasi.c is the other way to run WASI programs: in a worker of the host,
- * with all of preview 1, threads and several CPUs, at tens of microseconds
- * a call. The programs run here may use only what js/core/prog-shim.wat
- * has, and must call kw_prog.poll() while they compute for long.
+ * A program must call kw_prog.poll() while it computes for long.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -42,10 +42,10 @@ struct kwprog_load {
 	uint32_t id;
 };
 struct kwprog_args {
-	uint32_t argc, argv_len, envc, env_len;
+	uint32_t argc, argv_len, envc, env_len, cwd, reserved[3];
 	char strings[];
 };
-#define KWPROG_SCRATCH_MIN 16384
+#define KWPROG_SCRATCH_MIN 65536
 #define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)
 #define KWPROG_IOC_RUN _IOW(0xBC, 0x01, uint32_t)
 
@@ -88,7 +88,7 @@ static char *put_strings(char *to, char **v)
 int main(int argc, char **argv, char **envp)
 {
 	struct kwprog_load load = { 0 };
-	struct kwprog_args *args, head;
+	struct kwprog_args *args, head = { 0 };
 	int dev, fd, root;
 	size_t need;
 
@@ -111,7 +111,7 @@ int main(int argc, char **argv, char **envp)
 	need = sizeof(head) + head.argv_len + head.env_len + 16 + KWPROG_SCRATCH_MIN;
 	load.fd = fd;
 	/* 0: the default size, when the strings leave most of that free. */
-	load.window_len = need > 65536 ? need + 65536 : 0;
+	load.window_len = need > 131072 ? need + 131072 : 0;
 	if (ioctl(dev, KWPROG_IOC_LOAD, &load))
 		die(argv[0]);
 	close(fd);

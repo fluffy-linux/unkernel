@@ -142,6 +142,7 @@ async function run(kernelPath: string, initrdPath: string, cmdline = "console=hv
 		wasm_driver_bt_recv: () => 0,
 		// kwprog: not offered, so nothing else is called.
 		wasm_driver_prog_init: () => -ENODEV,
+		wasm_prog_lookup: () => -ENODEV,
 		wasm_prog_compile: () => -ENODEV,
 		wasm_prog_status: () => -ENODEV,
 		wasm_prog_attach: () => -ENODEV,

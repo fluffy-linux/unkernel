@@ -306,8 +306,8 @@ function programClock(ctx: RunContext, real: bigint, mono: bigint, host: bigint)
 	return { mono: offset, real: offset + real - mono, start: host };
 }
 
-/** A compiled module, and the limits of the memory it imports (WebAssembly.Module.imports() leaves them out). */
-interface Compiled {
+/** @internal A compiled module, and the limits of the memory it imports (WebAssembly.Module.imports() leaves them out). */
+export interface Compiled {
 	module: WebAssembly.Module;
 	memory?: MemoryImport;
 }
@@ -392,22 +392,24 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
  * dev, ino, mtime, ctime of the file it opened; only settled ones, whose
  * ctime was 2 s old, kwwasi.c). Identities are this
  * machine's: one ModuleCache belongs to one serveWasiPrograms(), that is
- * one VsockHost, and a machine restored from a snapshot is another
- * VsockHost with its own (inode numbers mean nothing across machines).
+ * one VsockHost, or to one ProgHost (prog.ts), and a machine restored from a
+ * snapshot is another with its own (inode numbers mean nothing across
+ * machines).
  * Bounded by count and bytes, least recently used first; at most
  * ID_LIMIT identities.
+ * @internal
  */
-class ModuleCache {
-	#modules = new Map<string, { module: Promise<Compiled>; bytes: number }>();
+export class ModuleCache {
+	#modules = new Map<string, { module: Promise<Compiled>; bytes: number; compiled?: Compiled }>();
 	#bytes = 0;
 	#ids = new Map<string, Promise<string | undefined>>();
 	#count: number;
 	#limit: number;
-	#stats: WasiExecStats;
+	#stats: Pick<WasiExecStats, "cached">;
 	#serial = 0;
 	static readonly ID_LIMIT = 256;
 
-	constructor(count: number, bytes: number, stats: WasiExecStats) {
+	constructor(count: number, bytes: number, stats: Pick<WasiExecStats, "cached">) {
 		this.#count = Math.max(1, count);
 		this.#limit = bytes;
 		this.#stats = stats;
@@ -457,6 +459,11 @@ class ModuleCache {
 		return e;
 	}
 
+	/** compile()'s module `key`, if it is still here and done. */
+	compiled(key: string): Compiled | undefined {
+		return this.#touch(key)?.compiled;
+	}
+
 	/** Compile `bytes`, or share the module compiled from the same bytes. */
 	async compile(bytes: Uint8Array): Promise<{ key: string; module: Promise<Compiled> }> {
 		const subtle = globalThis.crypto?.subtle;
@@ -471,7 +478,9 @@ class ModuleCache {
 		} catch {
 			// not a valid module: compile() says why
 		}
-		const e = { module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => ({ module, memory })), bytes: bytes.length };
+		const e: { module: Promise<Compiled>; bytes: number; compiled?: Compiled } = {
+			module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => (e.compiled = { module, memory })), bytes: bytes.length,
+		};
 		e.module.catch(() => {
 			if (this.#modules.get(key) === e) this.#drop(key);
 		});

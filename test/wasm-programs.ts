@@ -155,24 +155,24 @@ try {
 	await healthy("the kills");
 
 	// 4. Traps end the program alone.
-	for (const [how, code] of [["trap", 132], ["oob", 139], ["div", 136], ["deep", 139], ["deep stat /etc/hostname", 139],
-		["deep stat /proc/self/status", 139], ["deep write > /tmp/out", 139]] as const)
-		await check(`a program's trap: ${how}`, `$P $W/prog.wasm ${how}; exit $?`, { code });
+	for (const [how, stderr] of [["trap", "wasm trap: unreachable"], ["oob", "wasm trap: memory access out of bounds"], ["div", "wasm trap: divide by zero"],
+		...["deep", "deep stat /etc/hostname", "deep stat /proc/self/status", "deep write > /tmp/out"].map((how) => [how, "Maximum call stack size exceeded"])] as [string, string][])
+		await check(`a program's trap: ${how}`, `$P $W/prog.wasm ${how}; exit $?`, { code: 134, stderr: new RegExp(`^kwwasi: /root/w/prog.wasm: ${stderr}\n$`) });
 	// exit_group() (all of do_exit()) at depths up to where the stack ends.
 	await check("an exit from any depth of the stack",
-		"lo=0; hi=100000; while [ $((hi-lo)) -gt 1 ]; do m=$(((lo+hi)/2)); $P $W/prog.wasm deep exit $m 2>/dev/null; case $? in 7) lo=$m;; 139) hi=$m;; *) echo bad;; esac; done; " +
+		"lo=0; hi=100000; while [ $((hi-lo)) -gt 1 ]; do m=$(((lo+hi)/2)); $P $W/prog.wasm deep exit $m 2>/dev/null; case $? in 7) lo=$m;; 134) hi=$m;; *) echo bad;; esac; done; " +
 		"n=$((lo-60)); while [ $n -lt $lo ]; do $P $W/prog.wasm deep exit $n; [ $? = 7 ] || echo bad $n; n=$((n+1)); done; echo ok", { stdout: "ok\n" });
 	await healthy("the traps");
 
 	// 5. What is refused.
 	await check("not a module", "$P $W/bad.wasm", { stderr: /Exec format error/, code: 126 });
 	await check("a module with imports this has not", "$P $W/import.wasm", { stderr: /Exec format error/, code: 126 });
-	await check("only root", "cp $P $W/hello.wasm /tmp/; chmod 755 /tmp/kwprog; su nobody -s /bin/sh -c '/tmp/kwprog /tmp/hello.wasm'", { stderr: /\/dev\/kwprog: Permission denied/, code: 126 });
+	await check("any user", "cp $P $W/hello.wasm /tmp/; chmod 755 /tmp/kwprog /tmp/hello.wasm; su nobody -s /bin/sh -c '/tmp/kwprog /tmp/hello.wasm again'", { stdout: HELLO.replace("root/w", "tmp"), code: 42 });
 	// Each takes a slot of the kernel's function table and an instance.
 	await check("200 programs, one after another", "i=0; while [ $i -lt 200 ]; do $P $W/hello.wasm again > /tmp/out; [ $? = 42 ] || echo bad; i=$((i+1)); done; cat /tmp/out", { stdout: HELLO });
-	await check("more at a time than there are slots",
-		"mkfifo /tmp/f; exec 5<> /tmp/f; for i in 1 2 3 4 5 6 7 8; do $P $W/cat.wasm < /tmp/f & done; sleep 0.5; $P $W/hello.wasm; echo $?; killall -9 kwprog; wait; rm /tmp/f; $P $W/hello.wasm again",
-		{ stdout: `126\n${HELLO}`, stderr: /Resource temporarily unavailable/, code: 42 });
+	await check("100 at a time",
+		"mkfifo /tmp/f; exec 5<> /tmp/f; i=0; while [ $i -lt 100 ]; do $P $W/cat.wasm < /tmp/f & i=$((i+1)); done; sleep 1; pidof kwprog | wc -w; killall -9 kwprog; wait; rm /tmp/f; $P $W/hello.wasm again",
+		{ stdout: `100\n${HELLO}`, code: 42 });
 
 	// 6. A running program's state is on its stack: no snapshot.
 	const bg = await sh("mkfifo /tmp/s; $P $W/cat.wasm < /tmp/s > /tmp/out 2>&1 & echo $!; exec 5<> /tmp/s; sleep 0.2; sleep 1000 <&5 >/dev/null 2>&1 &");
