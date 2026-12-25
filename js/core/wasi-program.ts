@@ -122,13 +122,16 @@ export const WASI_MEMORY = { module: "env", name: "memory" } as const;
  * @internal The Linux module: system calls, processes and signals of the
  * guest, for a program that imports it (Program's #linuxCalls(); the C
  * declarations are test/wasi/unkernel-linux.h, the design is in kwwasi.c's
- * top). Not `unkernel`, the module of the kernel's own host imports; `v1`,
- * as WASI's `preview1`, so that another layout can be served beside it.
+ * top). Not `unkernel`, the module of the kernel's own host imports; with a
+ * version, as WASI's `preview1`, so that another layout can be served beside
+ * it. `v0` may still change without another name.
  */
-export const LINUX_MODULE = "unkernel_linux_v1";
+export const LINUX_MODULE = "unkernel_linux_v0";
 export const LINUX_FUNCTIONS = ["syscall", "spawn", "sigaction", "sigtake", "start_info"];
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
 const LINUX_MAX = 1 << 20;
+/** struct ul_action's op that opens a path. */
+const ACTION_OPEN = 3;
 const SYS_dup3 = 24, SYS_close = 57;
 /** struct ul_spawn's flags that give the process a uid, gid or groups (all three; the groups), and the most groups (kwwasi.c GROUPS_MAX). */
 const SPAWN_IDS = 16 | 32 | 64, SPAWN_GROUPS = 64, GROUPS_MAX = 65536;
@@ -992,12 +995,13 @@ class Program {
 		return made;
 	}
 
-	/** Is [ptr, ptr + len) in the program's memory? */
+	/** Is [ptr, ptr + len) in the program's memory? Address 0 is, for wasm, but it is C's NULL: only nothing is there. */
 	#inside(ptr: number, len: number): boolean {
-		return ptr + len <= this.memory!.buffer.byteLength;
+		return (ptr !== 0 || len === 0) && ptr + len <= this.memory!.buffer.byteLength;
 	}
-	/** The C string at `ptr` with its NUL, at most `max` bytes of it (undefined: none, or longer). */
+	/** The C string at `ptr` with its NUL, at most `max` bytes of it (undefined: NULL, none, or longer). */
 	#cstr(ptr: number, max: number): Uint8Array | undefined {
+		if (!ptr) return undefined;
 		const u8 = this.#u8;
 		for (let end = ptr; end < u8.length && end - ptr < max; end++) if (!u8[end]) return u8.slice(ptr, end + 1);
 		return undefined;
@@ -1052,6 +1056,12 @@ class Program {
 			const len = dv.getUint32(p + 4, true), ptr = Number(value);
 			total += len;
 			if (total > LINUX_MAX) return BigInt(-EBIG);
+			// NULL: the call gets it as such, and its size.
+			if (!ptr) {
+				req.u32(0).u32(len).u64(0n);
+				imm[i] = 0;
+				continue;
+			}
 			if (!this.#inside(ptr, len)) return BigInt(-EFAULT);
 			req.u32(kind).u32(len).u64(0n);
 			if (kind & 1) data.push(u8.subarray(ptr, ptr + len));
@@ -1119,7 +1129,7 @@ class Program {
 		for (let i = 0; i < nact && !bad; i++) {
 			const a = (j: number) => dv.getUint32(at + i * 20 + j * 4, true);
 			room -= 24;
-			req.u32(a(0)).u32(a(1)).u32(a(2)).u32(a(3)).str(a(4) ? str(a(4)) : none);
+			req.u32(a(0)).u32(a(1)).u32(a(2)).u32(a(3)).str(a(4) || a(0) === ACTION_OPEN ? str(a(4)) : none);
 		}
 		if (ids && !bad) {
 			const n = flags & SPAWN_GROUPS ? u32(15) : 0;

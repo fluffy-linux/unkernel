@@ -2,19 +2,21 @@
 /* Copyright (C) 2026 Pooya Parsa <pooya@pi0.io> */
 /*
  * The Linux module of unkernel's WASI programs (import module
- * "unkernel_linux_v1"): the guest's system calls, processes and signals,
+ * "unkernel_linux_v0"): the guest's system calls, processes and signals,
  * for a wasm32-wasi program that serveWasiPrograms() runs. The design and
  * its limits are at the top of guest/src/kwwasi.c. Errors are negative
  * Linux errnos; numbers, flags and structs are arm64 Linux's (64-bit), not
  * wasi-libc's. Descriptors are WASI's: the same numbers in both.
+ * v0 may still change: build a program with the header of the unkernel
+ * version that runs it.
  */
 #ifndef UNKERNEL_LINUX_H
 #define UNKERNEL_LINUX_H
 #include <stdint.h>
 
-#define UL_IMPORT(name) __attribute__((import_module("unkernel_linux_v1"), import_name(name)))
+#define UL_IMPORT(name) __attribute__((import_module("unkernel_linux_v0"), import_name(name)))
 
-/* An argument: a number, or a buffer the kernel reads, writes or both. A NULL pointer is the number 0. */
+/* An argument: a number, or a buffer the kernel reads, writes or both. A NULL buffer (whatever its size) is NULL to the call too. */
 enum { UL_IMM, UL_IN, UL_OUT, UL_INOUT };
 struct ul_arg {
 	uint32_t kind, len;
@@ -102,7 +104,12 @@ struct ul_spawn {
 _Static_assert(sizeof(struct ul_spawn) == 64 && sizeof(struct ul_action) == 20, "layout");
 UL_IMPORT("spawn") int32_t ul_spawn(const struct ul_spawn *);
 
-/* What a signal does, and the caught ones since the last call (bit n-1: signal n). */
+/*
+ * What a signal does, and the caught ones since the last call (bit n-1:
+ * signal n). A caught one ends one call that would wait with EINTR (4; that
+ * of wasi-libc's errno is another), the one that waits or the next. Later
+ * calls wait again, so look for signals after an EINTR.
+ */
 enum { UL_SIG_DFL, UL_SIG_IGN, UL_SIG_CATCH };
 UL_IMPORT("sigaction") int32_t ul_sigaction(uint32_t signal, uint32_t how);
 UL_IMPORT("sigtake") uint64_t ul_sigtake(void);

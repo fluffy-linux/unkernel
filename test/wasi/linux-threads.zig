@@ -21,10 +21,10 @@ const Spawn = extern struct {
     sigdefault: u64 = 0,
 };
 const linux = struct {
-    extern "unkernel_linux_v1" fn syscall(nr: u32, n: u32, args: [*]const Arg) i64;
-    extern "unkernel_linux_v1" fn spawn(sp: *const Spawn) i32;
-    extern "unkernel_linux_v1" fn sigaction(sig: u32, how: u32) i32;
-    extern "unkernel_linux_v1" fn sigtake() u64;
+    extern "unkernel_linux_v0" fn syscall(nr: u32, n: u32, args: [*]const Arg) i64;
+    extern "unkernel_linux_v0" fn spawn(sp: *const Spawn) i32;
+    extern "unkernel_linux_v0" fn sigaction(sig: u32, how: u32) i32;
+    extern "unkernel_linux_v0" fn sigtake() u64;
 };
 
 fn imm(v: i64) Arg {

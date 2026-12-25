@@ -1221,7 +1221,7 @@ parts that are easy to get wrong.
   uses std.Thread, with the no_panic handler (the default one does not
   build for threaded wasm32-wasi) and a page-aligned allocator buffer
   (std.Thread aligns relative to its allocation's start).
-- The Linux module (import module `unkernel_linux_v1`; kwwasi.c's top has
+- The Linux module (import module `unkernel_linux_v0`; kwwasi.c's top has
   the design and its reasons, `test/wasi/unkernel-linux.h` the C
   declarations, `Program`'s `#linuxCalls()` this side): `syscall` (arm64
   numbers and structs; each argument a number, or an in, out or inout
@@ -1230,7 +1230,8 @@ parts that are easy to get wrong.
   `sigaction` and `sigtake` (a caught signal is a bit taken at a poll
   point), and `start_info` (pid, ppid, uid, euid, gid, egid, cwd, as they
   were at START). Errors are negative Linux errnos. The name is not `unkernel`, the module of the
-  kernel's own host imports, and has a version, as preview 1's.
+  kernel's own host imports, and has a version, as preview 1's; `v0` may
+  still change without another name.
   - kwwasi does the calls of its `rules[]` table only, else ENOSYS: a call
     is done with real pointers into kwwasi's buffers, so each needs a rule
     that says what its arguments are and how large. Add a call with a rule
@@ -1254,8 +1255,9 @@ parts that are easy to get wrong.
     requests, so the owner reads such a program's connection ahead
     (`Link.watch()`) and sets CH_SIGNAL in the channel, where `sigtake` sees
     it without a request; on the message path, and in threads, `sigtake`
-    is a request each time. While one is not taken, calls that would wait
-    are EINTR, `fd_read` and `poll_oneoff` too; a `poll_oneoff` with clocks
+    is a request each time. One that is not taken ends one call that would
+    wait with EINTR (`sig_new`), `fd_read` and `poll_oneoff` too, not every
+    one: libraries that call again after EINTR would spin; a `poll_oneoff` with clocks
     alone is therefore a request in such a program, not a wait in the worker.
     Only the program's own thread is interrupted.
   - Both paths work, the message path in a page without cross-origin

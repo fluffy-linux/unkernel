@@ -240,6 +240,7 @@ static int do_cwd(void)
 	return done("cwd");
 }
 
+static int64_t now_ms(void);
 static uint64_t bit(int sig) { return 1ull << (sig - 1); }
 
 static int do_signal(const char *mode)
@@ -285,8 +286,20 @@ static int do_signal(const char *mode)
 			want("reaped", w == pid && status == L_SIGKILL, 1);
 		}
 		want("the blocked call", r, -L_EINTR);
-		want("again, until it is taken", read(p[0], &c, 1) < 0 && errno == EINTR, 1);
+		// One call only: those after it wait, as a library's that calls again does, and the signal can still be taken.
+		int64_t t = now_ms();
+		want("then a call waits", poll(0, 0, 200), 0);
+		want("its time", now_ms() - t >= 195, 1);
+		// Another signal, not taken either, ends another call.
+		want("kill itself", ul_call(NR_kill, ul_imm(info.pid), ul_imm(L_SIGUSR1)), 0);
+		want("the next call", read(p[0], &c, 1) < 0 && errno == EINTR, 1);
+		want("and only that", poll(0, 0, 50), 0);
 		want("the signal", ul_sigtake(), bit(L_SIGUSR1));
+		// Taken before any call would wait: none is ended.
+		want("kill itself again", ul_call(NR_kill, ul_imm(info.pid), ul_imm(L_SIGUSR1)), 0);
+		while (!ul_sigtake())
+			;
+		want("a call after it is taken", poll(0, 0, 50), 0);
 	}
 	want("taken once", ul_sigtake(), 0);
 	// Its own signal; then ignored; a child's end; a write to a closed pipe.
@@ -528,6 +541,24 @@ static int do_refused(void)
 	want("a socklen_t beyond the buffer", ul_call(NR_getsockname, ul_imm(0), ul_out(big, 16), ul_inout(&alen, 4)), -L_EFAULT);
 	want("a path without its NUL", ul_call(NR_chdir, ul_in("/tmp", 4)), -L_EFAULT);
 	want("a buffer outside the memory", ul_call(NR_uname, ul_out(0xfffffff0u, 390)), -L_EFAULT);
+	// NULL, with a size or without, is NULL to the call, not address 0 of the memory.
+	static char *volatile null;
+	uint8_t low[256];
+	int status = -1;
+	memcpy(low, null, sizeof(low));
+	want("a NULL struct", ul_call(NR_fstat, ul_imm(0), ul_out(null, 128)), -L_EFAULT);
+	want("a NULL buffer to read into", ul_call(NR_getcwd, ul_out(null, 64), ul_imm(64)), -L_EFAULT);
+	want("a NULL path", ul_call(NR_chdir, ul_in(null, 1)), -L_EFAULT);
+	want("NULL for a number", ul_call(NR_close, ul_in(null, 4)), -L_EINVAL);
+	want("a NULL start_info", ul_start_info(0, sizeof(info)), -L_EFAULT);
+	want("start_info's size", ul_start_info(0, 0), 24 + (int)strlen(info.cwd) + 1);
+	const char *t[] = { "true", 0 };
+	want("a NULL program", ul_spawn(&(struct ul_spawn){ .argv = t }), -L_EFAULT);
+	want("a NULL spawn", ul_spawn((const struct ul_spawn *)null), -L_EFAULT);
+	int child = ul_spawn(&(struct ul_spawn){ .path = "true", .argv = t, .flags = UL_SPAWN_PATH });
+	want("wait4 with a NULL rusage", ul_call(NR_wait4, ul_imm(child), ul_out(&status, 4), ul_imm(0), ul_out(null, 144)), child);
+	want("its status", status, 0);
+	want("nothing written at 0", memcmp(low, null, sizeof(low)), 0);
 	want("an oversized buffer", ul_call(NR_getcwd, ul_out(big, sizeof(big)), ul_imm(sizeof(big))), -L_E2BIG);
 	want("the largest one", ul_call(NR_getcwd, ul_out(big, 1 << 20), ul_imm(1 << 20)) > 0, 1);
 	// kwwasi's own descriptors (from 512 on) cannot be closed, replaced or handed to a child, by these calls or WASI's.

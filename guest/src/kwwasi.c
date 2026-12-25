@@ -82,7 +82,7 @@
  *
  * The Linux module: preview 1 cannot spawn, signal or make a socket, and
  * tells neither the cwd nor a pid. A program that imports
- * unkernel_linux_v1 (its C declarations: test/wasi/unkernel-linux.h) can:
+ * unkernel_linux_v0 (its C declarations: test/wasi/unkernel-linux.h) can:
  * the host sends LINUX, and then takes system calls (R_SYSCALL), new
  * processes (R_SPAWN_PROC) and signals (R_SIGACTION, R_SIGTAKE) for it.
  * None of this is there for a program that does not import it.
@@ -101,7 +101,9 @@
  *   write, lseek...: a descriptor works in both). An ioctl or fcntl is
  *   listed by its command.
  * - An argument is a number, or a buffer that the kernel reads (in),
- *   writes (out) or both; NULL is the number 0. A buffer may be larger than
+ *   writes (out) or both. NULL is the number 0, or with a length, a NULL
+ *   buffer of that size, which the call gets as Linux's would (EFAULT, or
+ *   no output where NULL is optional). A buffer may be larger than
  *   the call needs, not smaller (EFAULT), nor may an address be given as a
  *   number (EFAULT). A struct with pointers in it cannot be expressed (so
  *   no readv, sendmmsg or recvmmsg); ppoll's array has none. Nor can a
@@ -154,10 +156,14 @@
  *   in the program, whose stack is in the host's engine, in a computation or
  *   a call: a caught signal is a bit that the program takes (R_SIGTAKE) at
  *   a point of its choice. EV_SIGNAL tells the host, so that looking for one
- *   costs a computing program no request. While a caught signal is not
- *   taken, a call that would wait (WASI's too, a poll_oneoff that only
- *   sleeps too) is EINTR: one that comes between the program's look and its
- *   call is not missed. That holds for the program's own thread; other wasm
+ *   costs a computing program no request. A caught signal that is not taken
+ *   yet ends one call that would wait with EINTR (WASI's too, a poll_oneoff
+ *   that only sleeps too), the one that waits or the next: one that comes
+ *   between the program's look and its call is not missed. Only one, so that
+ *   a library that calls again after EINTR (Rust's read_exact()) goes on
+ *   waiting, as on Linux, and does not spin; the bit stays until it is
+ *   taken. Signals that come before that call end it together, a later one
+ *   ends another. That holds for the program's own thread; other wasm
  *   threads are not interrupted. SIGCHLD always has a handler (for wait4),
  *   so it can be caught, not ignored; the signals of a fault (SIGSEGV...)
  *   can be neither.
@@ -345,7 +351,7 @@ enum {
 	R_SPAWN = 43,     /* u32 start argument -> u32 tid (its THREAD came on a connection of its own) */
 	R_ALLOCATE = 44,  /* u32 fd, u64 offset, u64 len (posix_fallocate: fallocate mode 0) */
 	/* Only after OP_LINUX (the Linux module, linux_*() below), else ENOSYS. */
-	R_SYSCALL = 45,   /* u32 nr, u32 n, n x (u32 kind, u32 len, u64 value), the in and inout bytes -> i64 result, per out and inout u32 len, bytes */
+	R_SYSCALL = 45,   /* u32 nr, u32 n, n x (u32 kind, u32 len, u64 value; kind 0 with a len: a NULL buffer), the in and inout bytes -> i64 result, per out and inout u32 len, bytes */
 	R_SPAWN_PROC = 46, /* a process (not R_SPAWN's thread): do_spawn_proc() -> u32 pid */
 	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
 	R_SIGTAKE = 48,   /* -> u64 the caught signals since the last one (bit n-1: signal n) */
@@ -390,6 +396,8 @@ static int linux_mode;
 static _Atomic int threaded, sig_on;
 /* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
 static _Atomic uint64_t sig_caught, sig_pending;
+/* One of sig_pending came and has ended no call yet: the next that would wait is EINTR (wait_fds()). */
+static _Atomic int sig_new;
 /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
 static int sig_ev = -1;
 
@@ -596,8 +604,10 @@ static void on_signal(int sig)
 	int e = errno;
 	uint64_t one = 1, bit = 1ull << (sig - 1);
 
-	if (sig_caught & bit)
+	if (sig_caught & bit) {
 		sig_pending |= bit;
+		sig_new = 1;
+	}
 	(void)!write(sig_ev, &one, sizeof(one));
 	errno = e;
 }
@@ -640,8 +650,8 @@ static int64_t mono_ns(void)
  * and on the program's own thread with sig_ev. p has room for two more.
  * The host sends nothing while a request is in flight, except EXIT for a
  * program that ended there. Returns how many are ready (0: the time is up),
- * or -errno: -EINTR while a signal the program catches is not taken yet
- * and nothing is ready; -ECANCELED when the host spoke (host_spoke: the
+ * or -errno: -EINTR, once, when a signal the program catches has come, is
+ * not taken yet and nothing is ready; -ECANCELED when the host spoke (host_spoke: the
  * request is dropped, no reply).
  */
 static int wait_fds(struct pollfd *p, int n, int64_t ns)
@@ -658,7 +668,7 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		return -ECANCELED;
 	}
 	for (;;) {
-		int pending = sig && sig_pending, ms = pending || !ns ? 0 : -1, last = !ns, k;
+		int pending = sig && sig_new && sig_pending, ms = pending || !ns ? 0 : -1, last = !ns, k;
 
 		if (!pending && ns > 0) {
 			int64_t left = end - mono_ns();
@@ -692,8 +702,10 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		}
 		if (k > 0)
 			return k;
-		if (pending)
+		if (pending) {
+			sig_new = 0;
 			return -EINTR;
+		}
 	}
 }
 
@@ -1531,13 +1543,15 @@ static long do_msg(int fd, uint8_t *const p[], uint32_t n[], uint8_t *res, unsig
 	int send = !res, once = (flags & (send ? MSG_DONTWAIT : MSG_DONTWAIT | MSG_ERRQUEUE | MSG_OOB)) || !blocking(fd);
 	int64_t end = 0;
 	_Alignas(8) uint8_t control[CONTROL_MAX];
-	struct iovec iov = { p[2], p[2] ? n[2] : 0 };
+	struct iovec iov = { p[2], n[2] }; /* NULL with a size is the kernel's EFAULT */
 	struct msghdr m;
 	int proto = 0;
 	socklen_t pl = sizeof(proto);
 	long r, cn = 0;
 
 	if (send) {
+		if (!p[3] && n[3])
+			return -EFAULT;
 		if (p[3] && n[3] > sizeof(control))
 			return -ENOBUFS;
 		if (p[3] && (cn = copy_control(control, p[3], n[3], 1, NULL)) < 0)
@@ -1591,7 +1605,8 @@ static int do_syscall(struct req *r, struct buf *out)
 		kind[i] = ru32(r);
 		len[i] = ru32(r);
 		v[i] = ru64(r);
-		if (kind[i] > KIND_INOUT || (kind[i] == KIND_IMM && len[i]))
+		/* A number with a length is a NULL buffer of that size. */
+		if (kind[i] > KIND_INOUT || (kind[i] == KIND_IMM && len[i] && v[i]))
 			return EINVAL;
 		total += len[i];
 	}
@@ -1637,7 +1652,7 @@ static int do_syscall(struct req *r, struct buf *out)
 		uint64_t need = 0;
 
 		if (a->t == T_INT || a->t == T_FD) {
-			if (kind[i] != KIND_IMM)
+			if (kind[i] != KIND_IMM || len[i])
 				return EINVAL;
 			if (a->t == T_FD && own_fd((int)v[i]))
 				return EBADF;
@@ -2416,6 +2431,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		break;
 	}
 	case R_SIGTAKE:
+		/* In this order: a signal that comes in between still ends a call, unless it is taken here. */
+		sig_new = 0;
 		bu64(out, atomic_exchange(&sig_pending, 0));
 		break;
 	default:
