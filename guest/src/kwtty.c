@@ -188,8 +188,13 @@
 /* The account sessions and the console run as unless asked otherwise. */
 #define DEFAULT_USER	"user"
 /* A login shell's PATH (kw-path.sh), for programs started directly: the
- * host's commands (kwcmd), ~/.local/bin, the system's, the kw shims. */
-#define PATH_FMT	"PATH=/run/kw/bin:%s/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/kw/bin"
+ * host's commands (kwcmd), ~/.local/bin, the system's, the kw shims. The
+ * system's is the guest's own, the PATH kwtty was started with (by the
+ * base's init, a distribution's init or its service manager, so that a
+ * system whose programs are elsewhere, as Fluffy's in /sw/NAME/bin, finds
+ * them, kwbox among them), else the usual one. */
+#define PATH_FMT	"PATH=/run/kw/bin:%s/.local/bin:%s:/usr/lib/kw/bin"
+#define PATH_SYSTEM	"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 #define HDR		4
 #define OUT_MAX		16384		/* pty output per DATA frame */
@@ -597,11 +602,15 @@ static int become(const struct account *a)
 /* The environment for the account: HOME, USER, LOGNAME, SHELL, PATH. */
 static int account_env(const struct account *a, char *d[5])
 {
+	const char *system = getenv("PATH");
+
+	if (!system || !*system)
+		system = PATH_SYSTEM;
 	if (asprintf(&d[0], "HOME=%s", a->home) < 0 ||
 	    asprintf(&d[1], "USER=%s", a->name) < 0 ||
 	    asprintf(&d[2], "LOGNAME=%s", a->name) < 0 ||
 	    asprintf(&d[3], "SHELL=%s", a->shell) < 0 ||
-	    asprintf(&d[4], PATH_FMT, strcmp(a->home, "/") ? a->home : "") < 0)
+	    asprintf(&d[4], PATH_FMT, strcmp(a->home, "/") ? a->home : "", system) < 0)
 		return -1;
 	return 0;
 }

@@ -64,7 +64,10 @@ kernel (SMP, below).
   `woke_up`, idle), `rescuer_thread`, `smpboot_thread_fn`, devtmpfsd
   (`devtmpfs_work_fn`), oom_reaper, kcompactd (`kcompactd_loop`), kswapd
   (`kswapd_loop`), khvcd, kjournald2 (`kjournald2_loop`), ext4lazyinit
-  (`ext4_lazyinit_thread`, at its loop top), psimon (`psi_rtpoll_loop`: the
+  (`ext4_lazyinit_thread`, at its loop top), btrfs-cleaner and
+  btrfs-transaction (`cleaner_kthread`, `transaction_kthread`, at their
+  loops' tops: a btrfs root's machine saves and restores,
+  `test/btrfs-park.test.ts`), psimon (`psi_rtpoll_loop`: the
   PSI poll worker, which exists while a privileged task holds a trigger on
   `/proc/pressure/*` or a cgroup's pressure file, as systemd does) and on
   SMP the TREE_RCU

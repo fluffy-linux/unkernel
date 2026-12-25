@@ -26,6 +26,7 @@ Run the row for what you changed, and no more.
 | Bluetooth (kwbt, `js/core/bluetooth*.ts`, `js/web/bluetooth.ts`) | `pnpm typecheck`; `pnpm test:bluetooth` (the host's unit tests, then `test/bluetooth/kwbt.c` on the kernel, UP and 2 CPUs); BlueZ against the CLI's `--bluetooth` peripheral in Debian after `apt install bluez`: `bluetoothctl` scan on, connect, `menu gatt` list-attributes, read, write, notify on (kernel/devices.md, kwbt) |
 | USB (kwusb, `js/core/usb*.ts`, `js/web/usb.ts`) | `pnpm test:usb` (the host's unit tests, `test/usb-host.test.ts`, and the kernel end to end, `test/usb.test.ts`: UP, and 2 CPUs in worker mode); `pnpm test:serial` and `pnpm typecheck` |
 | Block, ext4, data disk | `pnpm test:block` |
+| btrfs's kernel threads, park points (`kernel/patches/linux`, parking.md) | a kernel with `CONFIG_BTRFS_FS=y` added to kw_defconfig (`kernel/build.sh kernel`); `UNKERNEL_TEST_KERNEL=vendor/build/kernel/vmlinux32.wasm pnpm test:btrfs-park` (mkfs.btrfs and zig on PATH; skipped without btrfs in the kernel) |
 | SDK (`js/`) | `pnpm typecheck`; `pnpm test:api`; for `js/cli.ts`, `pnpm test:cli` |
 | The SDK's Wasm SIMD module (`js/core/simd.zig`, `simd.ts`: zero-block scan, frame conversion, checksum sums) | `pnpm test:simd` (rebuilds the embedded bytes and compares when Zig 0.16 is on PATH); then `pnpm test:block`, `pnpm test:net`, `pnpm test:display` |
 | The page's desktop core (`web/src/core/`; `wm.ts`, `wmsnap.ts`) | `pnpm typecheck:web`; `node --test web/test/desktop.test.ts` |
