@@ -48,7 +48,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance, type VsockConnection } from "../js/node.ts";
+import { createKernel, nodeFs, serveWasiPrograms, type VsockConnection } from "../js/node.ts";
 import { wasiErrno } from "../js/core/wasi-program.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -236,7 +236,7 @@ try {
 	console.log(`ok   no worker left (stats ${JSON.stringify(wasi.stats)})`);
 
 	if (direct) skip("snapshot with programs running", "refused (test/wasm-programs.ts checks that)");
-	else if (!cpus) await snapshotCheck();
+	else if (!cpus || cpus === 1) await snapshotCheck();
 	else console.log("skip snapshot (an SMP kernel has none: KW_PARK needs !SMP)");
 } finally {
 	await vm.stop();
@@ -647,11 +647,15 @@ async function fakeHostChecks() {
  * than 2 s ago (kwwasi.c, UNSETTLED).
  */
 async function moduleChecks() {
+	const progStats = async () => {
+		if (worker) await sleep(1100); // its stats come once a second
+		return vm.stats().wasmPrograms!;
+	};
 	const runs = async (name: string, cmd: string, stdout: string, sent: number) => {
-		const received = () => direct ? (vm as KernelInstance).kernel.prog.stats.received : wasi.stats.received;
-		const r0 = received(), started = wasi.stats.started;
+		const received = async () => direct ? (await progStats()).received : wasi.stats.received;
+		const r0 = await received(), started = wasi.stats.started;
 		const r = await sh(cmd);
-		const got = received() - r0 + (direct ? wasi.stats.started - started : 0);
+		const got = await received() - r0 + (direct ? wasi.stats.started - started : 0);
 		if (r.stdout === stdout && r.exitCode === 0 && got === sent) console.log(`ok   ${name}`);
 		else {
 			failed++;
@@ -667,13 +671,13 @@ async function moduleChecks() {
 	await runs("rewritten in place three times in a row, same size: sent each time",
 		`cat /root/work/verB.wasm > ${v} && ${v} && cat /root/work/verA.wasm > ${v} && ${v} && cat /root/work/verB.wasm > ${v} && ${v}`, B + A + B, 3);
 	await runs("replaced by a rename", `cp /root/work/verA.wasm /tmp/w/n.wasm && chmod +x /tmp/w/n.wasm && mv /tmp/w/n.wasm ${v} && ${v}`, A, 1);
-	const kept = () => (direct ? (vm as KernelInstance).kernel.prog.stats : wasi.stats).cached;
-	const cached = kept();
+	const kept = async () => (direct ? await progStats() : wasi.stats).cached;
+	const cached = await kept();
 	await runs("another file with the same bytes", `cp ${v} /tmp/w/w.wasm && /tmp/w/w.wasm`, A, 1);
-	if (kept() === cached) console.log(`ok   ... shares the compiled module (${cached} kept)`);
+	if (await kept() === cached) console.log(`ok   ... shares the compiled module (${cached} kept)`);
 	else {
 		failed++;
-		console.log(`FAIL a copy compiled again: ${cached} modules kept before, ${kept()} after`);
+		console.log(`FAIL a copy compiled again: ${cached} modules kept before, ${await kept()} after`);
 	}
 	// A host file system: the host's edits show once the mount's attribute cache (1 s) expires.
 	const hv = path.join(dir, "v9.wasm"), g = "/mnt/kw/v9.wasm";

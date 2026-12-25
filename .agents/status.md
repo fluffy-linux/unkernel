@@ -16,9 +16,9 @@ and qemu-ui-curses 11.0.3 for aarch64).
 WASI programs on their task's stack in the kernel (experimental; js.md,
 Programs on their task's stack): off by default (`wasmPrograms`,
 `KWWASI_RUN`), with all that kwwasi serves to programs of one thread;
-threaded ones go to kwwasi. `node test/wasi-binfmt.ts --direct` passes but
-for what it skips (about workers), and so do
-`pnpm test:wasm-programs` and `test:wasm-programs-stress`. Lua 5.4.6, SQLite
+threaded ones go to kwwasi. Inline and in worker mode, on 1, 2 and 4 CPUs,
+`pnpm test:wasm-programs-matrix` passes but for what `wasi-binfmt.ts --direct`
+skips (about workers). Lua 5.4.6, SQLite
 3.44.2 (as below) and CPython 3.14.11 behave as through kwwasi. Numbers
 (2026-12-25, x86-64, Node 24.22.1, Alpine, inline, one CPU; kwwasi in the
 same runs in brackets): a stat() 0.29-0.33 µs (11-13), a one-byte write
@@ -26,8 +26,21 @@ same runs in brackets): a stat() 0.29-0.33 µs (11-13), a one-byte write
 in 64 KiB calls 18.3 GB/s reading and 15.8 writing (1.4 and 1.3), in 1 MiB
 calls 17.6 and 15.5 (2.1 and 2.0); start to exit of hello.wasm 0.6 ms;
 CPython `-c pass` 0.04-0.05 s (0.09), importing json, re, argparse, unittest,
-email and http.client 0.59 s (1.02). Open: SMP and worker mode, browsers, threads, signal
-handlers, snapshots while one runs. A guest that runs out of memory may
+email and http.client 0.59 s (1.02). By mode (`--bench` of the matrix,
+2026-12-25, Ryzen 9 9950X3D, Node 24.22.1, load average 14-19 from other
+work, so compare within the table only; on the task's stack / kwwasi):
+
+| | stat(), µs | pread() of 16 bytes, µs | write() of 1 byte, µs | read, 64 KiB, GB/s | write, 64 KiB, GB/s |
+| --- | --- | --- | --- | --- | --- |
+| inline, 1 CPU | 0.71 / 17.8 | 0.16 / 16.8 | 0.10 / 15.3 | 12.3 / 0.9 | 10.9 / 0.9 |
+| inline, 2 CPUs | 1.64 / 26.9 | 0.32 / 26.7 | 0.15 / 24.7 | 6.4 / 0.5 | 7.4 / 0.5 |
+| inline, 4 CPUs | 1.51 / 26.5 | 0.29 / 26.2 | 0.13 / 24.3 | 8.4 / 0.6 | 8.1 / 0.8 |
+| worker, 1 CPU | 0.70 / 22.2 | 0.16 / 20.6 | 0.10 / 22.8 | 12.8 / 0.8 | 11.3 / 0.7 |
+| worker, 2 CPUs | 1.67 / 46.3 | 0.33 / 34.3 | 0.14 / 39.4 | 10.2 / 0.5 | 9.0 / 0.5 |
+| worker, 4 CPUs | 1.53 / 40.2 | 0.27 / 37.9 | 0.14 / 36.9 | 15.8 / 0.5 | 11.5 / 0.6 |
+
+Open: browsers, threads, signal handlers, snapshots while one runs, a program
+that could leave its CPU. A guest that runs out of memory may
 thrash for minutes before its OOM killer acts, whatever runs in it.
 
 A program is preempted however it computes: a 1 ms sleep beside one ends

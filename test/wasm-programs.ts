@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Prototype check of WebAssembly programs that run on their task's own stack
 // in the kernel (/dev/kwprog; js/core/prog.ts, guest/src/kwprog.c), on
-// Alpine, one CPU, inline. Builds the carrier and the test programs in
-// test/wasi/ with zig and mounts them in the guest.
+// Alpine. Builds the carrier and the test programs in test/wasi/ with zig
+// and mounts them in the guest.
 //
-//   node test/wasm-programs.ts
+//   node test/wasm-programs.ts [--worker]     the kernel in a worker
+//   UNKERNEL_TEST_CPUS=n ...        CPUs (default 1; more: the SMP kernel)
 //   UNKERNEL_TEST_KERNEL=path ...   another bundle instead of the bundled kernel
 //   UNKERNEL_TEST_DISTRO_DIR=dir    where alpine.erofs is (default vendor/build/distro)
 //   ZIG=path                        zig 0.16
@@ -35,6 +36,7 @@ if (!existsSync(distro)) {
 	console.log(`FAIL: no ${distro} (kernel/build.sh distro alpine)`);
 	process.exit(1);
 }
+const worker = process.argv.includes("--worker"), cpus = Number(process.env.UNKERNEL_TEST_CPUS) || undefined;
 const zig = process.env.ZIG ?? "zig";
 const wasmAs = path.join(root, "vendor/toolchain/binaryen/bin/wasm-as");
 
@@ -57,7 +59,7 @@ writeFileSync(path.join(dir, "import.wasm"), Uint8Array.from([0, 97, 115, 109, 1
 
 const hostLog: string[] = [];
 const boot = (opts: object = {}): Promise<KernelInstance> => createKernel({
-	kernel, distro, wasmPrograms: true, log: (m: string) => hostLog.push(m),
+	kernel, distro, worker, cpus, wasmPrograms: true, log: (m: string) => hostLog.push(m),
 	mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } }, ...opts,
 }) as Promise<KernelInstance>;
 let vm = await boot();

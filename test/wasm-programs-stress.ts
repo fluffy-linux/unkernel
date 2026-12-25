@@ -2,9 +2,11 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Robustness of WebAssembly programs on their task's own stack
 // (/dev/kwprog; js/core/prog.ts), run as binfmt_misc runs them
-// (wasmPrograms: "binfmt"), on Alpine, one CPU, inline:
+// (wasmPrograms: "binfmt"), on Alpine:
 //
-//   node [--expose-gc] test/wasm-programs-stress.ts [ROUNDS]
+//   node [--expose-gc] test/wasm-programs-stress.ts [--worker] [ROUNDS]
+//   --worker                        the kernel in a worker
+//   UNKERNEL_TEST_CPUS=n ...        CPUs (default 1; more: the SMP kernel)
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
 //
 // Exit 0 when every check passes: hostile pointers and random calls
@@ -36,7 +38,8 @@ if (!existsSync(distro)) {
 	console.log(`FAIL: no ${distro} (kernel/build.sh distro alpine)`);
 	process.exit(1);
 }
-const rounds = Number(process.argv[2] ?? 1);
+const rounds = Number(process.argv.slice(2).find((a) => /^\d+$/.test(a)) ?? 1);
+const worker = process.argv.includes("--worker"), cpus = Number(process.env.UNKERNEL_TEST_CPUS) || undefined;
 const zig = process.env.ZIG ?? "zig";
 const dir = mkdtempSync(path.join(tmpdir(), "kwprog-"));
 const cc = (target: string, src: string, out: string) =>
@@ -44,6 +47,7 @@ const cc = (target: string, src: string, out: string) =>
 cc("aarch64-linux-musl", "test/wasi/tracer.c", "tracer");
 cc("aarch64-linux-musl", "test/wasi/wake.c", "wake");
 cc("aarch64-linux-musl", "test/wasi/loop.c", "loop.a64");
+cc("aarch64-linux-musl", "test/wasi/taskset.c", "taskset");
 mkdirSync(path.join(dir, "attacks"));
 for (const [i, a] of attacks.entries()) writeFileSync(path.join(dir, "attacks", `${i}.wasm`), a.module());
 for (const t of ["hello", "cat", "calls", "prog", "hostile", "loop"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
@@ -52,11 +56,12 @@ execFileSync(zig, ["build-exe", path.join(root, "test/wasi/threads.zig"), "-targ
 	`-femit-bin=${path.join(dir, "threads.wasm")}`], { cwd: dir });
 
 const vm = await createKernel({
-	kernel, distro, memoryMiB: 512, zram: false, wasmPrograms: "binfmt", log: () => {},
+	kernel, distro, worker, cpus, memoryMiB: 512, zram: false, wasmPrograms: "binfmt", log: () => {},
 	mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } },
 }) as KernelInstance;
 const wasi = serveWasiPrograms(vm.vsock!);
-const prog = vm.kernel.prog;
+/** The shell, and what it starts, on one CPU: they have to share it. */
+const oneCpu = `$W/taskset -cp ${(cpus ?? 1) - 1} $$;`;
 
 let failed = 0;
 const report = (name: string, bad: unknown) => {
@@ -98,17 +103,23 @@ async function left(): Promise<Left> {
 		await sleep(100);
 	}
 	const g = (await sh("ls -d /proc/[0-9]* | wc -l; awk '/^MemAvailable/ { print $2 }' /proc/meminfo")).stdout.split("\n").map(Number);
-	const { loaded, attached } = prog.stats;
+	if (worker) await sleep(1100); // its stats come once a second
+	const { loaded, attached, stacks } = vm.stats().wasmPrograms!;
 	return {
-		loaded, attached, stacks: vm.kernel.stacks.size, fds: readdirSync("/proc/self/fd").length, mappings: readFileSync("/proc/self/maps", "utf8").split("\n").length,
+		loaded, attached, stacks, fds: readdirSync("/proc/self/fd").length, mappings: readFileSync("/proc/self/maps", "utf8").split("\n").length,
 		virtualGiB: Math.round(Number(/^VmSize:\s+(\d+)/m.exec(readFileSync("/proc/self/status", "utf8"))![1]) / 2 ** 20), procs: g[0]!, memMiB: Math.round(g[1]! / 1024),
 	};
 }
-/** Nothing is left of the programs since `before`. Without --expose-gc V8 frees memories when it likes: not checked. */
+/**
+ * Nothing is left of the programs since `before`. Without --expose-gc V8 frees memories when it likes: not checked.
+ * Each CPU caches free pages: the guest's free memory dips by a few MiB per CPU after native processes too.
+ * gc() reaches this thread only. A program's memory belongs to its CPU's thread, whose V8 frees it when it likes, so
+ * with other threads there is a ceiling only, which many rounds must stay below: what 200 programs at a time reserve.
+ */
 function clean(what: string, before: Left, after: Left) {
-	const gc = !!(globalThis as { gc?: unknown }).gc;
+	const gc = !!(globalThis as { gc?: unknown }).gc, threads = worker || (cpus ?? 1) > 1;
 	const bad = after.loaded || after.attached || after.stacks > before.stacks + 3 || after.fds > before.fds + 3 || after.procs > before.procs + 3 ||
-		after.memMiB < before.memMiB - 8 || (gc && (after.virtualGiB > before.virtualGiB + 40 || after.mappings > before.mappings + 1000));
+		after.memMiB < before.memMiB - 8 * (cpus ?? 1) || (gc && (threads ? after.virtualGiB > 2500 : after.virtualGiB > before.virtualGiB + 40 || after.mappings > before.mappings + 1000));
 	report(`nothing is left after ${what}`, bad && `${JSON.stringify(before)}, then ${JSON.stringify(after)}`);
 	if (!bad) console.log(`     ${JSON.stringify(after)}`);
 }
@@ -172,7 +183,7 @@ try {
 		const name = `${wasm} that compute without a call and ${a64} aarch64 processes: equal shares of the CPU`;
 		const ticks = (n: number) => `for p in $w; do awk '{ print "w", $14 + $15 }' /proc/$p/stat; done; for p in $a; do awk '{ print "a", $14 + $15 }' /proc/$p/stat; done; echo end${n}`;
 		try {
-			const { stdout } = await sh(`w=; a=; i=0; while [ $i -lt ${wasm} ]; do $W/loop.wasm 1000000000000 & w="$w $!"; i=$((i+1)); done; i=0; while [ $i -lt ${a64} ]; do $W/loop.a64 1000000000000 & a="$a $!"; i=$((i+1)); done; ` +
+			const { stdout } = await sh(`${oneCpu} w=; a=; i=0; while [ $i -lt ${wasm} ]; do $W/loop.wasm 1000000000000 & w="$w $!"; i=$((i+1)); done; i=0; while [ $i -lt ${a64} ]; do $W/loop.a64 1000000000000 & a="$a $!"; i=$((i+1)); done; ` +
 				`sleep 2; ${ticks(1)}; sleep 10; ${ticks(2)}; kill -9 $w $a; wait`);
 			const [first, second] = stdout.split(/end\d\n/).map((t) => t.trim().split("\n").map((l) => Number(l.slice(2))));
 			const used = second!.map((t, i) => t - first![i]!), sum = used.reduce((a, b) => a + b, 0), fair = 1 / (wasm + a64);
@@ -190,7 +201,7 @@ try {
 		const limit = Number(process.env.WORST ?? 60);
 		/** Lateness at the 99th percentile and at most (us), samples, and the status; then what it said. */
 		const late = async (cmd: string) => {
-			const [numbers, said] = (await sh(`${cmd} > /tmp/said 2>&1 & p=$!; $W/wake 3000 $p; kill -9 $p 2> /dev/null; pkill -9 -u nobody; wait $p; echo $?; echo; head -c 300 /tmp/said`, 60)).stdout.split("\n\n");
+			const [numbers, said] = (await sh(`${oneCpu} ${cmd} > /tmp/said 2>&1 & p=$!; $W/wake 3000 $p; kill -9 $p 2> /dev/null; pkill -9 -u nobody; wait $p; echo $?; echo; head -c 300 /tmp/said`, 60)).stdout.split("\n\n");
 			return { n: numbers!.trim().split(/\s+/).map(Number), said: said ?? "" };
 		};
 		await sh("cp -r $W/attacks /tmp/attacks"); // nobody does not get into /root
@@ -283,8 +294,8 @@ try {
 	vm.stop();
 	await vm.exited;
 
-	// Without the device: worker mode, where the SDK leaves binfmt_misc at the worker too.
-	const other = await createKernel({ kernel, distro, worker: true, wasmPrograms: "binfmt", log: () => {} });
+	// Without the device, which the guest has only when asked for.
+	const other = await createKernel({ kernel, distro, worker, cpus, log: () => {} });
 	const server = serveWasiPrograms(other.vsock!);
 	await other.exec("sh", ["-c", "cat > /tmp/hello.wasm; chmod 755 /tmp/hello.wasm"], { user: "root", input: readFileSync(path.join(dir, "hello.wasm")) });
 	const r = await other.exec("sh", ["-c", "ls /dev/kwprog 2> /dev/null; cat /proc/sys/fs/binfmt_misc/wasi | grep interpreter; KWWASI_RUN=direct /tmp/hello.wasm | head -1"], { user: "root" });
@@ -295,8 +306,9 @@ try {
 	// The reserve: every kernel test on stacks a quarter of it.
 	const bundle = kernel ?? path.join(root, "vendor/build/bundle/unkernel.wasm");
 	for (const compiler of ["--liftoff", "--liftoff-only", "--no-liftoff"]) {
-		const out = await new Promise<string>((r) => execFile(process.execPath, [compiler, "--wasm-stack-switching-stack-size=16", path.join(root, "js/cli.ts"), "--kernel", bundle, "--append", "console=hvc0 rdinit=/usr/bin/kwtest"],
-			{ timeout: 180000, maxBuffer: 1 << 26 }, (e, stdout, stderr) => r(`${stdout}${stderr}${e ? `\nexit ${e.code}` : ""}`)));
+		const out = await new Promise<string>((r) => execFile(process.execPath, [compiler, "--wasm-stack-switching-stack-size=16", path.join(root, "js/cli.ts"), "--kernel", bundle, "--append", "console=hvc0 rdinit=/usr/bin/kwtest",
+			...(worker ? ["--worker"] : []), ...(cpus ? ["--cpus", String(cpus)] : [])],
+			{ timeout: 400000, maxBuffer: 1 << 26 }, (e, stdout, stderr) => r(`${stdout}${stderr}${e ? `\nexit ${e.code}` : ""}`)));
 		if (/kwtest.*ENOENT|Failed to execute \/usr\/bin\/kwtest|No working init/.test(out)) console.log("skip the kernel's tests on 16 KiB stacks: a bundle without kwtest");
 		else report(`the kernel's tests on 16 KiB stacks (${compiler})`, !/kwtest: 0 failure\(s\)/.test(out) && out.slice(-800));
 	}

@@ -67,6 +67,7 @@
     "test:wasm-preempt": "node test/wasm-preempt.ts",
     "test:wasm-programs": "node test/wasm-programs.ts",
     "test:wasm-programs-stress": "node --expose-gc test/wasm-programs-stress.ts",
+    "test:wasm-programs-matrix": "node test/wasm-programs-matrix.ts",
     "test:api": "node --test test/api.test.ts",
     "test:distro": "node --test test/distro.test.ts",
     "test:distro-fetch": "node --test test/distro-fetch.test.ts",
