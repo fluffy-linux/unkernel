@@ -1225,8 +1225,9 @@ parts that are easy to get wrong.
   the design and its reasons, `test/wasi/unkernel-linux.h` the C
   declarations, `Program`'s `#linuxCalls()` this side): `syscall` (arm64
   numbers and structs; each argument a number, or an in, out or inout
-  buffer), `spawn` (kwwasi's posix_spawn: argv, environment, cwd, file
-  actions, session, process group, uid, gid, groups, signal mask),
+  buffer), `sendmsg` and `recvmsg` (a wasm32 msghdr with iovecs), `spawn`
+  (kwwasi's posix_spawn: argv, environment, cwd, file actions, session,
+  process group, uid, gid, groups, signal mask),
   `sigaction` and `sigtake` (a caught signal is a bit taken at a poll
   point), and `start_info` (pid, ppid, uid, euid, gid, egid, cwd, as they
   were at START). Errors are negative Linux errnos. The name is not `unkernel`, the module of the
@@ -1238,8 +1239,9 @@ parts that are easy to get wrong.
     there and a check in `test/wasi/linux.c` or `linux-io.c`; one that may
     block also needs a case in `do_syscall()` that waits in `wait_fds()`. At
     most 1 MiB of buffers a call, and no pointers inside a struct: sendmsg
-    and recvmsg take the msghdr's name, data and control as buffers of their
-    own (one data buffer, no iovec; no sendmmsg or recvmmsg). Control
+    and recvmsg are imports of their own (ENOSYS in `syscall`), whose msghdr
+    `Program` turns into R_SYSCALL's name, data and control buffers, the
+    iovecs gathered into one (no sendmmsg or recvmmsg). Control
     messages are copied by type (`cmsg_ok()`), and a descriptor of kwwasi's
     in SCM_RIGHTS is EBADF.
   - A wait for a file lock tries again every 20 ms at most (no poll()

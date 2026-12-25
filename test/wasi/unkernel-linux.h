@@ -34,23 +34,37 @@ UL_IMPORT("syscall") int64_t ul_syscall(uint32_t nr, uint32_t n, const struct ul
 	ul_syscall(nr, sizeof((struct ul_arg[]){ __VA_ARGS__ }) / sizeof(struct ul_arg), (struct ul_arg[]){ __VA_ARGS__ })
 
 /*
- * sendmsg (211) and recvmsg (212) take the parts of a msghdr, which has
- * pointers, as arguments; each length is its buffer's, and any may be 0:
+ * sendmsg() and recvmsg(), which are not in ul_syscall() (211 and 212 are
+ * -ENOSYS there), as their msghdr has pointers. It is laid out as
+ * wasi-libc's struct msghdr and iovec, but `flags` and what `control` holds
+ * are arm64 Linux's. They return the bytes sent or received; recvmsg also
+ * sets namelen (unless name is NULL), controllen and flags. All buffers of
+ * a message are at most 1 MiB together (E2BIG), 12 bytes less for recvmsg,
+ * and there are at most 1024 iovecs (EMSGSIZE).
  *
- *   ul_call(211, ul_imm(fd), ul_in(name, n), ul_in(data, n), ul_in(control, n), ul_imm(flags))
- *   ul_call(212, ul_imm(fd), ul_out(name, n), ul_out(data, n), ul_out(control, n), ul_out(&msg, 12), ul_imm(flags))
- *
- * Several pieces of data are gathered by the caller. In `control`, each
- * message is a struct ul_cmsg, its data and padding to a multiple of 8.
- * Those that cross are SCM_RIGHTS, SCM_CREDENTIALS, IP_PKTINFO and
- * IPV6_PKTINFO, and received SCM_PIDFD: another one is -EINVAL to send, and
- * left out, with MSG_CTRUNC (8) in msg.flags, when received. Received
- * descriptors are WASI's too; MSG_CMSG_CLOEXEC (0x40000000) keeps them from
- * a spawned process, as of a program's own.
+ * In `control`, each message is a struct ul_cmsg, its data and padding to a
+ * multiple of 8. Those that cross are SCM_RIGHTS, SCM_CREDENTIALS,
+ * IP_PKTINFO and IPV6_PKTINFO, and received SCM_PIDFD: another one is
+ * -EINVAL to send, and left out, with MSG_CTRUNC (8) in flags, when
+ * received. Received descriptors are WASI's too; MSG_CMSG_CLOEXEC
+ * (0x40000000) keeps them from a spawned process, as of a program's own.
  */
-struct ul_msg {
-	uint32_t namelen, controllen, flags;
+struct ul_iovec {
+	void *base;
+	uint32_t len;
 };
+struct ul_msghdr {
+	void *name; /* a socket address, or NULL */
+	uint32_t namelen;
+	const struct ul_iovec *iov;
+	uint32_t iovlen;
+	void *control; /* or NULL */
+	uint32_t controllen;
+	uint32_t flags; /* recvmsg's result; sendmsg does not read it */
+};
+_Static_assert(sizeof(struct ul_iovec) == 8 && sizeof(struct ul_msghdr) == 28, "layout");
+UL_IMPORT("sendmsg") int32_t ul_sendmsg(int32_t fd, const struct ul_msghdr *, uint32_t flags);
+UL_IMPORT("recvmsg") int32_t ul_recvmsg(int32_t fd, struct ul_msghdr *, uint32_t flags);
 struct ul_cmsg {
 	uint64_t len; /* of this header and the data, without the padding */
 	int32_t level, type;

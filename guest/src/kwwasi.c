@@ -110,11 +110,13 @@
  *   socket option through which the kernel would write past the buffer, or
  *   use it after the call (SO_ZEROCOPY): ENOPROTOOPT. Buffers are at most
  *   LINUX_MAX (1 MiB) per call together, else E2BIG.
- * - sendmsg and recvmsg take their msghdr's parts as arguments instead:
+ * - sendmsg and recvmsg are functions of their own to the program, which
+ *   gives them a msghdr with iovecs. The host gathers and scatters those
+ *   and sends R_SYSCALL with the msghdr's parts as arguments:
  *   (fd, in name, in data, in control, flags) and (fd, out name, out data,
  *   out control, out u32 namelen, controllen, flags, then flags), a length
- *   being the buffer's. So they need no op or marshalling of their own, and
- *   no pointer crosses; the price is one data buffer, not an iovec array.
+ *   being the buffer's. So they need no op or marshalling of their own here,
+ *   and no pointer crosses. The program's `syscall` refuses both (ENOSYS).
  *   Control messages have arm64's layout and are copied one by one, those
  *   of cmsg_ok() only: SCM_RIGHTS, SCM_CREDENTIALS (sent, the kernel checks
  *   what they claim), IP_PKTINFO, IPV6_PKTINFO, and received SCM_PIDFD.

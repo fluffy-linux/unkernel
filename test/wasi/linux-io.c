@@ -21,7 +21,7 @@ enum {
 	NR_socketpair = 199, NR_bind = 200, NR_listen = 201, NR_connect = 203, NR_getsockname = 204, NR_setsockopt = 208, NR_sendmsg = 211, NR_recvmsg = 212, NR_accept4 = 242, NR_wait4 = 260,
 };
 // arm64 Linux errnos, flags and signals (wasi-libc's differ).
-enum { L_EPERM = 1, L_ENOENT = 2, L_EINTR = 4, L_EBADF = 9, L_EAGAIN = 11, L_EACCES = 13, L_EFAULT = 14, L_EEXIST = 17, L_EINVAL = 22, L_ENOBUFS = 105 };
+enum { L_EPERM = 1, L_ENOENT = 2, L_EINTR = 4, L_E2BIG = 7, L_EBADF = 9, L_EAGAIN = 11, L_EACCES = 13, L_EFAULT = 14, L_EEXIST = 17, L_EINVAL = 22, L_ENOSYS = 38, L_EMSGSIZE = 90, L_ENOBUFS = 105 };
 enum { L_SIGUSR1 = 10 };
 #define L_CLOEXEC 02000000
 #define L_NONBLOCK 04000
@@ -56,6 +56,11 @@ static int64_t now_ms(void)
 static void sys_close(int fd) { want("close", ul_call(NR_close, ul_imm(fd)), 0); }
 static void pair(int type, int p[2]) { want("socketpair", ul_call(NR_socketpair, ul_imm(AF_UNIX_), ul_imm(type | L_CLOEXEC), ul_imm(0), ul_out(p, 8)), 0); }
 
+/* sendmsg() of `data` with `n` bytes of control. */
+static int64_t send_raw(int fd, const char *data, void *control, uint32_t n, int flags)
+{
+	return ul_sendmsg(fd, &(struct ul_msghdr){ .iov = &(struct ul_iovec){ (void *)data, strlen(data) }, .iovlen = 1, .control = control, .controllen = n }, flags);
+}
 /* sendmsg() of `data` with one control message (none: type 0). */
 static int64_t send_with(int fd, const char *data, int level, int type, const void *c, uint32_t n, int flags)
 {
@@ -64,16 +69,16 @@ static int64_t send_with(int fd, const char *data, int level, int type, const vo
 
 	memcpy(ctl, &h, sizeof(h));
 	memcpy(ctl + sizeof(h), c, n);
-	return ul_call(NR_sendmsg, ul_imm(fd), ul_imm(0), ul_in(data, strlen(data)), type ? ul_in(ctl, UL_CMSG_SPACE(n)) : ul_imm(0), ul_imm(flags));
+	return send_raw(fd, data, type ? ctl : 0, type ? UL_CMSG_SPACE(n) : 0, flags);
 }
-static struct ul_msg msg;
+static struct ul_msghdr msg;
 static _Alignas(8) uint8_t control[8192];
 /* recvmsg() into buf (its string) and control. */
 static int64_t recv_with(int fd, char *buf, uint32_t size, uint32_t cn, int flags)
 {
-	memset(&msg, 0xff, sizeof(msg));
+	msg = (struct ul_msghdr){ .iov = &(struct ul_iovec){ buf, size - 1 }, .iovlen = 1, .control = cn ? control : 0, .controllen = cn, .flags = ~0u };
 	memset(control, 0xee, sizeof(control));
-	int64_t n = ul_call(NR_recvmsg, ul_imm(fd), ul_imm(0), ul_out(buf, size - 1), cn ? ul_out(control, cn) : ul_imm(0), ul_out(&msg, 12), ul_imm(flags));
+	int64_t n = ul_recvmsg(fd, &msg, flags);
 	buf[n > 0 ? (n < size ? n : size - 1) : 0] = 0;
 	return n;
 }
@@ -151,13 +156,21 @@ static int do_msg(void)
 	want("IP_PKTINFO", ul_call(NR_setsockopt, ul_imm(u), ul_imm(0), ul_imm(8), ul_in(&one, 4), ul_imm(4)), 0);
 	want("SO_TIMESTAMP", ul_call(NR_setsockopt, ul_imm(u), ul_imm(SOL_SOCKET_), ul_imm(29), ul_in(&one, 4), ul_imm(4)), 0);
 	struct { struct ul_cmsg h; int32_t ifindex; uint8_t src[4], dst[4], pad[4]; } info = { { 28, 0, 8 }, 0, { 127, 0, 0, 1 }, { 0 }, { 0 } };
-	want("sendmsg to a name with IP_PKTINFO", ul_call(NR_sendmsg, ul_imm(u), ul_in(&a, 16), ul_in("datagram", 8), ul_in(&info, 32), ul_imm(0)), 8);
+	want("sendmsg to a name with IP_PKTINFO", ul_sendmsg(u, &(struct ul_msghdr){ &a, 16, (struct ul_iovec[]){ { "data", 4 }, { 0, 0 }, { "gram", 4 } }, 3, &info, 32 }, 0), 8);
 	memset(buf, '#', sizeof(buf));
-	want("MSG_TRUNC: its whole length", ul_call(NR_recvmsg, ul_imm(u), ul_out(&from, 16), ul_out(buf, 4), ul_out(control, 256), ul_out(&msg, 12), ul_imm(L_TRUNC)), 8);
+	msg = (struct ul_msghdr){ &from, 16, &(struct ul_iovec){ buf, 4 }, 1, control, 256 };
+	want("MSG_TRUNC: its whole length", ul_recvmsg(u, &msg, L_TRUNC), 8);
 	want("cut to the buffer", memcmp(buf, "data#", 5), 0);
 	want("msg_name", msg.namelen == 16 && from.port == a.port && !memcmp(from.addr, a.addr, 4), 1);
 	want("a timestamp is left out, and said so", (msg.flags & (L_CTRUNC | L_TRUNC)) == (L_CTRUNC | L_TRUNC), 1);
 	want("IP_PKTINFO alone", msg.controllen == 32 && head().len == 28 && head().level == 0 && head().type == 8 && control[16 + 8] == 127, 1);
+	// A name longer than its buffer: cut to it, with its whole length.
+	want("send to a name", ul_sendmsg(u, &(struct ul_msghdr){ .name = &a, .namelen = 16, .iov = &(struct ul_iovec){ "n", 1 }, .iovlen = 1 }, 0), 1);
+	memset(&from, '#', sizeof(from));
+	msg = (struct ul_msghdr){ .name = &from, .namelen = 4, .iov = &(struct ul_iovec){ buf, 4 }, .iovlen = 1 };
+	want("receive with room for some of it", ul_recvmsg(u, &msg, 0), 1);
+	want("its length", msg.namelen, 16);
+	want("cut", from.port == a.port && from.addr[0] == '#', 1);
 	sys_close(u);
 
 	// TCP: MSG_TRUNC drops bytes and writes none; urgent data is not waited for.
@@ -171,7 +184,7 @@ static int do_msg(void)
 	want("no urgent data", recv_with(c, buf, sizeof(buf), 0, 1 /* MSG_OOB */), -L_EINVAL);
 	want("send", send_with(t, "dropkept", 0, 0, 0, 0, 0), 8);
 	memset(buf, '#', sizeof(buf));
-	want("drop four", ul_call(NR_recvmsg, ul_imm(c), ul_imm(0), ul_out(buf, 4), ul_imm(0), ul_out(&msg, 12), ul_imm(L_TRUNC)), 4);
+	want("drop four", ul_recvmsg(c, &(struct ul_msghdr){ .iov = &(struct ul_iovec){ buf, 4 }, .iovlen = 1 }, L_TRUNC), 4);
 	want("the buffer is not touched", memcmp(buf, "#####", 5), 0);
 	want("the rest", recv_with(c, buf, sizeof(buf), 0, 0) == 4 && !strcmp(buf, "kept"), 1);
 	sys_close(c);
@@ -194,19 +207,47 @@ static int do_msg(void)
 	for (int i = 0; i < 254; i++)
 		many[i] = p[0];
 	want("254 descriptors", send_with(s[0], "z", SOL_SOCKET_, SCM_RIGHTS_, many, sizeof(many), 0), -L_EINVAL);
-	want("too much control", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(control, 4097), ul_imm(0)), -L_ENOBUFS);
+	want("too much control", send_raw(s[0], "z", control, 4097, 0), -L_ENOBUFS);
 	struct ul_cmsg bad[2] = { { 40, 1, 1 }, { 0, 0, 0 } };
-	want("a length beyond its end", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(bad, 32), ul_imm(0)), -L_EINVAL);
+	want("a length beyond its end", send_raw(s[0], "z", bad, 32, 0), -L_EINVAL);
 	bad[0].len = ~0ull;
-	want("a length that wraps", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(bad, 32), ul_imm(0)), -L_EINVAL);
+	want("a length that wraps", send_raw(s[0], "z", bad, 32, 0), -L_EINVAL);
 	bad[0].len = 8;
-	want("a length below the header's", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(bad, 32), ul_imm(0)), -L_EINVAL);
-	want("a header cut short", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(bad, 12), ul_imm(0)), -L_EINVAL);
+	want("a length below the header's", send_raw(s[0], "z", bad, 32, 0), -L_EINVAL);
+	want("a header cut short", send_raw(s[0], "z", bad, 12, 0), -L_EINVAL);
 	want("MSG_ZEROCOPY, ignored as without SO_ZEROCOPY", send_with(s[0], "z", 0, 0, 0, 0, L_ZEROCOPY), 1);
 	want("its data", recv_with(s[1], buf, sizeof(buf), 0, 0) == 1 && buf[0] == 'z', 1);
 	want("the error queue is not waited for", recv_with(s[1], buf, sizeof(buf), 0, 0x2000), -L_EAGAIN);
-	want("no msg to fill in", ul_call(NR_recvmsg, ul_imm(s[1]), ul_imm(0), ul_out(buf, 4), ul_imm(0), ul_imm(0), ul_imm(L_DONTWAIT)), -L_EFAULT);
-	want("a real msghdr's address", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0x10000), ul_imm(0)), -L_EINVAL);
+	// The msghdr and its iovecs: pieces in order, none, and what is not in memory, refused before a message is taken.
+	char p1[4] = "###", p2[4] = "###", p3[4] = "###";
+	struct ul_iovec out[] = { { "ab", 2 }, { "", 0 }, { "cdef", 4 } }, in[] = { { p1, 1 }, { 0, 0 }, { p2, 3 }, { p3, 3 } };
+	want("send three pieces", ul_sendmsg(s[0], &(struct ul_msghdr){ .iov = out, .iovlen = 3 }, 0), 6);
+	msg = (struct ul_msghdr){ .namelen = 77, .iov = in, .iovlen = 4 };
+	in[3].base = (void *)0xfffffff0;
+	want("receive into an address outside", ul_recvmsg(s[1], &msg, L_DONTWAIT), -L_EFAULT);
+	in[3].base = 0;
+	want("... into NULL", ul_recvmsg(s[1], &msg, L_DONTWAIT), -L_EFAULT);
+	in[3].base = p3;
+	want("receive into four", ul_recvmsg(s[1], &msg, L_DONTWAIT), 6);
+	want("spread", !memcmp(p1, "a##", 4) && !memcmp(p2, "bcd", 4) && !memcmp(p3, "ef#", 4), 1);
+	want("namelen is left without a name", msg.namelen, 77);
+	want("send no pieces", ul_sendmsg(s[0], &(struct ul_msghdr){ 0 }, 0), 0);
+	want("receive the empty datagram", recv_with(s[1], buf, sizeof(buf), 0, L_DONTWAIT), 0);
+	static struct ul_iovec lots[1025];
+	for (int i = 0; i < 1025; i++)
+		lots[i] = (struct ul_iovec){ "i", i < 1024 };
+	want("1025 pieces", ul_sendmsg(s[0], &(struct ul_msghdr){ .iov = lots, .iovlen = 1025 }, 0), -L_EMSGSIZE);
+	want("1024 pieces", ul_sendmsg(s[0], &(struct ul_msghdr){ .iov = lots, .iovlen = 1024 }, 0), 1024);
+	want("receive some of them", recv_with(s[1], buf, 5, 0, L_DONTWAIT) == 4 && !strcmp(buf, "iiii") && (msg.flags & L_TRUNC), 1);
+	static char big[1 << 20];
+	want("more than 1 MiB", ul_sendmsg(s[0], &(struct ul_msghdr){ .iov = (struct ul_iovec[]){ { big, sizeof(big) }, { "x", 1 } }, .iovlen = 2 }, 0), -L_E2BIG);
+	want("pieces at NULL", ul_sendmsg(s[0], &(struct ul_msghdr){ .iovlen = 1 }, 0), -L_EFAULT);
+	want("control at NULL", ul_sendmsg(s[0], &(struct ul_msghdr){ .controllen = 16 }, 0), -L_EFAULT);
+	want("a negative namelen", ul_sendmsg(s[0], &(struct ul_msghdr){ .name = buf, .namelen = ~0u }, 0), -L_EINVAL);
+	want("no msghdr", ul_sendmsg(s[0], 0, 0) == -L_EFAULT && ul_recvmsg(s[1], 0, 0) == -L_EFAULT, 1);
+	want("sendmsg as a system call", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0x10000), ul_imm(0)), -L_ENOSYS);
+	want("recvmsg as a system call", ul_call(NR_recvmsg, ul_imm(s[1]), ul_imm(0x10000), ul_imm(0)), -L_ENOSYS);
+	want("nothing is left", recv_with(s[1], buf, sizeof(buf), 0, L_DONTWAIT), -L_EAGAIN);
 	want("not a socket", send_with(p[1], "z", 0, 0, 0, 0, 0), -88 /* ENOTSOCK */);
 	return done("msg");
 }
@@ -513,7 +554,7 @@ static int do_blocked(const char *mode)
 		struct { uint16_t family; char path[12]; } n = { AF_UNIX_, "\0kw-dgram" };
 		int to = ul_call(NR_socket, ul_imm(AF_UNIX_), ul_imm(DGRAM), ul_imm(0)), from = ul_call(NR_socket, ul_imm(AF_UNIX_), ul_imm(DGRAM), ul_imm(0));
 		want("bind", ul_call(NR_bind, ul_imm(to), ul_in(&n, sizeof(n)), ul_imm(sizeof(n))), 0);
-		while ((r = ul_call(NR_sendmsg, ul_imm(from), ul_in(&n, sizeof(n)), ul_in("x", 1), ul_imm(0), ul_imm(0))) > 0)
+		while ((r = ul_sendmsg(from, &(struct ul_msghdr){ .name = &n, .namelen = sizeof(n), .iov = &(struct ul_iovec){ "x", 1 }, .iovlen = 1 }, 0)) > 0)
 			;
 	} else if (!strcmp(mode, "epoll")) {
 		struct ul_epoll_event e;

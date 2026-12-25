@@ -127,16 +127,18 @@ export const WASI_MEMORY = { module: "env", name: "memory" } as const;
  * it. `v0` may still change without another name.
  */
 export const LINUX_MODULE = "unkernel_linux_v0";
-export const LINUX_FUNCTIONS = ["syscall", "spawn", "sigaction", "sigtake", "start_info"];
+export const LINUX_FUNCTIONS = ["syscall", "sendmsg", "recvmsg", "spawn", "sigaction", "sigtake", "start_info"];
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
 const LINUX_MAX = 1 << 20;
 /** struct ul_action's op that opens a path. */
 const ACTION_OPEN = 3;
-const SYS_dup3 = 24, SYS_close = 57;
+const SYS_dup3 = 24, SYS_close = 57, SYS_sendmsg = 211, SYS_recvmsg = 212;
+/** The most iovecs one message has (Linux's UIO_MAXIOV), and the size of its longest name (struct sockaddr_storage). */
+const IOV_MAX = 1024, NAME_MAX = 128;
 /** struct ul_spawn's flags that give the process a uid, gid or groups (all three; the groups), and the most groups (kwwasi.c GROUPS_MAX). */
 const SPAWN_IDS = 16 | 32 | 64, SPAWN_GROUPS = 64, GROUPS_MAX = 65536;
 /** Linux errno values this side gives itself. */
-const EBIG = 7, EFAULT = 14, EINVAL = 22;
+const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -1017,6 +1019,10 @@ class Program {
 		return {
 			// (u32 nr, u32 n, const struct ul_arg args[n]: u32 kind, u32 len, u64 value) -> i64
 			syscall: (nr: number, n: number, args: number) => this.#syscall(nr >>> 0, n >>> 0, args >>> 0),
+			// (i32 fd, const struct ul_msghdr *, u32 flags) -> i32 bytes
+			sendmsg: (fd: number, msg: number, flags: number) => this.#sendmsg(fd, msg >>> 0, flags),
+			// (i32 fd, struct ul_msghdr *, u32 flags) -> i32 bytes
+			recvmsg: (fd: number, msg: number, flags: number) => this.#recvmsg(fd, msg >>> 0, flags),
 			// (const struct ul_spawn *) -> i32 pid
 			spawn: (ptr: number) => this.#spawn(ptr >>> 0),
 			// (u32 signal, u32 how: 0 default, 1 ignore, 2 catch) -> i32
@@ -1039,6 +1045,8 @@ class Program {
 	}
 
 	#syscall(nr: number, n: number, args: number): Maybe<bigint> {
+		// Functions of their own: their msghdr has pointers, and R_SYSCALL's arguments for them are not Linux's.
+		if (nr === SYS_sendmsg || nr === SYS_recvmsg) return BigInt(-ENOSYS);
 		if (n > 6) return BigInt(-EINVAL);
 		if (!this.#inside(args, n * 16)) return BigInt(-EFAULT);
 		const u8 = this.#u8, dv = this.#dv;
@@ -1080,6 +1088,76 @@ class Program {
 			if (nr === SYS_close) this.#preopens.delete(imm[0]!);
 			else if (nr === SYS_dup3) this.#preopens.delete(imm[1]!);
 			return v.getBigInt64(0, true);
+		});
+	}
+
+	/**
+	 * struct ul_msghdr, a wasm32 msghdr: u32 name, namelen, iov, iovlen,
+	 * control, controllen, flags; an iovec is u32 base, len. Everything is
+	 * checked before the call, so that no message is taken and then lost. A
+	 * negative errno if it is not one; `size`: the data's.
+	 */
+	#msghdr(ptr: number): number | { name: number; namelen: number; iovs: Array<[number, number]>; size: number; control: number; controllen: number } {
+		if (!this.#inside(ptr, 28)) return -EFAULT;
+		const dv = this.#dv, u32 = (i: number) => dv.getUint32(ptr + i * 4, true);
+		const name = u32(0), iov = u32(2), iovlen = u32(3), control = u32(4), controllen = u32(5);
+		if (name && u32(1) > 0x7fffffff) return -EINVAL;
+		const namelen = name ? Math.min(u32(1), NAME_MAX) : 0;
+		if (iovlen > IOV_MAX) return -EMSGSIZE;
+		if (!this.#inside(iov, iovlen * 8)) return -EFAULT;
+		const iovs = this.#iovs(iov, iovlen), size = iovs.reduce((s, [, l]) => s + l, 0);
+		if (namelen + size + controllen > LINUX_MAX) return -EBIG;
+		if (!this.#inside(name, namelen) || !iovs.every(([p, l]) => this.#inside(p, l))) return -EFAULT;
+		if (control && !this.#inside(control, controllen)) return -EFAULT;
+		return { name, namelen, iovs, size, control, controllen };
+	}
+
+	/** sendmsg() as kwwasi's R_SYSCALL has it: fd, in name, in data, in control, flags. */
+	#sendmsg(fd: number, ptr: number, flags: number): Maybe<number> {
+		const m = this.#msghdr(ptr);
+		if (typeof m === "number") return m;
+		const u8 = this.#u8, req = new Enc(88).u32(SYS_sendmsg).u32(5).u32(0).u32(0).u64(BigInt(fd));
+		// Kind 1 (in), or 0 for NULL.
+		req.u32(m.name ? 1 : 0).u32(m.namelen).u64(0n).u32(1).u32(m.size).u64(0n).u32(m.control ? 1 : 0).u32(m.controllen).u64(0n);
+		req.u32(0).u32(0).u64(BigInt(flags));
+		const data = m.iovs.map(([p, l]) => u8.subarray(p, p + l));
+		if (m.name) data.unshift(u8.subarray(m.name, m.name + m.namelen));
+		if (m.control) data.push(u8.subarray(m.control, m.control + m.controllen));
+		return then(this.#call(R_SYSCALL, req, data), (r) => r.linux ? -r.linux : this.#u32(r) | 0);
+	}
+
+	/** recvmsg(): fd, out name, out data, out control, out u32 namelen, controllen, flags, then flags. */
+	#recvmsg(fd: number, ptr: number, flags: number): Maybe<number> {
+		const m = this.#msghdr(ptr);
+		if (typeof m === "number") return m;
+		const req = new Enc(104).u32(SYS_recvmsg).u32(6).u32(0).u32(0).u64(BigInt(fd));
+		// Kind 2 (out), or 0 for NULL.
+		req.u32(m.name ? 2 : 0).u32(m.namelen).u64(0n).u32(2).u32(m.size).u64(0n).u32(m.control ? 2 : 0).u32(m.controllen).u64(0n);
+		req.u32(2).u32(12).u64(0n).u32(0).u32(0).u64(BigInt(flags));
+		return then(this.#call(R_SYSCALL, req), (r) => {
+			if (r.linux) return -r.linux;
+			const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength), mem = this.#u8, dv = this.#dv;
+			let at = 8;
+			const next = () => {
+				const len = v.getUint32(at, true), b = r.data.subarray(at + 4, at + 4 + len);
+				at += 4 + len;
+				return b;
+			};
+			if (m.name) mem.set(next(), m.name);
+			const data = next();
+			let put = 0;
+			for (const [p, l] of m.iovs) {
+				if (put >= data.length) break;
+				mem.set(data.subarray(put, put + l), p);
+				put += l;
+			}
+			if (m.control) mem.set(next(), m.control);
+			// The lengths and flags, after the rest: `at` is past their size.
+			at += 4;
+			if (m.name) dv.setUint32(ptr + 4, v.getUint32(at, true), true);
+			dv.setUint32(ptr + 20, v.getUint32(at + 4, true), true);
+			dv.setUint32(ptr + 24, v.getUint32(at + 8, true), true);
+			return this.#u32(r) | 0;
 		});
 	}
 
