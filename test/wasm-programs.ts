@@ -28,6 +28,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WASI } from "node:wasi";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance } from "../js/node.ts";
+import { TRAP, v8 } from "./wasi/engines.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
@@ -50,7 +51,8 @@ cc("aarch64-linux-musl", "guest/src/kwprog.c", "kwprog");
 cc("aarch64-linux-musl", "guest/src/kwwasi.c", "kwwasi");
 cc("aarch64-linux-musl", "test/wasi/latency.c", "latency");
 for (const t of ["hello", "cat", "calls", "prog", "compute"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
-execFileSync(wasmAs, [path.join(root, "test/wasi/features.wat"), "-all", "--disable-custom-descriptors", "-o", path.join(dir, "features.wasm")]);
+writeFileSync(path.join(dir, "features.wat"), readFileSync(path.join(root, "test/wasi/features.wat"), "utf8").replace(/;;@legacy[^]*?;;@end/, ""));
+execFileSync(wasmAs, [path.join(dir, "features.wat"), "-all", "--disable-custom-descriptors", "-o", path.join(dir, "features.wasm")]);
 execFileSync(wasmAs, [path.join(root, "test/wasi/catch.wat"), "--enable-exception-handling", "-o", path.join(dir, "catch.wasm")]);
 writeFileSync(path.join(dir, "bad.wasm"), "not a module");
 // (import "env" "f" (func)), and an empty _start.
@@ -217,13 +219,14 @@ try {
 	await healthy("the kills");
 
 	// 5. Traps end the program alone.
-	for (const [how, stderr] of [["trap", "wasm trap: unreachable"], ["oob", "wasm trap: memory access out of bounds"], ["div", "wasm trap: divide by zero"],
-		...["deep", "deep stat /etc/hostname", "deep stat /proc/self/status", "deep write > /tmp/out"].map((how) => [how, "Maximum call stack size exceeded"])] as [string, string][])
+	for (const [how, stderr] of [["trap", TRAP.unreachable], ["oob", TRAP.bounds], ["div", TRAP.division],
+		...["deep", "deep stat /etc/hostname", "deep stat /proc/self/status", "deep write > /tmp/out"].map((how) => [how, TRAP.stack])] as [string, string][])
 		await check(`a program's trap: ${how}`, `$P $W/prog.wasm ${how}; exit $?`, { code: 134, stderr: new RegExp(`^kwwasi: /root/w/prog.wasm: ${stderr}\n$`) });
-	// exit_group() (all of do_exit()) at depths up to where the stack ends.
+	// exit_group() (all of do_exit()) at depths up to where the stack ends, which in other engines than V8 is not
+	// at the same depth every time: there the program may trap, but not the kernel.
 	await check("an exit from any depth of the stack",
 		"lo=0; hi=100000; while [ $((hi-lo)) -gt 1 ]; do m=$(((lo+hi)/2)); $P $W/prog.wasm deep exit $m 2>/dev/null; case $? in 7) lo=$m;; 134) hi=$m;; *) echo bad;; esac; done; " +
-		"n=$((lo-60)); while [ $n -lt $lo ]; do $P $W/prog.wasm deep exit $n; [ $? = 7 ] || echo bad $n; n=$((n+1)); done; echo ok", { stdout: "ok\n" });
+		`n=$((lo-60)); while [ $n -lt $lo ]; do $P $W/prog.wasm deep exit $n; case $? in ${v8 ? "7" : "7|134"}) ;; *) echo bad $n;; esac; n=$((n+1)); done 2> /dev/null; echo ok`, { stdout: "ok\n" });
 	await healthy("the traps");
 
 	// 6. What is refused.

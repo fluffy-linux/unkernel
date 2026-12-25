@@ -8,6 +8,7 @@
 // with the test's own options and environment, and launch.mjs's.
 import { registerHooks } from "node:module";
 
+process.env.UNKERNEL_TEST_BROWSER = process.env.KW_BROWSER ?? "chromium";
 registerHooks({
 	resolve(specifier, context, next) {
 		if (/(^|\/)js\/node\.ts$/.test(specifier)) return { url: new URL("./node.mjs", import.meta.url).href, shortCircuit: true };
