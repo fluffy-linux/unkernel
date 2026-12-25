@@ -55,7 +55,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
-       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi] [--wasm-programs]
+       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi] [--wasm-programs[=binfmt]]
        [--restore FILE]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -261,12 +261,13 @@ program. It needs vsock, and kwwasi registered in
 the guest (the kw layer's /usr/lib/kw/rc does it at boot, also in the base
 shell).
 
---wasm-programs (experimental) gives the guest /dev/kwprog, through which root
-runs a WASI program (preview 1, one thread) on its process's own stack in the
-kernel (guest/src/kwprog.c, not in the images), with system calls well under a
-microsecond instead of --wasi's tens. One CPU, no --worker. A program that
-computes without calling kw_prog.poll() stops the guest meanwhile, and a
-snapshot is refused while one runs.
+--wasm-programs (experimental) gives the guest /dev/kwprog, through which a
+WASI program (one thread) runs on its process's own stack in the kernel, with
+system calls well under a microsecond instead of --wasi's tens: one that has
+KWWASI_RUN=direct in its environment, or with --wasm-programs=binfmt every one
+that has not KWWASI_RUN=worker. What cannot run so (threads) needs --wasi. One
+CPU, no --worker. A program that computes without calling kw_prog.poll() stops
+the guest meanwhile, and a snapshot is refused while one runs.
 
 --shm gives the guest kwshm (/dev/kwshm: guest programs export shmem files to
 the host, which reads and writes their pages in place; the SDK's vm.shm). The
@@ -733,7 +734,7 @@ try {
 		camera: camera.option,
 		vsock: !flag("no-vsock"),
 		shm: flag("shm"),
-		wasmPrograms: flag("wasm-programs"),
+		wasmPrograms: flag("wasm-programs=binfmt") ? "binfmt" as const : flag("wasm-programs"),
 		serial: flag("serial") ? { attach: [new FakeSerialBackend()] } : undefined,
 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,

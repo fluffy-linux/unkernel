@@ -279,15 +279,18 @@ export interface CreateKernelOptions {
 	shm?: boolean;
 	/**
 	 * Experimental: /dev/kwprog, through which a guest process runs a
-	 * WebAssembly program (WASI preview 1, one thread) on its own stack in
-	 * the kernel, so that its system calls are direct calls (prog.ts). One
+	 * WebAssembly program (WASI preview 1 or 0, one thread) on its own stack
+	 * in the kernel, so that its system calls are direct calls (prog.ts). One
 	 * CPU and the kernel on this thread only (no worker mode). A program
 	 * that computes without a system call or kw_prog.poll() stops the whole
-	 * guest meanwhile, and a snapshot is refused while one runs. Default
-	 * false: no device. Programs run through serveWasiPrograms() do not
-	 * need it.
+	 * guest meanwhile, and a snapshot is refused while one runs. "binfmt":
+	 * the guest also runs executable .wasm files this way (KWWASI_RUN=worker
+	 * in a program's environment: not that one); what cannot run so goes to
+	 * serveWasiPrograms(), if that is there. true: only with
+	 * KWWASI_RUN=direct. Default false: no device, and every program needs
+	 * serveWasiPrograms().
 	 */
-	wasmPrograms?: boolean;
+	wasmPrograms?: boolean | "binfmt";
 	/**
 	 * Serial ports (kwserial, serial.ts): the guest gets /dev/ttyACM0 to
 	 * ttyACM3 (or `ports` of them), and `serial` on the instance attaches a
@@ -1356,7 +1359,7 @@ export async function bootLocalKernel(
 	}
 	const initArgs = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts)
-		+ (opts.aslr ? " kw.aslr=1" : "");
+		+ (opts.aslr ? " kw.aslr=1" : "") + (opts.wasmPrograms === "binfmt" ? " kw.wasi=direct" : "");
 	const cmdline = kernelArg(initArgs, codeCacheArg(opts.codeCacheMiB));
 
 	let tailscale: TailscaleClient | undefined;

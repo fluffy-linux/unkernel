@@ -114,7 +114,7 @@ mkdir -p "$layer"/{data,etc/profile.d,usr/bin,usr/sbin,usr/lib/kw}
 # libc for all; `kwbox TOOL ARGS`), each tool's source an object with its
 # main renamed. vtest-bridge is the guest GL forwarder (.agents/gl.md):
 # vtest clients to the host's renderer over kwvsock. binfmt_misc cannot
-# pass a TOOL, so kwwasi has a link of its own (relative: the layer is at
+# pass a TOOL, so kwwasi has links of its own (relative: the layer is at
 # / in a distro's root).
 tools=(kwvsock kwshm kwtty kw9p kwwasi kwcmd kwhotplug)
 obj="$out/kwbox-obj"
@@ -130,6 +130,7 @@ done
 rm -rf "$obj"
 ln -s /kw/layer/usr/bin/kwbox "$stage/usr/bin/kwbox"   # for the base shell
 ln -s ../../bin/kwbox "$layer/usr/lib/kw/kwwasi"
+ln -s ../../bin/kwbox "$layer/usr/lib/kw/kwprog"
 install_tree "$src/rootfs" "$layer"
 # Guest Vulkan's ICD (vk/icd/build.sh, .agents/vk.md): the Vulkan loader's
 # driver for the SDK's `vk` option, in the layer for the reason vtest-bridge

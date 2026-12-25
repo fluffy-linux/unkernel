@@ -53,7 +53,11 @@ echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
 d=/proc/sys/fs/binfmt_misc
 if [ -d $d ] && { mountpoint -q $d || mount -t binfmt_misc binfmt_misc $d 2>/dev/null; } &&
 	[ -x /usr/lib/kw/kwwasi ] && [ ! -e $d/wasi ]; then
-	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/kwwasi:P' > $d/register
+	c=
+	read -r c 2>/dev/null < /proc/cmdline
+	i=kwwasi
+	case " $c " in *' kw.wasi=direct '*) i=kwprog ;; esac
+	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/'$i':P' > $d/register
 fi
 dev() {
 	g=$1 m=$2
