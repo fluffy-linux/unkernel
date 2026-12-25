@@ -100,8 +100,9 @@ const unbase64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s)
  * another thread compiles then has at most its own hints read, which change
  * the order of its code and no result (a malformed section is ignored).
  * Without the flag (browsers, other versions) programs are only slower.
+ * @internal
  */
-const compileProgram = (bytes: Uint8Array): Promise<WebAssembly.Module> => compilePreemptible(bytes as Uint8Array<ArrayBuffer>, yieldToEventLoop, (own) => {
+export const compileProgram = (bytes: Uint8Array): Promise<WebAssembly.Module> => compilePreemptible(bytes as Uint8Array<ArrayBuffer>, yieldToEventLoop, (own) => {
 	const node = typeof process === "undefined" ? undefined : process;
 	const wanted = node?.versions?.v8?.startsWith("13.6.") && !/wasm[-_]branch[-_]hinting/.test(`${node.execArgv} ${node.env?.NODE_OPTIONS}`); // else as the user has it
 	const v8 = wanted ? node!.getBuiltinModule?.("node:v8") : undefined;
