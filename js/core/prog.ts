@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// kwprog's host side (experimental): guest programs that are WebAssembly
+// kwprog's host side: guest programs that are WebAssembly
 // modules and run on their task's own stack in the kernel (kernel:
 // arch/wasm/kernel/kwprog.c, whose top describes the whole).
 //

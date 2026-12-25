@@ -1250,10 +1250,10 @@ parts that are easy to get wrong.
 - `test/wasi-binfmt.ts` (`--messages` forces the fallback; state and
   numbers in status.md).
 
-## Programs on their task's stack (experimental; `js/core/prog.ts`)
+## Programs on their task's stack (`js/core/prog.ts`)
 
-- `createKernel({ wasmPrograms })` (CLI `--wasm-programs[=binfmt]`) offers
-  the kernel's `/dev/kwprog`, to every user: a guest process gives it a
+- `createKernel()` offers the kernel's `/dev/kwprog`, to every user, but for
+  `wasmPrograms: false` (CLI `--no-wasm-programs`, the page's `?wasmprog=0`): a guest process gives it a
   WASI module and becomes that program, which runs in the kernel's thread on
   the task's own JSPI stack (the design is at the top of
   `arch/wasm/kernel/kwprog.c`). Inline and in worker mode, with one CPU or
@@ -1276,13 +1276,16 @@ parts that are easy to get wrong.
 - With several CPUs a program stays on the CPU it started on
   (kernel/smp.md, Programs on their task's stack).
 - The carrier is kwwasi (`direct()` in `guest/src/kwwasi.c`), with all its
-  knobs. `KWWASI_RUN=direct` in a program's environment selects this path,
-  `worker` the other one, which is the default; `wasmPrograms: "binfmt"`
-  adds `kw.wasi=direct` to the command line, for which the kw layer's rc
-  registers `/usr/lib/kw/kwprog` (the same program, direct by default)
-  with binfmt_misc. A program that LOAD or RUN refuses (threads, other
-  imports, no memory, no device) goes to a worker without a word;
-  `KWWASI_RUN=direct-only` makes that an error. `guest/src/kwprog.c` is a
+  knobs, and takes this path where the device is; `KWWASI_RUN=worker` in a
+  program's environment selects the other one. A program that LOAD or RUN
+  refuses (threads, other imports, no memory, no device) goes to a worker
+  without a word, if `serveWasiPrograms()` is there;
+  `KWWASI_RUN=direct-only` makes that an error. A guest resumed from a
+  snapshot has the device it had; where it is not offered now, the host
+  refuses every module, so that all go to workers. Nothing chooses the
+  worker for a program because it computes much: what the fuel costs an
+  interpreter (status.md) is not known before it runs, the worker costs
+  every file call more, and a program cannot move once it has begun. `guest/src/kwprog.c` is a
   minimal carrier for tests, in no image.
 - No JavaScript frame may lie between the kernel and the program, or JSPI
   could not suspend them. So the program's imports are the exports of a
@@ -1335,13 +1338,16 @@ parts that are easy to get wrong.
   `prog-fuel.wat` calls `kw_prog_poll` and sets the next lot for a poll about
   every 0.15 ms by the clock. A loop's counter must never start anew within
   its function (loops in loops that each end early would never poll), and
-  what a counter holds goes back to `$fuel` before calls and returns.
+  what a counter holds goes back to `$fuel` when its loops are left. Loops
+  without calls have one (but in functions over 32 KiB), and refill in a loop
+  put around them, with their locals saved in globals: a call among the
+  loop's own code makes Firefox and WebKit keep its values in memory.
 - `/dev/kwprog` is open to every user, so a module is hostile until refused.
   It fails closed (ENOEXEC, and kwwasi runs it in a worker) on whatever it
   has no rule for; on 64-bit memories and tables, shared tables, struct and
   array types (V8's own heap), tables and globals of `exnref`; and beyond
   the limits at the file's top: tables of 2^18 elements together, a function
-  of 512 KiB, locals and operands times branches (Liftoff's time to compile
+  of 512 KiB (768 as rewritten), locals and operands times branches (Liftoff's time to compile
   one, in this thread, when it is first called), sections before the code.
   An opcode that a new V8 accepts is refused until the tables have it;
   `test/wasm-preempt.ts` lists those.

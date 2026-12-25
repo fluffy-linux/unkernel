@@ -2798,7 +2798,7 @@ script but the next one's.
 `programs.mjs` (`pnpm test:web-programs`, with `ZIG=path/to/zig-0.16`; no
 internet; built page) runs WASI programs in the page both ways, on their
 task's stack and in workers: in worker mode on one and two CPUs, inline, over
-plain http from this machine's address, by binfmt_misc, without the device, and in an
+plain http from this machine's address, by their name, without the device, and in an
 engine that lacks multi-memory; first `/prog-probe.html`, a page that says
 what of the programs' needs an engine has (open it in any browser; no
 kernel). `--bench` prints times instead. `sdk/run.mjs` runs the SDK's own
@@ -2843,7 +2843,7 @@ web/test/autosuspend.test.ts web/test/stats.test.ts`).
   Collecting freed modules). On an iPhone the JIT row of System's Environment
   should show `collected` keeping up with `freed`, uncollected modules in
   the hundreds, and `refused` 0. Not yet measured on a phone.
-- WASI programs on their task's stack (js.md; `?wasmprog=1`) run in
+- WASI programs on their task's stack (js.md; `?wasmprog=0`: none) run in
   Chromium 161, Firefox 162 and Playwright's WebKit 27.2 (2026-12-25; Safari
   itself not tried): all have JSPI across instances and multi-memory, and
   none suspends across a JavaScript frame. Chromium's page thread
