@@ -541,6 +541,9 @@ static int do_refused(void)
 			sys_close(fd);
 		if (close(fd) == 0)
 			want("WASI's close", fd, -1);
+		uint8_t raw[8] = { fd, fd >> 8, 0, 0, 1 | 4 /* POLLIN, POLLOUT */ };
+		want("ppoll", ul_call(NR_ppoll, ul_inout(raw, 8), ul_imm(1), ul_imm(0), ul_imm(0), ul_imm(8)), 1);
+		want("its fd, POLLNVAL", raw[0] == (fd & 255) && raw[1] == fd >> 8 && raw[6] == 0x20, 1);
 	}
 	want("kwwasi's descriptors", kept >= 3, 1);
 	want("still served", ul_syscall(NR_getpid, 0, 0), info.pid);

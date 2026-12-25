@@ -112,8 +112,8 @@
  * - Descriptors are one set: the program's WASI descriptors are this
  *   process's, number for number, so a socket from R_SYSCALL works with
  *   fd_read, fd_write and poll_oneoff, and a WASI one in a system call. This
- *   process's own (own[]) are EBADF there, for fd_close and fd_renumber,
- *   and as a child's. Descriptors that WASI makes are close-on-exec.
+ *   process's own (own[]) are EBADF there, for WASI's calls (with or without
+ *   this module), and as a child's. Descriptors that WASI makes are close-on-exec.
  * - Paths: descriptor 3 is "/", every path on it is from "/", and KWWASI_CWD
  *   does not apply: no guess, as START told the program its cwd, against
  *   which it makes a relative path absolute (wasi-libc: chdir(cwd) first).
@@ -239,6 +239,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -343,6 +344,12 @@ static _Atomic uint8_t own[OWN_MAX];
 static int own_fd(int fd)
 {
 	return fd >= 0 && fd < OWN_MAX && own[fd];
+}
+
+/* What to poll() for a descriptor the program names: one that is not open (POLLNVAL) for kwwasi's own. */
+static int poll_fd(int fd)
+{
+	return own_fd(fd) ? INT32_MAX : fd;
 }
 
 /* The program imports the Linux module (OP_LINUX). */
@@ -1484,11 +1491,13 @@ static int do_syscall(struct req *r, struct buf *out)
 			return ENOMEM;
 		if (v[1])
 			memcpy(pf, p[0], v[1] * sizeof(*pf));
-		for (uint64_t i = 0; i < v[1]; i++)
+		for (uint64_t i = 0; i < v[1]; i++) {
+			pf[i].fd = poll_fd(pf[i].fd);
 			pf[i].revents = 0;
+		}
 		ret = wait_fds(pf, v[1], ns);
-		if (v[1])
-			memcpy(p[0], pf, v[1] * sizeof(*pf));
+		for (uint64_t i = 0; i < v[1]; i++)
+			memcpy(p[0] + i * sizeof(*pf) + offsetof(struct pollfd, revents), &pf[i].revents, sizeof(pf[i].revents));
 		free(pf);
 		break;
 	}
@@ -1740,6 +1749,14 @@ static void linux_enter(void)
 	sigprocmask(SIG_UNBLOCK, &chld, NULL);
 }
 
+/* Does a WASI request name a descriptor of kwwasi's own? It is the first word of all but some, the second too of those with two. R_POLL has a list (poll_fd()). */
+static int names_own(uint32_t op, struct req r)
+{
+	if (op == R_POLL || op == R_SPAWN || op >= R_SYSCALL)
+		return 0;
+	return own_fd(ru32(&r)) || ((op == R_RENAMEAT || op == R_LINKAT || op == R_RENUMBER) && own_fd(ru32(&r)));
+}
+
 /* One request; the result goes to `out` (after the errno word). */
 static int serve(uint32_t op, struct req *r, struct buf *out)
 {
@@ -1748,6 +1765,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 
 	if (op >= R_SYSCALL && !linux_mode)
 		return ENOSYS;
+	if (names_own(op, *r))
+		return EBADF;
 #define SYS(x) do { if ((x) < 0) e = errno; } while (0)
 	switch (op) {
 	case R_READ:
@@ -1807,8 +1826,6 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	case R_CLOSE: {
 		int fd = ru32(r);
 
-		if (own_fd(fd))
-			return EBADF;
 		SYS(close(fd));
 		forget_kind(fd);
 		if (!e && fd == virt_fd)
@@ -1969,7 +1986,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 			return EINVAL;
 		p = calloc(n + 2, sizeof(*p)); /* and wait_fds()'s two */
 		for (uint32_t i = 0; i < n; i++) {
-			p[i].fd = ru32(r);
+			p[i].fd = poll_fd(ru32(r));
 			p[i].events = ru32(r);
 		}
 		int k = wait_fds(p, n, timeout < 0 ? -1 : timeout * 1000000ll);
@@ -1985,8 +2002,6 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	case R_RENUMBER: {
 		int from = ru32(r), to = ru32(r);
 
-		if (own_fd(from) || own_fd(to))
-			return EBADF;
 		/* As R_OPENAT's: only standard descriptors are for a spawned child. */
 		if (from == to ? fcntl(from, F_GETFD) < 0 : dup3(from, to, linux_mode && to > 2 ? O_CLOEXEC : 0) < 0) {
 			e = errno;

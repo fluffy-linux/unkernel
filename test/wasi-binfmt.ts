@@ -185,6 +185,7 @@ try {
 	await check("nonblocking stdin, an empty pipe: EAGAIN", "sleep 0.3 | /root/work/calls.wasm nbread", { stdout: "EAGAIN\n", code: 0 });
 	await check("nonblocking stdin, a pipe with data", "printf hi | { sleep 0.3; /root/work/calls.wasm nbread; }", { stdout: "read 2\n", code: 0 });
 	await check("nonblocking stdin, a tty: EAGAIN", "/root/work/calls.wasm nbread < /dev/console", { stdout: "EAGAIN\n", code: 0 });
+	await check("kwwasi's own descriptors are EBADF in every call", "cd / && timeout -s KILL 10 /root/work/calls.wasm own", { stdout: "own ok\n", code: 0 });
 	await check("SIGPIPE", "/root/work/cat.wasm /dev/zero | head -c 100000 | wc -c", { stdout: "100000\n", code: 0 });
 	await until(quiet, 2000, "no program and no busy worker");
 	console.log(`ok   instances dropped (stats ${JSON.stringify(wasi.stats)})`);
