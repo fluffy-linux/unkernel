@@ -39,7 +39,27 @@ work, so compare within the table only; on the task's stack / kwwasi):
 | worker, 2 CPUs | 1.67 / 46.3 | 0.33 / 34.3 | 0.14 / 39.4 | 10.2 / 0.5 | 9.0 / 0.5 |
 | worker, 4 CPUs | 1.53 / 40.2 | 0.27 / 37.9 | 0.14 / 36.9 | 15.8 / 0.5 | 11.5 / 0.6 |
 
-Open: browsers, threads, signal handlers, snapshots while one runs, a program
+In browsers (`?wasmprog=1`; web.md, Browser tests and Engines) the SDK's
+tests pass in Chromium 161.0.8219.4 and Firefox 162.0.1, and Playwright's WebKit 27.2
+but for what is said below. In Chromium's page (`web/test/programs.mjs --bench`,
+2026-12-25, Ryzen 9 9950X3D, load average 18; on the task's stack / kwwasi):
+
+| | stat(), µs | pread() of 16 bytes, µs | write() of 1 byte, µs | read, 64 KiB, GB/s | write, 64 KiB, GB/s |
+| --- | --- | --- | --- | --- | --- |
+| worker, 1 CPU | 1.27 / 57.2 | 0.38 / 45.5 | 0.24 / 41.6 | 23.5 / 0.5 | 19.3 / 0.6 |
+| worker, 2 CPUs | 1.87 / 41.8 | 0.44 / 48.4 | 0.25 / 38.1 | 16.7 / 0.6 | 12.5 / 0.6 |
+| inline, 1 CPU | 1.04 / 19.6 | 0.29 / 19.8 | 0.17 / 19.7 | 25.8 / 0.8 | 20.1 / 0.9 |
+
+The rewriter costs numeric loops 0-7 % there, others 14-27 %. Without
+its branch hints a matrix product takes 2.4 times as long as unrewritten: so in WebKit
+(2.2) and Firefox (3.0, and 1.6 for mandel), which do not use them. A module of
+9.9 MB takes 0.13-0.3 s to rewrite, in steps. A module written to stall
+the guest delays another process by at most 59 ms in Chromium, 73 in Firefox,
+and in WebKit 393 (it compiles a large function when that is first called).
+Open there: Safari itself and phones; WebKit without a JIT (as Safari on plain
+http) runs programs, a stat() taking 33 µs, but the tests time out.
+
+Open: threads, signal handlers, snapshots while one runs, a program
 that could leave its CPU. A guest that runs out of memory may
 thrash for minutes before its OOM killer acts, whatever runs in it.
 
@@ -132,8 +152,11 @@ per-module choice. The rest was measured on the riscv64 guest
   thread asleep in Atomics.wait takes tens of µs to wake; spinning avoids
   that.
 Open:
-- Browsers: `js/web/wasi.ts` and its entry are written and the build
-  inlines them, but no browser has run them.
+- Browsers: `test/wasi-binfmt.ts` passes in Chromium, Firefox and WebKit
+  (web.md, Browser tests; 2026-12-25), shared and by messages, threads
+  included, but for its limit on the time of small requests beside a busy
+  guest, which a loaded machine breaks in Node too, and over plain http two
+  checks of the clocks, whose steps are 0.1-1 ms there. Not tried: Safari, phones.
 - The shared path's spin keeps the program's thread busy up to 200 µs per
   request it waits on; not measured on a phone or a host with few cores.
 - A busy guest stalls every request (2026-11-18, riscv64 guest): one
@@ -189,7 +212,7 @@ Open:
 - wasi-threads: the test runs only Zig's std.Thread (`test/wasi/threads.zig`;
   zig 0.16's wasi-libc has no pthreads). Rust 1.98 `wasm32-wasip1-threads`
   programs ran by hand (std::thread and its sync types, rayon, tokio;
-  2026-11-27); wasi-sdk builds have not been tried, nor threads in a browser. A thread's
+  2026-11-27); wasi-sdk builds have not been tried. A thread's
   fd_close of the preopen or fd_renumber of it changes only that thread's
   view of the preopens (each worker keeps its own list). A new worker per
   thread beyond the idle ones costs a worker's start (about 20-40 ms on
