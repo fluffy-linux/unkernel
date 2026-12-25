@@ -15,8 +15,8 @@
 //                                   instead of a worker. Each check also
 //                                   fails when its programs went to a worker
 //                                   and were not meant to (threads and bad
-//                                   modules are). What is about workers, or
-//                                   needs preemption, is printed as skipped.
+//                                   modules are). What is about workers is
+//                                   printed as skipped.
 //   UNKERNEL_TEST_KERNEL=path ...   another bundle instead of the bundled kernel
 //   UNKERNEL_TEST_DISTRO_DIR=dir    where alpine.erofs is (default vendor/build/distro)
 //   UNKERNEL_TEST_CPUS=n ...        CPUs for an SMP kernel (implies a worker)
@@ -197,12 +197,9 @@ try {
 		return (performance.now() - t) / 1000;
 	};
 	if (direct) {
-		skip("the guest and its console go on while a program computes", "nothing preempts a program on its task's stack");
-		skip("kill -9 and SIGINT mid-compute (3 checks)", "nothing preempts a program on its task's stack");
 		skip("busyMs (4 checks)", "about workers");
-	} else {
-		await computeChecks(secs);
 	}
+	await computeChecks(secs);
 
 	// Two at a time: each in its own worker, same answers as one alone.
 	const one = await sh("/root/work/loop.wasm 300000000");
@@ -259,7 +256,7 @@ async function computeChecks(secs: (cmd: string) => Promise<number>) {
 	};
 	const idleSleep = await secs("sleep 0.5"), idleMarker = await marker(1);
 	await check("a program computing in the background", "/root/work/loop.wasm 100000000000 >/dev/null 2>&1 & echo $! > /tmp/w/bg.pid", { code: 0 });
-	await until(() => wasi.stats.running === 1, 5000, "the background program");
+	if (!direct) await until(() => wasi.stats.running === 1, 5000, "the background program");
 	await sleep(300); // well into the loop
 	const busySleep = await secs("sleep 0.5"), busyMarker = await marker(2);
 	unsubscribe();
@@ -269,6 +266,18 @@ async function computeChecks(secs: (cmd: string) => Promise<number>) {
 		failed++;
 		console.log("FAIL the guest or its console stalled while a program computed");
 	}
+	const dead = "kill -9 $(cat /tmp/w/bg.pid) && sleep 0.1 && ! kill -0 $(cat /tmp/w/bg.pid) 2>/dev/null";
+	if (direct) await check("kill -9 of a computing program", dead, { code: 0 });
+	else await busyChecks(dead);
+
+	// Killed in the middle of a computation: the status, and the worker ends at once.
+	for (const [sig, code] of [["INT", 130], ["KILL", 137]] as const) {
+		await check(`SIG${sig} mid-compute`, `timeout -s ${sig} 1 /root/work/loop.wasm 100000000000; exit $?`, { code });
+		if (!direct) console.log(`ok   its worker gone ${(await until(quiet, 2000, "the killed program's worker to end")).toFixed(0)} ms after the guest saw it exit`);
+	}
+}
+
+async function busyChecks(dead: string) {
 	// stats.busyMs (the page's CPU figure counts it: the guest's /proc/stat sees kwwasi asleep): a computing program
 	// is one thread running, one waiting for its stdin or making small requests none, and nothing runs once they are gone.
 	const busyRate = async (ms: number) => {
@@ -277,16 +286,16 @@ async function computeChecks(secs: (cmd: string) => Promise<number>) {
 		const b1 = wasi.stats.busyMs;
 		return (b1 - b) / (performance.now() - t);
 	};
-	const busyChecks: [string, number, (r: number) => boolean][] = [["computing", await busyRate(1000), (r) => r > 0.9 && r < 1.05]];
-	await check("kill -9 of a computing program", "kill -9 $(cat /tmp/w/bg.pid) && sleep 0.1 && ! kill -0 $(cat /tmp/w/bg.pid) 2>/dev/null", { code: 0 });
+	const checks: [string, number, (r: number) => boolean][] = [["computing", await busyRate(1000), (r) => r > 0.9 && r < 1.05]];
+	await check("kill -9 of a computing program", dead, { code: 0 });
 	console.log(`ok   its worker gone ${(await until(quiet, 2000, "the killed program's worker to end")).toFixed(0)} ms after the guest saw it die`);
-	busyChecks.push(["none running", await busyRate(300), (r) => r === 0]);
+	checks.push(["none running", await busyRate(300), (r) => r === 0]);
 	// Measured once it made its first request: before, its worker starts (a new one: the kill ended the idle ones), which counts.
 	const asked = wasi.stats.requests;
 	await sh("{ sleep 4 | /root/work/cat.wasm; } >/dev/null 2>&1 &");
 	await until(() => wasi.stats.running === 1 && wasi.stats.requests > asked, 5000, "the program reading its stdin");
 	await sleep(200);
-	busyChecks.push(["waiting for its stdin", await busyRate(1000), (r) => r < 0.05]);
+	checks.push(["waiting for its stdin", await busyRate(1000), (r) => r < 0.05]);
 	await until(quiet, 5000, "the stdin reader to end");
 	// One that only makes small requests while the guest keeps its CPU (inline, also the owner's thread) busy: its
 	// requests take long, and it waits through them (its worker counts its waits; this side sees each request late).
@@ -294,21 +303,15 @@ async function computeChecks(secs: (cmd: string) => Promise<number>) {
 	const asked2 = wasi.stats.requests;
 	await sh("/root/work/calls.wasm write 100000000 >/dev/null 2>&1 & echo $! > /tmp/w/calls.pid");
 	await until(() => wasi.stats.running === 1 && wasi.stats.requests > asked2 + 5, 10000, "the program making requests");
-	busyChecks.push(["small requests while the guest computes", await busyRate(3000), (r) => r < 0.15]);
+	checks.push(["small requests while the guest computes", await busyRate(3000), (r) => r < 0.15]);
 	await sh("kill $(cat /tmp/w/calls.pid) $(cat /tmp/w/spin.pid)");
 	await until(quiet, 5000, "the requesting program to end");
-	for (const [what, r, ok] of busyChecks) {
+	for (const [what, r, ok] of checks) {
 		if (ok(r)) console.log(`ok   busyMs, ${what}: ${r.toFixed(3)} of a thread`);
 		else {
 			failed++;
 			console.log(`FAIL busyMs, ${what}: ${r.toFixed(3)} of a thread`);
 		}
-	}
-
-	// Killed in the middle of a computation: the status, and the worker ends at once.
-	for (const [sig, code] of [["INT", 130], ["KILL", 137]] as const) {
-		await check(`SIG${sig} mid-compute`, `timeout -s ${sig} 1 /root/work/loop.wasm 100000000000; exit $?`, { code });
-		console.log(`ok   its worker gone ${(await until(quiet, 2000, "the killed program's worker to end")).toFixed(0)} ms after the guest saw it exit`);
 	}
 }
 

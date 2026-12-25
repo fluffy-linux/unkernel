@@ -14,6 +14,9 @@
 // on it. What a program imports of WASI and the shim does not have answers
 // ENOSYS here, which is only a leaf.
 //
+// Before it is compiled, a module is made preemptible (prog-preempt.ts): it
+// then polls the kernel by itself, through prog-fuel.wat, however it computes.
+//
 // What cannot run this way (threads, other imports, no memory left) is an
 // error for the kernel to return; the carrier in the guest then runs the
 // program through wasi-exec.ts, which also has the messages about it.
@@ -22,9 +25,11 @@
 // (ret_from_fork, a promising export), whose promise then rejects:
 // stackEnded() tells the program's end apart from a kernel's trap.
 
-import { progEnterWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
+import { ENTRY_EXPORT, makePreemptibleInSteps, REFUEL_EXPORT } from "./prog-preempt.ts";
+import { progEnterWasm, progFuelWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
 import { type Compiled, ModuleCache } from "./wasi-exec.ts";
 import { WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-program.ts";
+import { yieldToEventLoop } from "./wasi.ts";
 
 const ENOENT = -2, ENOEXEC = -8, ENOMEM = -12, EFAULT = -14, ENODEV = -19, EINVAL = -22, EINPROGRESS = -115;
 const WASI_ENOSYS = 52;
@@ -91,6 +96,20 @@ export interface ProgHostOptions {
 
 const unbase64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
+/**
+ * WebAssembly.compile() of a module made preemptible, with its branch hints.
+ * Node 24's V8 reads those only with a flag, which it looks at during the call.
+ */
+async function compilePreemptible(bytes: Uint8Array): Promise<WebAssembly.Module> {
+	const own = await makePreemptibleInSteps(bytes, yieldToEventLoop);
+	const node = typeof process === "undefined" ? undefined : process;
+	const v8 = node?.versions?.v8?.startsWith("13.6.") ? node.getBuiltinModule?.("node:v8") : undefined;
+	v8?.setFlagsFromString("--experimental-wasm-branch-hinting");
+	const module = WebAssembly.compile(own);
+	v8?.setFlagsFromString("--no-experimental-wasm-branch-hinting");
+	return module;
+}
+
 export class ProgHost {
 	#opts: ProgHostOptions;
 	#exports: WebAssembly.Exports | undefined;
@@ -98,12 +117,13 @@ export class ProgHost {
 	#progs = new Map<number, Loaded>();
 	#counts = { cached: 0 };
 	/** As kwwasi's (WasiExecOptions.moduleCache). */
-	#cache = new ModuleCache(16, 512 << 20, this.#counts);
+	#cache = new ModuleCache(16, 512 << 20, this.#counts, compilePreemptible);
 	/** The key in #cache for a file's identity (as ModuleCache.acquire(), but lookup() must answer at once). */
 	#known = new Map<string, string>();
 	#received = 0;
 	#tramp: WebAssembly.Module | undefined;
 	#shim: WebAssembly.Module | undefined;
+	#fuel: WebAssembly.Module | undefined;
 	/** prog-enter.wat's instance: "enter", and the table with free entries (0 is never used). */
 	#enter: { enter: unknown; table: WebAssembly.Table } | undefined;
 	#free: number[] = [];
@@ -274,9 +294,12 @@ export class ProgHost {
 			kw_prog: { poll: poll! },
 			...(imported ? { [WASI_MEMORY.module]: { [WASI_MEMORY.name]: imported } } : {}),
 		} as WebAssembly.Imports).exports;
+		this.#fuel ??= new WebAssembly.Module(unbase64(progFuelWasm));
+		const fuel = new WebAssembly.Instance(this.#fuel, { tramp: { poll: poll! }, host: { now: () => performance.now() } } as WebAssembly.Imports).exports;
+		(program[REFUEL_EXPORT] as WebAssembly.Table).set(0, fuel.refuel);
 		const shim = new WebAssembly.Instance(this.#shim, {
 			kernel: { memory, kw_prog_syscall: kernel.kw_prog_syscall!, kw_prog_poll: kernel.kw_prog_poll! },
-			prog: { memory: (imported ?? program.memory)!, _start: program._start },
+			prog: { memory: (imported ?? program.memory)!, _start: program[ENTRY_EXPORT]! },
 			own: { memory: this.#own },
 			tramp: { table: table! },
 			window: { pa: constant(pa + args), va: constant(va + BigInt(args)), len: constant(len - args) },

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Generated from prog-tramp.wat, prog-enter.wat and prog-shim.wat by prog-shim.build.mjs; do not edit.
+// Generated from prog-tramp.wat, prog-enter.wat, prog-fuel.wat and prog-shim.wat by prog-shim.build.mjs; do not edit.
 
 /** @internal What a program imports (prog-tramp.wat), base64. */
 export const progTrampWasm =
@@ -28,6 +28,12 @@ export const progTrampWasm =
 /** @internal What the kernel calls (prog-enter.wat), base64. */
 export const progEnterWasm =
 	"AGFzbQEAAAABDAJgAn9/AX9gAX8BfwMCAQAEBAFwAAEHEQIFdGFibGUBAAVlbnRlcgAACiIBIAAgAPwQAE8EQEF+DwsgACUA0QRAQX4PCyABIAARAQAL";
+
+/** @internal What a program calls when it ran long enough (prog-fuel.wat), base64. */
+export const progFuelWasm =
+	"AGFzbQEAAAABDANgAABgAAF8YAABfwIZAgV0cmFtcARwb2xsAAAEaG9zdANub3cAAQMCAQIGPQV8AUQAAAAAAADgQAt8AUQAAAAAAAAAAAt8AEQzMzMzMzPD" +
+	"Pwt8AEQAAAAAAADQQAt8AEQAAAAAAABAQQsHCgEGcmVmdWVsAAIKPgE8ACMEIwMjAEQAAAAAAAAAQEQAAAAAAADAPyMCRAAAAAAAAAAAEAEjAaGlo6WkoqWk" +
+	"JAAQABABJAEjAKoL";
 
 /** @internal The module between a program and the kernel (prog-shim.wat), base64. */
 export const progShimWasm =

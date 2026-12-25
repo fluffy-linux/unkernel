@@ -266,8 +266,7 @@ WASI program (one thread) runs on its process's own stack in the kernel, with
 system calls well under a microsecond instead of --wasi's tens: one that has
 KWWASI_RUN=direct in its environment, or with --wasm-programs=binfmt every one
 that has not KWWASI_RUN=worker. What cannot run so (threads) needs --wasi. One
-CPU, no --worker. A program that computes without calling kw_prog.poll() stops
-the guest meanwhile, and a snapshot is refused while one runs.
+CPU, no --worker. A snapshot is refused while one runs.
 
 --shm gives the guest kwshm (/dev/kwshm: guest programs export shmem files to
 the host, which reads and writes their pages in place; the SDK's vm.shm). The

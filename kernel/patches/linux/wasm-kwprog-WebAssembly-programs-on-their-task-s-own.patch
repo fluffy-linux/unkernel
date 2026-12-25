@@ -23,8 +23,8 @@ the process, so that every pointer the kernel sees is an ordinary user
 pointer.
 
 Each system call is charged KW_ENTRY_COST and takes pending interrupts,
-a reschedule and signals on its way out; a program that computes calls
-kw_prog_poll(). Nothing preempts one that does neither.
+a reschedule and signals on its way out. For a program that computes the
+host adds calls of kw_prog_poll() to the module's code, which do the same.
 
 A process with signal handlers, more than one thread or shared descriptors
 is refused, since nothing could run a handler's arm64 code on top of a
@@ -39,19 +39,19 @@ UP only: the host instantiates programs in the thread of the one CPU.
 Without a host that offers it nothing is registered.
 ---
  .../userspace-api/ioctl/ioctl-number.rst      |   1 +
- arch/wasm/Kconfig                             |  13 +
+ arch/wasm/Kconfig                             |  14 +
  arch/wasm/Makefile                            |   6 +-
  arch/wasm/include/asm/irq.h                   |   1 +
  arch/wasm/include/asm/kwprog.h                |  53 ++
  arch/wasm/include/asm/processor.h             |   6 +
  arch/wasm/kernel/Makefile                     |   1 +
  arch/wasm/kernel/entry.S                      |  26 +
- arch/wasm/kernel/kwprog.c                     | 671 ++++++++++++++++++
+ arch/wasm/kernel/kwprog.c                     | 672 ++++++++++++++++++
  arch/wasm/kernel/park.c                       |  33 +
  arch/wasm/kernel/process.c                    |   4 +
  arch/wasm/kernel/traps.c                      |  65 +-
  include/uapi/linux/kwprog.h                   |  75 ++
- 13 files changed, 938 insertions(+), 17 deletions(-)
+ 13 files changed, 940 insertions(+), 17 deletions(-)
  create mode 100644 arch/wasm/include/asm/kwprog.h
  create mode 100644 arch/wasm/kernel/kwprog.c
  create mode 100644 include/uapi/linux/kwprog.h
@@ -70,7 +70,7 @@ diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -77,6 +77,19 @@ config SMP
+@@ -77,6 +77,20 @@ config SMP
  config KW_PARK
  	def_bool y
  
@@ -84,8 +84,9 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 +	help
 +	  /dev/kwprog (include/uapi/linux/kwprog.h): a process loads a
 +	  WebAssembly module (WASI preview 1) and becomes it. The program's
-+	  system calls are direct calls into the kernel. Nothing preempts such
-+	  a program. Without a host that offers it nothing is registered.
++	  system calls are direct calls into the kernel. It is preempted where
++	  the host makes its code call kw_prog_poll(). Without a host that
++	  offers it nothing is registered.
 +
  config 64BIT
  	def_bool y
@@ -256,7 +257,7 @@ diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -0,0 +1,671 @@
+@@ -0,0 +1,672 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwprog: WebAssembly programs on their task's own stack.
@@ -286,8 +287,9 @@ new file mode 100644
 + * process (KWPROG_IOC_LOAD).
 + *
 + * What differs from arm64 code:
-+ *  - Nothing preempts it. Interrupts are taken after its system calls and
-+ *    in kw_prog_poll(); a program that makes neither holds the CPU.
++ *  - Interrupts are taken, and it is preempted, after its system calls and
++ *    in kw_prog_poll() only. The host adds calls of the latter to the
++ *    module's code; the kernel relies on it for that.
 + *  - A signal handler cannot run (its frame is for arm64 code): KWPROG_IOC_RUN
 + *    refuses a process that has one, or more than one thread, and the calls
 + *    let through (kw_prog_allowed()) can neither set a handler nor make a
@@ -894,8 +896,8 @@ new file mode 100644
 +
 +/*
 + * For everybody, like the binfmt_misc entry that leads here: a program can do
-+ * nothing that arm64 code of the same user cannot, except hold the CPU by never
-+ * polling. The host decides whether there is a device at all.
++ * nothing that arm64 code of the same user cannot, as long as the host makes
++ * its code poll. The host decides whether there is a device at all.
 + */
 +static struct miscdevice kw_prog_misc = {
 +	.minor	= MISC_DYNAMIC_MINOR,

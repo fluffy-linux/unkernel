@@ -281,9 +281,8 @@ export interface CreateKernelOptions {
 	 * Experimental: /dev/kwprog, through which a guest process runs a
 	 * WebAssembly program (WASI preview 1 or 0, one thread) on its own stack
 	 * in the kernel, so that its system calls are direct calls (prog.ts). One
-	 * CPU and the kernel on this thread only (no worker mode). A program
-	 * that computes without a system call or kw_prog.poll() stops the whole
-	 * guest meanwhile, and a snapshot is refused while one runs. "binfmt":
+	 * CPU and the kernel on this thread only (no worker mode). A snapshot
+	 * is refused while one runs. "binfmt":
 	 * the guest also runs executable .wasm files this way (KWWASI_RUN=worker
 	 * in a program's environment: not that one); what cannot run so goes to
 	 * serveWasiPrograms(), if that is there. true: only with

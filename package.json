@@ -64,6 +64,7 @@
     "test:worker-shared": "node --test test/worker-shared.test.ts",
     "test:profile": "node --test test/profile.test.ts",
     "test:wasi": "node test/wasi-node.ts",
+    "test:wasm-preempt": "node test/wasm-preempt.ts",
     "test:wasm-programs": "node test/wasm-programs.ts",
     "test:wasm-programs-stress": "node --expose-gc test/wasm-programs-stress.ts",
     "test:api": "node --test test/api.test.ts",

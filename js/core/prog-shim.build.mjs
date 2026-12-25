@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Assembles prog-tramp.wat, prog-enter.wat and prog-shim.wat with Binaryen's wasm-as and
-// embeds them in prog-shim.ts, so that the SDK runs from source:
+// Assembles prog-tramp.wat, prog-enter.wat, prog-fuel.wat and prog-shim.wat with Binaryen's
+// wasm-as and embeds them in prog-shim.ts, so that the SDK runs from source:
 //
 //   node js/core/prog-shim.build.mjs [--check] [WASM_AS]
 //
@@ -61,13 +61,16 @@ function assemble(name) {
 }
 const out = `// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Generated from prog-tramp.wat, prog-enter.wat and prog-shim.wat by prog-shim.build.mjs; do not edit.
+// Generated from prog-tramp.wat, prog-enter.wat, prog-fuel.wat and prog-shim.wat by prog-shim.build.mjs; do not edit.
 
 /** @internal What a program imports (prog-tramp.wat), base64. */
 export const progTrampWasm =${assemble("prog-tramp.wat")};
 
 /** @internal What the kernel calls (prog-enter.wat), base64. */
 export const progEnterWasm =${assemble("prog-enter.wat")};
+
+/** @internal What a program calls when it ran long enough (prog-fuel.wat), base64. */
+export const progFuelWasm =${assemble("prog-fuel.wat")};
 
 /** @internal The module between a program and the kernel (prog-shim.wat), base64. */
 export const progShimWasm =${assemble("prog-shim.wat")};

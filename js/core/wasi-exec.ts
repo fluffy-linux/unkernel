@@ -409,7 +409,10 @@ export class ModuleCache {
 	#serial = 0;
 	static readonly ID_LIMIT = 256;
 
-	constructor(count: number, bytes: number, stats: Pick<WasiExecStats, "cached">) {
+	#compiler: (bytes: Uint8Array) => Promise<WebAssembly.Module>;
+
+	constructor(count: number, bytes: number, stats: Pick<WasiExecStats, "cached">, compiler = (b: Uint8Array) => WebAssembly.compile(b as BufferSource)) {
+		this.#compiler = compiler;
 		this.#count = Math.max(1, count);
 		this.#limit = bytes;
 		this.#stats = stats;
@@ -479,7 +482,7 @@ export class ModuleCache {
 			// not a valid module: compile() says why
 		}
 		const e: { module: Promise<Compiled>; bytes: number; compiled?: Compiled } = {
-			module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => (e.compiled = { module, memory })), bytes: bytes.length,
+			module: this.#compiler(bytes).then((module): Compiled => (e.compiled = { module, memory })), bytes: bytes.length,
 		};
 		e.module.catch(() => {
 			if (this.#modules.get(key) === e) this.#drop(key);

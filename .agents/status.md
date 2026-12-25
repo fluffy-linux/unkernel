@@ -17,7 +17,7 @@ WASI programs on their task's stack in the kernel (experimental; js.md,
 Programs on their task's stack): off by default (`wasmPrograms`,
 `KWWASI_RUN`), with all that kwwasi serves to programs of one thread;
 threaded ones go to kwwasi. `node test/wasi-binfmt.ts --direct` passes but
-for what it skips (about workers, or needing preemption), and so do
+for what it skips (about workers), and so do
 `pnpm test:wasm-programs` and `test:wasm-programs-stress`. Lua 5.4.6, SQLite
 3.44.2 (as below) and CPython 3.14.11 behave as through kwwasi. Numbers
 (2026-12-25, x86-64, Node 24.22.1, Alpine, inline, one CPU; kwwasi in the
@@ -26,10 +26,16 @@ same runs in brackets): a stat() 0.29-0.33 µs (11-13), a one-byte write
 in 64 KiB calls 18.3 GB/s reading and 15.8 writing (1.4 and 1.3), in 1 MiB
 calls 17.6 and 15.5 (2.1 and 2.0); start to exit of hello.wasm 0.6 ms;
 CPython `-c pass` 0.04-0.05 s (0.09), importing json, re, argparse, unittest,
-email and http.client 0.59 s (1.02). Open: preemption of a program that
-neither calls nor polls, SMP and worker mode, browsers, threads, signal
+email and http.client 0.59 s (1.02). Open: SMP and worker mode, browsers, threads, signal
 handlers, snapshots while one runs. A guest that runs out of memory may
 thrash for minutes before its OOM killer acts, whatever runs in it.
+
+A program
+is preempted however it computes: a 1 ms sleep beside one ends 0.05-0.16 ms
+late (median; p99 0.08-0.33 ms, at most 10 ms, as beside arm64 code). What
+that costs, against the same module not rewritten, in the guest (2026-12-25,
+Ryzen 9 9950X3D, best of 6, machine shared): numeric loops 1-7 %, recursion
+that does nothing else 35 %, QuickJS 8-31 %, CPython 7-13 %.
 
 WASI programs on the host's engine (prototype; js.md, WASI programs):
 `guest/src/kwwasi.c` is a binfmt_misc

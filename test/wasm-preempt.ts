@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Checks the rewriter that makes kwprog's programs preemptible
+// (js/core/prog-preempt.ts) without a kernel:
+//
+//   node test/wasm-preempt.ts [FILE.wasm...]
+//   FUZZ=N SEED=N   random modules to compare (default 300)
+//
+//  1. Every opcode and sub-opcode there can be, with several immediates: the
+//     rewriter must find the same length as the engine, or refuse it. What
+//     the engine does not know must be refused.
+//  2. Modules that use one feature each (tail calls, exceptions old and new,
+//     SIMD, atomics, multi-value, multi-memory, GC, bulk memory) give the
+//     same results rewritten, and poll.
+//  3. Random modules of Binaryen's fuzzer give the same results rewritten.
+// With files: each must be rewritten to a valid module; prints how fast.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { ENTRY_EXPORT, makePreemptible, REFUEL_EXPORT, UnsupportedModule } from "../js/core/prog-preempt.ts";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const bin = (name: string) => path.join(root, "vendor/toolchain/binaryen/bin", name);
+
+const files = process.argv.slice(2);
+if (files.length) {
+	let bad = 0;
+	for (const file of files) {
+		const bytes = readFileSync(file);
+		try {
+			const t = performance.now();
+			const out = makePreemptible(bytes, false);
+			const ms = performance.now() - t, valid = WebAssembly.validate(out);
+			if (!valid && WebAssembly.validate(bytes)) {
+				bad++;
+				await WebAssembly.compile(out).catch((e: Error) => console.log(e.message));
+			}
+			console.log(`${valid ? "ok  " : "FAIL"} ${file}: ${bytes.length} -> ${out.length} bytes in ${ms.toFixed(0)} ms (${(bytes.length / 1e3 / ms).toFixed(0)} MB/s)`);
+		} catch (e) {
+			console.log(`     ${file}: ${(e as Error).message}`);
+			if (!(e instanceof UnsupportedModule)) bad++;
+		}
+	}
+	process.exit(bad ? 1 : 0);
+}
+
+const section = (id: number, ...body: number[]): number[] => [id, (body.length & 127) | 128, body.length >> 7, ...body];
+const str = (s: string): number[] => [s.length, ...[...s].map((c) => c.charCodeAt(0))];
+
+/** A module with something of every kind, whose function 0 is `body`. */
+function around(body: number[]): Uint8Array<ArrayBuffer> {
+	const code = [1, 1, 0x7f, ...body]; // a local
+	return Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
+		// 0: [] -> [], 1: struct (i32 mut, i8 mut), 2: array i8 mut, 3: array i32 mut, 4: array funcref mut, 5: [i32] -> [i32]
+		...section(1, 6, 0x60, 0, 0, 0x5f, 2, 0x7f, 1, 0x78, 1, 0x5e, 0x78, 1, 0x5e, 0x7f, 1, 0x5e, 0x70, 1, 0x60, 1, 0x7f, 1, 0x7f),
+		...section(3, 1, 0), ...section(4, 2, 0x70, 0, 1, 0x70, 0, 1), ...section(5, 2, 0, 1, 0, 1), ...section(13, 1, 0, 0),
+		...section(6, 1, 0x7f, 1, 0x41, 0, 0x0b), ...section(7, 1, ...str("_start"), 0, 0),
+		...section(9, 1, 1, 0, 1, 0), ...section(12, 1),
+		...section(10, 1, (code.length & 127) | 128, code.length >> 7, ...code), ...section(11, 1, 1, 1, 0)]);
+}
+/** Where the engine, and where the rewriter, meets the 0xff put after an instruction; else why not. */
+function meets(module: Uint8Array<ArrayBuffer>): [number | string, number | string] {
+	let engine: number | string = "accepted", own: number | string = "accepted";
+	try {
+		new WebAssembly.Module(module);
+	} catch (e) {
+		const m = String((e as Error).message);
+		engine = /invalid opcode 0xff\b.*@\+(\d+)/i.test(m) ? Number(/@\+(\d+)/.exec(m)![1]) : m;
+	}
+	try {
+		makePreemptible(module);
+	} catch (e) {
+		if (!(e instanceof UnsupportedModule)) throw e;
+		own = /unknown instruction 0xff at offset (\d+)/.test(e.message) ? Number(/offset (\d+)/.exec(e.message)![1]) : e.message;
+	}
+	return [engine, own];
+}
+
+let failed = 0;
+const check = (name: string, f: () => string | void) => {
+	try {
+		const more = f();
+		console.log(`ok   ${name}${more ? `: ${more}` : ""}`);
+	} catch (e) {
+		failed++;
+		console.log(`FAIL ${name}: ${(e as Error).stack ?? e}`);
+	}
+};
+
+check("every opcode has the engine's length, or is refused", () => {
+	const wide = (v: number) => [v | 128, 0]; // the same number, longer
+	const immediates: number[][] = [];
+	for (let a = 0; a < 8; a++) for (const b of [0, 1, 2]) {
+		immediates.push([a, b, ...Array(20).fill(0)]);
+		immediates.push([...wide(a), ...wide(b), ...wide(0), ...wide(0), ...Array(12).fill(0)]);
+	}
+	for (const t of [0x40, 0x7f, 0x7b, 0x70, 0x6e, 0x69, 0x63, 0x64]) {
+		immediates.push([t, 0x70, 0, 0, 0, 0], [t, 1, 0, 0, 0, 0], [t, 0, 0, 0, 0, 0]);
+		immediates.push([1, t, 0, 0, 0], [3, 0, t, t, 0], [3, ...wide(0), 0x6e, 0x6b, 0]);
+	}
+	for (let a = 0x40; a < 0x45; a++) immediates.push([a, 1, 0, 0, 0], [a, ...wide(1), ...wide(0), 0, 0]); // with a memory index
+	immediates.push([3, 0, 0x6d, 0x6c], [3, ...wide(0), 0x6d, 0x6c]); // br_on_cast
+	immediates.push([0x40, 2, 0, 0, 0, 0], [0x40, 4, 0, 0, 0, 1, 0, 0, 2, 0, 3, 0], [2, 0, 0, 0, 0], [1, 0x7f, 0], [2, ...wide(0), 0, 0]);
+
+	// unreachable: any operands. Then in an if, a try, its catch_all, a block of an eqref.
+	const contexts = [[0], [0, 0x04, 0x40, 0], [0, 0x06, 0x40, 0], [0, 0x06, 0x40, 0x19, 0], [0, 0x02, 0x6d, 0]];
+	const known: string[] = [], onlyEngine: string[] = [], onlyOwn: string[] = [], unsure: string[] = [];
+	const one = (op: number[]) => {
+		let sure = 0, same = 0, last: unknown, refusedBy: "engine" | "own" | undefined;
+		const name = op.map((x) => x.toString(16)).join(" ");
+		patterns: for (const before of contexts) if (!sure) for (const imm of immediates) for (let n = 0; n <= imm.length; n++) {
+			if (!n) same = 0;
+			const module = around([...before, ...op, ...imm.slice(0, n), 0xff, 0, 0, 0, 0x0b]);
+			const [engine, own] = meets(module);
+			if (typeof engine === "number") {
+				if (own !== engine) {
+					assert.match(String(own), /^(an? unknown|a memory.atomic.wait)/, `${name} ${imm.slice(0, n)}: engine ${engine}, rewriter ${own}`);
+					refusedBy = "own";
+				} else if (++sure === 12) break patterns;
+				break;
+			}
+			// The same complaint again: about what comes before the end, whatever follows.
+			if (engine === last && ++same === 3 && name !== "fd d") break; // but a shuffle of 16 lanes
+			last = engine;
+			// Unknown to the engine: whatever follows.
+			if (/invalid( \w+)? opcode|not enabled|enable with/i.test(engine) && !/0xff/.test(engine)) {
+				if (typeof own === "number" && !/enable/.test(engine)) onlyOwn.push(`${name}: ${engine}`);
+				refusedBy ??= "engine";
+				if (!/enable/.test(engine)) return;
+			}
+		}
+		if (sure) known.push(name);
+		else if (refusedBy === "own") onlyEngine.push(name);
+		else if (!refusedBy) unsure.push(`${name}: ${last}`);
+	};
+	for (let op = 0; op < 0xff; op++) if (op < 0xfb) one([op]);
+	for (const prefix of [0xfb, 0xfc, 0xfd, 0xfe]) for (let sub = 0; sub < 0x200; sub++) one(sub < 128 ? [prefix, sub] : [prefix, (sub & 127) | 128, sub >> 7]);
+	assert.deepEqual(unsure, [], "no immediates found that the engine takes");
+	assert.deepEqual(onlyOwn, [], "taken by the rewriter, not by the engine");
+	return `${known.length} known to both; only to the engine: ${onlyEngine.join(", ") || "none"}`;
+});
+const tmp = mkdtempSync(path.join(tmpdir(), "kwprog-"));
+const assemble = (wat: string): Uint8Array<ArrayBuffer> => {
+	writeFileSync(path.join(tmp, "in.wat"), wat);
+	execFileSync(bin("wasm-as"), ["-all", "--disable-custom-descriptors", path.join(tmp, "in.wat"), "-o", path.join(tmp, "out.wasm")]);
+	return new Uint8Array(readFileSync(path.join(tmp, "out.wasm")));
+};
+
+// (import "h" "f" (func (result i32))), exported as "f": the table takes only Wasm functions.
+const lift = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, ...section(1, 1, 0x60, 0, 1, 0x7f),
+	...section(2, 1, 1, 0x68, 1, 0x66, 0, 0), ...section(7, 1, 1, 0x66, 0, 0)]));
+
+/** What every export returns, in order, what the imports were called with, and the memories at the end. Polls after every `fuel` units. */
+function outcome(bytes: Uint8Array<ArrayBuffer>, fuel = 0): { log: string[]; polls: number; memories: Uint8Array[]; overflow: boolean } {
+	const module = new WebAssembly.Module(bytes), log: string[] = [], imports: Record<string, Record<string, unknown>> = {};
+	let polls = 0, overflow = false;
+	const show = (v: unknown): string => typeof v === "function" ? "function" : typeof v === "object" && v ? Array.isArray(v) ? v.map(show).join() : "object" : String(v);
+	for (const i of WebAssembly.Module.imports(module)) {
+		const m = (imports[i.module] ??= {});
+		if (i.kind === "function") m[i.name] = (...args: unknown[]) => {
+			log.push(`${i.name}(${args.map(show).join()})`);
+			return 0;
+		};
+		else if (i.kind === "memory") m[i.name] = new WebAssembly.Memory({ initial: 16, maximum: 32 });
+		else if (i.kind === "table") m[i.name] = new WebAssembly.Table({ initial: 32, element: "anyfunc" });
+		else if (i.kind === "global") m[i.name] = 42;
+		else m[i.name] = new WebAssembly.Tag({ parameters: i.name === "wasmtag" ? ["i32"] : ["externref"] });
+	}
+	let exports: WebAssembly.Exports;
+	try {
+		exports = new WebAssembly.Instance(module, imports as WebAssembly.Imports).exports;
+		if (fuel) {
+			(exports[REFUEL_EXPORT] as WebAssembly.Table).set(0, new WebAssembly.Instance(lift, { h: { f: () => (polls++, fuel) } }).exports.f);
+			(exports[ENTRY_EXPORT] as () => void)();
+		}
+	} catch (e) { // the start function, or a segment
+		log.push(`instantiation: ${(e as Error).message}`);
+		return { log, polls, memories: [], overflow: e instanceof RangeError };
+	}
+	const memories: WebAssembly.Memory[] = [];
+	for (const [name, x] of Object.entries(exports)) {
+		if (x instanceof WebAssembly.Memory) memories.push(x);
+		if (typeof x !== "function" || name === ENTRY_EXPORT) continue;
+		try {
+			log.push(`${name}: ${show(x(...Array(x.length).fill(1)))}`);
+		} catch (e) {
+			// How deep the stack goes is not the same: nothing can be compared from there on.
+			if ((overflow = e instanceof RangeError)) break;
+			log.push(`${name}: ${e instanceof Error ? e.message : show(e)}`);
+		}
+	}
+	return { log, polls, memories: memories.map((m) => new Uint8Array(m.buffer)), overflow };
+}
+function same(bytes: Uint8Array<ArrayBuffer>, fuel: number): { polls: number; log: string[]; overflow: boolean } {
+	const a = outcome(bytes), b = outcome(makePreemptible(bytes, false), fuel);
+	if (!a.overflow && !b.overflow) {
+		assert.deepEqual(b.log, a.log);
+		a.memories.forEach((m, i) => assert.ok(Buffer.compare(m, b.memories[i]!) === 0, `memory ${i} differs`));
+	}
+	return { polls: b.polls, log: b.log, overflow: a.overflow || b.overflow };
+}
+
+const features = assemble(readFileSync(path.join(root, "test/wasi/features.wat"), "utf8"));
+for (const fuel of [1, 1000, 1000000]) check(`every feature gives the same results, ${fuel} units of fuel at a time`, () => {
+	const { polls, log } = same(features, fuel);
+	assert.equal(log.length, 8 + 2, log.join("\n")); // the exports, fd_write, _start
+	assert.ok(polls > 20, `${polls} polls`);
+	return `${polls} polls`;
+});
+
+check("a range past the end traps, 4 GiB of memory included", () => {
+	const wat = (pages: number, body: string) => assemble(`(module (memory (export "memory") ${pages}) (func (export "_start") ${body}))`);
+	for (const op of ["(memory.fill (i32.const 0xffff0000) (i32.const 1) (i32.const 0x20000))",
+		"(memory.copy (i32.const 0) (i32.const 0xffff0000) (i32.const 0x100000))", "(memory.copy (i32.const 0xffff0000) (i32.const 0) (i32.const 0x100000))"])
+		for (const pages of [40, 65536]) {
+			const out = outcome(makePreemptible(wat(pages, op), false), 1000);
+			assert.match(out.log[0]!, /memory access out of bounds/, `${pages} pages: ${op}`);
+			assert.equal(out.memories[0]!.subarray(0, 65536).findIndex((x) => x !== 0), -1);
+		}
+});
+
+check("random modules give the same results", () => {
+	const n = Number(process.env.FUZZ ?? 300), counts = { compared: 0, refused: 0, overflows: 0, polls: 0, bytes: 0 };
+	let seed = Number(process.env.SEED ?? 1);
+	for (let i = 0; i < n; i++) {
+		const input = new Uint8Array(200 + ((i * 7919) % 20000)).map(() => (seed = Math.imul(seed, 1103515245) + 12345) >>> 16);
+		writeFileSync(path.join(tmp, "in"), input);
+		// Without what V8 has no or only a flagged implementation of.
+		execFileSync(bin("wasm-opt"), [path.join(tmp, "in"), "-ttf", "-all", "--disable-custom-descriptors", "--disable-shared-everything", "--disable-fp16", "--disable-strings",
+			"--disable-stack-switching", "--disable-memory64", "--disable-custom-page-sizes", "--disable-relaxed-atomics", "--disable-acquire-release-atomics", "--disable-multibyte",
+			"--disable-wide-arithmetic", "--disable-compact-imports",
+			...(i % 4 ? ["--disable-threads"] : []), /* memory.atomic.wait is refused */ "-o", path.join(tmp, "fuzz.wasm")], { stdio: "pipe" });
+		const bytes = new Uint8Array(readFileSync(path.join(tmp, "fuzz.wasm")));
+		if (!WebAssembly.validate(bytes)) {
+			counts.refused++;
+			continue;
+		}
+		try {
+			const r = same(bytes, 1 + ((i * 31) % 5000));
+			counts.compared++;
+			counts.polls += r.polls;
+			counts.bytes += bytes.length;
+			if (r.overflow) counts.overflows++;
+		} catch (e) {
+			if (e instanceof UnsupportedModule && /memory.atomic.wait|no functions/.test(e.message)) {
+				counts.refused++;
+				continue;
+			}
+			const saved = path.join(tmpdir(), "kwprog-fuzz-failure.wasm");
+			writeFileSync(saved, bytes);
+			throw new Error(`module ${i} (${saved}): ${(e as Error).message}`);
+		}
+	}
+	assert.ok(counts.compared > n / 2 && counts.polls > 0);
+	return Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ");
+});
+rmSync(tmp, { recursive: true });
+console.log(failed ? `${failed} failed` : "all passed");
+process.exit(failed ? 1 : 0);

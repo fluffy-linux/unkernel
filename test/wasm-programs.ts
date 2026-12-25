@@ -12,16 +12,20 @@
 //
 // Exit 0 when every check passes: arguments, files and exit statuses; that
 // other processes run while a program waits for its stdin, and beside one
-// that computes and polls; kills (waiting, computing, one that catches every
+// that computes and polls; that one which computes without a call is
+// preempted (another process's timers and the console beside it, half of the
+// CPU to each of two, kill -9) and has the results it has in Node; kills (waiting, computing, one that catches every
 // exception); traps, a recursion without end among them, with system calls
 // at every depth; refusals; snapshots refused while a program runs. It
-// prints what a stat() costs, here and through kwwasi, on the same machine.
+// prints what a stat() costs, here and through kwwasi, on the same machine, and
+// how late a process wakes beside a program and beside arm64 code.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { WASI } from "node:wasi";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance } from "../js/node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -39,10 +43,12 @@ execFileSync(process.execPath, [path.join(root, "js/core/prog-shim.build.mjs"), 
 
 const dir = mkdtempSync(path.join(tmpdir(), "kwprog-"));
 const cc = (target: string, src: string, out: string) =>
-	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), "-o", path.join(dir, out), path.join(root, src)]);
+	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : ["-mcpu=generic+bulk_memory+bulk_memory_opt"]), "-o", path.join(dir, out), path.join(root, src)]);
 cc("aarch64-linux-musl", "guest/src/kwprog.c", "kwprog");
 cc("aarch64-linux-musl", "guest/src/kwwasi.c", "kwwasi");
-for (const t of ["hello", "cat", "calls", "prog"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
+cc("aarch64-linux-musl", "test/wasi/latency.c", "latency");
+for (const t of ["hello", "cat", "calls", "prog", "compute"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
+execFileSync(wasmAs, [path.join(root, "test/wasi/features.wat"), "-all", "--disable-custom-descriptors", "-o", path.join(dir, "features.wasm")]);
 execFileSync(wasmAs, [path.join(root, "test/wasi/catch.wat"), "--enable-exception-handling", "-o", path.join(dir, "catch.wasm")]);
 writeFileSync(path.join(dir, "bad.wasm"), "not a module");
 // (import "env" "f" (func)), and an empty _start.
@@ -140,7 +146,61 @@ try {
 		{ stdout: "counted\n0 1\n" });
 	await check("two programs that poll share the CPU", "$P $W/prog.wasm spin 300 & $P $W/prog.wasm spin 300; wait $!; echo $?", { stdout: "0\n" });
 
-	// 3. Kills.
+	// 3. Programs that compute without a call are preempted (js/core/prog-preempt.ts) as arm64 code is.
+	const beside = async (hog: string): Promise<number[]> => {
+		const r = await sh(`${hog} > /dev/null 2>&1 & p=$!; sleep 0.3; $W/latency 500 1000; kill -9 $p; wait $p; echo $?`);
+		const m = /^(\d+) (\d+) (\d+)\n137\n$/.exec(r.stdout);
+		assert.ok(m, `${hog}: ${r.stdout}${r.stderr}`);
+		console.log(`     a 1 ms sleep beside ${hog.replace(/\$\w+\//g, "")} ends late by ${m[1]} us (median), ${m[2]} us (p99), ${m[3]} us (max)`);
+		return m.slice(1).map(Number);
+	};
+	try {
+		const native = await beside("$W/latency hog");
+		for (const hog of ["forever", "recurse", "chase 100000", "sort 100000", "words 100000", "fill 64 1000000", "copy 1000 1000000"]) {
+			const own = await beside(`$P $W/compute.wasm ${hog}`);
+			assert.ok(own[1]! <= Math.max(native[1]! * 2, 10000), `${hog}: ${own}, native: ${native}`);
+		}
+		pass("beside a program that computes without a call, a process wakes in time, and kill -9 ends it");
+	} catch (e) {
+		fail("beside a program that computes without a call, a process wakes in time, and kill -9 ends it", e);
+	}
+	await check("half of the CPU each, to a program that computes and to arm64 code",
+		"$P $W/compute.wasm forever & a=$!; $W/latency hog & b=$!; sleep 2; x=$(cut -d' ' -f14 /proc/$a/stat); y=$(cut -d' ' -f14 /proc/$b/stat); kill -9 $a $b; wait; echo $x $y >&2; [ $((x*10)) -gt $((y*7)) ] && [ $((y*10)) -gt $((x*7)) ]", {});
+	{
+		// From the host's side: what it types comes back while the program computes.
+		const hog = sh("exec $P $W/compute.wasm forever");
+		await new Promise((r) => setTimeout(r, 300));
+		const took: number[] = [];
+		for (let i = 0; i < 20; i++) {
+			const t = performance.now();
+			const r = await sh("cat", `line ${i}\n`);
+			assert.equal(r.stdout, `line ${i}\n`);
+			took.push(performance.now() - t);
+		}
+		took.sort((a, b) => a - b);
+		const name = "beside a program that computes, a command answers its input at once";
+		console.log(`     a cat run from the host beside it: ${took[10]!.toFixed(0)} ms (median), ${took[19]!.toFixed(0)} ms (max)`);
+		if (took[10]! < 200) pass(name);
+		else fail(name, `${took}`);
+		await check("kill -9 of a program that computes without a call", "killall -9 kwprog", {});
+		const t = performance.now(), { exitCode } = await hog;
+		if (exitCode !== 0 && performance.now() - t < 200) pass("it ends at once");
+		else fail("it ends at once", `${exitCode} after ${performance.now() - t} ms`);
+	}
+	{
+		// What the rewriter adds changes nothing.
+		const plain = (name: string): string => {
+			const out = path.join(dir, `${name}.out`), fd = openSync(out, "w");
+			const wasi = new WASI({ version: "preview1", args: [name], stdout: fd, stderr: openSync("/dev/null", "w"), returnOnExit: true });
+			wasi.start(new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path.join(dir, `${name}.wasm`))), wasi.getImportObject() as WebAssembly.Imports));
+			closeSync(fd);
+			return readFileSync(out, "utf8");
+		};
+		await check("results of computing are what they are without preemption", "$P $W/compute.wasm", { stdout: plain("compute") });
+		await check("tail calls, exceptions, SIMD, atomics, multi-value, GC, bulk memory: too", "$P $W/features.wasm", { stdout: plain("features") });
+	}
+
+	// 4. Kills.
 	const waiting = "[ -p /tmp/w ] || mkfifo /tmp/w; exec 6<> /tmp/w; $P $W/cat.wasm < /tmp/w & p=$!; sleep 0.2";
 	const gone = "sleep 0.05; [ ! -e /proc/$p ] || echo still there";
 	await check("kill -9 while it waits in read()", `${waiting}; kill -9 $p; wait $p; echo $?; ${gone}`, { stdout: "137\n" });
@@ -154,7 +214,7 @@ try {
 		{ stdout: /^State:\tT \(stopped\)\ndata\n0\n$/ });
 	await healthy("the kills");
 
-	// 4. Traps end the program alone.
+	// 5. Traps end the program alone.
 	for (const [how, stderr] of [["trap", "wasm trap: unreachable"], ["oob", "wasm trap: memory access out of bounds"], ["div", "wasm trap: divide by zero"],
 		...["deep", "deep stat /etc/hostname", "deep stat /proc/self/status", "deep write > /tmp/out"].map((how) => [how, "Maximum call stack size exceeded"])] as [string, string][])
 		await check(`a program's trap: ${how}`, `$P $W/prog.wasm ${how}; exit $?`, { code: 134, stderr: new RegExp(`^kwwasi: /root/w/prog.wasm: ${stderr}\n$`) });
@@ -164,7 +224,7 @@ try {
 		"n=$((lo-60)); while [ $n -lt $lo ]; do $P $W/prog.wasm deep exit $n; [ $? = 7 ] || echo bad $n; n=$((n+1)); done; echo ok", { stdout: "ok\n" });
 	await healthy("the traps");
 
-	// 5. What is refused.
+	// 6. What is refused.
 	await check("not a module", "$P $W/bad.wasm", { stderr: /Exec format error/, code: 126 });
 	await check("a module with imports this has not", "$P $W/import.wasm", { stderr: /Exec format error/, code: 126 });
 	await check("any user", "cp $P $W/hello.wasm /tmp/; chmod 755 /tmp/kwprog /tmp/hello.wasm; su nobody -s /bin/sh -c '/tmp/kwprog /tmp/hello.wasm again'", { stdout: HELLO.replace("root/w", "tmp"), code: 42 });
@@ -174,7 +234,7 @@ try {
 		"mkfifo /tmp/f; exec 5<> /tmp/f; i=0; while [ $i -lt 100 ]; do $P $W/cat.wasm < /tmp/f & i=$((i+1)); done; sleep 1; pidof kwprog | wc -w; killall -9 kwprog; wait; rm /tmp/f; $P $W/hello.wasm again",
 		{ stdout: `100\n${HELLO}`, code: 42 });
 
-	// 6. A running program's state is on its stack: no snapshot.
+	// 7. A running program's state is on its stack: no snapshot.
 	const bg = await sh("mkfifo /tmp/s; $P $W/cat.wasm < /tmp/s > /tmp/out 2>&1 & echo $!; exec 5<> /tmp/s; sleep 0.2; sleep 1000 <&5 >/dev/null 2>&1 &");
 	const t = performance.now();
 	await vm.snapshot().then(() => fail("a snapshot is refused while a program runs", "it was taken"),
@@ -185,7 +245,7 @@ try {
 	vm = await boot({ restore: snap });
 	await healthy("a restore");
 
-	// 7. The machine stops with a program on a stack.
+	// 8. The machine stops with a program on a stack.
 	await sh("sleep 1000 | $P $W/cat.wasm > /dev/null 2>&1 &");
 	vm.stop();
 	const end = await vm.exited;

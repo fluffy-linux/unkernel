@@ -20,8 +20,6 @@
  * with 126 and a message then, and its programs find every path from "/",
  * whatever the cwd: descriptors 0, 1 and 2 are inherited and 3 is "/", the
  * one preopened directory.
- *
- * A program must call kw_prog.poll() while it computes for long.
  */
 #include <errno.h>
 #include <fcntl.h>

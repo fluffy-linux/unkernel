@@ -1307,10 +1307,23 @@ parts that are easy to get wrong.
   identity (`wasm_prog_lookup`).
 - What differs from a worker: a bad pointer is EFAULT (there the program
   ends, 134) and more than 1024 buffers EINVAL; clocks are the guest's at
-  any moment (`date -s` shows); the engine's stack holds fewer frames; a
-  program that computes must call `kw_prog.poll` (no arguments, the one
-  extra import, which only this path has) or a system call now and then, or
-  the guest stands still; and a snapshot is refused while one runs.
+  any moment (`date -s` shows); the engine's stack holds fewer frames;
+  `kw_prog.poll` (no arguments) is one extra import, which no program needs;
+  and a snapshot is refused while one runs.
+- Preemption: only a poll can interrupt a Wasm frame, so `prog-preempt.ts`
+  rewrites each module before it is compiled (design at its top): loops count
+  down in locals, recursive and indirect calls and long bulk memory
+  operations pay fuel, and when it is used up `prog-fuel.wat` calls
+  `kw_prog_poll` and sets the next lot for a poll about every 0.15 ms by the
+  clock. It fails closed (the module is ENOEXEC, and kwwasi runs it in a
+  worker) on whatever it has no rule for, 64-bit memories and tables,
+  shared tables and `memory.atomic.wait` with a shared memory. An opcode
+  that a new V8 accepts is refused until the tables have it;
+  `test/wasm-preempt.ts` lists those. One table or GC array instruction is
+  not divided: 10M table elements hold the CPU for up to 0.27 s.
+- V8 13.6 (Node 24) reads the branch hints the rewriter emits only with
+  `--experimental-wasm-branch-hinting`, which `prog.ts` sets for the time of
+  its own `WebAssembly.compile()` call.
 
 ## vsock (`js/core/vsock.ts`)
 
