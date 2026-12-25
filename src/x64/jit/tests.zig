@@ -3944,11 +3944,16 @@ test "x64 jit: regression for exact and rounded x87 stores in the same block" {
             m.regs.gpr[state.RBX] = 0x20000;
         }
         for (0..4) |rm| {
-            for ([_]u64{ 0x8000000000000000, 0x8000000000000001, 0xffffffffffffffff, 0 }) |sig| {
+            // The last two round up to infinity in the single and the double format.
+            const values = [_]struct { u64, u16 }{
+                .{ 0x8000000000000000, 0x3fff }, .{ 0x8000000000000001, 0x3fff }, .{ 0xffffffffffffffff, 0x3fff },
+                .{ 0, 0x8000 },                  .{ 0xffffffffffffffff, 0x407e }, .{ 0xffffffffffffffff, 0x43fe },
+            };
+            for (values) |value| {
                 for (&ms) |*m| {
                     const data = m.mapPage(0x20000, PTE_R | PTE_W);
-                    std.mem.writeInt(u64, data[0..8], sig, .little);
-                    std.mem.writeInt(u16, data[8..10], if (sig == 0) 0x8000 else 0x3fff, .little);
+                    std.mem.writeInt(u64, data[0..8], value[0], .little);
+                    std.mem.writeInt(u16, data[8..10], value[1], .little);
                     m.regs.fpu_cw = 0x37f | (@as(u16, @intCast(rm)) << 10);
                     m.regs.fpu_sw = 0;
                 }
@@ -4658,6 +4663,23 @@ test "x64 jit: regression for near RET with unsigned stack adjustment" {
             try t.expectEqual(@as(u64, 0x50000), ms[0].regs.gpr[state.RSP]);
         }
     }
+}
+
+test "x64 jit: near RET with a stack adjustment wraps ESP in compat mode" {
+    var ms: [2]Machine = .{ try Machine.init(t.allocator, true), try Machine.init(t.allocator, true) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        // mov esp, 0xfffffff8; call callee; jmp start; callee: ret 0x10
+        m.code(0x10000, &.{ 0xbc, 0xf8, 0xff, 0xff, 0xff, 0xe8, 2, 0, 0, 0, 0xeb, 0xf4, 0xc2, 0x10, 0 });
+        _ = m.mapPage(0xfffff000, PTE_R | PTE_W);
+        m.regs.rip = 0x10000;
+    }
+    const budget = 4 * 512 + 3;
+    const ev = ms[0].run(budget);
+    try expectEqMachines(&ms[0], &ms[1], ev, ms[1].runRef(budget));
+    try t.expectEqual(@as(u64, 0x1000a), ms[0].regs.rip);
+    try t.expectEqual(@as(u64, 8), ms[0].regs.gpr[state.RSP]);
+    if (jc.enabled) try t.expect(jitStats(&ms[0]).entries != 0);
 }
 
 test "x64 jit: returns to call sites and to pushed addresses inside a region" {
@@ -6909,13 +6931,41 @@ test "x64 jit: ADC and SBB read both a newly produced carry and the one DEC kept
 }
 
 test "x64 jit: regression for opposite signs in FCOM and FCOMI" {
+    // The compare, how many operands it pops and whether it sets EFLAGS.
+    const forms = [_]struct { []const u8, u8, bool }{
+        .{ &.{ 0xd8, 0xd1 }, 0, false }, // fcom st1
+        .{ &.{ 0xdb, 0xf1 }, 0, true }, // fcomi st0, st1
+        .{ &.{ 0xd8, 0xd9 }, 1, false }, // fcomp st1
+        .{ &.{ 0xde, 0xd9 }, 2, false }, // fcompp
+        .{ &.{ 0xda, 0xe9 }, 2, false }, // fucompp
+        .{ &.{ 0xdf, 0xf1 }, 1, true }, // fcomip st0, st1
+        .{ &.{ 0xdf, 0xe9 }, 1, true }, // fucomip st0, st1
+        .{ &.{ 0xd8, 0x13 }, 0, false }, // fcom dword [ebx]
+        .{ &.{ 0xd8, 0x1b }, 1, false }, // fcomp dword [ebx]
+    };
     for ([_]bool{ false, true }) |compat| {
-        for ([_]bool{ false, true }) |integer_flags| {
+        for (forms) |form| {
             var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
             defer for (&ms) |*m| m.deinit();
+            // fld [ebx]; fld [ebx+4]; compare; fstp st0 for what is left; jmp start
+            var code: [16]u8 = undefined;
+            var n: usize = 0;
+            for ([_]u8{ 0xd9, 0x03, 0xd9, 0x43, 4 }) |b| {
+                code[n] = b;
+                n += 1;
+            }
+            @memcpy(code[n..][0..form[0].len], form[0]);
+            n += form[0].len;
+            for (form[1]..2) |_| {
+                code[n] = 0xdd;
+                code[n + 1] = 0xd8;
+                n += 2;
+            }
+            code[n] = 0xeb;
+            code[n + 1] = @bitCast(-@as(i8, @intCast(n + 2)));
+            n += 2;
             for (&ms) |*m| {
-                // fld [ebx]; fld [ebx+4]; fcom(i) st1; fstp st0; fstp st0; jmp start
-                m.code(0x10000, &.{ 0xd9, 0x03, 0xd9, 0x43, 4, if (integer_flags) 0xdb else 0xd8, if (integer_flags) 0xf1 else 0xd1, 0xdd, 0xd8, 0xdd, 0xd8, 0xeb, 0xf3 });
+                m.code(0x10000, code[0..n]);
                 m.regs.rip = 0x10000;
                 m.regs.gpr[state.RBX] = 0x20000;
             }
@@ -6928,7 +6978,7 @@ test "x64 jit: regression for opposite signs in FCOM and FCOMI" {
                 const budget = 6 * 512;
                 const ev = ms[0].run(budget);
                 try expectEqMachines(&ms[0], &ms[1], ev, ms[1].runRef(budget));
-                const flags = if (integer_flags) ms[0].regs.rflags else ms[0].regs.fpu_sw >> 8;
+                const flags = if (form[2]) ms[0].regs.rflags else ms[0].regs.fpu_sw >> 8;
                 const expected: u64 = if (pair[1] == pair[0]) 0x40 else if (pair[1] < pair[0]) 1 else 0;
                 try t.expectEqual(expected, flags & 0x45);
             }

@@ -349,6 +349,18 @@ test "x64 x87: FDIV and FSQRT rounding at the top of the significand range" {
     const exact = try x87Run(next, next, &.{ 0xd8, 0xf1 }, 0);
     try t.expectEqual(one, exact.res);
     try t.expectEqual(@as(u16, 0), exact.sw & 0x23f);
+    // A quotient digit estimated two too high.
+    const twice = try x87Run(.{ .sig = 0x874d_b0ef_e031_575b, .exp = 0x3fff }, .{ .sig = 0x874d_b0ef_e031_575f, .exp = 0x3fff }, &.{ 0xd8, 0xf1 }, 0);
+    try t.expectEqual(F80{ .sig = 0xffff_ffff_ffff_fff8, .exp = 0x3ffe }, twice.res);
+    try t.expectEqual(@as(u16, 0x20), twice.sw & 0x23f);
+    // A remainder that is nonzero only below the half-way bit.
+    const sticky = try x87Run(.{ .sig = 0xfb58_9853_e2c8_2b0a, .exp = 0x3fff }, .{ .sig = 0xfb58_9853_e2c8_2b05, .exp = 0x3fff }, &.{ 0xd8, 0xf1 }, 0);
+    try t.expectEqual(F80{ .sig = 0x8000_0000_0000_0003, .exp = 0x3fff }, sticky.res);
+    try t.expectEqual(@as(u16, 0x220), sticky.sw & 0x23f);
+    // A root whose high half is estimated one too high.
+    const high = try x87Run(.{ .sig = 0xe5de_5b6c_af0f_25b0, .exp = 0x3fff }, one, &.{ 0xd9, 0xfa }, 0);
+    try t.expectEqual(F80{ .sig = 0xab88_27e4_ffff_ffff, .exp = 0x3fff }, high.res);
+    try t.expectEqual(@as(u16, 0x20), high.sw & 0x23f);
 }
 
 test "x64 x87: FSQRT, FPREM and FCOM edge results" {
