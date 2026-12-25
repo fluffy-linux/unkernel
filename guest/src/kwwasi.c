@@ -1282,6 +1282,14 @@ static int listening(int fd)
 	return !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &on, &n) && on;
 }
 
+static int is_tcp(int fd)
+{
+	int proto = 0;
+	socklen_t n = sizeof(proto);
+
+	return !getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &n) && proto == IPPROTO_TCP;
+}
+
 /* A system call's result as the kernel gives it (-errno). */
 static long raw(long r)
 {
@@ -1514,6 +1522,9 @@ static int do_syscall(struct req *r, struct buf *out)
 			if (ret)
 				break;
 		}
+		/* TCP drops the bytes that MSG_TRUNC counts, and writes none. */
+		if (!send && (v[3] & MSG_TRUNC) && is_tcp(fd))
+			v[2] = 0;
 		break;
 	}
 	case SYS_setsockopt:

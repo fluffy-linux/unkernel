@@ -471,6 +471,19 @@ static int do_sockopts(void)
 	memset(text, '.', sizeof(text));
 	want("MSG_TRUNC", ul_call(NR_recvfrom, ul_imm(s), ul_out(text, sizeof(text)), ul_imm(4), ul_imm(0x20), ul_imm(0), ul_imm(0)), 16);
 	want("what it wrote", memcmp(text, "0123............", 16), 0);
+	// On TCP the bytes are dropped: nothing is written.
+	int l = ul_call(NR_socket, ul_imm(2), ul_imm(1), ul_imm(0)), c = ul_call(NR_socket, ul_imm(2), ul_imm(1), ul_imm(0));
+	a = local(0);
+	want("bind", ul_call(NR_bind, ul_imm(l), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 0);
+	want("listen", ul_call(NR_listen, ul_imm(l), ul_imm(1)), 0);
+	want("getsockname", ul_call(NR_getsockname, ul_imm(l), ul_out(&a, sizeof(a)), ul_inout(&alen, 4)), 0);
+	want("connect", ul_call(NR_connect, ul_imm(c), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 0);
+	s = ul_call(NR_accept4, ul_imm(l), ul_imm(0), ul_imm(0), ul_imm(0));
+	want("write", write(c, "0123456789abcdef", 16), 16);
+	memset(text, '.', sizeof(text));
+	want("MSG_TRUNC on TCP", ul_call(NR_recvfrom, ul_imm(s), ul_out(text, sizeof(text)), ul_imm(10), ul_imm(0x20), ul_imm(0), ul_imm(0)), 10);
+	want("nothing written", memcmp(text, "................", 16), 0);
+	want("and dropped", read(s, text, sizeof(text)) == 6 && !memcmp(text, "abcdef", 6), 1);
 	return done("sockopts");
 }
 
