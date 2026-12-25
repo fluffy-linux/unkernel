@@ -21,7 +21,7 @@ enum {
 	NR_mmap = 222, NR_mprotect = 226, NR_accept4 = 242, NR_wait4 = 260, NR_prctl = 167, NR_seccomp = 277,
 };
 // arm64 Linux errnos and signals (wasi-libc's differ).
-enum { L_EBADF = 9, L_ECHILD = 10, L_EAGAIN = 11, L_EINTR = 4, L_ENOENT = 2, L_E2BIG = 7, L_EFAULT = 14, L_EINVAL = 22, L_ENOSYS = 38, L_ECONNREFUSED = 111 };
+enum { L_EBADF = 9, L_ECHILD = 10, L_EAGAIN = 11, L_EINTR = 4, L_ENOENT = 2, L_E2BIG = 7, L_EFAULT = 14, L_EINVAL = 22, L_ENOSYS = 38, L_ENOPROTOOPT = 92, L_ECONNREFUSED = 111 };
 enum { L_SIGINT = 2, L_SIGKILL = 9, L_SIGUSR1 = 10, L_SIGSEGV = 11, L_SIGPIPE = 13, L_SIGCHLD = 17 };
 #define L_O_CLOEXEC 02000000
 #define L_AT_FDCWD -100
@@ -309,6 +309,43 @@ static int do_signal(const char *mode)
 	return done(mode);
 }
 
+/*
+ * Options refused as they would reach other memory of kwwasi's: getsockopt()s
+ * whose output is not sized by their optlen, zero-copy sends. And no more
+ * bytes come back than were written. stdin is a socket with a filter of 64
+ * instructions (sockclient's `filter`).
+ */
+static int do_sockopts(void)
+{
+	int s = ul_call(NR_socket, ul_imm(2), ul_imm(2), ul_imm(0));
+	uint8_t buf[64], src[12] = { 232, 1, 1, 1, 127, 0, 0, 1, 10, 0, 0, 0 };
+	uint32_t len = sizeof(buf), msf[4] = { 0, 0, 1, 10 };
+
+	want("SO_GET_FILTER", ul_call(NR_getsockopt, ul_imm(0), ul_imm(1), ul_imm(26), ul_out(buf, sizeof(buf)), ul_inout(&len, 4)), -L_ENOPROTOOPT);
+	for (int i = 1; i <= 10; i++) {
+		src[11] = i;
+		want("IP_ADD_SOURCE_MEMBERSHIP", ul_call(NR_setsockopt, ul_imm(s), ul_imm(0), ul_imm(39), ul_in(src, 12), ul_imm(12)), 0);
+	}
+	memcpy(msf, src, 8);
+	len = sizeof(msf);
+	want("IP_MSFILTER", ul_call(NR_getsockopt, ul_imm(s), ul_imm(0), ul_imm(41), ul_inout(msf, sizeof(msf)), ul_inout(&len, 4)), -L_ENOPROTOOPT);
+	want("its length", len, sizeof(msf));
+	// The kernel would send from kwwasi's buffer, which the next request overwrites.
+	int one = 1;
+	want("SO_ZEROCOPY", ul_call(NR_setsockopt, ul_imm(s), ul_imm(1), ul_imm(60), ul_in(&one, 4), ul_imm(4)), -L_ENOPROTOOPT);
+	// MSG_TRUNC's result is the datagram's length, more than was asked for: the buffer's rest is as it was.
+	struct sockaddr4 a = local(0);
+	uint32_t alen = sizeof(a);
+	char text[64];
+	want("bind", ul_call(NR_bind, ul_imm(s), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 0);
+	want("getsockname", ul_call(NR_getsockname, ul_imm(s), ul_out(&a, sizeof(a)), ul_inout(&alen, 4)), 0);
+	want("sendto", ul_call(NR_sendto, ul_imm(s), ul_in("0123456789abcdef", 16), ul_imm(16), ul_imm(0), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 16);
+	memset(text, '.', sizeof(text));
+	want("MSG_TRUNC", ul_call(NR_recvfrom, ul_imm(s), ul_out(text, sizeof(text)), ul_imm(4), ul_imm(0x20), ul_imm(0), ul_imm(0)), 16);
+	want("what it wrote", memcmp(text, "0123............", 16), 0);
+	return done("sockopts");
+}
+
 /* What is not done, and arguments that do not fit: each an error, and the program goes on. */
 static int do_refused(void)
 {
@@ -372,6 +409,8 @@ int main(int argc, char **argv)
 		return do_cwd();
 	if (!strcmp(mode, "refused"))
 		return do_refused();
+	if (!strcmp(mode, "sockopts"))
+		return do_sockopts();
 	if (!strcmp(mode, "cred")) {
 		// As another user: the guest's kernel refuses what it refuses any process of that user.
 		want("root's file", ul_call(NR_openat, ul_imm(L_AT_FDCWD), ul_str("/etc/shadow"), ul_imm(0), ul_imm(0)), -13 /* EACCES */);

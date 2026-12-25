@@ -105,8 +105,10 @@
  *   the call needs, not smaller (EFAULT), nor may an address be given as a
  *   number (EFAULT). A struct with pointers in it cannot be expressed:
  *   sendmsg and recvmsg (so no SCM_RIGHTS; sendto and recvfrom are there)
- *   and readv. ppoll's array has none. Buffers are at most LINUX_MAX (1 MiB)
- *   per call together, else E2BIG.
+ *   and readv. ppoll's array has none. Nor can a socket option through which
+ *   the kernel would write past the buffer, or use it after the call
+ *   (SO_ZEROCOPY): ENOPROTOOPT. Buffers are at most LINUX_MAX (1 MiB) per
+ *   call together, else E2BIG.
  * - Descriptors are one set: the program's WASI descriptors are this
  *   process's, number for number, so a socket from R_SYSCALL works with
  *   fd_read, fd_write and poll_oneoff, and a WASI one in a system call. This
@@ -1463,6 +1465,7 @@ static int do_syscall(struct req *r, struct buf *out)
 		break;
 	case SYS_sendto:
 		v[3] |= MSG_NOSIGNAL; /* EPIPE, not SIGPIPE, as for WASI's writes to a socket */
+		v[3] &= ~(uint64_t)MSG_ZEROCOPY; /* on a socket inherited with SO_ZEROCOPY: see SYS_setsockopt */
 		/* fallthrough */
 	case SYS_recvfrom: {
 		int once = (v[3] & MSG_DONTWAIT) || !blocking(fd), send = nr == SYS_sendto;
@@ -1477,9 +1480,23 @@ static int do_syscall(struct req *r, struct buf *out)
 		}
 		break;
 	}
+	case SYS_setsockopt:
+		/* The kernel would send from the request's buffer (rx) after this call, when it holds another request. */
+		if ((int)v[1] == SOL_SOCKET && (int)v[2] == SO_ZEROCOPY)
+			return ENOPROTOOPT;
+		ret = raw(syscall(nr, v[0], v[1], v[2], v[3], v[4]));
+		break;
 	case SYS_getsockopt:
-		/* TCP_ZEROCOPY_RECEIVE's struct holds addresses that the kernel writes to. */
-		if ((int)v[1] == IPPROTO_TCP && (int)v[2] == 35)
+		/*
+		 * Those whose output optlen does not bound, so that it could go past
+		 * the buffer: TCP_ZEROCOPY_RECEIVE's struct holds addresses that the
+		 * kernel writes to, SO_GET_FILTER's optlen counts instructions of 8
+		 * bytes, and IP_MSFILTER and MCAST_MSFILTER (IPv6's too) write as many
+		 * sources as their struct says.
+		 */
+		if (((int)v[1] == IPPROTO_TCP && (int)v[2] == 35) || ((int)v[1] == SOL_SOCKET && (int)v[2] == SO_GET_FILTER) ||
+			((int)v[1] == IPPROTO_IP && ((int)v[2] == IP_MSFILTER || (int)v[2] == MCAST_MSFILTER)) ||
+			((int)v[1] == IPPROTO_IPV6 && (int)v[2] == MCAST_MSFILTER))
 			return ENOPROTOOPT;
 		/* fallthrough */
 	default:
@@ -1500,8 +1517,13 @@ static int do_syscall(struct req *r, struct buf *out)
 		if (!(kind[i] & KIND_OUT))
 			continue;
 		used = a->t == T_FIXED || a->t == T_LEN ? a->n : len[i];
-		if (a->t == T_COUNT && rule->count && (uint64_t)ret * a->n < used)
-			used = ret * a->n;
+		if (a->t == T_COUNT && rule->count) {
+			/* The result can be more than was asked for (MSG_TRUNC, getgroups(0)): then only that was written. */
+			uint64_t wrote = (uint64_t)ret < v[a->k] ? (uint64_t)ret : v[a->k];
+
+			if (wrote * a->n < used)
+				used = wrote * a->n;
+		}
 		if (a->t == T_SOCK && p[a->k]) {
 			uint32_t sl;
 

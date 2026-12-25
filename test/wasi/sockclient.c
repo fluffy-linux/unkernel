@@ -6,6 +6,8 @@
 //                               writing, print what comes back
 //   sockclient PORT go TEXT     the same, but wait for "go\n" before sending
 //   sockclient PORT udp TEXT    send TEXT as a datagram, print the answer
+//   sockclient PROG filter ARG  run PROG ARG with a UDP socket on stdin that has
+//                               a classic BPF filter of 64 instructions
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -15,6 +17,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/filter.h>
 
 static void nap(void)
 {
@@ -30,6 +33,17 @@ int main(int argc, char **argv)
 
 	if (argc != 4)
 		return 2;
+	if (!strcmp(argv[2], "filter")) {
+		struct sock_filter f[64] = { 0 }; /* 0: BPF_LD | BPF_IMM */
+		struct sock_fprog fp = { 64, f };
+
+		f[63].code = BPF_RET | BPF_K;
+		s = socket(AF_INET, SOCK_DGRAM, 0);
+		if (setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &fp, sizeof(fp)) || dup2(s, 0) < 0)
+			return 1;
+		execl(argv[1], argv[1], argv[3], NULL);
+		return 1;
+	}
 	a.sin_port = htons(atoi(argv[1]));
 	if (!strcmp(argv[2], "udp")) {
 		struct pollfd p = { .events = POLLIN };
