@@ -1824,7 +1824,9 @@ static int do_syscall(struct req *r, struct buf *out)
 			if (sl < used)
 				used = sl;
 		}
-		memmove(out->p + at + 4, out->p + off[i], used);
+		/* The first is in its place already, and memmove() would still copy all of it (recvfrom's data). */
+		if (at + 4 != off[i])
+			memmove(out->p + at + 4, out->p + off[i], used);
 		memcpy(out->p + at, &used, 4);
 		at += 4 + used;
 	}
