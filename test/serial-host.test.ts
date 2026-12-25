@@ -11,7 +11,7 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-	FakeSerialBackend, OPEN_DEBOUNCE_MS, SERIAL_ATTACHED, SERIAL_CTS, SERIAL_DCD, SERIAL_EV_BREAK, SERIAL_EV_FRAMING,
+	FakeSerialBackend, OPEN_DEBOUNCE_MAX_MS, OPEN_DEBOUNCE_MS, SERIAL_ATTACHED, SERIAL_CTS, SERIAL_DCD, SERIAL_EV_BREAK, SERIAL_EV_FRAMING,
 	SERIAL_EV_HANGUP, SERIAL_EV_OVERRUN, SERIAL_EV_PARITY, SERIAL_EV_RX, SERIAL_EV_SIGNALS, SERIAL_EV_TX_ROOM, SERIAL_POLL_MS,
 	SERIAL_RX_WINDOW, SERIAL_SIG_BREAK, SERIAL_SIG_DTR, SERIAL_SIG_RTS, SERIAL_TX_EMPTY, SERIAL_TX_WINDOW, SerialDevice, SerialHost,
 	decodeSerialConfig, encodeSerialConfig, serialTransfer, type FakeSerialCall, type SerialDown,
@@ -412,23 +412,52 @@ test("a backend attaches to one slot, every slot can be taken, and state changes
 	assert.equal(m.host.stats.attached, 2);
 });
 
-test("the open waits for the last config, at most OPEN_DEBOUNCE_MAX_MS", async () => {
+// On a clock of the test's own (the timers and performance.now()): on the real
+// one, a machine that holds the process past OPEN_DEBOUNCE_MS once between two
+// configs opens the port then, as it should, and long before the cap.
+test("the open waits for the last config, at most OPEN_DEBOUNCE_MAX_MS", async (t) => {
+	let now = 1000;
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	t.mock.method(performance, "now", () => now);
+	/** The clock goes on by `ms`, one at a time, each with the promises it settles. */
+	const advance = async (ms: number) => {
+		for (; ms > 0; ms--) {
+			now++;
+			t.mock.timers.tick(1);
+			await new Promise((r) => setImmediate(r));
+		}
+	};
 	const m = machine();
 	const fake = new FakeSerialBackend();
 	m.host.attach(fake);
-	await sleep(0);
-	const t0 = performance.now();
-	m.ttyOpen(0, 9600);
-	// A program that keeps changing the rate: the open goes ahead after the cap with the latest.
+	await advance(1);
+	// A program that keeps changing the rate: the open goes ahead at the cap, with the latest.
 	let baud = 9600;
+	m.ttyOpen(0, baud);
 	const iv = setInterval(() => m.k.wasm_driver_serial_config(0, (baud += 100), CS8), 10);
-	await until("the open", () => fake.isOpen, 2000);
+	await advance(OPEN_DEBOUNCE_MAX_MS - 1);
+	assert.equal(fake.callsOf("open").length, 0, "no open before the cap");
+	await advance(2);
 	clearInterval(iv);
-	const dt = performance.now() - t0;
-	assert.ok(dt >= 200 && dt < 1000, `opened after ${dt.toFixed(0)} ms`);
-	assert.ok(fake.callsOf("open")[0]!.config.baudRate > 9600, "with a later rate than the open's");
+	assert.ok(fake.isOpen, "open at the cap");
+	assert.equal(fake.callsOf("open")[0]!.config.baudRate, baud, "with the latest rate");
 	m.k.wasm_driver_serial_close(0);
-	await until("closed", () => !fake.isOpen);
+	await advance(5);
+	assert.ok(!fake.isOpen);
+	// One that sets it three times, then no more: OPEN_DEBOUNCE_MS after the last.
+	m.ttyOpen(0, 9600);
+	for (let i = 0; i < 2; i++) {
+		await advance(10);
+		m.k.wasm_driver_serial_config(0, (baud += 100), CS8);
+	}
+	await advance(OPEN_DEBOUNCE_MS - 1);
+	assert.equal(fake.callsOf("open").length, 1, "no open before the last config is OPEN_DEBOUNCE_MS old");
+	await advance(2);
+	assert.equal(fake.callsOf("open").length, 2, "open OPEN_DEBOUNCE_MS after the last config");
+	assert.equal(fake.callsOf("open")[1]!.config.baudRate, baud);
+	m.k.wasm_driver_serial_close(0);
+	await advance(5);
+	assert.ok(!fake.isOpen);
 });
 
 test("across a message boundary (worker mode's batches, writes transferred), in order", async () => {
