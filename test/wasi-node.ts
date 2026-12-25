@@ -140,6 +140,12 @@ async function run(kernelPath: string, initrdPath: string, cmdline = "console=hv
 		wasm_driver_bt_send: () => -ENODEV,
 		wasm_driver_bt_rx_len: () => 0,
 		wasm_driver_bt_recv: () => 0,
+		// kwprog: not offered, so nothing else is called.
+		wasm_driver_prog_init: () => -ENODEV,
+		wasm_prog_compile: () => -ENODEV,
+		wasm_prog_status: () => -ENODEV,
+		wasm_prog_attach: () => -ENODEV,
+		wasm_prog_free: () => {},
 		// kwusb: no controller, so nothing else is called.
 		wasm_driver_usb_init: () => -ENODEV,
 		wasm_driver_usb_port: () => 0,

@@ -64,6 +64,7 @@
     "test:worker-shared": "node --test test/worker-shared.test.ts",
     "test:profile": "node --test test/profile.test.ts",
     "test:wasi": "node test/wasi-node.ts",
+    "test:wasm-programs": "node test/wasm-programs.ts",
     "test:api": "node --test test/api.test.ts",
     "test:distro": "node --test test/distro.test.ts",
     "test:distro-fetch": "node --test test/distro-fetch.test.ts",

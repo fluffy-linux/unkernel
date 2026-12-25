@@ -33,9 +33,9 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig  | 293 ++++++++++++++++++++++++++++++++
- arch/wasm/configs/kw_smp.config |  49 ++++++
- 2 files changed, 342 insertions(+)
+ arch/wasm/configs/kw_defconfig  | 296 ++++++++++++++++++++++++++++++++
+ arch/wasm/configs/kw_smp.config |  51 ++++++
+ 2 files changed, 347 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -43,7 +43,7 @@ diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_defconfig
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,296 @@
 +# unkernel: wasm64 kernel, emulated arm64 user mode (kwemu)
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_DEFAULT_HOSTNAME="unkernel"
@@ -195,6 +195,9 @@ new file mode 100644
 +CONFIG_FB_KWFB=y
 +# kwshm: the host reads and writes shmem files in place, /dev/kwshm
 +CONFIG_KWSHM=y
++# kwprog: WebAssembly programs on their task's stack, /dev/kwprog, when the
++# host offers it (UP only)
++CONFIG_KWPROG=y
 +# /dev/udmabuf: dma-bufs from memfds (lavapipe exports its images so)
 +CONFIG_UDMABUF=y
 +# kwsnd: ALSA playback when the host has audio, plus OSS /dev/dsp for SDL 1.2,
@@ -341,13 +344,15 @@ diff --git a/arch/wasm/configs/kw_smp.config b/arch/wasm/configs/kw_smp.config
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_smp.config
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,51 @@
 +# unkernel SMP build: merged over kw_defconfig (make kw_defconfig kw_smp.config).
 +# One wasm instance per CPU on a shared memory; see arch/wasm/Kconfig, SMP.
 +CONFIG_SMP=y
 +CONFIG_NR_CPUS=16
 +# One per CPU: the reserve of kwemu's caches (arch/wasm/mm/tlb.c)
 +CONFIG_CMA_AREAS=16
++# Its programs run in the one CPU's thread
++# CONFIG_KWPROG is not set
 +
 +# A Kubernetes node (k3s refuses to start without cpuset, which needs SMP),
 +# so only this kernel pays for it (+128 KB gzip, 8 bytes of struct page per

@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Prototype check of WebAssembly programs that run on their task's own stack
+// in the kernel (/dev/kwprog; js/core/prog.ts, guest/src/kwprog.c), on
+// Alpine, one CPU, inline. Builds the carrier and the test programs in
+// test/wasi/ with zig and mounts them in the guest.
+//
+//   node test/wasm-programs.ts
+//   UNKERNEL_TEST_KERNEL=path ...   another bundle instead of the bundled kernel
+//   UNKERNEL_TEST_DISTRO_DIR=dir    where alpine.erofs is (default vendor/build/distro)
+//   ZIG=path                        zig 0.16
+//
+// Exit 0 when every check passes: arguments, files and exit statuses; that
+// other processes run while a program waits for its stdin, and beside one
+// that computes and polls; kills (waiting, computing, one that catches every
+// exception); traps, a recursion without end among them, with system calls
+// at every depth; refusals; snapshots refused while a program runs. It
+// prints what a stat() costs, here and through kwwasi, on the same machine.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance } from "../js/node.ts";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
+const distro = path.join(path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? path.join(root, "vendor/build/distro")), "alpine.erofs");
+if (!existsSync(distro)) {
+	console.log(`FAIL: no ${distro} (kernel/build.sh distro alpine)`);
+	process.exit(1);
+}
+const zig = process.env.ZIG ?? "zig";
+const wasmAs = path.join(root, "vendor/toolchain/binaryen/bin/wasm-as");
+
+// The embedded shim is what its source makes.
+execFileSync(process.execPath, [path.join(root, "js/core/prog-shim.build.mjs"), "--check", wasmAs], { stdio: "inherit" });
+
+const dir = mkdtempSync(path.join(tmpdir(), "kwprog-"));
+const cc = (target: string, src: string, out: string) =>
+	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), "-o", path.join(dir, out), path.join(root, src)]);
+cc("aarch64-linux-musl", "guest/src/kwprog.c", "kwprog");
+cc("aarch64-linux-musl", "guest/src/kwwasi.c", "kwwasi");
+for (const t of ["hello", "cat", "calls", "prog"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
+execFileSync(wasmAs, [path.join(root, "test/wasi/catch.wat"), "--enable-exception-handling", "-o", path.join(dir, "catch.wasm")]);
+writeFileSync(path.join(dir, "bad.wasm"), "not a module");
+// (import "env" "f" (func)), and an empty _start.
+writeFileSync(path.join(dir, "import.wasm"), Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 2, 9, 1, 3, 101, 110, 118, 1, 102, 0, 0,
+	3, 2, 1, 0, 7, 10, 1, 6, 95, 115, 116, 97, 114, 116, 0, 1, 10, 4, 1, 2, 0, 11]));
+
+const hostLog: string[] = [];
+const boot = (opts: object = {}): Promise<KernelInstance> => createKernel({
+	kernel, distro, wasmPrograms: true, log: (m: string) => hostLog.push(m),
+	mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } }, ...opts,
+}) as Promise<KernelInstance>;
+let vm = await boot();
+serveWasiPrograms(vm.vsock!);
+
+let failed = 0;
+const pass = (name: string) => console.log(`ok   ${name}`);
+const fail = (name: string, why: unknown) => {
+	failed++;
+	console.log(`FAIL ${name}: ${(why as Error)?.message ?? why}`);
+};
+/** A command in the guest, as root, with `P` (kwprog) and `W` (the programs) set. Fails when the kernel ends or takes 60 s. */
+async function sh(cmd: string, input?: string) {
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		return await Promise.race([
+			vm.exec("sh", ["-c", `W=/root/w; P=$W/kwprog; ${cmd}`], { user: "root", input }),
+			vm.exited.then((r) => { throw new Error(`the kernel ended: ${r.reason}\n${hostLog.slice(-12).join("\n")}`); }),
+			new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("no answer in 60 s")), 60000))),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+async function check(name: string, cmd: string, want: { stdout?: string | RegExp; stderr?: RegExp; code?: number }, input?: string) {
+	try {
+		const r = await sh(cmd, input);
+		if (typeof want.stdout === "string") assert.equal(r.stdout, want.stdout, r.stderr);
+		else if (want.stdout) assert.match(r.stdout, want.stdout, r.stderr);
+		if (want.stderr) assert.match(r.stderr, want.stderr);
+		assert.equal(r.exitCode, want.code ?? 0, r.stderr);
+		pass(name);
+		return r;
+	} catch (e) {
+		fail(name, e);
+	}
+}
+const HELLO = "argv[0]=/root/w/hello.wasm\nargv[1]=again\nKW_GREETING=(unset)\ngetcwd=/\n";
+/** The kernel is well and runs another program. */
+const healthy = (after: string) => check(`a program runs after ${after}`, "$P $W/hello.wasm again", { stdout: HELLO, code: 42 });
+
+try {
+	await check("setup", "cp -r /mnt/kw /root/w && ls /dev/kwprog", { stdout: "/dev/kwprog\n" });
+	await check("argv, env, exit status", "KW_GREETING=hola $P $W/hello.wasm one 'two words'",
+		{ stdout: "argv[0]=/root/w/hello.wasm\nargv[1]=one\nargv[2]=two words\nKW_GREETING=hola\ngetcwd=/\n", code: 43 });
+	await check("arguments larger than the default window", "a=$(head -c 100000 /dev/zero | tr '\\0' a); b=$(head -c 100000 /dev/zero | tr '\\0' b); X=$a $P $W/hello.wasm $b | wc -c",
+		{ stdout: /^1000\d\d\n$/ });
+	await check("a file", "$P $W/cat.wasm /etc/alpine-release | cmp - /etc/alpine-release", {});
+	await check("a missing file", "$P $W/cat.wasm /nope", { stderr: /nope: No such file or directory/, code: 1 });
+	await check("stdin from the host", "$P $W/cat.wasm", { stdout: "from the host\n" }, "from the host\n");
+	await check("many small writes", "$P $W/calls.wasm write 1000 | wc -c", { stdout: "1000\n" });
+	await check("reads and writes larger than the window",
+		"head -c 3000000 /dev/urandom > /tmp/big; $P $W/calls.wasm copy 4000000 < /tmp/big | cmp - /tmp/big && $P $W/calls.wasm copy 4000000 < /tmp/big > /tmp/big2 && cmp /tmp/big /tmp/big2", {});
+	await check("writes from a memory that grew", "$P $W/prog.wasm grow | tr -d g | wc -c; $P $W/prog.wasm grow | wc -c", { stdout: "0\n8388608\n" });
+	await check("SIGPIPE", "$P $W/cat.wasm /dev/zero | head -c 100000 | wc -c", { stdout: "100000\n" });
+	await check("a pipeline of two programs", "$P $W/cat.wasm /etc/os-release | $P $W/cat.wasm | cmp - /etc/os-release", {});
+
+	// 1. What a stat() costs: the same program both ways, the difference of two counts.
+	const perCall = async (run: string, few: number, many: number) => {
+		const timed = async (n: number) => {
+			let best = Infinity;
+			for (let i = 0; i < 3; i++) {
+				const t = performance.now();
+				const r = await sh(`${run} ${n} /etc/hostname`);
+				best = Math.min(best, performance.now() - t);
+				assert.equal(r.exitCode, 0, r.stderr);
+			}
+			return best;
+		};
+		return (await timed(many) - await timed(few)) * 1e6 / (many - few);
+	};
+	const direct = await perCall("$P $W/calls.wasm stat", 200000, 1000000);
+	const kwwasi = await perCall("$W/kwwasi $W/calls.wasm calls.wasm stat", 5000, 25000);
+	console.log(`     stat(): ${direct.toFixed(0)} ns on the task's stack, ${kwwasi.toFixed(0)} ns through kwwasi`);
+	if (direct < 2000) pass("a stat() takes less than 2 us");
+	else fail("a stat() takes less than 2 us", `${direct.toFixed(0)} ns`);
+	const own = await sh("for b in 'stat 1000000 /etc/hostname' 'clock 1000000' 'poll 1000000'; do echo $b $($P $W/prog.wasm bench $b 2>&1); done; echo write 1000000 $($P $W/prog.wasm bench write 1000000 2>&1 >/dev/null)");
+	console.log(own.stdout.replace(/^/gm, "     as the program times it: ").trimEnd().replace(/\n {5}as.*$/, ""));
+
+	// 2. A program that waits lets others run: the loop ends before the program's input comes.
+	await check("a read() of an empty pipe lets another process run",
+		"mkfifo /tmp/f; $P $W/cat.wasm < /tmp/f > /tmp/out & exec 5> /tmp/f; sleep 0.1; n=0; while [ $n -lt 100000 ]; do n=$((n+1)); done; " +
+		"echo counted, out has $(wc -c < /tmp/out); echo data >&5; exec 5>&-; wait $!; cat /tmp/out; rm /tmp/f", { stdout: "counted, out has 0\ndata\n" });
+	await check("beside a program that computes and polls, timers and other processes go on",
+		"$P $W/prog.wasm spin 1500 & a=$(date +%s%N); sleep 0.3; n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; b=$(date +%s%N); wait $!; echo $? $(((b-a)/1000000 < 1400))",
+		{ stdout: "0 1\n" });
+	await check("two programs that poll share the CPU", "$P $W/prog.wasm spin 300 & $P $W/prog.wasm spin 300; wait $!; echo $?", { stdout: "0\n" });
+
+	// 3. Kills.
+	const waiting = "[ -p /tmp/w ] || mkfifo /tmp/w; exec 6<> /tmp/w; $P $W/cat.wasm < /tmp/w & p=$!; sleep 0.2";
+	const gone = "sleep 0.05; [ ! -e /proc/$p ] || echo still there";
+	await check("kill -9 while it waits in read()", `${waiting}; kill -9 $p; wait $p; echo $?; ${gone}`, { stdout: "137\n" });
+	await healthy("that");
+	await check("SIGTERM while it waits in read()", `${waiting}; kill $p; wait $p; echo $?; ${gone}`, { stdout: "143\n" });
+	await check("kill -9 while it computes and polls", `$P $W/prog.wasm spin 100000 & p=$!; sleep 0.2; kill -9 $p; wait $p; echo $?; ${gone}`, { stdout: "137\n" });
+	await check("kill -9 of one that catches every exception",
+		`mkfifo /tmp/f; $P $W/catch.wasm < /tmp/f > /tmp/out & p=$!; exec 5> /tmp/f; echo x >&5; sleep 0.2; kill -9 $p; wait $p; echo $?; exec 5>&-; rm /tmp/f; ${gone}; cat /tmp/out`, { stdout: "137\n" });
+	await check("SIGSTOP and SIGCONT while it waits in read()",
+		"mkfifo /tmp/f; $P $W/cat.wasm < /tmp/f & p=$!; exec 5> /tmp/f; sleep 0.1; kill -STOP $p; sleep 0.1; grep State /proc/$p/status; kill -CONT $p; echo data >&5; exec 5>&-; wait $p; echo $?; rm /tmp/f",
+		{ stdout: /^State:\tT \(stopped\)\ndata\n0\n$/ });
+	await healthy("the kills");
+
+	// 4. Traps end the program alone.
+	for (const [how, code] of [["trap", 132], ["oob", 139], ["div", 136], ["deep", 139], ["deep stat /etc/hostname", 139],
+		["deep stat /proc/self/status", 139], ["deep write > /tmp/out", 139]] as const)
+		await check(`a program's trap: ${how}`, `$P $W/prog.wasm ${how}; exit $?`, { code });
+	// exit_group() (all of do_exit()) at depths up to where the stack ends.
+	await check("an exit from any depth of the stack",
+		"lo=0; hi=100000; while [ $((hi-lo)) -gt 1 ]; do m=$(((lo+hi)/2)); $P $W/prog.wasm deep exit $m 2>/dev/null; case $? in 7) lo=$m;; 139) hi=$m;; *) echo bad;; esac; done; " +
+		"n=$((lo-60)); while [ $n -lt $lo ]; do $P $W/prog.wasm deep exit $n; [ $? = 7 ] || echo bad $n; n=$((n+1)); done; echo ok", { stdout: "ok\n" });
+	await healthy("the traps");
+
+	// 5. What is refused.
+	await check("not a module", "$P $W/bad.wasm", { stderr: /Exec format error/, code: 126 });
+	await check("a module with imports this has not", "$P $W/import.wasm", { stderr: /Exec format error/, code: 126 });
+	await check("only root", "cp $P $W/hello.wasm /tmp/; chmod 755 /tmp/kwprog; su nobody -s /bin/sh -c '/tmp/kwprog /tmp/hello.wasm'", { stderr: /\/dev\/kwprog: Permission denied/, code: 126 });
+	// Each takes a slot of the kernel's function table and an instance.
+	await check("200 programs, one after another", "i=0; while [ $i -lt 200 ]; do $P $W/hello.wasm again > /tmp/out; [ $? = 42 ] || echo bad; i=$((i+1)); done; cat /tmp/out", { stdout: HELLO });
+	await check("more at a time than there are slots",
+		"mkfifo /tmp/f; exec 5<> /tmp/f; for i in 1 2 3 4 5 6 7 8; do $P $W/cat.wasm < /tmp/f & done; sleep 0.5; $P $W/hello.wasm; echo $?; killall -9 kwprog; wait; rm /tmp/f; $P $W/hello.wasm again",
+		{ stdout: `126\n${HELLO}`, stderr: /Resource temporarily unavailable/, code: 42 });
+
+	// 6. A running program's state is on its stack: no snapshot.
+	const bg = await sh("mkfifo /tmp/s; $P $W/cat.wasm < /tmp/s > /tmp/out 2>&1 & echo $!; exec 5<> /tmp/s; sleep 0.2; sleep 1000 <&5 >/dev/null 2>&1 &");
+	const t = performance.now();
+	await vm.snapshot().then(() => fail("a snapshot is refused while a program runs", "it was taken"),
+		(e: Error) => /kwprog/.test(e.message) && performance.now() - t < 1000 ? pass(`a snapshot is refused while a program runs (${e.message})`) : fail("a snapshot is refused while a program runs", e));
+	await check("the program goes on after that", `echo still > /tmp/s; sleep 0.1; cat /tmp/out; kill -9 ${bg.stdout.trim()}`, { stdout: "still\n" });
+	await healthy("the refused snapshot");
+	const snap = await vm.snapshot({ stop: true });
+	vm = await boot({ restore: snap });
+	await healthy("a restore");
+
+	// 7. The machine stops with a program on a stack.
+	await sh("sleep 1000 | $P $W/cat.wasm > /dev/null 2>&1 &");
+	vm.stop();
+	const end = await vm.exited;
+	assert.equal(end.kind, "stopped");
+	await new Promise((r) => setTimeout(r, 50));
+	pass("the machine stops with a program waiting");
+
+	vm = await boot({ wasmPrograms: undefined });
+	await check("no device unless asked for", "/mnt/kw/kwprog /mnt/kw/hello.wasm", { stderr: /\/dev\/kwprog: No such file or directory/, code: 126 });
+	vm.stop();
+} catch (e) {
+	fail("the test itself", (e as Error)?.stack ?? e);
+}
+rmSync(dir, { recursive: true, force: true });
+console.log(failed ? `${failed} failed` : "all passed");
+process.exit(failed ? 1 : 0);

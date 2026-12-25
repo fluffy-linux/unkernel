@@ -13,6 +13,16 @@ app now): qemu's TCG keeps writing new code, which kwemu interprets or
 recompiles. Not yet run on the aarch64 guest (Alpine has qemu-system-i386
 and qemu-ui-curses 11.0.3 for aarch64).
 
+WASI programs on their task's stack in the kernel (experimental; js.md,
+Programs on their task's stack): `/dev/kwprog`, off by default. A stat()
+takes 0.27-0.32 µs, against 11-15 µs through kwwasi in the same run
+(`calls.wasm stat`, the difference of two counts), a one-byte write to
+/dev/null 0.09-0.11 µs, clock_gettime 0.14-0.15 µs, `kw_prog.poll` 0.06 µs
+(2026-12-25, x86-64, Node 24.22.1, Alpine, inline, one CPU). Open: preemption
+of a program that neither calls nor polls, SMP and worker mode, browsers,
+threads, signal handlers, snapshots while one runs, the rest of WASI,
+a module cache, binfmt.
+
 WASI programs on the host's engine (prototype; js.md, WASI programs):
 `guest/src/kwwasi.c` is a binfmt_misc
 interpreter for `\0asm\1\0\0\0` that sends argv, environment, the preopen

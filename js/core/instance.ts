@@ -278,6 +278,17 @@ export interface CreateKernelOptions {
 	 */
 	shm?: boolean;
 	/**
+	 * Experimental: /dev/kwprog, through which a guest process runs a
+	 * WebAssembly program (WASI preview 1, one thread) on its own stack in
+	 * the kernel, so that its system calls are direct calls (prog.ts). One
+	 * CPU and the kernel on this thread only (no worker mode). A program
+	 * that computes without a system call or kw_prog.poll() stops the whole
+	 * guest meanwhile, and a snapshot is refused while one runs. Default
+	 * false: no device. Programs run through serveWasiPrograms() do not
+	 * need it.
+	 */
+	wasmPrograms?: boolean;
+	/**
 	 * Serial ports (kwserial, serial.ts): the guest gets /dev/ttyACM0 to
 	 * ttyACM3 (or `ports` of them), and `serial` on the instance attaches a
 	 * backend to a port (a Web Serial SerialPort through webSerialBackend()
@@ -1417,6 +1428,7 @@ export async function bootLocalKernel(
 			onVsockPacket: raw ? raw.onPacket : vsock && ((pkt) => vsock.receive(pkt)),
 			onVsockInit: raw ? raw.onInit : vsock && ((cid, rxMax) => vsock.deviceReady(cid, rxMax)),
 			shm: !!opts.shm,
+			wasmPrograms: !!opts.wasmPrograms,
 			serialPorts: nSerial,
 			onSerial: serialOpt?.raw ? serialOpt.raw.send : serialHost && ((m) => serialHost.receive(m)),
 			bluetooth: !!opts.bluetooth,

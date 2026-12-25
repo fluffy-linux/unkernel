@@ -69,7 +69,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   interrupts and time, SMP, parking and snapshots, pc sampling, the
   console); each driver, with its SMP
   part (kwblk, kwnet, kwfb, kwinput, sysrq, kwsnd, kwcam, kwvsock, kwshm,
-  kwvirtio, kwserial, kwbt, kwusb); and last `kw_defconfig` with `kw_smp.config`.
+  kwvirtio, kwserial, kwbt, kwusb); kwprog; and last `kw_defconfig` with `kw_smp.config`.
 - A fix or an extension of a piece is a `git commit --fixup` of its patch,
   autosquashed: an arch change is a fixup of the `arch/wasm:` patch
   that adds the file (each file is in exactly one of them:
@@ -114,6 +114,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 | arm64 uapi | `arch/wasm/include/uapi/asm/`, `include/asm/elf.h` |
 | features: the table, `kw.isa=`, AT_HWCAP, cpuinfo | `arch/wasm/kernel/cpu.c`, `kw_isa_init()` from `tlb.c` |
 | IRQ numbers, IPI bits | `arch/wasm/include/asm/irq.h` |
+| wasm programs on their task's stack (`/dev/kwprog`; js.md, Programs on their task's stack) | `arch/wasm/kernel/kwprog.c`, `asm/kwprog.h`, `kw_prog_fault` in `entry.S`, `include/uapi/linux/kwprog.h` |
 | guest pc sampling (`kw_prof`, its rings and file names) | `arch/wasm/kernel/prof.c`, `asm/kwprof.h` |
 | devices | `drivers/tty/hvc/hvc_wasm.c`, `drivers/block/kwblk.c`, `drivers/net/kwnet.c`, `drivers/video/fbdev/kwfb.c`, `drivers/input/kwinput.c`, `sound/drivers/kwsnd.c`, `drivers/media/platform/kwcam.c`, `net/vmw_vsock/kwvsock.c`, `drivers/misc/kwshm.c`, `drivers/virtio/kwvirtio.c`, `drivers/tty/serial/kwserial.c`, `drivers/usb/host/kwusb.c`, `drivers/bluetooth/kwbt.c` |
 
@@ -346,7 +347,10 @@ kernel registers nothing for it; any other throws when called (a trap).
 restored snapshot's `__kw_resume()`, which the host answers with
 `kw_secondary_resume`) and `wasm_stack_drop` (SMP kernels only),
 `wasm_driver_console_size`, `wasm_dump_stacktrace`, the device imports (`wasm_driver_block_*`, `_net_*`, `_fb_*`, `_input_*`,
-`_sound_*`, `_camera_*`, `_vsock_*`, `_shm_*`, `_virtio_*`, `_serial_*`, `_bt_*`, `_usb_*`; devices.md) and kwemu's
+`_sound_*`, `_camera_*`, `_vsock_*`, `_shm_*`, `_virtio_*`, `_serial_*`, `_bt_*`, `_usb_*`; devices.md), kwprog's `wasm_driver_prog_init` and
+`wasm_prog_compile`/`status`/`attach`/`free` (UP only; host
+`js/core/prog.ts`, whose shim calls the exports `kw_prog_syscall` and
+`kw_prog_poll`, and which calls `kw_prog_fault`) and kwemu's
 `kw_host_jit_caps`/`compile`/`free` (host `js/core/jit.ts`). **`env`**
 holds only `memory`, fixed size, chosen by the host.
 
@@ -376,7 +380,7 @@ Node's `node:wasi`.
   port change; on SMP also another CPU's submits, cancels and resets for
   CPU 0), bt = 14 (kwbt: packets received,
   room to send, a controller attached or detached; on SMP also another
-  CPU's sends for CPU 0).
+  CPU's sends for CPU 0), prog = 15 (kwprog: a module was compiled).
   A bit taken before its driver has a handler is cleared and marked
   pending in its `irq_desc`; `request_irq()` (or `enable_irq()`) raises
   it again on CPU 0 (`wasm_irq_retrigger()`, irq.c), so a snapshot asked

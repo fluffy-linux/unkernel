@@ -1249,6 +1249,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	const src = opts.kernel ?? platform.defaultKernel();
 	const compileHere = !opts.compileInWorker && !(src instanceof WebAssembly.Module);
 	const log = opts.log ?? ((m: string) => console.error(m));
+	if (opts.wasmPrograms) log("[prog] wasmPrograms does not work in worker mode: the guest gets no /dev/kwprog");
 	const canShare = opts.shared !== false && sharedMemoryAvailable();
 	if (opts.shared === true && !canShare)
 		throw new BootError("support", "createKernel({ worker: true, shared: true }): SharedArrayBuffer cannot be used here (a browser page must be cross-origin isolated: COOP same-origin and COEP require-corp)");

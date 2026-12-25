@@ -25,7 +25,9 @@ kernel (SMP, below).
   itself and sets `kw_park_final`. A task that has not parked after 2 s
   (stopped or traced, in a D-state sleep, a kernel thread without a park
   point, created but never woken) ends the cycle: every parked task is
-  resumed and the result is -EBUSY naming that task.
+  resumed and the result is -EBUSY naming that task. While a kwprog
+  program runs (its state is on its wasm stack) the cycle ends so at once,
+  before it disturbs anything (`kw_park_refused()`).
 - **User tasks**: kwparkd sets `TIF_NOTIFY_SIGNAL` (repeated every tick
   until the task parks), which ends interruptible sleeps. The task parks at
   the top of `user_mode_loop()`, after the exit work, where its state is
