@@ -4,14 +4,15 @@
 // more than the kernel does: JSPI that suspends a stack with the frames of
 // several instances on it, several memories in one module, exceptions that
 // come out of a suspended import, and room on the engine's stack for the shim's
-// reserve. So one program runs here as in the kernel, with prog.ts's own
-// ProgRunner and the real shim, on a stand-in for the kernel whose system call
-// sleeps for a turn of the event loop. It takes a few milliseconds.
+// reserve. So one program, made preemptible as every other, runs here as in the
+// kernel, with prog.ts's own ProgRunner and the real shim, on a stand-in for the
+// kernel whose system call sleeps for a turn of the event loop. It takes a few
+// milliseconds.
 
-import { ProgRunner } from "./prog.ts";
+import { compileProgram, ProgRunner } from "./prog.ts";
 import { yieldToEventLoop } from "./wasi.ts";
 
-const wasm = (base64: string): WebAssembly.Module => new WebAssembly.Module(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
+const wasm = (base64: string) => Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
 
 // (module
 //   (type $enter (func (param i32 i32) (result i32)))
@@ -41,12 +42,13 @@ export async function checkPrograms(shared = false, timeoutMs = 5000): Promise<s
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		if (typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function") return "no JSPI";
+		const program = await compileProgram(wasm(PROGRAM));
 		const memory = new WebAssembly.Memory({ initial: 4, maximum: 4, shared });
 		const said = () => new TextDecoder("latin1").decode(new Uint8Array(memory.buffer).slice(0, WINDOW)).includes("hello");
 		const run = async (dies: boolean): Promise<unknown> => {
 			const calls: bigint[] = [];
 			let why = "";
-			const kernel = new WebAssembly.Instance(wasm(KERNEL), {
+			const kernel = new WebAssembly.Instance(new WebAssembly.Module(wasm(KERNEL)), {
 				host: {
 					wait: new WebAssembly.Suspending(async (nr: bigint) => {
 						calls.push(nr);
@@ -58,7 +60,7 @@ export async function checkPrograms(shared = false, timeoutMs = 5000): Promise<s
 			} as unknown as WebAssembly.Imports).exports;
 			const runner = new ProgRunner({ memory: () => memory, log: (m) => (why = m) });
 			runner.attach(kernel);
-			runner.give(0, { module: wasm(PROGRAM), memory: undefined });
+			runner.give(0, { module: program, memory: undefined });
 			// Program 0; its arguments: none (struct kwprog_args); the window at 0.
 			const attach = runner.imports().wasm_prog_attach as (id: number, slot: number, pa: bigint, va: bigint, len: number, task: bigint) => number;
 			const index = attach(0, 1, 0n, 0n, WINDOW, 1n);
