@@ -29,7 +29,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attacks } from "./wasi/attacks.ts";
-import { browser } from "./wasi/engines.ts";
+import { browser, v8 } from "./wasi/engines.ts";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance, type Pty } from "../js/node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -219,8 +219,8 @@ try {
 				const { n: [p99, max, n, status], said } = await late(`su nobody -s /bin/sh -c 'KWWASI_RUN=direct-only exec /tmp/attacks/${i}.wasm'`);
 				const ran = `${ms(p99!)} ms late (99 %), ${ms(max!)} at most, of ${n}, ends with ${status}`;
 				const refused = status === 126 && /: Exec format error\n$/.test(said);
-				// One that runs is killed after 3 s, or ends by itself.
-				report(`${name}: ${ran}`, (!(max! / 1000 < limit) && "too late") || (refused !== !!a.refused && `refused: ${refused}`) || (status === 126 && !refused && said) || (wasi.stats.started !== before && "a worker ran it"));
+				// One that runs is killed after 3 s, or ends by itself. Another engine than V8 may refuse more (Firefox: 50000 locals).
+				report(`${name}: ${ran}`, (!(max! / 1000 < limit) && "too late") || (refused !== !!a.refused && (v8 || !refused) && `refused: ${refused}`) || (status === 126 && !refused && said) || (wasi.stats.started !== before && "a worker ran it"));
 			} catch (e) {
 				report(name, e);
 				if (/no answer|kernel ended/.test(`${e}`)) throw e;
