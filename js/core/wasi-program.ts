@@ -354,9 +354,14 @@ class ProcExit extends Error {
 
 /** @internal Little-endian frame builder. */
 export class Enc {
-	#buf = new Uint8Array(64);
-	#dv = new DataView(this.#buf.buffer);
+	#buf: Uint8Array;
+	#dv: DataView;
 	#len = 8; // room for the frame header
+	/** `room`: the payload bytes to expect (more make it grow). */
+	constructor(room = 56) {
+		this.#buf = new Uint8Array(8 + room);
+		this.#dv = new DataView(this.#buf.buffer);
+	}
 	#grow(n: number): void {
 		if (this.#len + n <= this.#buf.length) return;
 		let cap = this.#buf.length * 2;
@@ -1033,7 +1038,7 @@ class Program {
 		if (n > 6) return BigInt(-EINVAL);
 		if (!this.#inside(args, n * 16)) return BigInt(-EFAULT);
 		const u8 = this.#u8, dv = this.#dv;
-		const req = new Enc().u32(nr).u32(n), data: Uint8Array[] = [], outs: Array<[number, number]> = [], imm: number[] = [];
+		const req = new Enc(8 + n * 16).u32(nr).u32(n), data: Uint8Array[] = [], outs: Array<[number, number]> = [], imm: number[] = [];
 		let total = 0;
 		for (let i = 0; i < n; i++) {
 			const p = args + i * 16, kind = dv.getUint32(p, true), value = dv.getBigUint64(p + 8, true);
