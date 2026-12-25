@@ -103,12 +103,23 @@
  * - An argument is a number, or a buffer that the kernel reads (in),
  *   writes (out) or both; NULL is the number 0. A buffer may be larger than
  *   the call needs, not smaller (EFAULT), nor may an address be given as a
- *   number (EFAULT). A struct with pointers in it cannot be expressed:
- *   sendmsg and recvmsg (so no SCM_RIGHTS; sendto and recvfrom are there)
- *   and readv. ppoll's array has none. Nor can a socket option through which
- *   the kernel would write past the buffer, or use it after the call
- *   (SO_ZEROCOPY): ENOPROTOOPT. Buffers are at most LINUX_MAX (1 MiB) per
- *   call together, else E2BIG.
+ *   number (EFAULT). A struct with pointers in it cannot be expressed (so
+ *   no readv, sendmmsg or recvmmsg); ppoll's array has none. Nor can a
+ *   socket option through which the kernel would write past the buffer, or
+ *   use it after the call (SO_ZEROCOPY): ENOPROTOOPT. Buffers are at most
+ *   LINUX_MAX (1 MiB) per call together, else E2BIG.
+ * - sendmsg and recvmsg take their msghdr's parts as arguments instead:
+ *   (fd, in name, in data, in control, flags) and (fd, out name, out data,
+ *   out control, out u32 namelen, controllen, flags, then flags), a length
+ *   being the buffer's. So they need no op or marshalling of their own, and
+ *   no pointer crosses; the price is one data buffer, not an iovec array.
+ *   Control messages have arm64's layout and are copied one by one, those
+ *   of cmsg_ok() only: SCM_RIGHTS, SCM_CREDENTIALS (sent, the kernel checks
+ *   what they claim), IP_PKTINFO, IPV6_PKTINFO, and received SCM_PIDFD.
+ *   Another is EINVAL to send, and left out with MSG_CTRUNC when received.
+ *   SCM_RIGHTS with a descriptor of this process's own is EBADF; received
+ *   descriptors are the program's as any other, close-on-exec if it asked
+ *   (MSG_CMSG_CLOEXEC). Control is at most CONTROL_MAX bytes a call.
  * - Descriptors are one set: the program's WASI descriptors are this
  *   process's, number for number, so a socket from R_SYSCALL works with
  *   fd_read, fd_write and poll_oneoff, and a WASI one in a system call. This
@@ -119,7 +130,8 @@
  *   which it makes a relative path absolute (wasi-libc: chdir(cwd) first).
  *   As a WASI call's directory or a system call's, AT_FDCWD (-100) is this
  *   process's cwd, which chdir() changes, and which a child starts in.
- * - A call that blocks (accept4, connect, recvfrom, sendto, ppoll, wait4)
+ * - A call that blocks (accept4, connect, recvfrom, sendto, recvmsg, sendmsg,
+ *   ppoll, epoll_pwait, wait4, flock, fcntl's F_SETLKW and F_OFD_SETLKW)
  *   holds up its connection, so its thread, as a WASI read does. It does
  *   not block in the kernel (but an accept4 whose connection another process
  *   takes first): each waits in wait_fds(), a poll() that also
@@ -128,6 +140,15 @@
  *   be short, SO_RCVTIMEO and SO_SNDTIMEO are kept here for these calls
  *   (not for WASI's), and wait4 knows WNOHANG, WUNTRACED and WCONTINUED
  *   only. Opening a FIFO does block in the kernel, as WASI's path_open does.
+ * - File locks: no poll() reports a lock that became free, so one that
+ *   waits is tried again, after 1 ms at first and every LOCK_NS (20 ms) in
+ *   the end: it may come that late, and waiters are not served in order.
+ *   flock's and F_OFD_ locks belong to the open file, F_SETLK's to the
+ *   process. The latter is right here too: this process is the program's
+ *   alone, its threads share such locks on Linux as well, and kwwasi opens
+ *   and closes no file behind the program's back (closing any descriptor of
+ *   a file drops them) once it runs. But F_SETLKW finds no deadlock
+ *   (EDEADLK), as the kernel never sees it wait.
  * - Signals keep their defaults (SIGTERM kills this process and so the
  *   program) until R_SIGACTION ignores or catches one. A handler cannot run
  *   in the program, whose stack is in the host's engine, in a computation or
@@ -141,8 +162,11 @@
  *   so it can be caught, not ignored; the signals of a fault (SIGSEGV...)
  *   can be neither.
  * - A child (do_spawn_proc()) is posix_spawn()'s: a program cannot fork, as
- *   its memory is not here. It has this process's credentials; no uid or
- *   gid can be set.
+ *   its memory is not here. It has this process's credentials, or the
+ *   groups, gid and uid asked for, set in the child just before the exec
+ *   (exec_as()): the kernel refuses there what it refuses this user, and the
+ *   spawn fails with that. The cwd and the file actions come before them, so
+ *   with this process's rights; the $PATH search and the exec after.
  * - This gives the program nothing that its user lacks: this process has
  *   the caller's credentials (binfmt_misc runs it without its C flag), the
  *   guest's kernel checks each call as it would the user's own program's,
@@ -244,7 +268,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -272,6 +298,12 @@
 #define KEEP (4u << 20)
 /* The most argument bytes (in and out together) one R_SYSCALL or R_SPAWN_PROC carries (wasi-program.ts LINUX_MAX). */
 #define LINUX_MAX (1u << 20)
+/* The most control bytes a sendmsg or recvmsg has here (253 descriptors, the kernel's limit, take 1032). */
+#define CONTROL_MAX 4096
+/* The most groups a spawned process is given (the kernel's NGROUPS_MAX). */
+#define GROUPS_MAX 65536
+/* How long a wait for a file lock sleeps between two tries, at most. */
+#define LOCK_NS 20000000
 
 enum {
 	OP_START = 1,
@@ -1094,6 +1126,7 @@ enum {
 	T_COUNT, /* as many elements of `n` bytes as argument `k` says */
 	T_LEN,   /* a socklen_t, the size of the buffer before it (T_SOCK), updated */
 	T_SOCK,  /* as many bytes as the T_LEN that is argument `k` says */
+	T_ANY,   /* any number of bytes: the call is told how many (do_msg()) */
 };
 
 struct sarg {
@@ -1113,6 +1146,8 @@ struct sarg {
 #define INOUTN(k, n) { T_COUNT, KIND_INOUT, k, n }
 #define SOCKN(k) { T_SOCK, KIND_OUT, k, 0 }
 #define LEN { T_LEN, KIND_INOUT, 0, 4 }
+#define INANY { T_ANY, KIND_IN, 0, 0 }
+#define OUTANY { T_ANY, KIND_OUT, 0, 0 }
 
 #define ANY 0xffffffffu
 
@@ -1166,6 +1201,23 @@ static const struct syscall_rule {
 	{ SYS_fcntl, 3, 0, F_SETFD, { F, I, I } },
 	{ SYS_fcntl, 3, 0, F_GETFL, { F, I, I } },
 	{ SYS_fcntl, 3, 0, F_SETFL, { F, I, I } },
+	/* struct flock is arm64's: i16 type, whence, 4 bytes, i64 start, len, i32 pid, 4 bytes. */
+	{ SYS_fcntl, 3, 0, F_GETLK, { F, I, INOUT(32) } },
+	{ SYS_fcntl, 3, 0, F_SETLK, { F, I, IN(32) } },
+	{ SYS_fcntl, 3, 0, F_SETLKW, { F, I, IN(32) } },
+	{ SYS_fcntl, 3, 0, F_OFD_GETLK, { F, I, INOUT(32) } },
+	{ SYS_fcntl, 3, 0, F_OFD_SETLK, { F, I, IN(32) } },
+	{ SYS_fcntl, 3, 0, F_OFD_SETLKW, { F, I, IN(32) } },
+	{ SYS_flock, 2, 0, ANY, { F, I } },
+	/* struct epoll_event is arm64's, not packed: u32 events, 4 bytes, u64 data. */
+	{ SYS_epoll_create1, 1, 0, ANY, { I } },
+	{ SYS_epoll_ctl, 4, 0, ANY, { F, I, F, IN(16) } },
+	{ SYS_epoll_pwait, 6, 1, ANY, { F, OUTN(2, 16), I, I, NUL, I } },
+	{ SYS_eventfd2, 2, 0, ANY, { I, I } },
+	/* struct itimerspec: i64 interval s, ns, value s, ns. */
+	{ SYS_timerfd_create, 2, 0, ANY, { I, I } },
+	{ SYS_timerfd_settime, 4, 0, ANY, { F, I, IN(32), OUT(32) } },
+	{ SYS_timerfd_gettime, 2, 0, ANY, { F, OUT(32) } },
 	{ SYS_ioctl, 3, 0, TCGETS, { F, I, OUT(36) } },
 	{ SYS_ioctl, 3, 0, TCSETS, { F, I, IN(36) } },
 	{ SYS_ioctl, 3, 0, TCSETSW, { F, I, IN(36) } },
@@ -1210,6 +1262,9 @@ static const struct syscall_rule {
 	{ SYS_getpeername, 3, 0, ANY, { F, SOCKN(2), LEN } },
 	{ SYS_sendto, 6, 0, ANY, { F, INN(2, 1), I, I, INN(5, 1), I } },
 	{ SYS_recvfrom, 6, 1, ANY, { F, OUTN(2, 1), I, I, SOCKN(5), LEN } },
+	/* The msghdr's parts, not a msghdr (the top). */
+	{ SYS_sendmsg, 5, 0, ANY, { F, INANY, INANY, INANY, I } },
+	{ SYS_recvmsg, 6, 0, ANY, { F, OUTANY, OUTANY, OUTANY, OUT(12), I } },
 	{ SYS_setsockopt, 5, 0, ANY, { F, I, I, INN(4, 1), I } },
 	{ SYS_getsockopt, 5, 0, ANY, { F, I, I, SOCKN(4), LEN } },
 	{ SYS_shutdown, 2, 0, ANY, { F, I } },
@@ -1227,6 +1282,8 @@ static const struct syscall_rule {
 #undef INOUTN
 #undef SOCKN
 #undef LEN
+#undef INANY
+#undef OUTANY
 
 static const struct syscall_rule *rule_for(uint32_t nr, uint32_t cmd)
 {
@@ -1362,11 +1419,166 @@ static long do_wait4(pid_t pid, int *status, int options, void *usage)
 	}
 }
 
+/* epoll_pwait() that waits in wait_fds() for the epoll descriptor, which is readable while an event is ready. */
+static long do_epoll_pwait(int ep, void *events, int max, int ms)
+{
+	int64_t end = ms > 0 ? mono_ns() + ms * 1000000ll : 0;
+
+	for (;;) {
+		struct pollfd p[3] = { { .fd = ep, .events = POLLIN } };
+		int64_t left = -1;
+		long r = raw(syscall(SYS_epoll_pwait, ep, events, max, 0, NULL, 0));
+		int k;
+
+		if (r || !ms)
+			return r;
+		if (ms > 0 && (left = end - mono_ns()) <= 0)
+			return 0;
+		k = wait_fds(p, 1, left);
+		if (k <= 0)
+			return k;
+		/* Ready, unless another thread takes the event first. */
+	}
+}
+
+/* flock() or fcntl()'s locks, `cmd` one that does not wait: with `wait`, tried until it is had (the top). */
+static long do_lock(long nr, int fd, int cmd, void *arg, int wait)
+{
+	for (int64_t ns = 1000000;; ns = ns * 2 < LOCK_NS ? ns * 2 : LOCK_NS) {
+		struct pollfd p[2];
+		long r = raw(syscall(nr, fd, cmd, arg));
+		int k;
+
+		if (r != -EAGAIN || !wait)
+			return r;
+		k = wait_fds(p, 0, ns);
+		if (k < 0)
+			return k;
+	}
+}
+
+/* A control message as arm64's kernel has it: this, then the data, then up to 7 bytes to a multiple of 8. */
+struct cmsg {
+	uint64_t len; /* with this header */
+	int32_t level, type;
+};
+#ifndef SCM_PIDFD
+#define SCM_PIDFD 4
+#endif
+
+/* May a control message with `n` bytes of data cross (the top)? */
+static int cmsg_ok(const struct cmsg *c, size_t n, int send)
+{
+	if (c->level == SOL_SOCKET)
+		return c->type == SCM_RIGHTS ? n % 4 == 0 : c->type == SCM_CREDENTIALS ? n == 12 : c->type == SCM_PIDFD && !send;
+	return (c->level == IPPROTO_IP && c->type == IP_PKTINFO && n == 12) || (c->level == IPPROTO_IPV6 && c->type == IPV6_PKTINFO && n == 20);
+}
+
+/*
+ * The control messages in `from` (n bytes), those that may cross, one after
+ * the other in `to`, which has room for n: how many bytes, or -errno. One
+ * that may not is an error to send, else left out and noted in *flags.
+ */
+static long copy_control(uint8_t *to, const uint8_t *from, size_t n, int send, int *flags)
+{
+	size_t out = 0;
+
+	for (size_t at = 0; at < n;) {
+		struct cmsg c;
+		size_t room = n - at, size;
+
+		if (room < sizeof(c)) {
+			if (send)
+				return -EINVAL;
+			break;
+		}
+		memcpy(&c, from + at, sizeof(c));
+		if (c.len < sizeof(c) || c.len > room) {
+			if (send)
+				return -EINVAL;
+			break;
+		}
+		size = (c.len + 7) & ~7ull;
+		if (size > room)
+			size = room; /* the last one's padding may be missing */
+		if (cmsg_ok(&c, c.len - sizeof(c), send)) {
+			for (size_t i = sizeof(c); send && c.type == SCM_RIGHTS && c.level == SOL_SOCKET && i < c.len; i += 4) {
+				int fd;
+
+				memcpy(&fd, from + at + i, 4);
+				if (own_fd(fd))
+					return -EBADF;
+			}
+			memmove(to + out, from + at, size);
+			out += size;
+		} else if (send) {
+			return -EINVAL;
+		} else {
+			*flags |= MSG_CTRUNC;
+		}
+		at += size;
+	}
+	return out;
+}
+
+/*
+ * sendmsg() and recvmsg() of the name, data and control in p[1..3] (n their
+ * sizes), waiting as sendto() does. A recvmsg() leaves in n what it wrote
+ * of each, and the rest of the msghdr in `res`: u32 namelen, controllen, flags.
+ */
+static long do_msg(int fd, uint8_t *const p[], uint32_t n[], uint8_t *res, unsigned int flags)
+{
+	int send = !res, once = (flags & (send ? MSG_DONTWAIT : MSG_DONTWAIT | MSG_ERRQUEUE | MSG_OOB)) || !blocking(fd);
+	int64_t end = 0;
+	_Alignas(8) uint8_t control[CONTROL_MAX];
+	struct iovec iov = { p[2], p[2] ? n[2] : 0 };
+	struct msghdr m;
+	int proto = 0;
+	socklen_t pl = sizeof(proto);
+	long r, cn = 0;
+
+	if (send) {
+		if (p[3] && n[3] > sizeof(control))
+			return -ENOBUFS;
+		if (p[3] && (cn = copy_control(control, p[3], n[3], 1, NULL)) < 0)
+			return cn;
+		flags = (flags | MSG_NOSIGNAL) & ~MSG_ZEROCOPY; /* as sendto() */
+	} else if (p[3]) {
+		cn = n[3] < sizeof(control) ? n[3] : sizeof(control);
+		memset(control, 0, cn); /* what the kernel leaves out (padding) */
+	}
+	for (int first = 1;; first = 0) {
+		m = (struct msghdr){ .msg_name = p[1], .msg_namelen = p[1] ? n[1] : 0, .msg_iov = &iov, .msg_iovlen = 1,
+			.msg_control = cn ? control : NULL, .msg_controllen = cn };
+		r = raw(syscall(send ? SYS_sendmsg : SYS_recvmsg, fd, &m, flags | MSG_DONTWAIT));
+		if (r != -EAGAIN || once)
+			break;
+		if (first)
+			end = sock_end(fd, send ? SO_SNDTIMEO : SO_RCVTIMEO);
+		r = sock_wait(fd, send ? POLLOUT : POLLIN, end, EAGAIN, send && !first);
+		if (r)
+			break;
+	}
+	if (r < 0 || send)
+		return r;
+	cn = copy_control(control, control, m.msg_controllen, 0, &m.msg_flags);
+	if (p[3])
+		memcpy(p[3], control, cn);
+	memcpy(res, (uint32_t[3]){ m.msg_namelen, cn, m.msg_flags }, 12);
+	n[1] = m.msg_namelen;
+	n[2] = r; /* more than the buffer for a datagram cut with MSG_TRUNC (do_syscall() bounds it) */
+	n[3] = cn;
+	if ((flags & MSG_TRUNC) && !getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &pl) && proto == IPPROTO_TCP)
+		n[2] = 0; /* TCP counts the bytes it drops, and writes none */
+	return r;
+}
+
 /* R_SYSCALL. The reply has only what the call wrote; a call that fails replies with its errno alone. */
 static int do_syscall(struct req *r, struct buf *out)
 {
 	uint32_t nr = ru32(r), n = ru32(r), kind[6], len[6];
 	uint64_t v[6] = { 0 }, total = 0;
+	uint32_t msgn[6]; /* do_msg()'s sizes */
 	size_t base = out->len, off[6], at;
 	const struct syscall_rule *rule;
 	uint8_t *p[6] = { 0 };
@@ -1415,7 +1627,7 @@ static int do_syscall(struct req *r, struct buf *out)
 			else
 				p[i] = (uint8_t *)r->p;
 			r->p += len[i];
-		} else if (!rule->count || rule->a[i].t != T_COUNT) {
+		} else if ((!rule->count || rule->a[i].t != T_COUNT) && rule->a[i].t != T_ANY) {
 			memset(p[i], 0, len[i]);
 		}
 	}
@@ -1449,6 +1661,8 @@ static int do_syscall(struct req *r, struct buf *out)
 				return EFAULT;
 			need = v[a->k] * a->n;
 			break;
+		case T_ANY:
+			break;
 		case T_SOCK:
 			if (p[a->k] && len[a->k] >= 4) {
 				uint32_t sl;
@@ -1468,6 +1682,7 @@ static int do_syscall(struct req *r, struct buf *out)
 			v[i] = (uintptr_t)p[i];
 
 	fd = (int)v[0];
+	memcpy(msgn, len, sizeof(msgn));
 	switch (nr) {
 	case SYS_wait4:
 		ret = do_wait4(fd, (int *)p[1], (int)v[2], p[3]);
@@ -1501,6 +1716,26 @@ static int do_syscall(struct req *r, struct buf *out)
 		free(pf);
 		break;
 	}
+	case SYS_epoll_pwait:
+		ret = do_epoll_pwait(fd, p[1], (int)v[2], (int)v[3]);
+		break;
+	case SYS_flock:
+		ret = do_lock(nr, fd, (int)v[1] | LOCK_NB, NULL, !(v[1] & LOCK_NB));
+		break;
+	case SYS_fcntl: {
+		int cmd = (int)v[1], wait = cmd == F_SETLKW || cmd == F_OFD_SETLKW;
+
+		ret = do_lock(nr, fd, cmd == F_SETLKW ? F_SETLK : cmd == F_OFD_SETLKW ? F_OFD_SETLK : cmd, (void *)(uintptr_t)v[2], wait);
+		break;
+	}
+	case SYS_sendmsg:
+		ret = do_msg(fd, p, msgn, NULL, v[4]);
+		break;
+	case SYS_recvmsg:
+		if (!p[4])
+			return EFAULT;
+		ret = do_msg(fd, p, msgn, p[4], v[5]);
+		break;
 	case SYS_connect:
 		ret = do_connect(fd, p[1], v[2]);
 		break;
@@ -1573,6 +1808,8 @@ static int do_syscall(struct req *r, struct buf *out)
 		if (!(kind[i] & KIND_OUT))
 			continue;
 		used = a->t == T_FIXED || a->t == T_LEN ? a->n : len[i];
+		if (a->t == T_ANY && msgn[i] < used)
+			used = msgn[i];
 		if (a->t == T_COUNT && rule->count) {
 			/* The result can be more than was asked for (MSG_TRUNC, getgroups(0)): then only that was written. */
 			uint64_t wrote = (uint64_t)ret < v[a->k] ? (uint64_t)ret : v[a->k];
@@ -1609,26 +1846,60 @@ static char *rcstr(struct req *r)
 	return s;
 }
 
+/* Who a spawned process is to be, for exec_as(): R_SPAWN_PROC's flags, and the ids they name. */
+enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_INHERIT_ENV = 8, SP_SETUID = 16, SP_SETGID = 32, SP_SETGROUPS = 64 };
+#define SP_IDS (SP_SETUID | SP_SETGID | SP_SETGROUPS)
+struct ids {
+	uint32_t flags, uid, gid, n;
+	const uint8_t *groups;
+};
+static __thread const struct ids *child_ids;
+
+/*
+ * The exec of posix_spawn()'s child, for one that gets other ids: musl
+ * calls the attribute's __fn in execve()'s place (its posix_spawnp() is made
+ * so), last in the child, and reports the error it returns as an exec's.
+ * The child shares this memory (CLONE_VM) while this thread waits, thread-local
+ * variables too; hence system calls, as libc's setuid() would have every
+ * thread of this process do it. The kernel marks this memory undumpable at
+ * the change of ids, so that nobody with the new ones can ptrace the child
+ * while it shares it; that stays with this process.
+ */
+static int exec_as(const char *path, char *const argv[], char *const envp[])
+{
+	const struct ids *c = child_ids;
+
+	if ((c->flags & SP_SETGROUPS) && syscall(SYS_setgroups, c->n, c->groups))
+		return -1;
+	if ((c->flags & SP_SETGID) && syscall(SYS_setgid, c->gid))
+		return -1;
+	if ((c->flags & SP_SETUID) && syscall(SYS_setuid, c->uid))
+		return -1;
+	return c->flags & SP_PATH ? execvpe(path, argv, envp) : execve(path, argv, envp);
+}
+
 /*
  * R_SPAWN_PROC: u32 flags (1: look the path up in $PATH, 2: a session of
- * its own, 4: set its process group, 8: this process's environment), u32
+ * its own, 4: set its process group, 8: this process's environment, 16, 32,
+ * 64: set its uid, gid, supplementary groups), u32
  * pgroup, u64 signal mask, u64 signals set to their default, string path,
  * string cwd ("": this process's), u32 argc, strings, u32 envc, strings,
  * u32 n, then n file actions in order, each u32 op, u32 fd, u32 arg, u32
  * mode, string path (1 dup2: `arg` onto fd, 2 close fd, 3 open path at fd
- * with the flags `arg`). The cwd comes first, so an action's path is
- * relative to it. -> u32 pid; an exec that failed is the errno here, and
+ * with the flags `arg`), and with any of the flags 16, 32 and 64 u32 uid,
+ * u32 gid, u32 n, n x u32 group. The cwd comes first, so an action's path is
+ * relative to it; the ids last (exec_as()). -> u32 pid; an exec that failed is the errno here, and
  * leaves no child.
  */
 static int do_spawn_proc(struct req *r, struct buf *out)
 {
-	enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_INHERIT_ENV = 8 };
 	extern char **environ;
 	uint32_t flags = ru32(r), pgroup = ru32(r), n;
 	uint64_t mask = ru64(r), dfl = ru64(r);
 	char *path = rcstr(r), *cwd = rcstr(r), **vec[2] = { 0 };
 	posix_spawn_file_actions_t fa;
 	posix_spawnattr_t at;
+	struct ids ids = { 0 };
 	sigset_t set;
 	short fl = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
 	pid_t pid = 0;
@@ -1670,8 +1941,19 @@ static int do_spawn_proc(struct req *r, struct buf *out)
 		else
 			e = EINVAL;
 	}
-	if (flags & ~15u)
+	if (flags & ~(15u | SP_IDS))
 		e = EINVAL;
+	if (!e && !r->bad && (flags & SP_IDS)) {
+		ids.flags = flags;
+		ids.uid = ru32(r);
+		ids.gid = ru32(r);
+		ids.n = ru32(r);
+		ids.groups = r->p;
+		if (ids.n > GROUPS_MAX || ids.n * 4ull > (size_t)(r->end - r->p))
+			e = EINVAL;
+		child_ids = &ids;
+		at.__fn = (void *)exec_as;
+	}
 	if (flags & SP_SETSID)
 		fl |= POSIX_SPAWN_SETSID;
 	if (flags & SP_SETPGROUP)
@@ -1685,7 +1967,7 @@ static int do_spawn_proc(struct req *r, struct buf *out)
 	memcpy(&set, &dfl, sizeof(dfl));
 	posix_spawnattr_setsigdefault(&at, &set);
 	if (!e && !r->bad)
-		e = (flags & SP_PATH ? posix_spawnp : posix_spawn)(&pid, path, &fa, &at, vec[0], flags & SP_INHERIT_ENV ? environ : vec[1]);
+		e = ((flags & SP_PATH) && !(flags & SP_IDS) ? posix_spawnp : posix_spawn)(&pid, path, &fa, &at, vec[0], flags & SP_INHERIT_ENV ? environ : vec[1]);
 	if (!e && !r->bad)
 		bu32(out, pid);
 	posix_spawn_file_actions_destroy(&fa);

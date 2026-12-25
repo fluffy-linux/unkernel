@@ -21,7 +21,8 @@
 // ones inherited from busybox nc), wasi-threads (file I/O in several
 // threads, one blocked on stdin beside them, proc_exit and a trap in a
 // thread, kills; on --messages a clean refusal), the Linux module (linux.c:
-// spawn, sockets, signals, the cwd, what is refused) and an embedder's import
+// spawn, sockets, signals, the cwd, what is refused; linux-io.c: messages
+// with descriptors, epoll, eventfd, timerfd, file locks, uids) and an embedder's import
 // module (extra.c), and that a module is sent only
 // when the host has not compiled it for that file (rewrites in the guest
 // and on the host). Each program runs in a worker of its own:
@@ -62,7 +63,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "linux", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "linux", "linux-io", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
 // Two modules of the same size that print different things.
 for (const v of ["A", "B"]) cc("wasm32-wasi", path.join(root, "test/wasi/ver.c"), `ver${v}.wasm`, [`-DVARIANT="${v}"`]);
@@ -681,6 +682,7 @@ async function linuxChecks() {
 	await check("linux: a child does not get KWWASI_TCPLISTEN's listener", `KWWASI_TCPLISTEN=127.0.0.1:7013 ${linux} tcplisten`, { stdout: "tcplisten ok\n", code: 0 });
 	await check("linux: calls that are not done, arguments that do not fit, kwwasi's own descriptors", `${linux} refused`, { stdout: "refused ok\n", code: 0 });
 	if (!messages) await check("linux: with threads, one waiting for a child, the main one for a signal", "/root/work/linux-threads.wasm", { stdout: "linux threads ok\n", code: 0 });
+	await linuxIoChecks();
 	const bench = await sh(`${linux} bench 3000`);
 	console.log(`     per call: ${bench.stdout.trim().replace("\n", ", ")}`);
 
@@ -702,6 +704,27 @@ async function linuxChecks() {
 	await reserve();
 	assert.throws(() => serve(vm, { imports: { wasi_snapshot_preview1: url("host.mjs") } }), /the host's own/);
 	await kwwasiLinuxChecks();
+}
+
+/** The Linux module's descriptor calls and other users' processes (linux-io.c), by the module's own checks. */
+async function linuxIoChecks() {
+	const io = "/root/work/linux-io.wasm";
+	const host = (await sh("cat /etc/hostname")).stdout;
+	await check("linux: sendmsg and recvmsg: descriptors, credentials, names, truncation, what is refused", `${io} msg`, { stdout: "msg ok\n", code: 0 });
+	await check("linux: a descriptor passed to another WASI program", `${io} pass`, { stdout: `${host}pass ok\n`, code: 0 });
+	await check("linux: epoll", `${io} epoll-calls`, { stdout: "epoll ok\n", code: 0 });
+	await check("linux: eventfd and timerfd", `${io} timer`, { stdout: "timer ok\n", code: 0 });
+	await check("linux: flock, F_OFD_ and F_SETLK locks", `${io} locks`, { stdout: "locks ok\n", code: 0 });
+	await check("linux: a child's uid, gid and groups, set by root",
+		`cp /bin/busybox /tmp/w/rootonly && chmod 700 /tmp/w/rootonly && ${io} ids root`,
+		{ stdout: /^1000 1001 1001 100 200\n1000 1001 1001\n0 1001 .*\nas nobody\nids ok\n$/, code: 0 });
+	await check("linux: ... refused to another user", `cp ${io} /tmp/w/ && su nobody -s /bin/sh -c "/tmp/w/linux-io.wasm ids user"`,
+		{ stdout: /^65534 .*\nids ok\n$/, code: 0 });
+	for (const mode of ["recvmsg", "sendmsg", "sendmsg-dgram", "epoll", "timerfd", "flock", "ofd"]) {
+		await check(`linux: a signal ends a blocked ${mode} with EINTR`,
+			`${io} ${mode} > /tmp/w/s.out & p=$!; for i in $(seq 200); do grep -q ready /tmp/w/s.out && break; sleep 0.05; done; sleep 0.3; kill -USR1 $p; wait $p; rc=$?; sed 1d /tmp/w/s.out; exit $rc`,
+			{ stdout: `${mode} ok\n`, code: 0 });
+	}
 }
 
 /**
@@ -740,10 +763,70 @@ async function kwwasiLinuxChecks() {
 		await ask("an empty spawn", frame(SPAWN), 22);
 		await ask("a spawn with a string beyond its end", frame(SPAWN, 0, 0, 0, 0, 0, 0, 0xffffffff), 22);
 		await ask("a spawn with 2^32-1 arguments", frame(SPAWN, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0xffffffff), 22);
+		// Messages: a control message's length is 64 bits, and own descriptors (512, the connection) are nobody's to send.
+		const INOUT = 3, sendmsg = 211, recvmsg = 212;
+		const send = (...control: number[]) => frame(SYSCALL, sendmsg, 5, 0, 0, 1, 0, 0, 0, 0, 0, IN, 4, 0, 0, IN, control.length * 4, 0, 0, 0, 0, 0, 0, 0x61616161, ...control);
+		await ask("a control message with a length of 2^64-1", send(0xffffffff, 0xffffffff, 1, 1, 1), 22);
+		await ask("... of 0", send(0, 0, 1, 1), 22);
+		await ask("... longer than its bytes", send(24, 0, 1, 1, 1), 22);
+		await ask("... cut in its header", send(16, 0, 1), 22);
+		await ask("kwwasi's connection as SCM_RIGHTS", send(20, 0, 1, 1, 512), 9);
+		await ask("... after one that is the program's", send(24, 0, 1, 1, 1, 512), 9);
+		await ask("... in a second message", send(20, 0, 1, 1, 1, 0, 20, 0, 1, 1, 512), 9);
+		await ask("a recvmsg of 4 GiB of control", frame(SYSCALL, recvmsg, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, OUT, 0xffffffff, 0, 0, OUT, 12, 0, 0, 0, 0, 0, 0), 7);
+		await ask("a recvmsg into an input", frame(SYSCALL, recvmsg, 6, 0, 0, 1, 0, 0, 0, 0, 0, IN, 4, 0, 0, 0, 0, 0, 0, OUT, 12, 0, 0, 0, 0, 0, 0, 0), 22);
+		await ask("a recvmsg without a result", frame(SYSCALL, recvmsg, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 14);
+		await ask("epoll_pwait for 2^31-1 events", frame(SYSCALL, 22, 6, 0, 0, 1, 0, OUT, 16, 0, 0, 0, 0, 0x7fffffff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0), 14);
+		await ask("epoll_ctl on kwwasi's connection", frame(SYSCALL, 21, 4, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 512, 0, IN, 16, 0, 0, 1, 0, 0, 0), 9);
+		await ask("an F_OFD_SETLK of 16 bytes", frame(SYSCALL, 25, 3, 0, 0, 1, 0, 0, 0, 37, 0, IN, 16, 0, 0, 0, 0, 0, 0), 14);
+		await ask("an F_OFD_GETLK whose bytes are not there", frame(SYSCALL, 25, 3, 0, 0, 1, 0, 0, 0, 36, 0, INOUT, 32, 0, 0, 0), 22);
+		// A spawn of "x" as others: flags, pgroup, mask, defaults, path, cwd, no argv, no envp, no actions, then uid, gid, n, groups.
+		const spawnAs = (flags: number, ...ids: number[]) => {
+			const f = frame(SPAWN, flags, 0, 0, 0, 0, 0, 4, 0x0078782f, 1, 0, 0, 0, 0, ...ids); // path "/xx", cwd "" (its NUL below)
+			const at = 8 + 9 * 4 + 1; // the cwd's one byte: the words after it move up
+			const b = new Uint8Array(f.length - 3);
+			b.set(f.subarray(0, at));
+			b.set(f.subarray(at + 3), at);
+			new DataView(b.buffer).setUint32(4, b.length - 8, true);
+			return b;
+		};
+		await ask("a spawn with no ids where its flags promise them", spawnAs(64), 22);
+		await ask("a spawn with 2^30 groups and none there", spawnAs(64, 0, 0, 0x40000000), 22);
+		await ask("a spawn with more groups than its bytes", spawnAs(64, 0, 0, 3, 1, 2), 22);
+		await ask("a spawn with an unknown flag", spawnAs(128, 0, 0, 0), 22);
+		await ask("a spawn as another, of no program", spawnAs(112, 1, 1, 1, 1), 2);
 		await ask("getpid after them", frame(SYSCALL, getpid, 0), 0);
 		void w.write(frame(3, 5)); // EXIT
 		const r = await run;
 		if (r.exitCode !== 5) bad.push(`exit ${r.exitCode}, ${JSON.stringify(r.stderr)}`);
+		// A blocked call ends with the connection: an epoll_pwait for ever on an empty set, a lock that this open file description's sibling holds.
+		const blocked: Array<[string, Uint8Array[], Uint8Array]> = [
+			["epoll_pwait", [frame(SYSCALL, 20, 1, 0, 0, 0, 0)], frame(SYSCALL, 22, 6, 0, 0, 4, 0, OUT, 16, 0, 0, 0, 0, 1, 0, 0, 0, 0xffffffff, 0xffffffff, 0, 0, 0, 0, 0, 0, 8, 0)],
+			["recvmsg", [frame(SYSCALL, 199, 4, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, OUT, 8, 0, 0)],
+				frame(SYSCALL, recvmsg, 6, 0, 0, 4, 0, 0, 0, 0, 0, OUT, 4, 0, 0, 0, 0, 0, 0, OUT, 12, 0, 0, 0, 0, 0, 0)],
+			["flock", [frame(SYSCALL, 32, 2, 0, 0, 0, 0, 0, 0, 2, 0)], frame(SYSCALL, 32, 2, 0, 0, 1, 0, 0, 0, 2, 0)],
+		];
+		for (const [what, setup, call] of blocked) {
+			for (const how of ["reset", "exit"]) {
+				const run = sh("touch /tmp/w/lock3; /root/work/linux.wasm info < /tmp/w/lock3 3>&- > /tmp/w/lock3");
+				const conn = (await listener.accept())!;
+				const w = conn.writable.getWriter(), next = frames(conn);
+				await next(); // START
+				void w.write(concat(frame(4, 0), frame(8)));
+				for (const f of setup) {
+					void w.write(f);
+					const r = await next(), errno = new DataView(r.payload.buffer).getInt32(0, true);
+					if (errno) bad.push(`${what}'s setup: errno ${errno}`);
+				}
+				void w.write(call).catch(() => {});
+				if (await Promise.race([next().then(() => true, () => true), sleep(300)])) bad.push(`${what} did not block`);
+				if (how === "reset") conn.reset();
+				else void w.write(frame(3, 9));
+				const r = await Promise.race([run, sleep(5000).then(() => undefined)]);
+				if (!r) bad.push(`${what} went on after the host's ${how}`);
+				else if (r.exitCode !== (how === "reset" ? 126 : 9)) bad.push(`${what}, ${how}: exit ${r.exitCode}, ${JSON.stringify(r.stderr)}`);
+			}
+		}
 	} finally {
 		listener.close();
 		wasi = serve(vm);

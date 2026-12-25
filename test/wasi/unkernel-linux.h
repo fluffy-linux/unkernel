@@ -31,8 +31,50 @@ UL_IMPORT("syscall") int64_t ul_syscall(uint32_t nr, uint32_t n, const struct ul
 #define ul_call(nr, ...) \
 	ul_syscall(nr, sizeof((struct ul_arg[]){ __VA_ARGS__ }) / sizeof(struct ul_arg), (struct ul_arg[]){ __VA_ARGS__ })
 
+/*
+ * sendmsg (211) and recvmsg (212) take the parts of a msghdr, which has
+ * pointers, as arguments; each length is its buffer's, and any may be 0:
+ *
+ *   ul_call(211, ul_imm(fd), ul_in(name, n), ul_in(data, n), ul_in(control, n), ul_imm(flags))
+ *   ul_call(212, ul_imm(fd), ul_out(name, n), ul_out(data, n), ul_out(control, n), ul_out(&msg, 12), ul_imm(flags))
+ *
+ * Several pieces of data are gathered by the caller. In `control`, each
+ * message is a struct ul_cmsg, its data and padding to a multiple of 8.
+ * Those that cross are SCM_RIGHTS, SCM_CREDENTIALS, IP_PKTINFO and
+ * IPV6_PKTINFO, and received SCM_PIDFD: another one is -EINVAL to send, and
+ * left out, with MSG_CTRUNC (8) in msg.flags, when received. Received
+ * descriptors are WASI's too; MSG_CMSG_CLOEXEC (0x40000000) keeps them from
+ * a spawned process, as of a program's own.
+ */
+struct ul_msg {
+	uint32_t namelen, controllen, flags;
+};
+struct ul_cmsg {
+	uint64_t len; /* of this header and the data, without the padding */
+	int32_t level, type;
+};
+#define UL_CMSG_SPACE(n) (sizeof(struct ul_cmsg) + (((n) + 7) & ~7u))
+
+/* epoll_ctl's and epoll_pwait's struct: arm64's, 16 bytes with 4 of padding (x86-64's is packed, 12). */
+struct ul_epoll_event {
+	uint32_t events, pad;
+	uint64_t data;
+};
+/* timerfd_settime's and timerfd_gettime's: every field 64 bits (wasi-libc's tv_nsec has 32). */
+struct ul_itimerspec {
+	int64_t interval_sec, interval_nsec, value_sec, value_nsec;
+};
+/* fcntl's F_GETLK, F_SETLK, F_SETLKW (5, 6, 7) and F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW (36, 37, 38). */
+struct ul_flock {
+	int16_t type, whence; /* type 0 read, 1 write, 2 unlock */
+	int32_t pad;
+	int64_t start, len;
+	int32_t pid, pad2; /* pid: 0 for F_OFD_* */
+};
+_Static_assert(sizeof(struct ul_cmsg) == 16 && sizeof(struct ul_epoll_event) == 16 && sizeof(struct ul_itimerspec) == 32 && sizeof(struct ul_flock) == 32, "layout");
+
 /* A new process: its pid, or why it could not start (an exec's error too). */
-enum { UL_SPAWN_PATH = 1, UL_SPAWN_SETSID = 2, UL_SPAWN_SETPGROUP = 4 };
+enum { UL_SPAWN_PATH = 1, UL_SPAWN_SETSID = 2, UL_SPAWN_SETPGROUP = 4, UL_SPAWN_SETUID = 16, UL_SPAWN_SETGID = 32, UL_SPAWN_SETGROUPS = 64 };
 enum { UL_DUP2 = 1, UL_CLOSE = 2, UL_OPEN = 3 };
 struct ul_action {
 	uint32_t op, fd;
@@ -47,8 +89,17 @@ struct ul_spawn {
 	const struct ul_action *actions;
 	uint32_t n_actions, flags, pgroup;
 	uint64_t sigmask, sigdefault; /* bit n-1: signal n; blocked in it, and reset from ignored */
+	/*
+	 * Read only with their flags, each setgroups(), setgid() and setuid() in
+	 * the new process, in this order, after the actions and before the $PATH
+	 * search; one the kernel refuses fails the spawn. Nothing is implied: a
+	 * uid alone leaves it this program's gid and groups.
+	 */
+	uint32_t uid, gid;
+	const uint32_t *groups; /* with n_groups 0: no supplementary groups */
+	uint32_t n_groups;
 };
-_Static_assert(sizeof(struct ul_spawn) == 48 && sizeof(struct ul_action) == 20, "layout");
+_Static_assert(sizeof(struct ul_spawn) == 64 && sizeof(struct ul_action) == 20, "layout");
 UL_IMPORT("spawn") int32_t ul_spawn(const struct ul_spawn *);
 
 /* What a signal does, and the caught ones since the last call (bit n-1: signal n). */
