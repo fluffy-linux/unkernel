@@ -5437,6 +5437,63 @@ static void mv_exec_check(void)
 	      away, n, cpus, err, abnormal, mv_w.bad);
 }
 
+/*
+ * Park cycles back to back (each requested as soon as this task resumes, so
+ * that it starts while others still do) while processes change the affinity
+ * of sleeping ones: each of those, resumed, has its CPU's stopper
+ * (migration/N) move it. A stopper parked while a task was still on its way
+ * out of the last cycle was asked twice with one work item, and ran it for
+ * ever: every later cycle fails.
+ */
+static void mv_park_check(void)
+{
+	enum { SLEEPERS = 4, MOVERS = 4, KIDS = SLEEPERS + MOVERS, CYCLES = 500 };
+	pid_t kid[KIDS];
+	struct park_info p = { 0 };
+	unsigned last;
+	int fd, i, n = 0, busy = 0;
+	double t0 = mono(), t = t0;
+
+	fd = open("/proc/kwpark", O_WRONLY);
+	if (fd < 0 || park_read(&p)) {
+		CHECK(0, "move: no /proc/kwpark");
+		return;
+	}
+	last = p.done;
+	for (i = 0; i < KIDS; i++) {
+		kid[i] = fork();
+		if (kid[i])
+			continue;
+		if (i < SLEEPERS)
+			for (;;)
+				pause();
+		for (unsigned k = i;; k++) {
+			unsigned long mask = 1UL << (k / SLEEPERS % mv.online);
+
+			syscall(SYS_sched_setaffinity, kid[k % SLEEPERS], sizeof(mask), &mask);
+		}
+	}
+	/* One cycle may find a task that cannot park; a stuck CPU fails them all. */
+	while (n < CYCLES && busy < 3 && mono() - t < 10 && write(fd, "1", 1) == 1 && !park_read(&p)) {
+		if (p.done == last)
+			continue;
+		last = p.done;
+		t = mono();
+		n++;
+		busy = p.result ? busy + 1 : 0;
+	}
+	close(fd);
+	for (i = KIDS - 1; i >= 0; i--)
+		kill(kid[i], SIGKILL);
+	CHECK(n == CYCLES && !busy,
+	      "move: %d of %d park cycles while affinities change (%.0f ms; last result %d, blocker %s)",
+	      n, CYCLES, (mono() - t0) * 1000, p.result, p.blocker);
+	if (n < CYCLES)
+		return;	/* a CPU stands still: they cannot all be reaped */
+	for (i = 0; i < KIDS; i++)
+		waitpid(kid[i], NULL, 0);
+}
+
 static void move_checks(void)
 {
 	struct mv_stats a, b;
@@ -5463,6 +5520,7 @@ static void move_checks(void)
 		mv_wake_check(1);
 	mv_exec_check();
 	mv_setaff(0, mv.all);
+	mv_park_check();
 	if (mv_stats_read(&b)) {
 		CHECK(0, "move: no /proc/kwmove");
 		return;
