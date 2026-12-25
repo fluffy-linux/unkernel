@@ -135,14 +135,14 @@ async function measure(mode, { sh }) {
 	for (const [what, args, n] of [["stat()", "stat $N /etc/hostname", 1000000], ["pread() of 16 bytes", "pread $N zeros", 1000000], ["write() of 1 byte to /dev/null", "write $N > /dev/null", 1000000]])
 		say(what, `${Math.round(await each(sh, `${own} ./calls.wasm ${args}`, n))} ns, in a worker ${Math.round(await each(sh, `${worker} ./calls.wasm ${args}`, n / 50))} ns`);
 	say("64 KiB at a time in /dev/shm", `${(await sh(`${own} ./calls.wasm rate 65536 /dev/shm/r`)).out.trim()}, in a worker ${(await sh(`${worker} ./calls.wasm rate 65536 /dev/shm/r; rm /dev/shm/r`)).out.trim()}`);
-	for (const [what, run] of [["hello", "./hello.wasm > /dev/null"]])
-		say(what, `${((await each(sh, `i=0; while [ $i -lt $N ]; do ${own} ${run}; i=$((i+1)); done`, 100)) / 1e6).toFixed(1)} ms, in a worker ${((await each(sh, `i=0; while [ $i -lt $N ]; do ${worker} ${run}; i=$((i+1)); done`, 100)) / 1e6).toFixed(1)} ms`);
+	const run = "./hello.wasm > /dev/null";
+	say("hello, start to end", `${((await each(sh, `i=0; while [ $i -lt $N ]; do ${own} ${run}; i=$((i+1)); done`, 100)) / 1e6).toFixed(1)} ms, in a worker ${((await each(sh, `i=0; while [ $i -lt $N ]; do ${worker} ${run}; i=$((i+1)); done`, 100)) / 1e6).toFixed(1)} ms`);
 	// Computing, made preemptible or as it is in a worker: ms, compute.c's own clock.
-	const names = ["tight", "bytes", "matrix", "sort", "calls", "sha256", "words"];
+	const names = ["tight", "bytes", "calls", "sha", "matmul", "mandel", "sort", "words", "chase"];
 	for (const name of names) {
-		const ms = async (run) => Math.min(...(await sh(`for i in 1 2 3; do ${run} ./compute.wasm ${name} > /dev/null; done`, { ms: 180000 })).err.match(/[\d.]+(?= ms|$)/gm)?.map(Number) ?? [NaN]);
+		const ms = async (run) => Math.min(...(await sh(`for i in 1 2 3; do ${run} ./compute.wasm ${name} > /dev/null; done`, { ms: 180000 })).err.trim().split("\n").map((l) => Number(l.split(" ")[1])));
 		const a = await ms(own), b = await ms(worker);
-		if (!Number.isNaN(a)) say(`compute ${name}`, `${a} ms, in a worker ${b} ms (${a >= b ? "+" : ""}${((a / b - 1) * 100).toFixed(0)} %)`);
+		say(`compute ${name}`, `${a} ms, in a worker ${b} ms (${a >= b ? "+" : ""}${((a / b - 1) * 100).toFixed(0)} %)`);
 	}
 }
 

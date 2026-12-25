@@ -1149,7 +1149,8 @@ parts that are easy to get wrong.
   programs do not count). A thread that is the only one running reads it
   without asking, as a program without threads does; thread CPU time (3)
   is always this thread's own. Without `cpuUsage` (Node before 24.6)
-  running threads count once they returned. `clock_res_get`:
+  running threads count once they returned; in a browser nothing tells a
+  thread's CPU time, and these clocks give the time since its start. `clock_res_get`:
   the step performance.now() takes (sampled once per worker; browsers
   coarsen it), 1 us for CPU time from threadCpuUsage. Unknown clock ids
   give EINVAL in clock_time_get, clock_res_get and as poll_oneoff's event
@@ -1256,7 +1257,10 @@ parts that are easy to get wrong.
   WASI module and becomes that program, which runs in the kernel's thread on
   the task's own JSPI stack (the design is at the top of
   `arch/wasm/kernel/kwprog.c`). Inline and in worker mode, with one CPU or
-  several; a memory64 kernel has no device.
+  several; a memory64 kernel has no device. `bootLocalKernel()` first runs a
+  tiny program through the real `ProgRunner` and shim (`prog-check.ts`, a few
+  ms): an engine that cannot (no multi-memory, a stack that does not suspend
+  across instances) gets no device and a line in the log, and kwwasi takes every program.
 - Two halves (`prog.ts`): `ProgHost`, with CPU 0's kernel, receives, compiles
   and keeps the modules, and each CPU's thread has a `ProgRunner`, which
   makes the instances. An instance cannot leave its thread, a compiled
@@ -1300,6 +1304,7 @@ parts that are easy to get wrong.
   a trap. A trap of the program itself reaches the `promising` call that
   started the stack; the host then puts kwwasi's message in the window and
   calls `kw_prog_fault(length)`, which writes it to stderr and exits with 134.
+  Its words are the engine's (`test/wasi/engines.ts` has the three engines').
   The shim's `in_kernel` says whose trap it was: one of the kernel's stays
   fatal.
 - The kernel needs room on the engine's stack that the program may have
@@ -1348,6 +1353,8 @@ parts that are easy to get wrong.
 - V8 13.6 (Node 24) reads the branch hints the rewriter emits only with
   `--experimental-wasm-branch-hinting`, which `prog.ts` sets for the time of
   its own `WebAssembly.compile()` call; why that is safe is said there.
+  Chromium 161 reads them without a flag; Firefox 162 and WebKit 27.2 do not
+  use them.
 
 ## vsock (`js/core/vsock.ts`)
 

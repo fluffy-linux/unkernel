@@ -2793,7 +2793,24 @@ code is in `lib.mjs`. They drive Chromium over the DevTools protocol with no
 npm dependencies and start the built server (`--dev` starts the Vite dev
 server). They use the newest Playwright Chromium in `~/.cache/ms-playwright`
 unless `--chrome PATH` or `CHROME=` is given. There is no WebKit test
-script.
+script but the next one's.
+
+`programs.mjs` (`pnpm test:web-programs`, with `ZIG=path/to/zig-0.16`; no
+internet; built page) runs WASI programs in the page both ways, on their
+task's stack and in workers: in worker mode on one and two CPUs, inline, over
+plain http from this machine's address, by binfmt_misc, without the device, and in an
+engine that lacks multi-memory; first `/prog-probe.html`, a page that says
+what of the programs' needs an engine has (open it in any browser; no
+kernel). `--bench` prints times instead. `sdk/run.mjs` runs the SDK's own
+tests of WASI programs with the kernel in a browser, on a Vite dev server:
+`node --import ./web/test/sdk/run.mjs test/wasm-programs.ts --worker` (also
+`wasm-programs-smp.ts`, `wasm-programs-stress.ts`, `wasi-binfmt.ts`), by
+`KW_BROWSER=firefox` or `webkit` in Playwright's builds of those
+(`KW_PLAYWRIGHT=` the path of a playwright-core; its top has the rest).
+Both take the whole Chromium: the renderer of the headless shell
+(`chrome-headless-shell` and Fedora's `chromium-headless`, 159 to 161, 2026-12-25)
+crashes at any WebAssembly access beyond the memory's end instead of
+trapping, unless started with `--disable-features=WebAssemblyTrapHandler`.
 
 `open.test.ts`, `autosuspend.test.ts` and `stats.test.ts` are no browser
 tests: plain unit tests of `src/open.ts`, `src/autosuspend.ts` and the
@@ -2826,3 +2843,11 @@ web/test/autosuspend.test.ts web/test/stats.test.ts`).
   Collecting freed modules). On an iPhone the JIT row of System's Environment
   should show `collected` keeping up with `freed`, uncollected modules in
   the hundreds, and `refused` 0. Not yet measured on a phone.
+- WASI programs on their task's stack (js.md; `?wasmprog=1`) run in
+  Chromium 161, Firefox 162 and Playwright's WebKit 27.2 (2026-12-25; Safari
+  itself not tried): all have JSPI across instances and multi-memory, and
+  none suspends across a JavaScript frame. Chromium's page thread
+  makes no instance of a module over 8 MiB synchronously, so inline such a
+  program runs in a worker; and a Chromium process has address space for
+  125 memories, the kernel's one of them, so about 120 programs at once
+  either way.
