@@ -18,6 +18,7 @@
 // without either it is skipped.
 //
 //   UNKERNEL_TEST_KERNEL=vendor/build/kernel/vmlinux32.wasm node --test test/btrfs-park.test.ts
+//   UNKERNEL_TEST_CPUS=N    the machine's CPUs, with an SMP kernel (vendor/build/kernel-smp's; default 1)
 //   ZIG=path ...    zig for the guest program (default: zig on PATH)
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -34,6 +35,7 @@ const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKER
 // (kernel/build.sh keeps it: wasm-opt -g).
 const noBtrfs = !readFileSync(kernel).includes("btrfs_fill_super") && `${kernel} has no btrfs (CONFIG_BTRFS_FS=y)`;
 const noMkfs = spawnSync("mkfs.btrfs", ["--version"]).status !== 0 && "no mkfs.btrfs on PATH";
+const cpus = Number(process.env.UNKERNEL_TEST_CPUS || 1);
 const CMDLINE = "console=hvc0 root=/dev/wda rootfstype=btrfs rootflags=commit=1 rw init=/parktest";
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -71,10 +73,11 @@ test("a btrfs root's machine saved and restored: btrfs-cleaner and btrfs-transac
 	const mkfs = spawnSync("mkfs.btrfs", ["-q", "-r", tree, img], { encoding: "utf8" });
 	assert.equal(mkfs.status, 0, `mkfs.btrfs: ${mkfs.stderr}`);
 
-	const vm = await createKernel({ kernel, initrd: null, cmdline: CMDLINE, memoryMiB: 256, vsock: false, disks: [await openDisk(img)], log: () => {} });
+	const vm = await createKernel({ kernel, cpus, initrd: null, cmdline: CMDLINE, memoryMiB: 256, vsock: false, disks: [await openDisk(img)], log: () => {} });
 	const a = screen(vm);
 	try {
 		await a.waitFor(/parktest: ready/);
+		assert.equal(vm.stats().cpus, cpus);
 		// Saved, and running on: every task parked, then resumed on a fresh stack.
 		await vm.snapshot();
 		let from = a.s.text.length;
@@ -84,7 +87,7 @@ test("a btrfs root's machine saved and restored: btrfs-cleaner and btrfs-transac
 		const snap = decodeSnapshot(encodeSnapshot(await vm.snapshot({ stop: true })));
 		await vm.exited;
 
-		const vm2 = await createKernel({ kernel, restore: snap, vsock: false, disks: [await openDisk(img)], log: () => {} });
+		const vm2 = await createKernel({ kernel, cpus, restore: snap, vsock: false, disks: [await openDisk(img)], log: () => {} });
 		const b = screen(vm2);
 		try {
 			vm2.write("check\n");
