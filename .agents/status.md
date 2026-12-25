@@ -62,6 +62,29 @@ per-module choice. The rest was measured on the riscv64 guest
   1.3-2.4 µs). Without the 200 µs spin the shared path took 68-74 µs
   inline (Atomics.wait's wakeup); spins of 50-200 µs did equally well
   inline, worker mode needed 200.
+- The Linux module's calls beside WASI's (`test/wasi-bench.ts`; aarch64
+  guest, x86-64 host of 32 threads with other work on it, load 11-22,
+  2026-12-25; us a call, medians of 14 boots, 1 CPU shared / 1 CPU messages
+  / 2 CPUs shared / 2 CPUs messages; 15% less with 1 CPU at a load of 8):
+  getpid 13/23/21/28 and fstat 15/26/24/31, against fd_fdstat_get
+  14/25/23/30 and fd_filestat_get 14/25/23/30; a sendto and a recvfrom of 16
+  bytes 32/54/48/65, of 64 KiB 86/115/138/141, against fd_write and fd_read
+  on the same socket pair 33/55/48/60 and 102/114/157/136; a 16-byte TCP
+  round trip in one program (four calls) 77/122/113/149, against
+  84/147/119/158; spawn and wait4 of busybox's true 465/522/662/555; from
+  before a kill() of the program itself to its bit 31/53/55/66, two
+  requests. So a call costs what a WASI one does. Of getpid's 14 us (1 CPU,
+  shared; timers in both programs) kwwasi's own work is 0.6, its send()
+  1.5, the program's worker 1.2, the owner's write to the connection 1.5;
+  the rest is the way there and back, the same for WASI's.
+  Tried, with no gain that held (1 CPU, shared; 25-40 boots; each within 3%
+  with 1 in the interval): an index for `rules[]` instead of the search
+  (650-900 guest instructions a call less), no F_GETFL before a sendto or
+  recvfrom that does not wait, clearing out buffers by words (memset() here
+  writes bytes). Waiting for the next request without a poll() once the
+  program catches a signal (the handler sends EV_SIGNAL itself) gave 3% with
+  1 CPU on the shared path and nothing elsewhere, for more code in a signal
+  handler.
 - Throughput (32 MiB in 64 KiB or 1 MiB reads and writes of a tmpfs
   file): shared path inline 470/753 MB/s reading and 454/740 writing,
   worker mode 400/759 and 393/695, 2 CPUs 335/579 and 341/425, message
