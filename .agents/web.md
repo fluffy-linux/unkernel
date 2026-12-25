@@ -248,9 +248,22 @@ deploying the page needs no kernel toolchain.
     warm set, apt's files, from 4 MiB, in 4 MiB Range requests one at a
     time),
     and lazy and read-ahead ranges (256 KiB-aligned; read-ahead up to 4 MiB),
-    all `cache: "force-cache"`, comparing each response's
-    ETag with the opening one's and fetching a mismatch again with
-    `cache: "reload"`. So every response for an image, 200 and 206 alike,
+    all `cache: "force-cache"` (js/web turns on `HttpBase` `cacheTurns`;
+    Node keeps it off). Each Range request after the prefetch stays in
+    one aligned 4 MiB block and goes to the image's URL with
+    `?kwb=<block>` (before a fragment; not when the URL has a query of its
+    own or is not http(s)), so that the browser keeps each block in a
+    cache entry of its own. One request at a time uses an entry: another
+    in the same block skips the HTTP cache (`cache: "no-store"`), and a
+    background piece waits for its turn (Chrome 158 made concurrent
+    requests for one URL wait for each other's headers, and dropped the
+    image's cache entry when two ranges were written into it at once;
+    2026-12-08). Each response's ETag is compared with the opening one's,
+    and a cached copy that differs is fetched again with `cache:
+    "reload"`. So the server must answer `<image>?kwb=<n>` as the image
+    (static servers and range.ts ignore the query; a CDN keyed on the
+    whole URL keeps each block apart, as mirror.unkernel.dev did on 2026-12-08), and
+    every response for an image, 200 and 206 alike,
     must carry the same strong ETag, be cacheable (never `no-store`) and
     not be content-encoded (a 200's Content-Length is checked against the
     image's size).
@@ -1026,7 +1039,11 @@ deploying the page needs no kernel toolchain.
   included (every few samples also `df`, and once per new listening socket
   an `ls -ln` of `/proc/<pid>/exe` and `fd/` for its owner, as the
   default user),
-  with the SDK's host counters, guest GL's (`vm.gl`) and guest Vulkan's
+  with the SDK's host counters, the WASI programs' busy time (`KW.wasi`,
+  `stats.busyMs`: the guest's `/proc/stat` sees kwwasi asleep while its
+  program computes on the host, so the CPU share adds that time as that
+  many CPUs' worth, at most 100 %, and the CPU tooltips and facts show
+  it), guest GL's (`vm.gl`) and guest Vulkan's
   (`vm.vk`: status and stats, read only, never `load()`; without `vm.vk`,
   the option off or no WebGPU, no Vulkan row or panel, as for GL; before
   the guest's first VkInstance its state, "not loaded"). Vulkan's rates
@@ -1452,6 +1469,26 @@ external buffer), else as wl_shm windows (frames read back).
   invented tool results more often than it called a tool; Qwen3 with fx on
   a GPU is untried. The field names
   follow fx's docs for 0.0.17.
+- The Hex app (`apps/tools/hex.ts`, Tools folder after Zed, described at
+  its top; Debian; `needs.vk`, `wayland`, `net`) is anomalyco/hex, local
+  voice dictation: its window (Rune on wgpu) and its ggml-vulkan speech
+  engine both on kwvk. The installer puts in the Debian package's
+  Depends and Recommends but mesa-vulkan-drivers; `hex.sh` fetches the
+  pinned package (47 MiB) over https itself, as Zed's script does, installs
+  it with apt-get, runs `hex model install` (Parakeet Unified English
+  0.6B, 698 MiB) after checking the free space, then starts Hex in its own
+  session (log `hex.log`) and becomes a menu: the guest has no desktop
+  portal for Hex's shortcut and wland no virtual keyboard for its paste,
+  so Enter dictates (`hex dictation start`, then `stop --print`) and a file
+  dropped on the terminal is transcribed (`hex transcribe`). `stop --print`
+  gives up after 60 s ("Hex didn't answer"), less than the CPU needs for
+  more than about 7 s of speech, so the menu then waits for the text in
+  `hex history --since` (Hex records printed dictations there too).
+  Dictation needs the microphone option. File transcription ran on the CLI
+  (4 CPUs, 2026-12-10: a 3 s clip's text in 40 s on the CPU); on the page
+  (2026-12-11) the install and a dictation ran, and the dictation outlasted
+  `stop --print`. The History wait (checked with a stub `hex` only), the
+  window and GPU inference are untried on the page.
 - The page needs a base bundle with the ICD (vk.md). `test/vk/page-check.mjs`:
   the dev server on a free port with `KW_KERNEL=$KW_BUILD/vk/base/unkernel.wasm`
   where it exists (`--kernel FILE`; `--built`: web/.output, whose kernel
@@ -1630,6 +1667,16 @@ answered at the kernel's next yield.
   maximize and fullscreen fill), with the keyboard sink, drag icons and
   the cursor image in it; `data-shown` while a Wayland window has the
   focus.
+- Keyboard layout (`wayland/keymap.ts`, described at its top): wland
+  sends the apps physical keys and an xkb keymap; Settings > Keyboard's
+  "Layout of Wayland apps" (`#kb-layout`, a page preference `kw.keymap`,
+  applied at once through `engine.setKeymap`) is Auto (the default: the
+  browser's layout where `navigator.keyboard.getLayoutMap()` tells,
+  Chromium, else US) or one of wland's built-in layouts (`wland/keymaps`,
+  wland 0.1.0-261208-e72f4c9 or later). US sends no keymap (the core's
+  own). `wland/keymaps` (about 19 KB gzipped) is fetched with wland or
+  when the section is first shown. `KW.wayland.layout()` and
+  `setLayout()`; `page-check.mjs --layout`.
 - Minimized and hidden: minimized follows both ways (the Dock, the title
   bar, Alt+F9, the app). wland leaves the window elements displayed
   (`manageDisplay: false`), so a minimized window flies into the Dock with
@@ -1766,7 +1813,7 @@ answered at the kernel's next yield.
   build, its entry `wlandr`). The relay at boot needs `--link-on-demand`
   (and `--version`, `--no-fence-wait`), and Firefox's input the core that
   sends seat events to every pointer and keyboard of a client: both in
-  wland 0.1.0-261122-632f589. Both pins are 0.1.0-261124-3c987e5. With an older relay the boot
+  wland 0.1.0-261122-632f589. Both pins are 0.1.0-261208-e72f4c9. With an older relay the boot
   starts none and shells get no session (plain apps fail as outside the
   page; `wland CMD` works as before). A new release: `WLANDR_VERSION` and
   `WLANDR_SHA256` in pins.sh and the npm version in `web/package.json`
@@ -2186,8 +2233,10 @@ deletes it: the fresh boot changes the disk; autosuspend.ts
   the alternate screen: its last full draw in the replay is what shows).
   The guest keeps a detached session for 60 s; one gone by then gives a
   tty N terminal a new shell with a gray line saying so, and an app's
-  terminal shows that it ended; a record without terminals reopens none. Not yet
-  checked in a browser (the SDK side: `test/api.test.ts`). Network
+  terminal shows that it ended; a record without terminals reopens none.
+  The `term-resume` scenario in `web/test/terminals.mjs` checks that the console
+  and reattached sessions redraw without answering saved queries a second time
+  (the SDK side: `test/api.test.ts`). Network
   connections do not survive (their TCP ends are reset), nor do
   `vm.exec()` pipes. A guest server keeps running and listening, but
   its connections from the old page (the preview's requests) are reset. The
@@ -2746,9 +2795,10 @@ server). They use the newest Playwright Chromium in `~/.cache/ms-playwright`
 unless `--chrome PATH` or `CHROME=` is given. There is no WebKit test
 script.
 
-`open.test.ts` and `autosuspend.test.ts` are no browser tests: plain unit
-tests of `src/open.ts` and `src/autosuspend.ts` (`node --test
-web/test/open.test.ts web/test/autosuspend.test.ts`).
+`open.test.ts`, `autosuspend.test.ts` and `stats.test.ts` are no browser
+tests: plain unit tests of `src/open.ts`, `src/autosuspend.ts` and the
+sampler's parsing in `src/stats.ts` (`node --test web/test/open.test.ts
+web/test/autosuspend.test.ts web/test/stats.test.ts`).
 
 ## Engines
 

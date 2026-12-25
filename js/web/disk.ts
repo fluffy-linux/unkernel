@@ -335,6 +335,8 @@ export interface HttpDiskOptions {
 	/** Save the overlay in IndexedDB on each flush (default true, if IndexedDB exists). */
 	persist?: boolean;
 	chunkSize?: number;
+	/** Take turns on the HTTP cache (HttpBaseOptions.cacheTurns), default true. */
+	cacheTurns?: boolean;
 	log?: (msg: string) => void;
 	/** A save failed (e.g. QuotaExceededError). */
 	onError?: (err: unknown) => void;
@@ -346,8 +348,8 @@ export interface HttpDiskOptions {
  * A saved overlay that belongs to another version of the image (size, ETag)
  * is dropped, loudly (it would corrupt the file system).
  */
-export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
-	const base = await HttpBase.open(url, { chunkSize });
+export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, cacheTurns = true, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
+	const base = await HttpBase.open(url, { chunkSize, cacheTurns });
 	const store = persist && typeof indexedDB !== "undefined" ? new IdbStore(name, { log }) : null;
 	return new CowDisk(base, { store, log, onError }).open({ onMismatch: "clear" });
 }
@@ -369,14 +371,17 @@ export async function resetHttpDisk(name: string): Promise<void> {
  * after the prefetch its distro header asks for (`prefetch` overrides it,
  * false turns it off; HttpBaseOptions.prefetch), which starts here;
  * nothing kept in IndexedDB, every range checked against the image first
- * seen (HttpBase strict). For a caller that needs the disk before
- * booting (snapshotDiskMismatch(); the distro is the snapshot's first disk);
+ * seen (HttpBase strict; `ignoreValidator`: by its size only). For a
+ * caller that needs the disk before booting (snapshotDiskMismatch(); the
+ * distro is the snapshot's first disk);
  * createKernel({ distro: url }) opens it the same way. The disk's `stats`
- * say what was fetched.
+ * say what was fetched. `sha256` (the image's, hex) is the stamp a snapshot
+ * records instead of the URL, size and ETag (distro.ts). `cacheTurns`
+ * (HttpBaseOptions.cacheTurns) defaults to true.
  */
-export async function openDistroDisk(url: string, { chunkSize, prefetch, log }: { chunkSize?: number; prefetch?: number | false; log?: (msg: string) => void } = {}): Promise<DistroDisk> {
+export async function openDistroDisk(url: string, { chunkSize, prefetch, ignoreValidator, cacheTurns = true, log, sha256 }: { chunkSize?: number; prefetch?: number | false; ignoreValidator?: boolean; cacheTurns?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
 	const abs = typeof location === "object" && location?.href ? new URL(url, location.href).href : url;
-	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, log, strict: true })), { name: abs, log });
+	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, ignoreValidator, cacheTurns, log, strict: true })), { name: abs, log, sha256 });
 }
 
 

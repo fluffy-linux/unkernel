@@ -86,6 +86,8 @@ pub const Kind = enum(u8) {
     /// Wd/Xd = Sn/Dn rounded to nearest with ties away (FCVTAS, FCVTAU:
     /// op 1 unsigned; q: Xd)
     cvta,
+    /// Wd = Dn truncated modulo 2^32, NZCV = 0Z00 (FJCVTZS; JSCVT only)
+    fjcvtzs,
     /// Dd = Sn (h 0) or Sd = Dn (h 1) (FCVT)
     fcvt,
     /// Sd = Hn (h 0) or Dd = Hn (h 1) (FCVT from half)
@@ -145,6 +147,7 @@ pub fn decode(raw: u32) ?Fast {
     if (raw & 0xffe0_001f == 0xd400_0001) return .{ .kind = .svc };
     // FMOV (general): sf 0 0 11110 ftype 1 rmode opcode 000000 Rn Rd
     switch (raw & 0xffff_fc00) {
+        0x1e7e_0000 => return .{ .kind = .fjcvtzs, .d = d, .n = n, .raw = raw },
         0x1e26_0000 => return .{ .kind = .to_x, .d = d, .n = n, .mask = 0xffff_ffff }, // fmov wd, sn
         0x9e66_0000 => return .{ .kind = .to_x, .d = d, .n = n, .mask = ~@as(u64, 0) }, // fmov xd, dn
         0x9eae_0000 => return .{ .kind = .to_x, .d = d, .n = n, .h = 1, .mask = ~@as(u64, 0) }, // fmov xd, vn.d[1]
@@ -215,9 +218,9 @@ pub fn decode(raw: u32) ?Fast {
             else => {},
         }
     }
-    // FCMP, FCMPE (single, double; register or #0.0)
+    // FCMP, FCMPE (single, double; register or #0.0; bit 4 = E/signal)
     if (raw & 0xffa0_fc07 == 0x1e20_2000) {
-        return .{ .kind = .fcmp, .n = n, .m = m, .h = @intCast(bits(raw, 22, 22)), .zero = raw & 8 != 0 };
+        return .{ .kind = .fcmp, .n = n, .m = m, .h = @intCast(bits(raw, 22, 22)), .zero = raw & 8 != 0, .op = @intCast(bits(raw, 4, 4)) };
     }
     return decodeFp(raw, d, n, m);
 }
@@ -268,7 +271,7 @@ fn decodeFp(raw: u32, d: u8, n: u8, m: u8) ?Fast {
         };
     }
     if (sf) return null; // M
-    if (bits(raw, 11, 10) == 0b01) return .{ .kind = .fccmp, .n = n, .m = m, .h = h, .d = d & 15, .k = ops.condMask(@intCast(bits(raw, 15, 12))) };
+    if (bits(raw, 11, 10) == 0b01) return .{ .kind = .fccmp, .n = n, .m = m, .h = h, .d = d & 15, .op = @intCast(bits(raw, 4, 4)), .k = ops.condMask(@intCast(bits(raw, 15, 12))) };
     // 1 source: opcode 10000 Rn Rd
     if (bits(raw, 14, 10) == 0b10000) {
         return switch (bits(raw, 20, 15)) {
@@ -327,6 +330,7 @@ pub fn usage(f: Fast) Use {
         .fimm => cm.wr(vlo(f.d)),
         .fcsel => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))).with(.{ .flags_read = true }),
         .cvtf => cm.rd(if (f.vr) vlo(f.n) else xs(f.n)).with(cm.wr(vlo(f.d))),
+        .fjcvtzs => cm.rd(vlo(f.n)).with(cm.wr(xs(f.d))).with(.{ .flags_write = true }),
         .cvtz, .cvta, .cvtr => cm.rd(vlo(f.n)).with(cm.wr(if (f.vr) vlo(f.d) else xs(f.d))),
         .svc => .{},
     };
@@ -358,8 +362,19 @@ fn isNan(e: *Emit, r: u8, double: bool) void {
     fp(e, r, double);
     e.op(if (double) W.f64_ne else 0x5c); // f32.ne
 }
+/// Push the i32 "operand is a signalling NaN": a NaN whose quiet bit,
+/// shifted up to bit 63, is clear (`nan`: the operand is known to be one).
+fn isSnan(e: *Emit, r: u8, double: bool, nan: bool) void {
+    if (!nan) isNan(e, r, double);
+    cm.get(e, vlo(r));
+    e.k64(if (double) 12 else 41);
+    e.op(W.i64_shl);
+    e.k64(0);
+    e.op(W.i64_ge_s);
+    if (!nan) e.op(W.i32_and);
+}
 
-const fpcr_off = cm.off(ops.nzcv_slot) + 4;
+pub const fpcr_off = cm.off(ops.nzcv_slot) + 4;
 
 pub fn emit(e: *Emit, f: Fast, at: At) void {
     switch (f.kind) {
@@ -478,19 +493,46 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
                 e.open(W.@"if", W.void_t);
             }
             const dbl = f.h == 1;
-            // NaNs and denormals flushed by FZ need the interpreter
-            // to produce the comparison flags and FPSR.IOC/IDC.
+            // Denormals flushed by FZ need the interpreter for IDC before NaN
+            // handling (FPCompare flushes inputs first). NaN operands are
+            // handled inline (unordered = C|V, IOC on FCMPE/FCCMPE or sNaN).
+            // One branch leaves the ordered case, as before NaNs were inline.
+            fzOk(e, if (f.zero) &.{f.n} else &.{ f.n, f.m }, dbl, null, .registers);
+            e.op(W.i64_ext_u);
+            e.tee(cm.l_t);
+            e.op(W.i64_eqz);
             isNan(e, f.n, dbl);
             if (!f.zero) {
                 isNan(e, f.m, dbl);
                 e.op(W.i32_or);
             }
-            fzOk(e, if (f.zero) &.{f.n} else &.{ f.n, f.m }, dbl, null, .registers);
-            e.op(W.i32_eqz);
             e.op(W.i32_or);
+            e.open(W.@"if", W.void_t);
+            e.get(cm.l_t);
+            e.op(W.i64_eqz);
             e.open(W.@"if", W.void_t);
             e.handBack(at.k, at.pc);
             e.close();
+            // FPSR.IOC (bit 0) always for the E forms, else for a
+            // signalling NaN; ORing in 0 needs no branch.
+            comptime std.debug.assert(c.FPSR_IOC == 1);
+            e.get(jc.l_x);
+            e.addr();
+            e.get(jc.l_x);
+            e.addr();
+            e.mem(W.i32_load, 2, fpsr_off);
+            if (f.op == 1) e.k32(c.FPSR_IOC) else {
+                isSnan(e, f.n, dbl, f.zero);
+                if (!f.zero) {
+                    isSnan(e, f.m, dbl, false);
+                    e.op(W.i32_or);
+                }
+            }
+            e.op(W.i32_or);
+            e.mem(W.i32_store, 2, fpsr_off);
+            e.k64(c.C | c.V);
+            e.set(cm.l_nzcv);
+            e.op(W.@"else");
             // less: N; equal: Z C; greater: C
             e.k64(c.N);
             e.k64(c.Z | c.C);
@@ -504,6 +546,7 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             e.op(if (dbl) W.f64_lt else W.f32_lt);
             e.op(W.select);
             e.set(cm.l_nzcv);
+            e.close();
             if (f.kind == .fccmp) {
                 e.op(W.@"else");
                 e.k64(@as(u64, f.d) << 28);
@@ -512,6 +555,7 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             }
             alu.exactNow(e);
         },
+        .fjcvtzs => fjcvtzs(e, f, at),
         .fcvt, .fminmax => {
             if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at)) fpFast(e, f, at);
         },
@@ -661,6 +705,21 @@ fn pushSD(e: *Emit, l: u32) void {
 }
 fn fop(e: *Emit, dbl: bool, d: u8, s_: u8) void {
     e.op(if (dbl) d else s_);
+}
+
+/// FMUL, FDIV, FADD, FSUB (Fast.op 0..3) on the two operands on the stack.
+fn farithOp(e: *Emit, op: u8, dbl: bool) void {
+    fop(e, dbl, switch (op) {
+        0 => Fo.f64_mul,
+        1 => Fo.f64_div,
+        2 => Fo.f64_add,
+        else => Fo.f64_sub,
+    }, switch (op) {
+        0 => Fo.f32_mul,
+        1 => Fo.f32_div,
+        2 => Fo.f32_add,
+        else => Fo.f32_sub,
+    });
 }
 
 /// The i64 local holding slot `slot` (a V half): its own local, or with
@@ -1061,6 +1120,171 @@ fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
     return true;
 }
 
+/// The cold path of FADD and FSUB (FPSR.IXC clear, or a zero result): see fpFast.
+fn coldAddSub(e: *Emit, f: Fast, at: At, dbl: bool, ln: u32, lm: u32) void {
+    const t0 = cm.l_t;
+    const t2 = cm.l_t + 2;
+    const t3 = cm.l_t + 3;
+    const t7 = cm.l_t + 7;
+    // TwoSum (exact without overflow, and with denormals): bb = r - a,
+    // err = (a - (r - bb)) + (b' - bb); a zero sum has err = 0.
+    pushF(e, t0, dbl);
+    pushF(e, ln, dbl);
+    fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+    popF(e, t2, dbl);
+    pushF(e, ln, dbl);
+    pushF(e, t0, dbl);
+    pushF(e, t2, dbl);
+    fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+    fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+    pushF(e, lm, dbl);
+    if (f.op == 3) fop(e, dbl, Fo.f64_neg, Fo.f32_neg);
+    pushF(e, t2, dbl);
+    fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+    fop(e, dbl, Fo.f64_add, Fo.f32_add);
+    popF(e, t3, dbl);
+    // fast: in range or zero, err finite (err - err == 0)
+    inRangeOrZero(e, t0, dbl);
+    pushF(e, t3, dbl);
+    pushF(e, t3, dbl);
+    fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+    if (dbl) e.kf(0.0) else f32zero(e);
+    e.op(if (dbl) W.f64_eq else W.f32_eq);
+    e.op(W.i32_and);
+    fastFrom(e, t7);
+    e.op(W.i32_and);
+    guardFz(e, f, dbl, ln, lm);
+    e.open(W.@"if", W.void_t);
+    // inexact = err != 0
+    pushF(e, t3, dbl);
+    if (dbl) e.kf(0.0) else f32zero(e);
+    fop(e, dbl, Fo.f64_ne, Fo.f32_ne);
+    orIxcIf(e);
+    e.get(t0);
+    cm.setScalar(e, vlo(f.d));
+    e.op(W.@"else");
+    fpSlow(e, f, at);
+    e.close();
+}
+
+/// Flip the sign of lane 0 of the v128 on the stack (FNMUL).
+fn negLane0(e: *Emit, dbl: bool) void {
+    e.vop(cm.S.v128_const);
+    const sign: u64 = if (dbl) 1 << 63 else 1 << 31;
+    for (0..8) |i| e.op(@truncate(sign >> @intCast(8 * i)));
+    for (0..8) |_| e.op(0);
+    e.vop(cm.S.v128_xor);
+}
+
+/// fpFast for FADD, FSUB, FMUL, FNMUL, FDIV and FSQRT with SIMD: the
+/// operands come from the V registers' v128 locals as f64/f32 lanes and
+/// the result goes back as a v128, so that a chain of FP ops does not move
+/// each value through i64 locals. The guard and the cold paths read the
+/// result's bits (t0) and, on the cold path, the operands' (ln, lm), as in
+/// fpFast.
+fn fpDomain(e: *Emit, f: Fast, at: At) void {
+    const dbl = f.h == 1;
+    const t0 = cm.l_t;
+    const t7 = cm.l_t + 7;
+    const ln = cm.l_t + 4;
+    const lm = cm.l_t + 5;
+    const vr = cm.l_q;
+    const ext: u32 = if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane;
+    const rep: u32 = if (dbl) cm.S.f64x2_replace_lane else cm.S.f32x4_replace_lane;
+    e.k64(0);
+    e.vop(cm.S.i64x2_splat); // the other lanes zero
+    cm.getV(e, f.n);
+    e.vlane(ext, 0);
+    if (f.kind == .farith) {
+        cm.getV(e, f.m);
+        e.vlane(ext, 0);
+        farithOp(e, f.op, dbl);
+    } else fop(e, dbl, Fo.f64_sqrt, Fo.f32_sqrt);
+    e.vlane(rep, 0);
+    e.tee(vr);
+    e.vlane(cm.S.i64x2_extract_lane, 0);
+    e.set(t0);
+    if (e.x.fp_checked) return fpCheckedResult(e, f, at, dbl, t0, vr);
+    inRange(e, t0, dbl);
+    fastIxc(e, t7);
+    e.op(W.i32_and);
+    if (f.kind == .farith) fzOk(e, &.{ f.n, f.m }, dbl, t7, .registers) else fzOk(e, &.{f.n}, dbl, t7, .registers);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    e.get(vr);
+    if (f.neg) negLane0(e, dbl);
+    cm.setV(e, f.d);
+    e.op(W.@"else");
+    cm.get(e, vlo(f.n));
+    e.set(ln);
+    if (f.kind == .farith) {
+        cm.get(e, vlo(f.m));
+        e.set(lm);
+    }
+    if (f.kind == .farith and f.op >= 2) coldAddSub(e, f, at, dbl, ln, lm) else coldExactOrZero(e, f, at, dbl, ln, lm);
+    e.close();
+}
+
+/// fpDomain in a member behind an FP entry check (emit.zig `fpEntry`):
+/// FPCR and FPSR hold e.x.fp_level's state and nothing in the module
+/// changes them, so at level 1 a finite sum or root raises nothing new, nor
+/// does a product or quotient in range or an exact zero (a product with a
+/// zero factor; a quotient of a zero), and at level 2 only a NaN result
+/// (whose payload is Arm's, not wasm's) needs the interpreter. Anything else
+/// hands the op back or calls it (`checkFailed`). t0 holds the result's bits, vr the result as a v128
+/// (other lanes zero); the operands are read only for a zero result.
+fn fpCheckedResult(e: *Emit, f: Fast, at: At, dbl: bool, t0: u32, vr: u32) void {
+    if (e.x.fp_level == 2) {
+        pushF(e, t0, dbl);
+        pushF(e, t0, dbl);
+        fop(e, dbl, Fo.f64_ne, Fo.f32_ne);
+    } else if (f.kind != .farith or f.op > 1) {
+        // A sum is exact when it is tiny and a root never is, so a finite
+        // result raised nothing but IXC (no branch on a zero, as in vec.zig
+        // `noFlagMask`).
+        e.get(t0);
+        e.k64(if (dbl) 1 else 33);
+        e.op(W.i64_shl);
+        e.k64(@as(u64, if (dbl) 0x7ff else 0xff) << (if (dbl) 53 else 56));
+        e.op(W.i64_ge_u);
+    } else {
+        inRange(e, t0, dbl);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.i32_t);
+        isZero(e, t0, dbl);
+        isZero(e, srcLocal(e, vlo(f.n), cm.l_t + 4), dbl);
+        if (f.op == 0) {
+            isZero(e, srcLocal(e, vlo(f.m), cm.l_t + 5), dbl);
+            e.op(W.i32_or);
+        }
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.op(W.@"else");
+        e.k32(0);
+        e.close();
+    }
+    e.open(W.@"if", W.void_t);
+    checkFailed(e, f, at);
+    e.get(vr);
+    if (f.neg) negLane0(e, dbl);
+    cm.setV(e, f.d);
+    if (e.x.fp_calls) e.close();
+}
+
+/// The rest of an `if` that a failed check of f's result opened: hand the op
+/// back and close it, or (`fp_calls`) call the interpreter and leave the
+/// `else` open for the result.
+fn checkFailed(e: *Emit, f: Fast, at: At) void {
+    if (e.x.fp_calls) {
+        fpSlow(e, f, at);
+        e.op(W.@"else");
+        return;
+    }
+    jit.fpFail(e, jc.fp_fail_value);
+    e.handBack(at.k, at.pc);
+    e.close();
+}
+
 /// FADD, FSUB, FMUL, FNMUL, FDIV, FSQRT, FMAX/FMIN(NM), FMADD/FMSUB/FNMADD/
 /// FNMSUB, SCVTF, UCVTF, FCVT[ZNPMA][SU], FCVT (see above): one test and branch on
 /// the hot path, the zero and IXC-clear cases behind it. Locals: t0 the
@@ -1069,6 +1293,7 @@ fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
 /// register has no local of its own, t7 "fast path taken" (FMADD); FMADD
 /// also uses l_u + 0..7.
 fn fpFast(e: *Emit, f: Fast, at: At) void {
+    if (e.simd and (f.kind == .farith or f.kind == .fsqrt)) return fpDomain(e, f, at);
     if (f.kind == .cvtz or f.kind == .cvta or f.kind == .cvtr) return fpToInt(e, f, at);
     if (f.kind == .fmadd and e.simd and jc.fma_ok) return fmaFused(e, f, at);
     const dbl = f.h == 1;
@@ -1257,17 +1482,7 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
         .farith => {
             pushF(e, ln, dbl);
             pushF(e, lm, dbl);
-            fop(e, dbl, switch (f.op) {
-                0 => Fo.f64_mul,
-                1 => Fo.f64_div,
-                2 => Fo.f64_add,
-                else => Fo.f64_sub,
-            }, switch (f.op) {
-                0 => Fo.f32_mul,
-                1 => Fo.f32_div,
-                2 => Fo.f32_add,
-                else => Fo.f32_sub,
-            });
+            farithOp(e, f.op, dbl);
             popF(e, t0, dbl);
             inRange(e, t0, dbl);
         },
@@ -1338,47 +1553,7 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
     // and lm are the registers' own locals, and Vd may be one of them).
     // Then the exact zeros.
     switch (f.kind) {
-        .farith => if (f.op >= 2) { // FADD, FSUB
-            // TwoSum (exact without overflow, and with denormals): bb = r - a,
-            // err = (a - (r - bb)) + (b' - bb); a zero sum has err = 0.
-            pushF(e, t0, dbl);
-            pushF(e, ln, dbl);
-            fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
-            popF(e, t2, dbl);
-            pushF(e, ln, dbl);
-            pushF(e, t0, dbl);
-            pushF(e, t2, dbl);
-            fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
-            fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
-            pushF(e, lm, dbl);
-            if (f.op == 3) fop(e, dbl, Fo.f64_neg, Fo.f32_neg);
-            pushF(e, t2, dbl);
-            fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
-            fop(e, dbl, Fo.f64_add, Fo.f32_add);
-            popF(e, t3, dbl);
-            // fast: in range or zero, err finite (err - err == 0)
-            inRangeOrZero(e, t0, dbl);
-            pushF(e, t3, dbl);
-            pushF(e, t3, dbl);
-            fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
-            if (dbl) e.kf(0.0) else f32zero(e);
-            e.op(if (dbl) W.f64_eq else W.f32_eq);
-            e.op(W.i32_and);
-            fastFrom(e, t7);
-            e.op(W.i32_and);
-            guardFz(e, f, dbl, ln, lm);
-            e.open(W.@"if", W.void_t);
-            // inexact = err != 0
-            pushF(e, t3, dbl);
-            if (dbl) e.kf(0.0) else f32zero(e);
-            fop(e, dbl, Fo.f64_ne, Fo.f32_ne);
-            orIxcIf(e);
-            e.get(t0);
-            cm.setScalar(e, vlo(f.d));
-            e.op(W.@"else");
-            fpSlow(e, f, at);
-            e.close();
-        } else coldExactOrZero(e, f, at, dbl, ln, lm),
+        .farith => if (f.op >= 2) coldAddSub(e, f, at, dbl, ln, lm) else coldExactOrZero(e, f, at, dbl, ln, lm),
         .fsqrt => coldExactOrZero(e, f, at, dbl, ln, lm),
         .cvtf => {
             fastFrom(e, t7);
@@ -1433,8 +1608,7 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
 /// FMADD, FMSUB, FNMADD, FNMSUB where the host's relaxed multiply-adds are
 /// fused (jitcore.zig cap_fma): lane 0 of f64x2/f32x4 relaxed_madd (FMADD,
 /// FNMSUB) or relaxed_nmadd (FMSUB, FNMADD) of Vn, Vm and Va (negated for
-/// FNMADD, FNMSUB), each with its lane 0 in every lane, so the other lanes
-/// compute the same and are dropped. Arm's FPMulAdd negates operands, which
+/// FNMADD, FNMSUB). Arm's FPMulAdd negates operands, which
 /// for every number (zeros too) is IEEE fma with the product or addend
 /// negated, as these ops are. The hot path, one test: FPCR fast, FPSR.IXC
 /// set, and a result in range (as FADD's: no operand was a NaN or an
@@ -1450,8 +1624,8 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
 /// clear inexactness would need the FMA's error (ErrFma, about 20 more
 /// ops), and the state is brief (IXC is sticky). The operands are looked
 /// at only for a zero result (extracting them for every cold pass cost
-/// the IXC-clear case about 3%). Locals: t0 the result, t1 "an exact
-/// zero", t4..t6 the operands on the cold path.
+/// the IXC-clear case about 3%). Locals: t0 the result, l_q the double hot-path
+/// v128 result, t1 "an exact zero", t4..t6 the operands on the cold path.
 fn fmaFused(e: *Emit, f: Fast, at: At) void {
     const dbl = f.h == 1;
     const t0 = cm.l_t;
@@ -1459,33 +1633,33 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     const t7 = cm.l_t + 7;
     const neg_a = (f.op & 2) != 0;
     const neg_p = ((f.op >> 1) ^ (f.op & 1)) != 0;
-    for ([_]u8{ f.n, f.m, f.a }) |r| {
-        cm.getV(e, r);
-        if (dbl) {
-            e.vlane(cm.S.i64x2_extract_lane, 0);
-            e.vop(cm.S.i64x2_splat);
-        } else {
-            e.vlane(cm.S.i32x4_extract_lane, 0);
-            e.vop(cm.S.i32x4_splat);
-        }
-    }
+    for ([_]u8{ f.n, f.m, f.a }) |r| cm.getV(e, r);
     if (neg_a) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
     e.vop(if (dbl)
         (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
     else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
-    if (dbl) e.vlane(cm.S.i64x2_extract_lane, 0) else {
+    if (dbl) {
+        e.tee(cm.l_q);
+        e.vlane(cm.S.i64x2_extract_lane, 0);
+    } else {
         e.vlane(cm.S.i32x4_extract_lane, 0);
         e.op(W.i64_ext_u);
     }
     e.set(t0);
+    if (e.x.fp_checked) return fmaChecked(e, f, at, dbl);
     inRange(e, t0, dbl);
     fastIxc(e, t7);
     e.op(W.i32_and);
     fzOk(e, &.{ f.n, f.m, f.a }, dbl, t7, .registers);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
-    e.get(t0);
-    cm.setScalar(e, vlo(f.d));
+    if (dbl) {
+        e.get(cm.l_q);
+        cm.setV64(e, f.d);
+    } else {
+        e.get(t0);
+        cm.setScalar(e, vlo(f.d));
+    }
     e.op(W.@"else");
     // t1 = "an exact zero", the operands looked at only for a zero result
     e.k64(0);
@@ -1523,6 +1697,50 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     fpSlow(e, f, at);
     e.close();
     e.close();
+}
+
+/// fmaFused in a member behind an FP entry check (emit.zig `fpEntry`, level
+/// e.x.fp_level), with the result in t0 (and, double, in l_q as a v128):
+/// FPCR and FPSR need no test. Level 2: only a NaN result goes back to the
+/// interpreter; level 1: anything but a result in range or an exact zero
+/// (as in fmaFused). A failure hands the op back or calls it (`checkFailed`).
+fn fmaChecked(e: *Emit, f: Fast, at: At, dbl: bool) void {
+    const t0 = cm.l_t;
+    if (e.x.fp_level == 2) {
+        pushF(e, t0, dbl);
+        pushF(e, t0, dbl);
+        fop(e, dbl, Fo.f64_ne, Fo.f32_ne);
+    } else {
+        inRange(e, t0, dbl);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.i32_t);
+        isZero(e, t0, dbl);
+        const ln = srcLocal(e, vlo(f.n), cm.l_t + 4);
+        const lm = srcLocal(e, vlo(f.m), cm.l_t + 5);
+        const la = srcLocal(e, vlo(f.a), cm.l_t + 6);
+        isZero(e, la, dbl);
+        isZero(e, ln, dbl);
+        isZero(e, lm, dbl);
+        e.op(W.i32_or);
+        e.op(W.i32_and);
+        fineProduct(e, ln, lm, dbl);
+        e.op(W.i32_or);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.op(W.@"else");
+        e.k32(0);
+        e.close();
+    }
+    e.open(W.@"if", W.void_t);
+    checkFailed(e, f, at);
+    if (dbl) {
+        e.get(cm.l_q);
+        cm.setV64(e, f.d);
+    } else {
+        e.get(t0);
+        cm.setScalar(e, vlo(f.d));
+    }
+    if (e.x.fp_calls) e.close();
 }
 
 /// The cold path of FMUL, FDIV, FSQRT (t0 the result, t7 FPCR and FPSR).
@@ -1607,6 +1825,74 @@ fn orFpsr(e: *Emit, l: u32) void {
     e.op(W.i32_wrap);
     e.op(W.i32_or);
     e.mem(W.i32_store, 2, fpsr_off);
+}
+
+/// Push the i32 "FPCR.FZ is clear".
+fn fzClear(e: *Emit) void {
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i32_load, 2, fpcr_off);
+    e.k32(@bitCast(c.FPCR_FZ));
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+}
+
+/// Use wasm truncation for finite magnitudes below 2^63. Outside this
+/// interval high significand bits may still contribute to the low word.
+fn fjcvtzs(e: *Emit, f: Fast, at: At) void {
+    if (e.cpu().priv.a64.isa & c.featureBit(.jscvt) == 0) return e.handBack(at.k, at.pc);
+    const input = srcLocal(e, vlo(f.n), cm.l_t + 4);
+    const integer = cm.l_t;
+    const flags = cm.l_t + 1;
+    e.get(input);
+    e.k64(0x7fff_ffff_ffff_ffff);
+    e.op(W.i64_and);
+    e.k64(@bitCast(@as(f64, 0x1p63)));
+    e.op(W.i64_lt_u);
+    fzClear(e);
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+
+    pushF(e, input, true);
+    e.op(Fo.i64_trunc_f64_s);
+    e.tee(integer);
+    e.op(W.i32_wrap);
+    e.op(W.i64_ext_u);
+    cm.set(e, xs(f.d));
+
+    // Overflow takes priority over inexact. Rounding back to double is
+    // exact here: any magnitude above 2^53 was integral to begin with.
+    e.k64(c.FPSR_IOC);
+    e.k64(c.FPSR_IXC);
+    e.k64(0);
+    e.get(integer);
+    e.op(Fo.f64_convert_i64_s);
+    pushF(e, input, true);
+    e.op(Fo.f64_ne);
+    e.op(W.select);
+    e.get(integer);
+    e.op(W.i32_wrap);
+    e.op(W.i64_ext_s);
+    e.get(integer);
+    e.op(W.i64_ne);
+    e.op(W.select);
+    e.set(flags);
+    orFpsr(e, flags);
+
+    e.k64(c.Z);
+    e.k64(0);
+    e.get(flags);
+    e.op(W.i64_eqz);
+    e.get(input);
+    e.k64(1 << 63); // -0 sets neither Z nor IXC
+    e.op(W.i64_ne);
+    e.op(W.i32_and);
+    e.op(W.select);
+    e.set(cm.l_nzcv);
+    alu.exactNow(e);
 }
 
 /// Float to integer, rounded toward zero (Z), nearest with ties away (A)

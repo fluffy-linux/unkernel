@@ -23,7 +23,7 @@ trap 'rm -rf "$work"' EXIT
 va_headers "$work/inc"
 case "$mode" in
 guest)
-	[ -n "$zig" ] || { echo "va: no zig on PATH" >&2; exit 1; }
+	need_zig
 	out="$build/va"
 	cc=("$zig" cc -target aarch64-linux-gnu.2.36 -mcpu=generic "-ffile-prefix-map=$root/=")
 	strip=(-s)

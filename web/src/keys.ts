@@ -7,8 +7,8 @@
 // the keys (keyFor(): a command's key, by id, for the hints on
 // the Dock, the top bar, the tabs and the menus, KeyHint.tsx;
 // prefixBindings(): every bound key, for the shortcuts HUD, KeysHud.tsx;
-// Settings' Keyboard section lists the table). What the terminal commands do
-// is terminals.ts's.
+// Settings' Keyboard section lists the table). Terminal tab and window
+// actions live in terminals.ts; termfind.ts handles find.
 // - the prefix: Ctrl-A as in GNU screen, then a key (COMMANDS). Ctrl-A
 //   twice sends one Ctrl-A on to the guest (readline's start of line, or a
 //   screen or tmux in the guest); in a text field of the page's with text
@@ -65,6 +65,7 @@ import { togglePreview } from "./preview.ts";
 import { appOf, closeApp, openSection, openSettings } from "./sysapps.ts";
 import { ui$ } from "./store.ts";
 import { closeTerminal, newTerminal, newTerminalWindow, selectTerminal } from "./terminals.ts";
+import { terminalHasFocus } from "./termtabs.ts";
 import { waylandFocused } from "./wayland.ts";
 import { toggleWayland } from "./winmenu.tsx";
 import { APPLE, desktop } from "./wm.ts";
@@ -81,7 +82,7 @@ export const CHORD = "Ctrl-Shift";
 
 /** A command's stable name: the chrome finds its key by it (keyFor()). */
 export type CommandId =
-	| "console" | "new-tab" | "new-window" | "close-tab"
+	| "console" | "new-tab" | "new-window" | "close-tab" | "find"
 	| "system" | "settings" | "storage" | "env" | "log" | "errors" | "keys"
 	| "display" | "wayland" | "launcher" | "preview" | "copy" | "reboot" | "suspend" | "about"
 	| "snap-left" | "snap-right" | "snap-up" | "snap-down";
@@ -114,6 +115,12 @@ const PAGE: Command[] = [
 	{ id: "new-tab", group: "term", keys: ["n", "c"], label: "New terminal tab (1 to 9: its own shell) in the current Terminal window", brief: "new tab", run: () => newTerminal() },
 	{ id: "new-window", group: "term", keys: ["N"], label: "New Terminal window, with a new terminal in it", brief: "new window", run: () => newTerminalWindow() },
 	{ id: "close-tab", group: "term", keys: ["x"], label: "Close the current terminal tab (asks first)", brief: "close", run: () => void closeTerminal() },
+	{ id: "find", group: "term", keys: ["f"], combos: APPLE ? ["Meta+KeyF", "Ctrl+Shift+KeyF"] : ["Ctrl+Shift+KeyF"], label: "Find in the current terminal's history", brief: "find",
+		comboWhen: () => terminalHasFocus() || !!document.activeElement?.closest(".term-find"),
+		run: () => {
+			if (KW.term) KW.term.find();
+			else KW.ui!.toast("Find works once the system starts");
+		} },
 	{ id: "system", group: "app", keys: ["s"], label: "System: the state, the boot, the environment", brief: "system", run: () => openSection("status") },
 	{ id: "settings", group: "app", keys: [","], label: "Settings: the machine, distro, storage, network, display, session", brief: "settings", run: () => openSettings() },
 	{ id: "storage", group: "app", keys: ["g"], label: "Settings, Storage: the data disk", brief: "disk", run: () => openSection("storage") },

@@ -255,6 +255,34 @@ test("repeated headers are kept", async () => {
 	assert.equal(res.headers.get("vary"), "Accept, Origin");
 });
 
+test("Cookie and Set-Cookie pass where Request and Response drop them (browsers)", async (t) => {
+	const { Request, Response } = globalThis;
+	t.after(() => Object.assign(globalThis, { Request, Response }));
+	globalThis.Request = class extends Request {
+		constructor(input: string | URL | globalThis.Request, init?: RequestInit) {
+			super(input, init);
+			for (const name of ["cookie", "host", "accept-encoding"]) this.headers.delete(name);
+		}
+	};
+	globalThis.Response = class extends Response {
+		constructor(body?: BodyInit | null, init?: ResponseInit) {
+			super(body, init);
+			this.headers.delete("set-cookie");
+		}
+	} as typeof Response;
+
+	for (const headers of [{ cookie: "a=1", host: "app.test" }, new Map([["cookie", "a=1"], ["host", "app.test"]]).entries()]) {
+		const f = fake(respond("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 2\r\n\r\nok"));
+		const res = await fetchOver(f.connect, "http://localhost:8000/", { method: "POST", body: "x", headers: headers as HeadersInit });
+		const sent = f.conns[0]!.text;
+		assert.match(sent, /\r\nHost: app\.test\r\n/);
+		assert.match(sent, /\r\ncookie: a=1\r\n/);
+		assert.match(sent, /\r\ncontent-type: text\/plain;charset=UTF-8\r\n/i);
+		assert.deepEqual(res.headers.getSetCookie(), ["a=1", "b=2; Path=/"]);
+		assert.equal(await res.text(), "ok");
+	}
+});
+
 test("hop-by-hop headers are dropped, content-encoding kept", async () => {
 	const f = fake(respond("HTTP/1.1 200 OK\r\nConnection: close, X-Hop\r\nX-Hop: 1\r\nKeep-Alive: timeout=5\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nz"));
 	const res = await fetchOver(f.connect, "http://localhost:8000/");
@@ -311,6 +339,32 @@ test("POST with a stream body is sent chunked", async () => {
 	assert.match(t, /\r\nTransfer-Encoding: chunked\r\n/i);
 	assert.doesNotMatch(t, /content-length/i);
 	assert.equal(t.slice(t.indexOf("\r\n\r\n") + 4), "3\r\nabc\r\ne\r\ndefghijklmnopq\r\n0\r\n\r\n");
+});
+
+test("bodies are sent where Request has no body getter (Firefox 159)", async (t) => {
+	const getter = Object.getOwnPropertyDescriptor(Request.prototype, "body")!;
+	delete (Request.prototype as { body?: unknown }).body;
+	t.after(() => Object.defineProperty(Request.prototype, "body", getter));
+	const url = "http://localhost:8000/";
+	const sent = async (input: string | Request, init?: RequestInit) => {
+		const f = fake(respond("HTTP/1.1 204 No Content\r\n\r\n"));
+		await fetchOver(f.connect, input, init);
+		return f.conns[0]!.text;
+	};
+
+	assert.match(await sent(url, { method: "POST", body: "direct" }), /\r\nContent-Length: 6\r\n[^]*\r\n\r\ndirect$/);
+	assert.match(await sent(new Request(url, { method: "POST", body: "direct" })), /\r\nContent-Length: 6\r\n[^]*\r\n\r\ndirect$/);
+	assert.doesNotMatch(await sent(url, { method: "DELETE" }), /content-length/i);
+
+	const f = fake(async (c) => {
+		await c.until((s) => s.endsWith("0\r\n\r\n"));
+		c.send("HTTP/1.1 204 No Content\r\n\r\n");
+	});
+	const body = new Blob(["abc"]).stream();
+	await fetchOver(f.connect, url, { method: "POST", body });
+	assert.match(f.conns[0]!.text, /\r\nTransfer-Encoding: chunked\r\n[^]*\r\n\r\n3\r\nabc\r\n0\r\n\r\n$/);
+	assert.doesNotMatch(f.conns[0]!.text, /content-type/i);
+	await assert.rejects(fetchOver(f.connect, url, { method: "POST", body }), TypeError);
 });
 
 test("a response that arrives before the upload ends", async () => {

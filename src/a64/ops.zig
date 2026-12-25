@@ -617,7 +617,8 @@ fn branch(inst: u32, pc: u64) Decoded {
     if (inst & 0xfe00_0000 == 0xd600_0000) { // BR, BLR, RET
         if (inst & 0x001f_fc1f != 0x001f_0000) return generic(inst, pc, true);
         return switch (bits(inst, 24, 21)) {
-            0, 2 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
+            0 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
+            2 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 1, 0, 0, 0, 0)), // RET (d = 1)
             1 => ends(mk(.blr, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
             else => generic(inst, pc, true),
         };
@@ -758,7 +759,7 @@ fn singleZ(inst: u32, pc: u64, comptime zr_ok: bool) Decoded {
             if (option & 2 == 0) return generic(inst, pc, false);
             const k: u8 = if (bit(inst, 12)) scale else 0;
             x = if (option & 1 == 1) .{ .s1 = k, .s2 = 0, .mask = std.math.maxInt(u64) } // LSL, SXTX
-            else .{ .s1 = 32, .s2 = 32 - k, .mask = if (option & 4 != 0) std.math.maxInt(u64) else @as(u64, 0xffff_ffff) << @intCast(k) }; // SXTW, UXTW
+                else .{ .s1 = 32, .s2 = 32 - k, .mask = if (option & 4 != 0) std.math.maxInt(u64) else @as(u64, 0xffff_ffff) << @intCast(k) }; // SXTW, UXTW
         },
         else => off = c.sextN(bits(inst, 20, 12), 9),
     }

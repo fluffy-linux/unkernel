@@ -24,6 +24,7 @@ import type { BtDown, BtUp } from "./bluetooth.ts";
 import type { UsbFromWorker, UsbToWorker } from "./usb.ts";
 import type { GpuInit, GpuReply, GpuRequest } from "./gl-gpu.ts";
 import type { ExitKind } from "./kernel.ts";
+import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
 import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
@@ -39,15 +40,22 @@ export type WorkerSource = string | Uint8Array;
 /** Everything the worker needs to boot. It loads and compiles the kernel itself. */
 export interface WorkerBootSpec {
 	kernel: WorkerSource | WebAssembly.Module;
+	/** A kernel URL's fetch options, resolved by the owner (CreateKernelOptions.kernelFetch: the worker's `kernel` is always given). */
+	kernelFetch?: FetchInit;
 	/** undefined = the module's bundled initramfs (if any), null = none. */
 	initrd: WorkerSource | null | undefined;
 	cmdline?: string;
 	memoryMiB: number;
 	memoryFallbackMiB?: number[];
 	memory64?: boolean;
+	/** CreateKernelOptions.zram and zswap. */
+	zram?: boolean | number;
+	zswap?: boolean | number;
 	jit?: boolean;
 	/** CreateKernelOptions.aslr: `kw.aslr=1` on the command line. */
 	aslr?: boolean;
+	/** CreateKernelOptions.codeCacheMiB: `kw.cache=` on the command line. */
+	codeCacheMiB?: number;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
 	consoleSize?: { cols: number; rows: number };
@@ -223,7 +231,7 @@ export type ToWorker =
 	 * `hold` also, after a successful commit, until "snapshot-release" (no
 	 * timeout: a page frozen for hours meanwhile changes nothing).
 	 */
-	| { t: "snapshot"; id: number; stop?: boolean; commit?: boolean; commitTimeoutMs?: number; hold?: boolean; dropCaches?: boolean }
+	| { t: "snapshot"; id: number; stop?: boolean; commit?: boolean; commitTimeoutMs?: number; hold?: boolean; dropCaches?: boolean; forkDisks?: boolean }
 	/** The owner's commit of "snapshot-held" `id` succeeded (the kernel then stops, or with `hold` waits on) or failed (it goes on). */
 	| { t: "snapshot-commit"; id: number; ok: boolean; error?: string }
 	/** The owner's hold decision for snapshot `id` (after a successful commit): stop at the snapshot, or go on. */
@@ -251,7 +259,7 @@ export type FromWorker =
 	| { t: "input-state"; mask: number }
 	/**
 	 * The answer to "frame-want" `id`: the mode, and the pixels as packed
-	 * XRGB8888 rows (width * 4 bytes; transferred), or null when the picture
+	 * rows in mode.format (width * 4 bytes; transferred), or null when the picture
 	 * did not change since the last frame sent or no program has the display.
 	 */
 	| { t: "frame"; id: number; mode: DisplayMode | null; data: Uint8Array | null }
@@ -311,6 +319,8 @@ export type FromWorker =
 	 * place on the owner's thread (shm.ts, ShmInPlace).
 	 */
 	| { t: "shm-share"; memory: SharedArrayBuffer; table: SharedArrayBuffer }
+	/** An SMP kernel on more than one CPU: CPU 0's word of pending interrupts is at `irqWord` in its shared memory (SharedOwner.kickThrough()). */
+	| { t: "irq-share"; memory: SharedArrayBuffer; irqWord: number }
 	/** kwshm announced an export's page list (new, or refreshed). */
 	| { t: "shm-attach"; info: ShmInfo }
 	/** kwshm withdrew an export. */
@@ -319,7 +329,7 @@ export type FromWorker =
 	 * A "snapshot" with `commit` at the kernel's consistent point, its disks
 	 * durable: the snapshot (memory transferred) for the owner to commit; the
 	 * kernel waits for "snapshot-commit". `vsockIn`: the vsock packets the
-	 * worker had delivered to the kernel by then, of those the owner sent.
+	 * kernel had taken at the snapshot point, of those the owner sent.
 	 */
 	| { t: "snapshot-held"; id: number; snapshot: KernelSnapshot; vsockIn: number }
 	/**

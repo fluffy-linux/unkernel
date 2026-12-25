@@ -72,13 +72,18 @@ block is shaped is the ISA's (a64/tier.md).
   page are followed. A branch back to the block's start ends it, and such
   a self-loop re-enters without a lookup. A block never depends on a
   second page.
-- **Lookup.** A 2-way table of 32K blocks keyed by virtual pc, set
-  `((pc >> 1) ^ (pc >> 15)) & 16383`. The fast path is two compares: pc,
-  and `tgen` against the generation of either entry of pc's exec-TLB set.
-  The exec TLB is 2-way (256 sets), and every fill gets a fresh 64-bit
+- **Lookup.** A 4-way table of 32K blocks keyed by virtual pc, set
+  `((pc >> 2) ^ (pc >> 15)) & 8191` (`blockSet`; `pc >> 2` because A64
+  instructions are 4-byte aligned: `pc >> 1` left half the sets unused).
+  A pc is in at most one way of its set. The fast path compares pc in
+  each way, then `tgen` against the generation of either entry of pc's
+  exec-TLB set.
+  The exec TLB is 2-way (1024 sets; the sets filled since the last
+  `flushAll` are logged, so an address-space switch clears only those:
+  a64/performance.md, Exec TLB), and every fill gets a fresh 64-bit
   generation. Both the 2-way exec TLB and that hash are needed: a 1-way
   exec TLB or a `pc >> 16` hash made an ash loop vary between 3 and 5 s
-  (riscv64 guest). Three hot blocks in one set still thrash (Numbers,
+  (riscv64 guest). Five hot blocks in one set still thrash (Numbers,
   Variance between runs).
 - **Coherence.** A block is trusted only under the generation it was
   validated with. Flushes, `kw_set_pgd` and instruction-cache invalidation
@@ -119,11 +124,71 @@ block is shaped is the ISA's (a64/tier.md).
   An interpreted self-loop that an interrupt ends still counts its passes
   towards the compile threshold (`loopDone`): under a stream of IPIs a hot
   loop otherwise never got compiled.
-- **Cache.** 32K block slots, 413K op slots (6.45 MiB of the 9 MiB
+- **Cache size.** The kernel chooses the size of `struct kw_cpu`
+  (`kw_cpu_init`; kernel.md, `kw.cache=`), from 9 MiB, which the caches
+  start with and everything in this file describes unless it says
+  otherwise, to 24 MiB, the kernel's default.
+  The arrays that grow lie after the fixed part of `Cpu`, at offsets
+  `Cpu.priv.lay` holds (`kwemu.Layout`: the block table first, at a fixed
+  offset, so that compiled code still names a block by a 24-bit offset
+  from the cpu; then the JIT's pool entries (`jc.PoolEntry`), the block
+  table's victims and the op arena). Compiled code takes the pool's
+  offset from the cpu it is emitted for, as a constant. `Layout.of` maps
+  a size to them:
+
+  | Size | Tenured ring | JIT slots | Block table | Nursery |
+  | --- | ---: | ---: | ---: | ---: |
+  | 9 MiB (the start) | 128K ops | 1024 | 32K blocks | 275K ops |
+  | 12 MiB | 256K | 2048 | 32K | 332K |
+  | 16 MiB | 256K | 2048 | 64K | 475K |
+  | 24 MiB | 512K | 4096 | 64K | 715K |
+
+  The ring is the largest power of two of ops within a third of the
+  size, with one slot per 128 ops of it; the block table doubles once,
+  at 16 MiB (a region names a member as a block index + 1 in 32 bits;
+  `blockSet` keeps its shift of 15, so only its mask is read from the
+  cpu); the rest is nursery, so a size between two rows only has
+  a larger nursery than the row before it. The exec TLB does not grow
+  (a64/performance.md, Exec TLB). The stubs of the largest pool are
+  always in the kernel's table.
+- **Growing caches.** The size `kw_cpu_init` gets is a maximum: the
+  caches start with `KW_CPU_SIZE`'s layout (`Cpu.cache_size`) and switch to
+  the reserved size's, once, when the program runs more hot code than the
+  ring holds (`kwemu.Grow`). The sign is regeneration: the ring remembers
+  every block it drops (`Cpu.dropped`: a tag of its pc and host address, 16K tags in the last 64
+  KiB of the reserved size) and counts the blocks copied to it that it
+  had dropped before; 64 of them within 256 drops set `Grow.due`, and
+  the next `compile` calls `Cpu.grow`. A compiler regenerates more than
+  half of what the ring drops, an interpreter, Node or `mj_step` a tenth
+  or less (a64/performance.md, Cache size). Every array after `Cpu`
+  moves or changes its length, so `grow` drops all decoded and compiled
+  code like `resetCache` and `run` looks its block up again; the block
+  table's countdowns go with it (a table that kept them would have to
+  split every set in place under the ops it then overwrites). Nothing
+  shrinks: the host cannot take the pages back from the guest's memory,
+  and only a full flush would free the modules. Each CPU decides for
+  itself, like everything else in its `struct kw_cpu`. Until a CPU
+  grows, kwemu writes only the first `KW_CPU_SIZE` bytes and the tags, so the
+  kernel lends the rest to the guest as a CMA area and sets
+  `Cpu.cache_hold`: `compile` then sets `cache_ask` instead of growing,
+  every time it is due, until the kernel has taken the area back and
+  cleared `cache_hold` (kw_emu.h, "Lending the reserve"; kernel.md).
+  The host commits memory for the rest only as the guest or the grown
+  caches write it. A reserved size whose ring is no
+  larger than `KW_CPU_SIZE`'s (10 and 11 MiB) is used in full from the
+  start, and without the JIT nothing reaches the ring, so the caches keep
+  `KW_CPU_SIZE`'s layout (a larger nursery was no faster: Cache, below).
+  `-Dkwemu-cache-grow-after=N` grows every CPU after N compiles
+  instead, for tests.
+- **Cache.** 32K block slots, 403K op slots (6.31 MiB of the 9 MiB
   `KW_CPU_SIZE`; the data TLBs past 1024 entries each, their fill log
-  and the reverse map take 35K). The op arena has a nursery (285K slots)
-  where blocks are decoded and a tenured ring (128K, `ten_default`) where a block's ops
-  are copied when it is compiled. When the nursery fills, only its ops
+  and the reverse map take 35K, the exec TLB past 256 sets and its fill
+  log 3K, the JIT's transfer cache about 2K, its FP levels and page-window
+  bookkeeping 3K, region members as 32-bit indexes 2K). The op arena has a
+  nursery (about 275K slots) where blocks are decoded and a tenured ring (128K, `ten_default`) where a block's ops are copied when
+  it is compiled (after its module is emitted and fits, so members cut
+  from an overflowing module evict nothing; the checked entries' op
+  numbers are patched in then). When the nursery fills, only its ops
   are discarded: blocks keep their table entry with pc, host and compile
   countdown (`op_gone`), a re-decode of the same pc and host goes on
   counting, and compiled code keeps running. The ring makes room by
@@ -133,10 +198,8 @@ block is shaped is the ISA's (a64/tier.md).
   good (ring position = number modulo size), so a module's member check never
   mistakes a later copy for the one it was emitted from. The table
   replaces the way with less countdown progress (compiled counts as most);
-  the survivor loses half its progress. Only kw_cpu_init, kw_set_isa and
-  kw_host_reset drop everything. Why so: a64/tier.md, The op arena. The
-  block table cannot grow past 64K entries (region members are u16 block
-  indexes); a larger nursery was no faster (measured beyond 320K ops;
+  the survivor loses half its progress. Only kw_cpu_init, kw_set_isa,
+  kw_host_reset and a cache that grows drop everything. Why so: a64/tier.md, The op arena. A larger nursery was no faster (measured beyond 320K ops;
   a64/performance.md, Tenured ring).
 - **FP** (`fpu.zig`). All five rounding modes and flags exact. RNE uses
   host-float fast paths with exact inexact detection. f64 FMA uses Boldo
@@ -165,13 +228,27 @@ not translated is never compiled.
 written back at a single exit. Loads and stores inline the data-TLB fast
 path on the same `tlb_r`/`tlb_w` arrays; a miss hands the op back before
 it executes, which covers faults, straddles and stores into code pages,
-so SMC detection is unchanged. A self-loop becomes a wasm `loop` that
+so SMC detection is unchanged (an ISA may let a load run on after a miss
+or across a page end through `Cpu.jitLoadSplit`, `tlbCheckSplit`, which
+fills the TLB as the interpreter's load would; A64: vector loads).
+The miss arms, those of A64's page-window probes (`tlbProbe`) included,
+are marked unlikely in a `metadata.code.branch_hint` section
+(branch hinting, WebAssembly 3.0; `Emit.hintSection`, format v1 only), so
+that the engine lays them out of the hot path: V8 reads the section from
+13.7 on (Chrome 137, Node 25; Node 24 with
+`--experimental-wasm-branch-hinting`), and an engine that does not know it
+skips it. A module within about 2% of the emit buffer has no room for the
+section and goes without. A self-loop becomes a wasm `loop` that
 polls `*irqp` and checks `jl` at each back edge. The result is `(jl_left
 << 8) | code`: 0..63 = handed back before op k, 64..127 = done
-(terminator retired, or a stop), 128+k = side exit at op k. The code
-depends only on pc, the ops, cpu-relative offsets and block-table
-positions, never on host addresses or generations: a revalidated block
-keeps its code, a re-decoded one frees it. Modules use MVP instructions
+(terminator retired, or a stop; `code_retry`: enter the block again at
+once), 128+k = side exit at op k. The code
+depends only on pc, the ops, cpu-relative offsets, the address of the
+CPU's `kw_cpu` (Per-CPU code), block-table
+positions and an ISA's compile-time choices that its code checks on
+entry (A64: the FP level, a64/jit.md), never on other host addresses or
+generations: a revalidated block keeps its code, a re-decoded one frees
+it. Modules use MVP instructions
 plus memory64, and fixed-width SIMD only when the host offers it (and
 relaxed SIMD's fused multiply-adds only where the host found them fused),
 and wide arithmetic's `i64.mul_wide_s`/`i64.mul_wide_u` only where the
@@ -197,8 +274,9 @@ while 2^16 was 12% slower and 2^19 (one boot) no better than 2^17. The
 Perl kernels (`work.pl 1`) compile about 1% of their time and moved only
 within their noise (about ±8%).
 
-**Slots.** kwemu owns 1024 stub functions in the function table: no
-table growth and no allocator. A stub returns "handed back at op 0", so
+**Slots.** kwemu owns 4096 stub functions in the function table, of
+which a CPU uses as many as its pool has entries (1024 until it grows;
+Cache size): no table growth and no allocator. A stub returns "handed back at op 0", so
 an empty slot is harmless. When all are in use a clock (second chance)
 evicts one. Slots are freed only from `run` between entries, never from
 inside compiled code. `kw_cpu_init` forgets slots without freeing them,
@@ -220,14 +298,19 @@ entry, which falls through into the member, and the member itself (only
 for the member `run` entered). A member that leaves towards a member
 (terminator, side exit, or an indirect branch whose target matches a
 member's pc) sets the index and branches to the loop; other exits return
-to `run`, or enter the next module themselves (Chaining). `cpu.jit.cur`
-names the member a region left from.
+to `run`, or enter the next module themselves (Chaining). Members are
+emitted in reverse post-order of their static edges, so a branch to a
+later member is a structured `br` straight to its checked entry and only
+backward and indirect ones go through the `br_table`. An indirect branch
+compares against every member in turn, a RET only against members that
+follow a BL or BLR (or start a page). `cpu.jit.cur` names the member a
+region left from.
 
 - **Home and guest members.** A block's state word names one region, its
   home (`compiled | member << 16 | pool entry`), and `run` enters it only
   there. A region may also hold copies of blocks whose home is elsewhere
   (guests): a member's code depends only on its decoded ops, so a copy is
-  exact while the block holds the same decode. `State.members` lists
+  exact while the block holds the same decode. `PoolEntry.members` lists
   both, `member_op` the low 16 bits of each member's op index.
 - **Membership.** When a block gets hot, `compile` takes it, the members
   of an open region of the same virtual page that has room (that region
@@ -255,7 +338,10 @@ names the member a region left from.
   replaces the old module (if it does not fit, the old one stays,
   closed). Calls into libc and PLT stubs, functions spanning pages,
   blocks of the page compiled into other modules and self-loops entered
-  from the region then stay in one module. `noteExit` tests the closed
+  from the region then stay in one module. A grow also takes up to 4
+  more compiled blocks: targets of the region's members that have
+  counted a quarter of their threshold, and the new guest's compiled
+  one-hop targets (if the module then overflows, those go first). `noteExit` tests the closed
   bit inline: on app workloads most exits leave closed or full regions
   (Numbers, Transfers between modules). A grow recompiles the
   whole region (a few hundred µs), so the threshold is high and per KiB
@@ -293,19 +379,30 @@ names the member a region left from.
 - **Chaining** (caps bit 9, `Emit.chainOut`). At the single exit of every
   function (registers stored, pc and `cpu.jit.cur` written), code that is
   "done" (a region's side exits refunded; a one-block module refunds its
-  own) does `run`'s fast path itself: the block-table lookup of pc against
-  the generations of its page's exec-TLB set, compiled, the budget covers
-  it, `I.poll` says nothing stops it; then it charges the block, sets its
-  clock bit, names it in `cpu.jit.cur` and tail-calls its slot
-  (`return_call_indirect`; the pool's table indices are
-  `State.slot_base + slot_off[i]`, the linker places the stubs in no
-  order). Anything else returns to `run`. Tail calls keep the wasm stack
+  own) probes the transfer cache `State.xfer` (1024 sets of 2 ways, MRU
+  first, keyed by target pc; each entry packs the block's offset, its
+  instruction count, its pool entry and its table index). `enter` fills
+  it, so a target first reached by a chained exit returns to `run` once.
+  On a hit where the budget covers the block and `I.poll` says nothing
+  stops it, the code charges the block, names it in `cpu.jit.cur` and
+  `cur_slot` and tail-calls its table index (`return_call_indirect`; the
+  table index is the stub's, `tableSlot`: the linker places the stubs in
+  no order; an index past 16 bits is not cached). Anything else
+  returns to `run`. A hit does not check the exec TLB: every event that
+  could make an entry wrong clears it instead (`clearXfer`: `flushAll`
+  and so every `kw_set_pgd`, `retireAll`, `flushRange` of a page in the
+  exec TLB or in the cache's 1024-bit page filter, IC IVAU of a code
+  page, `unmarkPage`, a dropped mark, every cache reset, `forgetHost`;
+  `freeSlot` and `dropMember` drop their blocks' entries). Chained
+  entries do not set the clock bit: only entries through `run` count as
+  references. Tail calls keep the wasm stack
   flat, so the host stack does not grow with the guest's call depth;
   where tail calls do not pay (JavaScriptCore on a phone or in Bun:
   `jitTail()`) there is no chaining. Growth
   along exits goes on: `State.cur_slot` names the module that runs (set by
   `enter` and by every chained entry), `chainOut` counts an exit from an
-  open region to another module's block in that block's `hits`, and the
+  open region to another module's block in that block's `hits` (emitted
+  only in modules that can still grow), and the
   exit that reaches the threshold returns to `run`, whose `noteExit`
   (with `cur_slot`) grows the region.
 - **Module format v2** (caps bit 8, `emitRegionV2`, off by default). A
@@ -350,9 +447,14 @@ its own thread, on one shared memory. The JIT is per CPU:
   `__indirect_function_table`; `kw_cpu_init` asks that CPU's host for the
   caps. A `kw_cpu` is used only by its own CPU, so a module of one CPU is
   never reachable from another; a task that moves finds a cold cache and
-  compiles again. Sharing modules would need instantiating in every CPU's
-  thread, a slot installed in every table before any CPU enters it, and a
-  free that waits until no CPU runs it; and V8 compiles the same bytes
+  compiles again. A module names its CPU's `kw_cpu` by address (the
+  data-TLB checks take `cpu + tlb_off` as their loads' offset immediate
+  while it is below 2 GiB, `tlbAt`; a64/jit.md): a `kw_cpu` never moves
+  (a grow moves only the arrays after it), and kw_cpu_init and
+  kw_host_reset (a restored snapshot) drop all compiled code. Sharing
+  modules would need code without that address, instantiating in every
+  CPU's thread, a slot installed in every table before any CPU enters it,
+  and a free that waits until no CPU runs it; and V8 compiles the same bytes
   again in each thread (a64/performance.md, Rejected designs).
 - **Interrupts.** Compiled code polls the `irqp` it is called with (taken
   from the CPU's own `irq_pending` at every call; nothing is baked into a
@@ -389,9 +491,9 @@ its own thread, on one shared memory. The JIT is per CPU:
   moved is decoded again and its code freed. Code another CPU's guest
   changed is seen after IC IVAU on any CPU (the code epoch, a64/tier.md).
   Safety holds regardless of timing: decoded blocks and compiled code hold
-  no host addresses (compiled code reaches guest memory only through this
-  CPU's data TLB), so stale code only runs old instructions with current
-  translations.
+  no host addresses of guest memory (compiled code reaches guest memory
+  only through this CPU's data TLB), so stale code only runs old
+  instructions with current translations.
 - **Atomics** in compiled code are the ISA's (a64/jit.md); the monitor
   lives in the CPU's `Hart` (cleared at every entry to user mode), never
   in a module.
@@ -415,7 +517,7 @@ These imports exist only with `-Dkwemu-jit`. The kernel host is
 | `kw_host_jit_compile(ptr, len, slot, flags) -> i32` | Compile the module at `ptr` (imports `env.memory`, maybe `env.table`, exports `f`) synchronously with `new WebAssembly.Module` and `table.set` its `f` into `slot` (a BigInt for table64). 0 = installed, < 0 = failed (slot untouched, that block is never compiled), > 0 = installed, and the threshold of blocks decoded from now on is the built-in one times 2^(result - 1), at most one step up (`jit.ts`: 2 while its compiles are slow, else 1; kwemu.md When; the test host always 0). `flags` bit 0: `f(0, 0, 0, 0)` returns at once, and the host calls it once so V8 compiles it inside the compile window. |
 | `kw_host_jit_free(slot)` | Put back the stub that was there before the first compile, and drop the module. |
 
-kwemu's 1024 stubs are the last 1024 entries of the kernel's exported
+kwemu's 4096 stubs are the last 4096 entries of the kernel's exported
 `__indirect_function_table`, distinct in `vmlinux` and after the Binaryen
 lowering: check that again after changing link flags or Binaryen passes.
 `jit.ts` installs only into existing non-null slots, restores only slots
@@ -428,13 +530,22 @@ their GC runs, and a module costs more memory than the GC is told about
 (JavaScriptCore counts the kernel's wasm memory in its heap, so with 512
 MiB of RAM it waits for about 3 GB of further allocation; V8 in Chromium
 waits for about as much as the external memory it holds; Node for 64
-MiB). So `jit.ts` tracks modules with a FinalizationRegistry. While 256 or
-more freed modules are uncollected (`RETAINED_NUDGE`), it allocates and
-detaches an ArrayBuffer on every compile (not on a free, which is outside
-the compile window). The nudge starts at 64 MiB, doubles up to 4 GiB
+MiB). So `jit.ts` tracks modules with a FinalizationRegistry on their
+instances, which the table's functions keep alive until a free
+(SpiderMonkey's instance does not keep its Module object alive, so a
+Module can be collected while its code is still in the table). While 256
+or more freed modules are uncollected (`RETAINED_NUDGE`), it allocates
+and detaches an ArrayBuffer on every compile (not on a free, which is
+outside the compile window). The nudge starts at 64 MiB, doubles up to 4 GiB
 whenever nudges have seen no collection for 250 ms, and halves when an
-allocation fails. At 2048 uncollected (`RETAINED_LIMIT`) it refuses
-compiles, and kwemu interprets those blocks. Measured 2026-11-13: a
+allocation fails. In SpiderMonkey (Firefox's user agent) the nudge is not
+detached: its collection runs at the next tenured allocation, which
+`transfer(0)` makes before it detaches, and would keep the nudge and set
+the next threshold to 1.5 times memory plus nudge, so that after two such
+collections even 4 GiB nudges led to none; undetached ones add up to the
+threshold and are garbage at the collection. At 2048 uncollected
+(`RETAINED_LIMIT`) it refuses compiles, and kwemu interprets those
+blocks. Measured 2026-11-13: a
 14,000-module WebKit session stays at most ~620 uncollected with no
 refusals but grows by about 50 MiB (unexplained); Chromium stays below
 700. Counters: `collected`, `retained`, `maxRetained`, `gcNudges`,
@@ -582,10 +693,12 @@ nothing measurable (`compileMs` rises 2.6x because it now holds V8's
 first-call compile). kwstorm + kwmmstress and kwtlb on 4 CPUs with the
 JIT: no errors, and each CPU still collects what it frees.
 
-**Sizes** (2026-11-23). `struct kw_cpu` with the JIT leaves 11,840 bytes
-of `KW_CPU_SIZE` spare, 3,312 in a `-Dkwemu-stats` build (`jc.State` is
-117,376 bytes, of them the 32 KiB emit buffer and `members` and
-`member_op` 64 KiB at 16 members; every block carries an 8-byte `jx`):
+**Sizes** (2026-11-23; the headroom 2026-12-22). `struct kw_cpu` with the
+JIT leaves 9,528 bytes of `KW_CPU_SIZE` spare, 1,000 in a `-Dkwemu-stats`
+build (`jc.State` and the 1024 pool entries of `KW_CPU_SIZE` were 117,376
+bytes, of them the 32 KiB emit buffer and `members` and `member_op` 64 KiB
+at 16 members, 96 KiB since members are 32-bit block indexes; every block
+carries an 8-byte `jx`):
 check the headroom before growing JIT tables. A table can take its room
 from the op nursery instead, with no change to `KW_CPU_SIZE` or the ABI
 (a 32 KiB table costs 2048 ops; the data TLBs past 1024 entries,
@@ -668,14 +781,17 @@ below). What a transfer carries:
 - *The lookup's instructions are nearly free.* Running the block-table
   lookup twice in the chained exit changed neither instructions nor
   cycles beyond noise (21.42 against 21.40); its profile share is data
-  misses on the block table and exec-TLB lines, or sample skid. This is
-  why a transfer cache gains little.
+  misses on the block table and exec-TLB lines, or sample skid. A
+  transfer cache that replaces the lookup and drops the compiled test
+  and the reloads around it did pay (`chainOut`; Numbers, the JIT series
+  of 2026-12-13).
 - *Everything else in the one exit path:* the compiled test, growth
   counting, budget, poll, charge, the `cur` stores, the tail call, then
   the callee's frame and its dispatch to the entered member.
 
 **Indirect jumps inside a region** compare the target against every
-member in turn (`memberTail`, the ISA's region hook): the final module
+member in turn (`memberTail`, the ISA's region hook; measured before
+RETs were limited to call return sites): the final module
 of the dispatch loop above holds 260 `i64.eq`. Emitting each compare
 twice added 1.15 host instructions and about 0.5 cycles per guest
 instruction at 180 member hops per 1000 (22.5 against 21.4, four
@@ -683,6 +799,19 @@ rounds), so the chain costs on that order there. On real workloads
 (2026-12-04, stats build) most indirect hops leave the region: 6-62% of
 them land on a member, and the chain walks about 7-11 compares per hop.
 Replacing the chain did not pass (Rejected designs).
+
+**The JIT series of 2026-12-13** (PR #323: SoftTLB check coalescing and
+hoisting, members in reverse post-order with structured forward `br`,
+finer NZCV liveness, pruned prologue loads, batched growth, the 4-way
+block table, RET compared only against call return sites, the transfer
+cache; i7-10700K VM, Node 24.22, 1 CPU, the 20 rows of
+`test/work-bench.sh`, 4 rotated rounds of 3 runs, main-thread cycles
+paired per round). Against the tree before it: -17.8% geomean (wall
+time -18.2%), lower in 4 of 4 rounds and on every row: Perl -20% to
+-32%, python -13% to -23%, the C build, dpkg and the shell loop -13% to
+-16%, node and bun -8% to -20%, npm -7%, `claude --version` -3%. The
+transfer cache alone, against the series without it: -3.0% (4 of 4
+rounds), with `npm --version` (first run) +2.1% and the shell loop +1.7%.
 
 **Register traffic by path** (2026-12-04, a census in a stats build:
 at every exit of a module function, the registers the path taken since
@@ -790,7 +919,13 @@ fewer module bytes, the transfer cache, the inline FP conversions, the
 larger data TLB. Branch hints added to the modules by a post-processor
 (V8's branch-hinting flag on, 4 paired rounds): compiled bytes -9% and
 -22%, tag stalls -23% and -12% (4 of 4), cycles +0.6% on perl-k2 and
--4.0% on perl-k4 (3 of 4, one noisy base round): not decided.
+-4.0% on perl-k4 (3 of 4, one noisy base round): not decided. Hints
+from the emitter on the data-TLB miss arms alone (2026-12-19, V8 13.6
+with its branch-hinting flag, 5 boots each, wall time): every miss arm
+out of line (31% of them without hints, in the kbench modules), MuJoCo's
+`mj_step` +7%, the FP rows of kbench -2 to -4%, two compiles -1%, the
+work-bench and Alpine sums within their spread; without the flag every
+row within its spread, for 1.9% more module bytes.
 
 **The data TLB** (2026-12-04, 16 rows, main-thread cycles). 16384
 entries per data TLB with the fill log and the reverse map, together
@@ -924,8 +1059,9 @@ measured again at 16384 entries, where fewer pages share an index:
   with more than 50K conflict fills (node +22%, bun +9%); dpkg has
   about 2.2 M hand-backs in every run, spread over many sets (capacity,
   not one pair).
-- *Block-table thrash.* A third hot block in a full 2-way block-table
-  set replaces a region member; the member is decoded again with a new
+- *Block-table thrash* (measured with the 2-way table that the 4-way one
+  replaced; not measured again). A third hot block in a full 2-way set
+  replaced a region member; the member is decoded again with a new
   op number, so the region's checked entry fails on every branch into
   it (1 M+ stops) while the block is interpreted and counts down again,
   is compiled into another region, and is dropped again. A failed
@@ -961,7 +1097,7 @@ retry without a new reason.
 | Cross-page members only from the breadth-first search, no growth | `yes` 5.90 vs 5.49 s |
 | Compiling modules off the kernel's thread | at most 2.4% (shell) / 4.5% (npx) even if free (Host contract) |
 | A fixed JIT threshold of 2^19 | npx at parity with `--no-jit`, but a memory loop -18%, `md5sum` x 8 +60% |
-| Per-site data-TLB page cache in self-loop modules | slower: TLB loads are L1 hits, extra loop-carried locals cost more |
+| Per-site data-TLB page cache in self-loop modules | slower: TLB loads are L1 hits, extra loop-carried locals cost more (page windows, a64/jit.md Memory, drop the per-access compare instead) |
 | 32-member regions (2026-11-15, with a 32 KiB emit buffer) | fewer entries and exits, but apk 3.05 vs 2.88 s: bigger modules cost more per entry and recompile |
 | Grow threshold 1024 per KiB (2026-11-15) | a quarter to a third more compiles, time within noise |
 | Four AES T-tables instead of one plus `i32.rotl` | aes-256-cbc +3.6%, below the 4% bar for 6 KiB more `AesTab` |
@@ -998,18 +1134,11 @@ The evidence is in Numbers (2026-12-02 to 12-04, one x64 host, V8).
    code, a transfer is about 190 host instructions, and nothing that
    bought fewer transfers with more code has paid. In progress,
    unmeasured:
-   - forward member-to-member edges as structured `br` instead of the
-     `loop` + `br_table` hop (54-79 hops per 1000 guest instructions on
-     Perl; 0.4 against 0.8 ns in the synthetic model on an M4). First a
-     census of the hops that are static, single-target and forward in
-     member order: not worth building if under a third are;
-   - a shorter path through the one shared chained exit when the target
-     is compiled and unchanged since the last transfer from that exit:
-     an estimated 130 of the 190 instructions are protocol (validation,
-     growth counting, budget and bookkeeping, the `cur` stores, the
-     callee's dispatch), not register traffic. One exit per module
-     stays; one inline indirect call per exit site cost more front end
-     than it saved.
+   - done in the JIT series of 2026-12-13: forward member-to-member
+     edges as structured `br` (members in reverse post-order), and a
+     shorter chained exit (the transfer cache, no growth counting in
+     modules that cannot grow). One exit per module stays; one inline
+     indirect call per exit site cost more front end than it saved.
 
    After those, and only if at least half of the chained transfers go
    to a target that is static and already compiled when the source
@@ -1019,8 +1148,8 @@ The evidence is in Numbers (2026-12-02 to 12-04, one x64 host, V8).
    stands is not that (Rejected designs). Also open: growth that does
    not free and recompile the region (most later-run recompiles with
    guest ASLR off), code that survives a move to another address (most
-   of them with ASLR on), and branch hints from the emitter (fewer
-   bytes, cycles not decided).
+   of them with ASLR on), and branch hints on cold arms other than the
+   data-TLB misses.
 
    Known constraints: one wasm function per member with registers
    through memory cost the hop-heavy harness guests 23-30%;
@@ -1033,20 +1162,13 @@ The evidence is in Numbers (2026-12-02 to 12-04, one x64 host, V8).
    and hosts): a possible 2.5x per transfer there if TurboFan code can
    be moved off the page boundary; needs a device timing of real
    modules first.
-3. **A transfer cache** in the chained exit (measured, not in the tree):
-   1024 direct-mapped entries keyed by target pc, each with its own
-   epoch (an entry is valid while the CPU's generation has not moved
-   since its fill; every event that can change what it names skips a
-   generation), a miss falling back to the inline lookup. It hits on
-   86-100% of chained transfers. Pooled over 10-18 rounds, cycles: the
-   Perl kernels -2.4% to -5.5% (k4 0.0%), dpkg -5.9%, node -3.9%, python
-   start -2.6%, bun -2.1%, but the three rows with few transfers lean
-   slower at equal instructions (the shell loop +2.2%, claude +1.3%, npm
-   +0.7%), inside what a build shows against itself; unexplained (not
-   the nursery it takes room from). A cache per exit site hits 69-100%,
-   one per module 24-62%; one global epoch would flush too often on npm
-   (10 invalidating events per 1000 transfers). One run of it under Node
-   took 3x as long in every Perl kernel, once, unexplained.
+3. **A transfer cache** in the chained exit: in the tree since the JIT
+   series of 2026-12-13, in place of the inline lookup (Regions,
+   Chaining; Numbers). An earlier form kept the lookup behind a
+   direct-mapped cache with an epoch per entry and leaned slower on the
+   rows with few transfers (Rejected designs); the form in the tree
+   still leans that way on npm and the shell loop (+1-2%), and is -3%
+   overall.
 4. **The two variance mechanisms** (Numbers, Variance between runs) are
    a steady cost on node and bun (stale checked entries an estimated
    7-8% of cycles) and were on dpkg at 1024 data-TLB entries (hand-backs

@@ -13,11 +13,14 @@
 //! the element primitives; simd_fp.zig the FP slot of every class.
 //!
 //! Implemented: every ARMv8.0 instruction of these classes, integer and FP
-//! (single and double precision, simd_fp.zig), vector and scalar. ILLEGAL:
+//! (single and double precision, simd_fp.zig), vector and scalar, SDOT
+//! and UDOT (vector and by element) behind the DOTPROD feature, and the
+//! half precision classes and forms behind FP16 (simd_fp.zig). ILLEGAL:
 //! PMULL/PMULL2 on 64-bit lanes while the PMULL feature is off (crypto.zig's
-//! `pmull64`), and everything after v8.0: three same extra (SQRDMLAH,
-//! SQRDMLSH, SDOT, UDOT, FCMLA, FCADD, ...), the FP16 classes and forms,
-//! FRINT32/64, by-element SQRDMLAH/SQRDMLSH, DOT and FMLAL.
+//! `pmull64`), SDOT/UDOT while DOTPROD is off, and everything else after
+//! v8.0: the rest of three same extra (SQRDMLAH, SQRDMLSH, USDOT, FCMLA,
+//! FCADD, ...), FRINT32/64, by-element
+//! SQRDMLAH/SQRDMLSH, SUDOT/USDOT and FMLAL.
 
 const std = @import("std");
 const c = @import("common.zig");
@@ -36,12 +39,26 @@ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
     if (inst & 0x9f20_0c00 == 0x0e20_0000) return long.threeDiff(s, inst, false);
     if (inst & 0x9f80_0400 == 0x0f00_0400) return shift.shiftImm(s, inst, false); // immh != 0 (else modified immediate)
     if (inst & 0x9f00_0400 == 0x0f00_0000) return long.indexed(s, inst, false);
-    return c.ill(s, inst); // three same extra, FP16 three same / two-reg misc, unallocated
+    if (inst & 0x9f20_8400 == 0x0e00_8400) return threeSameExtra(s, inst);
+    if (inst & 0x9f60_c400 == 0x0e40_0400) return fp.threeSameHalf(s, inst, false);
+    if (inst & 0x9f7e_0c00 == 0x0e78_0800) return fp.twoRegMiscHalf(s, inst, false);
+    return c.ill(s, inst);
+}
+
+/// AdvSIMD three same extra (`0 Q U 01110 size 0 Rm 1 opcode 1 Rn Rd`):
+/// SDOT (U = 0) and UDOT (U = 1), opcode 0010 with size 10 (FEAT_DotProd).
+/// Every other form (SQRDMLAH, SQRDMLSH, USDOT, FCMLA, FCADD, BFDOT, ...)
+/// is ILLEGAL.
+fn threeSameExtra(s: c.St, inst: u32) c.Exit {
+    if (c.bits(inst, 14, 11) != 0b0010 or c.bits(inst, 23, 22) != 2 or !c.has(s, .dotprod)) return c.ill(s, inst);
+    const d = c.rd(inst);
+    c.setVq(s, d, si.dot(c.vq(s, c.rn(inst)), c.vq(s, c.rm(inst)), c.vq(s, d), !c.bit(inst, 29), if (c.bit(inst, 30)) 4 else 2));
+    return .next;
 }
 
 /// AdvSIMD scalar (op0 = 01x1): three same, three different, two-reg misc,
-/// pairwise, shift by immediate, x indexed element (three same extra and
-/// FP16 are ILLEGAL).
+/// pairwise, shift by immediate, x indexed element, and the FP16 three same
+/// and two-reg misc (three same extra is ILLEGAL).
 fn scalar(s: c.St, inst: u32) c.Exit {
     if (inst & 0xdf20_0400 == 0x5e20_0400) return threeSame(s, inst, true);
     if (inst & 0xdf3e_0c00 == 0x5e30_0800) return scalarPairwise(s, inst);
@@ -49,6 +66,8 @@ fn scalar(s: c.St, inst: u32) c.Exit {
     if (inst & 0xdf20_0c00 == 0x5e20_0000) return long.threeDiff(s, inst, true);
     if (inst & 0xdf80_0400 == 0x5f00_0400) return shift.shiftImm(s, inst, true);
     if (inst & 0xdf00_0400 == 0x5f00_0000) return long.indexed(s, inst, true);
+    if (inst & 0xdf60_c400 == 0x5e40_0400) return fp.threeSameHalf(s, inst, true);
+    if (inst & 0xdf7e_0c00 == 0x5e78_0800) return fp.twoRegMiscHalf(s, inst, true);
     return c.ill(s, inst);
 }
 

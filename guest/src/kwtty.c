@@ -69,7 +69,8 @@
  *                            and STDERR; bit 1: CONNECT; bit 2: USER; bit 3:
  *                            DETACH, ATTACH and REPLAY), u32 program pid
  *                            (0 with CONNECT), u32 pts number (0xffffffff
- *                            with PIPES or CONNECT)
+ *                            with PIPES or CONNECT), then on ATTACH a u32
+ *                            byte count of replay before live output
  *                  2 DATA    bytes from the pty, or stdout
  *                  4 EXIT    u8 how (0 exited, 1 signal), u8 exit status or
  *                            signal number, u8 core dumped
@@ -1273,7 +1274,7 @@ static void attach(int fd, const unsigned char *msg)
 		.ws_row = get16(msg), .ws_col = get16(msg + 2),
 		.ws_xpixel = get16(msg + 4), .ws_ypixel = get16(msg + 6),
 	};
-	unsigned char opened[14];
+	unsigned char opened[18];
 
 	if (x.s >= 0)
 		close(x.s);	/* another connection had it: it ends, its host sees the session lost */
@@ -1292,6 +1293,7 @@ static void attach(int fd, const unsigned char *msg)
 	put32(opened + 2, FEATURES);
 	put32(opened + 6, x.pid);
 	put32(opened + 10, x.pts);
+	put32(opened + 14, x.rplen);
 	queue(T_OPENED, opened, sizeof(opened));
 }
 
@@ -2007,6 +2009,26 @@ fail:
 	return 1;
 }
 
+/*
+ * Tell the host we listen on @port: a connection request to its own @port
+ * (CID 2), which nothing there accepts. A host that waits to connect to
+ * us tries again at once (js/core/tty.ts, Vsock onKnock()) instead of at
+ * its next retry, up to 100 ms later; another host refuses it. Not
+ * blocking: the request is sent before connect() returns.
+ */
+static void knock(unsigned int port)
+{
+	struct sockaddr_vm h = {
+		.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = port,
+	};
+	int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (s < 0)
+		return;
+	connect(s, (struct sockaddr *)&h, sizeof(h));
+	close(s);
+}
+
 int main(int argc, char **argv)
 {
 	struct sockaddr_vm a = {
@@ -2057,6 +2079,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "kwtty: vsock port %u: %s\n", a.svm_port, strerror(errno));
 		idle();
 	}
+	knock(a.svm_port);
 	for (;;) {
 		struct sockaddr_vm peer = { 0 };
 		socklen_t plen = sizeof(peer);

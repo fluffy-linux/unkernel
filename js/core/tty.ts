@@ -38,7 +38,8 @@
 // the program's stdin). Guest -> host: OPENED (1: u16 version, u32 features
 // (bit 0: PIPES, EOF and STDERR; bit 1: CONNECT; bit 2: USER; bit 3: DETACH,
 // ATTACH and REPLAY), u32 pid (0 with CONNECT),
-// u32 pts (0xffffffff with PIPES or CONNECT)), DATA (2: the pty, or
+// u32 pts (0xffffffff with PIPES or CONNECT), and on ATTACH an optional u32
+// byte count of replay at the start of output), DATA (2: the pty, or
 // stdout), EXIT (4: u8 how (0 exited, 1 signal), u8 code, u8 core_dumped),
 // ERROR (5: a UTF-8 message, then the guest closes), STDERR (8: with
 // PIPES). OPEN is the host's first frame and comes once. The guest closes
@@ -376,6 +377,8 @@ export interface Pty extends AsyncDisposable {
 	 * snapshot.
 	 */
 	readonly sessionId: string | undefined;
+	/** On attach, the byte count of history at the start of output. Older guests omit it. */
+	readonly replayBytes?: number;
 	/**
 	 * What the pty prints. A pull stream: vsock credit follows what is read,
 	 * so keep reading, or the guest program blocks once the window is full.
@@ -681,7 +684,7 @@ export class TtyFrameParser {
 	}
 }
 
-type Opened = { version: number; features: number; pid: number; pts: number };
+type Opened = { version: number; features: number; pid: number; pts: number; replayBytes?: number };
 
 /** An output stream of a session: the frames of one type. */
 interface Output {
@@ -894,6 +897,7 @@ export function ttySessions(vsock: Vsock | undefined): TtySessionSnapshot[] {
 
 class PtySession extends Session implements Pty {
 	readonly pts: number;
+	readonly replayBytes?: number;
 	cols: number;
 	rows: number;
 	readonly output: ReadableStream<Uint8Array>;
@@ -905,6 +909,7 @@ class PtySession extends Session implements Pty {
 		parser: TtyFrameParser, opened: Opened, size: PtySize, vsock: Vsock, sessionId?: string) {
 		super(conn, reader, writer, parser, opened);
 		this.pts = opened.pts;
+		this.replayBytes = opened.replayBytes;
 		this.cols = size.cols;
 		this.rows = size.rows;
 		this.output = this.stream(TTY_DATA);
@@ -999,25 +1004,46 @@ const aborted = () => new PtyError("ABORTED", "kwtty: aborted while opening the 
 const errCode = (e: unknown) => (e as { code?: unknown } | null)?.code;
 
 async function connectRetry(vsock: Vsock, port: number, deadline: number, timedOut: () => PtyError, signal?: AbortSignal): Promise<VsockConnection> {
-	for (;;) {
-		if (signal?.aborted) throw aborted();
-		const left = deadline - performance.now();
-		if (left <= 0) throw timedOut();
-		try {
-			return await guard(vsock.connect(port, { timeout: Math.max(1, Math.ceil(left)) }), deadline, timedOut, signal, (c) => c.reset());
-		} catch (e) {
-			if (e instanceof PtyError) throw e;
-			const code = errCode(e);
-			if (code === "ECONNREFUSED") {
-				// The guest server is not listening yet (still booting, or respawning).
-				const wait = Math.min(RETRY_MS, deadline - performance.now());
-				if (wait > 0) await guard(new Promise((r) => setTimeout(r, wait)), Infinity, timedOut, signal);
-				continue;
+	// kwtty serve knocks on the host's `port` once it listens: try again
+	// then rather than at the next retry. A knock during an attempt counts.
+	let knocked = false, wake: (() => void) | undefined;
+	const off = vsock.onKnock?.(port, () => {
+		knocked = true;
+		wake?.();
+	});
+	try {
+		for (;;) {
+			if (signal?.aborted) throw aborted();
+			const left = deadline - performance.now();
+			if (left <= 0) throw timedOut();
+			knocked = false;
+			try {
+				return await guard(vsock.connect(port, { timeout: Math.max(1, Math.ceil(left)) }), deadline, timedOut, signal, (c) => c.reset());
+			} catch (e) {
+				if (e instanceof PtyError) throw e;
+				const code = errCode(e);
+				if (code === "ECONNREFUSED") {
+					// The guest server is not listening yet (still booting, or respawning).
+					const wait = Math.min(RETRY_MS, deadline - performance.now());
+					if (wait > 0 && !knocked) {
+						await guard(new Promise<void>((r) => {
+							const t = setTimeout(r, wait);
+							wake = () => {
+								clearTimeout(t);
+								r();
+							};
+						}), Infinity, timedOut, signal);
+						wake = undefined;
+					}
+					continue;
+				}
+				if (code === "ETIMEDOUT") throw timedOut();
+				if (code === "ECONNABORTED") throw new PtyError("ECONNABORTED", "kwtty: the kernel exited", e);
+				throw e;
 			}
-			if (code === "ETIMEDOUT") throw timedOut();
-			if (code === "ECONNABORTED") throw new PtyError("ECONNABORTED", "kwtty: the kernel exited", e);
-			throw e;
 		}
+	} finally {
+		off?.();
 	}
 }
 
@@ -1029,7 +1055,8 @@ async function readOpened(reader: ReadableStreamDefaultReader<Uint8Array>, parse
 				const dv = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.length);
 				const version = dv.getUint16(0, true);
 				if (version < 1 || version > TTY_VERSION) throw new PtyError("EPROTO", `kwtty: the guest chose version ${version} (this client speaks 1 to ${TTY_VERSION})`);
-				return { version, features: dv.getUint32(2, true), pid: dv.getUint32(6, true), pts: dv.getUint32(10, true) };
+				const replayBytes = f.payload.length >= OPENED_SIZE + 4 ? dv.getUint32(OPENED_SIZE, true) : undefined;
+				return { version, features: dv.getUint32(2, true), pid: dv.getUint32(6, true), pts: dv.getUint32(10, true), replayBytes };
 			}
 			if (f.type === TTY_ERROR) throw remoteError(f.payload);
 			if (f.type === TTY_DATA || f.type === TTY_EXIT || f.flags & TTY_FLAG_CRITICAL)

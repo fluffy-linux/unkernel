@@ -32,7 +32,7 @@ import { useStore } from "../store.ts";
 import { tabLabel, useTermTabs, type Term } from "../termtabs.ts";
 import { useWm } from "../wm.ts";
 import {
-	ActivityIcon, CloseIcon, CopyIcon, DesktopIcon, DiskIcon, DisplayIcon, ErrIcon, GridIcon, KeysIcon, LogIcon, MaxIcon,
+	ActivityIcon, CloseIcon, CopyIcon, DesktopIcon, DiskIcon, DisplayIcon, ErrIcon, FindIcon, GridIcon, KeysIcon, LogIcon, MaxIcon,
 	MemIcon, PauseIcon, PlusIcon, PreviewIcon, PromptIcon, RebootIcon, SysIcon, TileIcon, Triangle, UnmaxIcon,
 } from "./icons.tsx";
 import { withKey } from "./KeyHint.tsx";
@@ -59,7 +59,7 @@ const ARROWS: Array<[string, number, number]> = [["↑", 2, 1], ["←", 1, 2], [
 
 /** A command's icon on its key, where the chrome has one for it (else its word alone). */
 const ICONS: Partial<Record<CommandId, ReactNode>> = {
-	console: <PromptIcon />, "new-tab": <PlusIcon />, "close-tab": <CloseIcon />,
+	console: <PromptIcon />, "new-tab": <PlusIcon />, "close-tab": <CloseIcon />, find: <FindIcon />,
 	system: <ActivityIcon />, settings: <SysIcon />, storage: <DiskIcon />, env: <MemIcon />, log: <LogIcon />, errors: <ErrIcon />, keys: <KeysIcon />,
 	display: <DisplayIcon />, wayland: <DesktopIcon />, launcher: <GridIcon />, preview: <PreviewIcon />, copy: <CopyIcon />,
 	reboot: <RebootIcon />, suspend: <PauseIcon />, about: <Triangle />,

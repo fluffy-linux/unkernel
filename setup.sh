@@ -15,8 +15,10 @@
 #
 # Environment: JOBS=n (parallelism), ZIG=/path/to/zig, KWEMU_JIT=0 (kwemu
 # without its JIT tier), KW_SMP=0 (no SMP kernel; see kernel/build.sh). Downloads go to
-# vendor/ (gitignored); nothing is installed outside the repository and
-# nothing runs as root. Missing system packages are reported, not installed.
+# vendor/ (gitignored), among them the pinned Zig when the host has no Zig
+# 0.16; nothing is installed outside the repository and nothing runs as
+# root. Missing system packages are reported, with the command that installs
+# them, not installed.
 set -euo pipefail
 
 . "$(dirname "$0")/kernel/tools/env.sh"   # root, vendor, zig, real_bin, ...
@@ -37,27 +39,82 @@ tool() {
 		return 1
 	fi
 	if [ "$(head -c 4 "$bin" | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
-		fail "$1" "only a wrapper script was found ($bin); install the real tool"
+		fail "$1" "only a wrapper script was found ($bin); install the real tool (if it is a first-run installer, running $1 once may install it)"
 		return 1
 	fi
+}
+
+# pkg MANAGER TOOL: the package that provides TOOL (empty: none, see the
+# tool's own note).
+pkg() {
+	case "$2" in
+	zig | node) ;;
+	clang | clang++) echo clang ;;
+	ld.lld) echo lld ;;
+	llvm-*) echo llvm ;;
+	ninja) case "$1" in pacman | brew) echo ninja ;; *) echo ninja-build ;; esac ;;
+	gcc) echo gcc ;;
+	python3) case "$1" in pacman) echo python ;; *) echo python3 ;; esac ;;
+	xz) case "$1" in apt-get) echo xz-utils ;; *) echo xz ;; esac ;;
+	sha256sum) echo coreutils ;;
+	mke2fs | debugfs | e2fsck) echo e2fsprogs ;;
+	*) echo "$2" ;;
+	esac
+}
+
+# install_hint TOOL...: print the command that installs the packages of the
+# missing tools with the host's package manager, if it is a known one.
+install_hint() {
+	local m cmd t p pkgs=()
+	for m in dnf apt-get pacman zypper; do
+		command -v "$m" >/dev/null && break
+		m=""
+	done
+	case "$m" in
+	dnf) cmd="sudo dnf install" ;;
+	apt-get) cmd="sudo apt-get install" ;;
+	pacman) cmd="sudo pacman -S --needed" ;;
+	zypper) cmd="sudo zypper install" ;;
+	*)
+		echo "Install them with your package manager."
+		return
+		;;
+	esac
+	for t in "$@"; do
+		p="$(pkg "$m" "$t")"
+		[ -n "$p" ] || continue
+		case " ${pkgs[*]} " in *" $p "*) ;; *) pkgs+=("$p") ;; esac
+	done
+	if [ ${#pkgs[@]} -gt 0 ]; then
+		echo "Install them with:"
+		echo "  $cmd ${pkgs[*]}"
+	fi
+	case " $* " in *" node "*) echo "Node.js >= 24.20: https://nodejs.org/ (distribution packages are often older)" ;; esac
 }
 
 check() {
 	local v t avail
 	echo "Checking prerequisites:"
 
-	if tool "${ZIG:-zig}" "Zig 0.16 from https://ziglang.org/download/ (or set ZIG=)"; then
-		v="$("$bin" version)"
-		case "$v" in 0.16.*) note zig "$v"; zig="$bin" ;; *) fail zig "need 0.16.x, have $v" ;; esac
+	if [ -n "${ZIG:-}" ]; then
+		if zig_ok "$ZIG"; then
+			note zig "$("$ZIG" version) (ZIG=$ZIG)"
+		else
+			fail zig "ZIG=$ZIG is not Zig ${ZIG_VERSION%.*}.x; unset ZIG to use the pinned $ZIG_VERSION"
+		fi
+	elif zig_ok "$zig"; then
+		note zig "$("$zig" version) ($zig)"
+	else
+		note zig "no Zig ${ZIG_VERSION%.*}.x found; the build fetches $ZIG_VERSION into vendor/toolchain/zig"
 	fi
 
-	if tool node "Node.js >= 24 from https://nodejs.org/"; then
+	if tool node "Node.js >= 24.20 from https://nodejs.org/"; then
 		v="$("$bin" --version)"
 		t="${v#v}"
 		if [ "${t%%.*}" -lt 24 ] 2>/dev/null; then
 			fail node "need >= 24, have $v"
 		elif ! "$bin" -e 'process.exit(typeof WebAssembly.Suspending === "function" ? 0 : 1)'; then
-			fail node "$v has no JSPI (WebAssembly.Suspending); need Node >= 24"
+			fail node "$v has no JSPI (WebAssembly.Suspending); need Node >= 24.20"
 		else
 			note node "$v (JSPI ok)"
 		fi
@@ -128,7 +185,8 @@ check() {
 	if [ ${#missing[@]} -gt 0 ]; then
 		echo
 		echo "Missing or unusable: ${missing[*]}"
-		echo "Install them with your package manager, then re-run ./setup.sh."
+		install_hint "${missing[@]}"
+		echo "Then re-run ./setup.sh."
 		return 1
 	fi
 	echo "All prerequisites found."
@@ -138,6 +196,7 @@ check || exit 1
 [ "${1:-}" = --check ] && exit 0
 
 start=$SECONDS
+need_zig   # fetches the pinned Zig if the host has none
 export ZIG="$zig"
 echo
 echo "== zig build (kwemu library with the JIT tier, test harness, test guests)"

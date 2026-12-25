@@ -10,7 +10,11 @@ base-test`), not in release bundles (guest.md). Run as `rdinit=/usr/bin/kwtest` 
 SMP), with and without `--no-jit`; it powers off on success (`kwtest: 0
 failure(s)`) and halts (exit 1) on failure. `kwtest isa` runs only the ISA
 checks; `kwtest smp` (as `rdinit=/usr/bin/kwtest -- smp`) runs only
-`uaccess:`, `kwfb:`, `smp:`, `cpuset fork:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
+`cpus:`, `uaccess:`, `kwfb:`, `smp:`, `cpuset fork:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
+`cpus:` (more than one CPU present, no `nosmp` or `maxcpus=`) sleeps until
+every present CPU is in the affinity mask: the kernel brings the other CPUs
+up only once CPU 0 idles or a second after init starts (smp.md), so as
+rdinit kwtest would otherwise run its first SMP checks on one CPU.
 
 Built by `guest/base/build.sh` with `zig cc -target aarch64-linux-musl -mcpu=generic
 -static -O2 -s`. It needs kwemu's scalar FP and AdvSIMD arithmetic (Zig's
@@ -22,30 +26,35 @@ when it is mounted, else they are made in `/tmp` (as `/init` it makes
 What it covers beyond syscalls:
 
 - **Features and the arm64 ABI**, reading `kw.isa=` from `/proc/cmdline`:
-  the cpuinfo `Features` line (names, HWCAP order, what must be listed)
-  against AT_HWCAP (no bit outside the table), AT_HWCAP2/3 0, AT_PLATFORM,
+  the cpuinfo `Features` line (names, HWCAP order, what must be listed:
+  `fphp` and `asimdhp` only with `kw.isa=+fp16`) against AT_HWCAP (no bit outside the table), AT_HWCAP2/3 0, AT_PLATFORM,
   no vDSO, AT_MINSIGSTKSZ 4720, the cpuinfo MIDR fields, the EL0 system
   registers (CTR_EL0, DCZID_EL0, TPIDRRO_EL0, MIDR_EL1, TPIDR_EL0), DC ZVA,
   misaligned LDR/STR of X, W, D and LDP/STP within and across pages, UDF
   (SIGILL, ILL_ILLOPC) and BRK (SIGTRAP, TRAP_BRKPT), one probe instruction
   per feature (`a64_feats`) that must raise SIGILL exactly when the
-  feature is not listed, the signal frame (fpsimd record and terminator,
+  feature is not listed, ID_AA64PFR0_EL1 and FPCR.FZ16 against `fphp`,
+  the signal frame (fpsimd record and terminator,
   V8 and FPCR as at the SVC, sigreturn loading V9 and FPCR), the return to
   `sa_restorer` and to `[sigpage]`, and `clock_gettime` without a vDSO.
-  Run it with `kw.isa=armv8` too after a feature change.
+  Run it with `kw.isa=armv8` and `kw.isa=+fp16` too after a feature
+  change.
 - **ISA results** (`isa <feature>:`; also pass under `qemu-aarch64 -cpu
   cortex-a53`, except the FPCR/FPSR read-back and the exec check): known
   answers for each optional feature in AT_HWCAP and SIGILL for each one
   that is not: AES-128 (FIPS-197 C.1, key expanded by AESE), PMULL/PMULL2
   .1Q and GHASH (GCM test case 2), SHA-1 and SHA-256 (FIPS 180), CRC-32 and
   CRC-32C by B, H, W and X, SHA-512 driven as OpenSSL's ARMv8.2 code does,
-  SHA3-256 and SHAKE128 by Keccak-f[1600] on EOR3, RAX1, XAR and BCAX, the
-  ID_AA64ISAR0_EL1 fields against AT_HWCAP, and each LSE op (LD<op>,
+  SHA3-256 and SHAKE128 by Keccak-f[1600] on EOR3, RAX1, XAR and BCAX,
+  SDOT and UDOT (vector and by element) against a C model, LDAPUR and
+  STLUR of every size and extension, the ID_AA64ISAR0_EL1 and
+  ID_AA64ISAR1_EL1 fields against AT_HWCAP, and each LSE op (LD<op>,
   STADD, SWP, CAS, CASP) on B, H, W and X.
 - `fp:` each FPCR.RMode for FDIV, FSQRT, FRINTI and SCVTF; each FPSR flag
   and their accumulation; FZ on denormal input and output; DN with NaN
-  payloads; FPCR/FPSR read back 0x07c00000 and 0x0800009f after writing
-  all ones; fork keeps FPCR and FPSR, exec clears them.
+  payloads; FPCR/FPSR read back 0x07c00000 (0x07c80000 with `fphp`: FZ16)
+  and 0x0800009f after writing all ones; fork keeps FPCR and FPSR, exec
+  clears them.
 - `vregs:` V0..V31, FPCR, FPSR, x9..x18 and TPIDR_EL0 kept across a signal
   at an SVC, across 1 ms SIGALRMs in a spin, and in two processes that
   ping-pong over pipes and then spin side by side on one CPU (each must
@@ -60,7 +69,8 @@ What it covers beyond syscalls:
 - `park:` park cycles through `/proc/kwpark` (UP and SMP; parking.md),
   and the cgroup v2 freezer: two frozen children counting in a busy loop
   stay still across a cycle that completes and one that a stopped child
-  makes fail.
+  makes fail, and so does a frozen vfork child across the second; a
+  cycle requested while a vfork child fails execve calls must complete.
 - AF_VSOCK: with the host device (the CLI's default) the guest CID is 3 and
   a connect to host port 9 is refused (ECONNRESET); with `--no-vsock`
   `connect()` fails with ENODEV.
@@ -74,7 +84,9 @@ What it covers beyond syscalls:
   after the child's exit and after `munmap`. 200 mmaps beside a thread
   (on another CPU when there is one) that changes the mode with
   `FBIOPUT_VSCREENINFO` must each map the current buffer (a tag stored
-  through it reads back with `pread()`) and keep the mode (EBUSY).
+  through it reads back with `pread()`) and keep the mode (EBUSY). A
+  `write()` and a `read()` of the device that sleep in the fault of their
+  user page (userfaultfd) must keep the mode too, and return whole.
 - `uaccess:` `read()` from a pipe into a userfaultfd page whose handler
   signals the reader before it supplies the page must return the data; a
   `FUTEX_WAKE_OP` add beside an LDXR/STXR add on the same word (on another
@@ -137,7 +149,9 @@ before a libc does and is the only test that sees the registers exec leaves
 init and for a process that execs itself with all of them set). It also
 checks the auxv, `personality(PER_LINUX32)`, an unaligned `mmap` offset,
 the signal frame and sigreturn (x19 from the frame, the {x29, x30} record),
-`sa_restorer` and `[sigpage]`, EINTR and SA_RESTART restarts (a child
+`sa_restorer` and `[sigpage]` (also after `mremap()` moved it), the heap
+and the stack not executable (unless `personality(READ_IMPLIES_EXEC)`,
+which exec clears), EINTR and SA_RESTART restarts (a child
 writes after 100 ms, past the parent's 20 ms alarm, whatever the CPU's
 speed), and raw `clone()` (fork's x0, CLONE_SETTLS). Its header has the
 build command. Boot it like kwtest with `rdinit=/usr/bin/abitest`

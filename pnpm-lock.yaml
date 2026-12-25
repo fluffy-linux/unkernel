@@ -200,8 +200,8 @@ importers:
         specifier: 6.3.0
         version: 6.3.0(vite@8.3.8(@types/node@24.19.2)(jiti@2.7.0))
       '@wterm/dom':
-        specifier: 0.5.10
-        version: 0.5.10
+        specifier: 0.6.1
+        version: 0.6.1
       nitro:
         specifier: npm:nitro-nightly@3.0.1-20261111-232659-0f2a7f49
         version: nitro-nightly@3.0.1-20261111-232659-0f2a7f49
@@ -221,8 +221,8 @@ importers:
         specifier: ^8.3.8
         version: 8.3.8(@types/node@24.19.2)(jiti@2.7.0)
       wland:
-        specifier: 0.1.0-261205-78e4556
-        version: 0.1.0-261205-78e4556
+        specifier: 0.1.0-261208-e72f4c9
+        version: 0.1.0-261208-e72f4c9
 
 packages:
 
@@ -718,11 +718,11 @@ packages:
       oxc-transform-react:
         optional: true
 
-  '@wterm/core@0.5.10':
-    resolution: {integrity: sha512-kVzgs094y/9z/w2IVaYUd75F+bUFa14cn7uhec0g9QDI1kalh8W7Ft6ckOER478gncsPrf7a9oRf1bAOe3ERgQ==}
+  '@wterm/core@0.6.1':
+    resolution: {integrity: sha512-eMA3w6mmkl1s37CdQ66Hw8Q86wbBtsOsnh+gfSD5nPkUZxegXL/5ewRZIjyyyE3BPnBsxCbPZfTVZSxEd7HxDw==}
 
-  '@wterm/dom@0.5.10':
-    resolution: {integrity: sha512-Tcdig0gqVgqpoWB/i9pp4z3+ZI2Rf5MOeCy3geOuRvGSSXMGgeF6xcA/PD667tCe8Te47ldVeKYsM92uUgijCg==}
+  '@wterm/dom@0.6.1':
+    resolution: {integrity: sha512-NjBEilwXt+UxdFmSRpbxTvtDZu7nhMiUWS03pOlB0c/TutPVzsos/eDEYpizmsgJ7pqR9DLDkduvLjPZL1lijA==}
 
   '@yuku-core/binding-android-arm64@0.19.0':
     resolution: {integrity: sha512-wdL2XmTiZixAOaHk9Z0JJZ8u9Qm8d333Zjpc6gaxXFX+UR5BlsfxZ7a2+2Rm71pamppsPYGUGFq2oVLbh6DISw==}
@@ -1142,8 +1142,8 @@ packages:
       yaml:
         optional: true
 
-  wland@0.1.0-261205-78e4556:
-    resolution: {integrity: sha512-1NLpHUPtD9xZ22xXcwaJkCwRQSvpKo0YM7wzFo3TP5gE76ml355L8bL0yrdP/DezoXnTAvXyeC+nOFPexPKmUg==}
+  wland@0.1.0-261208-e72f4c9:
+    resolution: {integrity: sha512-39fQYg5H8MpqIjk5wNiKUWgLmUt7lDdP6awqsVP3YmWY7tATM5pJkilF0efVVWQyQfmyuisKUgXj7+eVpdcvzw==}
     engines: {node: '>=18'}
     hasBin: true
 
@@ -1471,11 +1471,11 @@ snapshots:
       '@rolldown/pluginutils': 1.1.0
       vite: 8.3.8(@types/node@24.19.2)(jiti@2.7.0)
 
-  '@wterm/core@0.5.10': {}
+  '@wterm/core@0.6.1': {}
 
-  '@wterm/dom@0.5.10':
+  '@wterm/dom@0.6.1':
     dependencies:
-      '@wterm/core': 0.5.10
+      '@wterm/core': 0.6.1
 
   '@yuku-core/binding-android-arm64@0.19.0':
     optional: true
@@ -1820,7 +1820,7 @@ snapshots:
       fsevents: 2.3.3
       jiti: 2.7.0
 
-  wland@0.1.0-261205-78e4556: {}
+  wland@0.1.0-261208-e72f4c9: {}
 
   yuku-ast@0.19.0:
     dependencies:

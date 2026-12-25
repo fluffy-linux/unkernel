@@ -31,8 +31,8 @@ const FIELDS = "input, select, textarea, [contenteditable]";
 const SURFACES = ".kw-app, dialog, #launcher";
 /** The Dock (#dock), the top bar, an open menu (Menu.tsx), the Dock's group stack (DockStack.tsx) or the top bar's popovers (ControlCenter.tsx BarPopover: data-tb-pop), all in portals on <body>. */
 const BARS = "#dock, #topbar, [role=menu], #dock-stack, [data-tb-pop]";
-/** The toast's button, the Resume card's. */
-const CARDS = "#toast, #resume-card";
+/** The toast's button, the Resume card's, a terminal's find bar (termfind.ts). */
+const CARDS = "#toast, #resume-card, .term-find";
 /**
  * The page's own controls: the system apps, the bars, the confirm dialog.
  * Not the paste dialog, the launcher, the cards or fields: they lead into the
@@ -43,8 +43,8 @@ const CHROME = `.kw-app, #confirm, ${BARS}`;
 type Target = EventTarget | Element | null | undefined;
 const el = (t: Target): Element | null => (t && typeof (t as Element).closest === "function" ? (t as Element) : null);
 
-/** In a terminal (see TERMINALS). */
-export const inTerminal = (t: Target): boolean => !!el(t)?.closest(TERMINALS);
+/** In a terminal (see TERMINALS); not its find bar (termfind.ts), a field of the page's. */
+export const inTerminal = (t: Target): boolean => !!el(t)?.closest(TERMINALS) && !el(t)!.closest(".term-find");
 /** A field outside the terminals (a terminal's hidden input is the guest's). */
 export const isField = (t: Target): boolean => !!el(t)?.closest(FIELDS) && !inTerminal(t);
 /** A text field with text in it, not the guest's (a terminal's input, the display's soft keyboard in #pad). */

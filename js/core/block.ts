@@ -10,9 +10,12 @@
 // wasm_driver_block_reap() and WASM_IRQ_BLOCK is raised. The host only
 // touches kernel memory while the kernel is suspended (any JSPI import), and
 // the request's pages stay pinned until the kernel reaps it. On an SMP
-// kernel every request comes through CPU 0 (kwblk hands other CPUs'
-// requests to it), so this runs in CPU 0's thread while the other CPUs
-// may run on, as beside a DMA engine.
+// kernel requests come through CPU 0 (kwblk hands other CPUs' requests to
+// it), so this runs in CPU 0's thread while the other CPUs may run on, as
+// beside a DMA engine; except reads of a disk whose directRead() says how
+// any thread of the process can read it (a read-only file on Node): the
+// disk gets F_ANY_CPU, and another CPU's host reads it itself
+// (DirectBlocks, in core/cpu.ts), with no hop through CPU 0.
 //
 // Backends (all share one interface, BlockDevice):
 //   * FileDisk (node/disk.ts): a disk image file, pread/pwrite (Node).
@@ -37,8 +40,8 @@
 // across the asynchronous part of a request.
 //
 // Persistent disks (CowDisk with a store, FileDisk) count their flushes, so
-// Kernel.requestSync() can wait for a flush issued after its request
-// (flushSeq, whenFlushed).
+// Kernel.requestSync() can wait for their newest flush, or for one issued
+// after its request (flushSeq, whenFlushed).
 //
 // Machine snapshots (Kernel.snapshot()) do not copy disks. A disk that can
 // be part of one says which disk it is and keeps a write generation
@@ -54,8 +57,13 @@ export const IRQ_BLOCK = 3;
 
 const OP_READ = 0, OP_WRITE = 1, OP_FLUSH = 2, OP_DISCARD = 3, OP_WRITE_ZEROES = 4;
 export const F_RO = 1, F_FLUSH = 2, F_DISCARD = 4, F_WRITE_ZEROES = 8;
+/** Reads may be submitted on any CPU (BlockDevice.directRead; kwblk.c, KWBLK_F_ANY_CPU). */
+export const F_ANY_CPU = 16;
+/** A CPU other than 0 cannot serve the request here: kwblk hands it to CPU 0 (KWBLK_SUBMIT_DEFER). */
+export const SUBMIT_DEFER = 2;
 const EIO = 5, EROFS = 30, ENODEV = 19, EOPNOTSUPP = 95;
-const MAX_DEVS = 16;
+/** The most disks the kernel takes (KWBLK_MAX_DEVS): /dev/wda to /dev/wdp. */
+export const MAX_DEVS = 16;
 
 // struct kwblk_req (packed): dev u32 @0, op u32 @4, sector u64 @8, bytes u64 @16,
 // nr_segs u32 @24, status s32 @28, segs[] {addr u64, len u64} @32.
@@ -97,6 +105,15 @@ export interface BlockDevice {
 	/** A save in flight, if any (CowDisk): requestSync() waits for it when the kernel is not running. */
 	readonly saving?: Promise<void> | null;
 	/**
+	 * How another thread of this process can read the disk synchronously
+	 * (structured-cloneable), or undefined. Only for content that nothing
+	 * changes while the kernel runs. On an SMP kernel the other CPUs' hosts
+	 * then read it themselves, if their platform can open it
+	 * (CpuHooks.openDirectRead; Node: a read-only FileDisk's descriptor).
+	 * Those reads bypass read().
+	 */
+	directRead?(): DirectReadSpec | undefined;
+	/**
 	 * Snapshot support: which disk this is and its write generation now.
 	 * Throws if the disk cannot be part of a snapshot (its writes live only
 	 * in this process's memory). A disk without it cannot be in a snapshot.
@@ -117,13 +134,29 @@ export interface DiskSnapshotState {
 	name: string;
 	/** Which disk: stays the same across processes for the same content source. */
 	identity: string;
-	/** Write generation: differs whenever the content may differ. */
+	/** Write generation for disks whose contents are checked on restore. */
 	gen: number;
 	/** What changes when another program writes the disk (a file's size and mtime), if known. */
 	stamp?: string;
+	/**
+	 * A forkable CowDisk's changed blocks (forkDisks): block index ->
+	 * Uint8Array(4096), or an empty array for a block that reads as zeros.
+	 * The buffers are shared with the disk and its forks and never written
+	 * (a write copies its block first); posting the snapshot or
+	 * encodeSnapshot() copies them.
+	 */
+	overlay?: Map<number, Uint8Array>;
 }
 
-/** Block I/O counters of one kernel (Kernel.block.stats). */
+export function isReadOnlyDisk(disk: BlockDevice): boolean {
+	return !!disk.readOnly || !!((disk.flags ?? 0) & F_RO);
+}
+
+/**
+ * Block I/O counters of one kernel: stats().block, BlockHost.allStats().
+ * BlockHost.stats alone counts only what CPU 0's host served (its direct is
+ * always 0).
+ */
 export interface BlockStats {
 	reads: number;
 	writes: number;
@@ -132,6 +165,73 @@ export interface BlockStats {
 	async: number;
 	bytesRead: number;
 	bytesWritten: number;
+	/** Of the reads, those another CPU's host served itself (F_ANY_CPU). */
+	direct: number;
+}
+
+/** BlockDevice.directRead(): how another thread opens the disk (Node: "fd", a file descriptor of this process). */
+export type DirectReadSpec = { kind: "fd"; fd: number };
+
+/** A disk another CPU's host may read itself (CpuInit.blocks). */
+export interface DirectDisk {
+	dev: number;
+	size: number;
+	spec: DirectReadSpec;
+}
+
+/** Fill `views` from byte offset `off`, synchronously. */
+export type DirectReader = (off: number, views: Uint8Array[]) => void;
+
+/** Words of a CPU's direct-read counters (DirectBlocks.counters): reads, bytes. */
+export const DIRECT_COUNTER_WORDS = 2;
+
+/**
+ * wasm_driver_block_submit on a CPU other than 0: reads of the disks in
+ * CpuInit.blocks that this platform can open, synchronously; anything else
+ * is SUBMIT_DEFER, which kwblk hands to CPU 0. Counts into `counters`
+ * (a SharedArrayBuffer that CPU 0's BlockHost sums).
+ */
+export class DirectBlocks {
+	readers = new Map<number, { size: number; read: DirectReader }>();
+	counters?: Float64Array;
+
+	constructor(disks: DirectDisk[] = [], open?: (spec: DirectReadSpec) => DirectReader | undefined, counters?: Float64Array) {
+		this.counters = counters;
+		if (!open) return;
+		for (const d of disks) {
+			const read = open(d.spec);
+			if (read) this.readers.set(d.dev, { size: d.size, read });
+		}
+	}
+
+	submit(dv: DataView, u8: Uint8Array, reqPtr: bigint, log: (msg: string) => void): number {
+		const p = Number(reqPtr);
+		const dev = dv.getUint32(p, true);
+		const r = this.readers.get(dev);
+		if (!r || dv.getUint32(p + 4, true) !== OP_READ) return SUBMIT_DEFER;
+		const off = Number(dv.getBigUint64(p + 8, true)) * 512;
+		const bytes = Number(dv.getBigUint64(p + 16, true));
+		if (off + bytes > r.size) return -EIO;
+		const nseg = dv.getUint32(p + 24, true);
+		const views: Uint8Array[] = [];
+		for (let i = 0; i < nseg; i++) {
+			const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
+			const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
+			views.push(u8.subarray(a, a + l));
+		}
+		// Counted before the read, as BlockHost counts its own: failed reads too.
+		if (this.counters) {
+			this.counters[0]!++;
+			this.counters[1]! += bytes;
+		}
+		try {
+			r.read(off, views);
+		} catch (e) {
+			log(`[host] block: wd${String.fromCharCode(97 + dev)} read @${off}+${bytes}: ${(e as Error)?.message ?? e}`);
+			return -EIO;
+		}
+		return 0;
+	}
 }
 
 /** Copy a contiguous buffer into a list of memory views (scatter). */
@@ -164,6 +264,8 @@ export class BlockHost {
 	done: bigint[];
 	inflight: number;
 	stats: BlockStats;
+	/** The other CPUs' direct-read counters (DirectBlocks), in the order they started. */
+	directCounters: Float64Array[] = [];
 
 	/**
 	 * @param kernel  the Kernel (needs dv(), u8(), irqAddr, wake(), log)
@@ -174,7 +276,28 @@ export class BlockHost {
 		this.disks = disks.slice(0, MAX_DEVS);
 		this.done = [];
 		this.inflight = 0;
-		this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, async: 0, bytesRead: 0, bytesWritten: 0 };
+		this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, async: 0, bytesRead: 0, bytesWritten: 0, direct: 0 };
+	}
+
+	/** The disks other CPUs may read themselves (CpuInit.blocks). */
+	directDisks(): DirectDisk[] {
+		const out: DirectDisk[] = [];
+		this.disks.forEach((d, dev) => {
+			const spec = d.directRead?.();
+			if (spec) out.push({ dev, size: d.size, spec });
+		});
+		return out;
+	}
+
+	/** stats with the other CPUs' direct reads added. */
+	allStats(): BlockStats {
+		const s = { ...this.stats };
+		for (const c of this.directCounters) {
+			s.direct += c[0]!;
+			s.reads += c[0]!;
+			s.bytesRead += c[1]!;
+		}
+		return s;
 	}
 
 	imports(): Record<string, unknown> {
@@ -187,6 +310,7 @@ export class BlockHost {
 				const p = Number(info);
 				let flags = d.flags ?? 0;
 				if (d.readOnly) flags |= F_RO;
+				if (d.directRead?.()) flags |= F_ANY_CPU;
 				dv.setBigUint64(p, BigInt(d.size), true);
 				dv.setUint32(p + 8, flags, true);
 				dv.setUint32(p + 12, d.blockSize ?? 512, true);
@@ -284,7 +408,8 @@ export class BlockHost {
 /**
  * Counts flushes: flushSeq is the number of flushes issued, and
  * whenFlushed(n) resolves once a flush issued after the n-th one has
- * completed successfully. Flushes of one disk complete in order.
+ * completed successfully. Flushes of one disk complete in order. The
+ * kernel's syncs are counted the same way (Kernel.syncs).
  */
 export class FlushTracker {
 	flushSeq = 0;
@@ -316,12 +441,60 @@ const BLOCK = 4096;
 /** Overlay value of a block that reads as zeros (stored as an empty record). */
 export const ZERO_BLOCK: Uint8Array = new Uint8Array(0);
 const ZERO = ZERO_BLOCK;
+/**
+ * Overlay buffers shared with a forkable snapshot (CowDisk.forkSnapshotSeal).
+ * They are never written again: a write to their block copies it first.
+ */
+const SHARED: WeakSet<Uint8Array> = new WeakSet();
+
+/**
+ * A snapshot overlay as bytes (encodeSnapshot): the block count, then each
+ * block index shifted left by one, with bit 0 set for a block that reads as
+ * zeros (no data bytes), followed by its 4096 bytes otherwise. Little-endian.
+ */
+export function encodeOverlay(overlay: ReadonlyMap<number, Uint8Array>): Uint8Array {
+	const blocks = [...overlay].sort(([a], [b]) => a - b).map(([b, v]): [number, Uint8Array] => [b, !v.length || isZeroBlock(v) ? ZERO : v]);
+	const out = new Uint8Array(blocks.reduce((n, [, v]) => n + 8 + v.length, 4));
+	const view = new DataView(out.buffer);
+	view.setUint32(0, blocks.length, true);
+	let off = 4;
+	for (const [b, v] of blocks) {
+		view.setBigUint64(off, (BigInt(b) << 1n) | (v === ZERO ? 1n : 0n), true);
+		out.set(v, off + 8);
+		off += 8 + v.length;
+	}
+	return out;
+}
+
+/** Parse encodeOverlay() bytes; the blocks are views of one copy of `bytes`. */
+export function decodeOverlay(bytes: Uint8Array): Map<number, Uint8Array> {
+	if (bytes.length < 4) throw new Error("invalid snapshot disk overlay");
+	const buf = new Uint8Array(bytes); // a copy with its own buffer, also from a Buffer view
+	const view = new DataView(buf.buffer);
+	const count = view.getUint32(0, true);
+	const out = new Map<number, Uint8Array>();
+	let off = 4, prev = -1;
+	for (let i = 0; i < count; i++) {
+		if (off + 8 > buf.length) throw new Error("truncated snapshot disk overlay");
+		const record = view.getBigUint64(off, true);
+		const b = Number(record >> 1n);
+		const end = off + 8 + (record & 1n ? 0 : BLOCK);
+		if (!Number.isSafeInteger(b) || b <= prev || end > buf.length) throw new Error("invalid block in snapshot disk overlay");
+		out.set(b, end === off + 8 ? ZERO : buf.subarray(off + 8, end));
+		prev = b;
+		off = end;
+	}
+	if (off !== buf.length) throw new Error("invalid snapshot disk overlay length");
+	return out;
+}
 
 /** A read-only disk image: the base of a CowDisk. */
 export interface DiskBase {
 	size: number;
 	/** Identifies the image's content (e.g. URL + size + ETag); a store refuses or drops an overlay saved for another one. */
 	identity?: string;
+	/** Check the base is still unchanged before capturing or restoring a forkable snapshot. */
+	snapshotIdentity?(): string;
 	/** The base reads as all zeros (ZeroBase): discarding a block deletes its record instead of storing zeros. */
 	zero?: boolean;
 	/** Block indices with content, ascending (SparseBase; used by exportParts). */
@@ -773,13 +946,13 @@ export class CowDisk implements BlockDevice {
 	#put(b: number, src: Uint8Array, at: number): void {
 		let blk = this.mem.get(b);
 		if (src.length === BLOCK) {
-			if (!blk || blk === ZERO || this.frozen.has(blk)) blk = new Uint8Array(BLOCK);
+			if (!blk || blk === ZERO || this.frozen.has(blk) || SHARED.has(blk)) blk = new Uint8Array(BLOCK);
 		} else if (blk === undefined) {
 			throw new Error("internal: partial put of a block not in memory");
 		} else if (blk === ZERO) {
 			blk = new Uint8Array(BLOCK);
-		} else if (this.frozen.has(blk)) {
-			blk = blk.slice(); // an in-flight save holds the old buffer
+		} else if (this.frozen.has(blk) || SHARED.has(blk)) {
+			blk = new Uint8Array(blk); // an in-flight save or a snapshot holds the old buffer (a copy, also for a Buffer)
 		}
 		blk.set(src, at);
 		this.mem.set(b, blk);
@@ -904,6 +1077,64 @@ export class CowDisk implements BlockDevice {
 
 	// --- snapshots -----------------------------------------------------------
 
+	/** Identity of the base needed by a forkable snapshot. The overlay carries the writes. */
+	forkSnapshotState(): DiskSnapshotState {
+		if (this.store) throw new Error("forkable snapshots require an in-memory CowDisk without a store");
+		if (this.base instanceof HttpBase && !this.base.validator) throw new Error("forkable snapshots need an HTTP base opened in strict mode with a validator");
+		const name = this.base.snapshotIdentity?.() ?? this.base.identity;
+		if (!name) throw new Error("its base image has no identity to check on restore");
+		return { name, identity: `fork base ${name} size=${this.size}`, gen: 0 };
+	}
+
+	/**
+	 * At the kernel's consistent point: share the overlay's blocks with the
+	 * snapshot instead of copying them. Only the block map is copied; each
+	 * buffer is marked shared, so the next write to its block, here or in a
+	 * fork, copies that one block first.
+	 */
+	forkSnapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
+		const state = this.forkSnapshotState();
+		const overlay = new Map(this.mem);
+		for (const v of overlay.values()) if (v !== ZERO) SHARED.add(v);
+		return { state: { ...state, overlay }, done: Promise.resolve() };
+	}
+
+	/**
+	 * Check a snapshot's overlay against this disk without changing it: the
+	 * blocks to load with loadSnapshotOverlay(). A Buffer (Node) is copied
+	 * once, since its slice() would not copy. Throws on an invalid overlay.
+	 */
+	checkSnapshotOverlay(overlay: ReadonlyMap<number, Uint8Array>): Map<number, Uint8Array> {
+		if (!(overlay instanceof Map)) throw new Error("invalid snapshot disk overlay");
+		if (this.store) throw new Error("forkable snapshots require an in-memory CowDisk without a store");
+		if (this.busy.size) throw new Error("a write to the disk is in flight");
+		const blocks = new Map<number, Uint8Array>();
+		for (const [b, v] of overlay) {
+			if (!Number.isSafeInteger(b) || b < 0 || b * BLOCK >= this.size || !(v instanceof Uint8Array) || (v.length !== BLOCK && v.length !== 0))
+				throw new Error("invalid block in snapshot disk overlay");
+			blocks.set(b, !v.length ? ZERO : Object.getPrototypeOf(v) === Uint8Array.prototype ? v : new Uint8Array(v));
+		}
+		return blocks;
+	}
+
+	/**
+	 * Restore a snapshot's overlay into this disk, in place: its blocks become
+	 * the snapshot's, and writes it had before are dropped. The disk keeps its
+	 * options and stays the caller's object. It shares the buffers with the
+	 * snapshot until it writes their blocks, so the snapshot can be restored
+	 * again. `blocks` comes from checkSnapshotOverlay().
+	 */
+	loadSnapshotOverlay(blocks: ReadonlyMap<number, Uint8Array>): void {
+		this.mem.clear();
+		// As a fresh disk with these blocks: unwritten since the snapshot (a plain snapshot then sees only the blocks).
+		this.gen = 0;
+		this.#sealed = true;
+		for (const [b, blk] of blocks) {
+			if (blk !== ZERO) SHARED.add(blk);
+			this.mem.set(b, blk);
+		}
+	}
+
 	snapshotState(): DiskSnapshotState {
 		if (this.persistent) {
 			const name = this.store!.name ?? "store";
@@ -1001,11 +1232,20 @@ export interface DistroHeader {
 
 const HEADER_MAGIC = "KWDISTRO";
 
-/** The total size in a 206 response's Content-Range. */
-const totalOf = (r: Response): number | undefined => {
-	const m = /\/(\d+)\s*$/.exec(r.headers.get("content-range") ?? "");
-	return m ? Number(m[1]) : undefined;
-};
+/**
+ * The total size in a 206 response to a Range request for [start, end),
+ * after checking that its Content-Range is that interval (cut at the end of
+ * the image), so that no other part of the image is kept as this one.
+ */
+function rangeSize(r: Response, start: number, end: number, url: string): number {
+	const header = r.headers.get("content-range");
+	const m = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(header ?? "");
+	const size = Number(m?.[3]);
+	if (r.status === 206 && m && Number.isSafeInteger(size) && size > start &&
+		Number(m[1]) === start && Number(m[2]) === Math.min(end, size) - 1) return size;
+	void r.body?.cancel().catch(() => {});
+	throw new Error(`${url}: range ${start}-${end - 1}: HTTP ${r.status}, Content-Range ${header ?? "missing"}`);
+}
 
 /** The distro header at offset 0 of an image, or null (none, another version, or another size than `size`). */
 export function readDistroHeader(head: Uint8Array, size?: number): DistroHeader | null {
@@ -1025,16 +1265,25 @@ export function readDistroHeader(head: Uint8Array, size?: number): DistroHeader 
 export interface HttpBaseOptions {
 	/** Fetch granularity (power of two), default 256 KiB. */
 	chunkSize?: number;
-	/** Largest single Range request, default 4 MiB. */
+	/**
+	 * Largest Range request after the prefetch, default 4 MiB. With
+	 * `cacheTurns` it is also the size of the aligned blocks that each have
+	 * a URL of their own (a block is floor(maxRequest / chunkSize) chunks):
+	 * a lazy run, a read-ahead window and a background piece each stay in
+	 * one block (the prefetch keeps the image's URL and can span several).
+	 */
 	maxRequest?: number;
 	/**
 	 * Read-ahead for sequential readers: a read that misses right after
 	 * chunks already here (or on their way) also fetches the chunks after
 	 * it, in a separate request, four chunks at first and doubling while the
 	 * reader keeps up, up to this many bytes; the next window is asked for
-	 * once the reader is halfway into the last one. Chunks arrive streamed,
-	 * so a read waits only for its own bytes, and a failed read-ahead only
-	 * leaves its chunks to lazy reads. Default 4 MiB; 0 or false: off.
+	 * once the reader is halfway into the last one (with `cacheTurns`, a
+	 * window stops at the end of its block, and one right after the read's
+	 * own range, in its block, comes in that range's request). Chunks
+	 * arrive streamed, so a read waits only for its own bytes, and a failed
+	 * read-ahead only leaves its chunks to lazy reads. Default 4 MiB; 0 or
+	 * false: off.
 	 */
 	readAhead?: number | false;
 	/**
@@ -1044,6 +1293,20 @@ export interface HttpBaseOptions {
 	 * images' blocks. Default false.
 	 */
 	strict?: boolean;
+	/**
+	 * Hold ranges to the image's size only, never to the ETag or
+	 * Last-Modified open() saw, also with `strict` (which then checks the
+	 * size alone), and use the HTTP cache in its default mode (`no-store`
+	 * for a request that goes around it, `cacheTurns`). For hosts
+	 * whose edge nodes give one file different validators: GitHub Pages'
+	 * ETag is its unpack time, which can differ by a second between nodes,
+	 * so a range from another node failed although its bytes were the same.
+	 * A changed image of the same size then goes unnoticed (safe when the
+	 * URL names one build, such as a content hash in the file name), and the
+	 * image's identity (snapshots, saved overlays) leaves the validator out.
+	 * Default false.
+	 */
+	ignoreValidator?: boolean;
 	/**
 	 * Fetch the first `prefetch` bytes right after open(), in one streaming
 	 * request (the image's size: one plain GET of the whole image, which
@@ -1060,11 +1323,31 @@ export interface HttpBaseOptions {
 	 * runs one of them; a guest that never does fetches none of it),
 	 * in sequential streamed pieces of `maxRequest` bytes, one at a time, so
 	 * a read waits at most for its own bytes of the piece in flight and
-	 * fetches chunks of a later piece itself. Not with the browser's Save-Data
+	 * fetches chunks of a later piece (or of one waiting for its turn,
+	 * `cacheTurns`) itself. Not with the browser's Save-Data
 	 * set. Default: what the image's distro header says, unless `prefetch`
 	 * is false; false: nothing.
 	 */
 	background?: number | false;
+	/**
+	 * Browsers: take turns on the HTTP cache. Chrome lets one request at a
+	 * time use a URL's cache entry: the others wait for its response
+	 * headers, and a range that joins an entry while another is written into
+	 * it can make Chrome drop the entry. With this, one request at a time
+	 * uses it: a lazy or read-ahead range asked meanwhile skips the cache
+	 * (`cache: "no-store"`, still checked like any other), and the prefetch
+	 * and background pieces wait for their turn. And each aligned block of
+	 * `maxRequest` bytes goes to the image's URL with `?kwb=<block>` (a
+	 * fragment stays last), an entry of its own, so that ranges in
+	 * different blocks are fetched and cached at once; the opening request
+	 * and the prefetch keep the image's URL. Not for a URL with a query of
+	 * its own (a signed one, fetched as it is) or one that is not http(s)
+	 * (blob:, data:): one entry then. So the server, and a cache in front of
+	 * it keyed on the whole URL, must answer `?kwb=<n>` as the file itself.
+	 * Default false: every request uses the cache and the image's URL, as on
+	 * Node (which has no HTTP cache); js/web's HTTP disks turn it on.
+	 */
+	cacheTurns?: boolean;
 	/** Host diagnostics (a failed prefetch); default console.warn. */
 	log?: (msg: string) => void;
 }
@@ -1074,7 +1357,7 @@ export interface HttpBaseStats {
 	/** Requests (open()'s probe included) and the bytes they brought. */
 	requests: number;
 	bytes: number;
-	/** Range requests made for reads (not the probe, the prefetch or read-ahead). */
+	/** Range requests made for reads (not the probe, the prefetch or read-ahead; one that also brings a read-ahead window counts here and in aheadRequests). */
 	lazyRequests: number;
 	/** The prefetch: its size (0: none), the bytes it brought, and how it went. */
 	prefetch: number;
@@ -1117,39 +1400,39 @@ export class HttpBase implements DiskBase {
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
 	 * background tier waits for its turn (HttpBaseOptions.background).
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, prefetch, background, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log }: HttpBaseOptions = {}): Promise<HttpBase> {
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
 		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-		const cr = r.headers.get("content-range");
-		const m = cr && /\/(\d+)\s*$/.exec(cr);
-		if (r.status !== 206 || !m) {
+		if (r.status !== 206) {
 			void r.body?.cancel().catch(() => {});
 			throw new Error(`${url}: server does not support Range requests`);
 		}
+		const size = rangeSize(r, 0, chunkSize, url);
 		const head = new Uint8Array(await r.arrayBuffer());
 		const b = new HttpBase();
 		b.url = url;
-		b.size = Number(m[1]);
+		b.size = size;
 		if (log) b.log = log;
-		const validator = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
+		const validator = ignoreValidator ? "" : r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
 		b.identity = `${url} ${b.size} ${validator}`;
 		if (strict) b.validator = validator;
 		b.#seen = validator;
+		b.#cacheTurns = cacheTurns;
 		b.chunkSize = chunkSize;
 		b.maxChunks = Math.max(1, Math.floor(maxRequest / chunkSize));
+		// Block URLs (cacheTurns): http(s) or relative, without a query of its own.
+		const path = url.split("#", 1)[0]!;
+		if (cacheTurns && !path.includes("?") && (/^https?:/i.test(path) || !/^[a-z][a-z\d+.-]*:/i.test(path))) {
+			b.#block = b.maxChunks;
+			b.#urlParts = [path, url.slice(path.length)];
+		}
 		b.#aheadMax = readAhead ? Math.max(1, Math.floor(readAhead / chunkSize)) : 0;
 		b.stats.requests++;
 		b.stats.bytes += head.length;
-		if (head.length === Math.min(chunkSize, b.size)) {
-			let c0 = head;
-			if (c0.length < chunkSize) {
-				c0 = new Uint8Array(chunkSize);
-				c0.set(head);
-			}
-			b.chunks.set(0, c0);
-		}
+		// A body of another length than its Content-Range is not kept (read again lazily).
+		if (head.length === Math.min(chunkSize, b.size)) b.#put(0, head);
 		b.header = readDistroHeader(head, b.size);
 		const n = prefetch === false ? 0 : Math.min(b.size, Math.max(0, prefetch ?? b.header?.prefetch ?? 0));
 		const boot = n > 0 ? b.#prefetch(n, validator) : Promise.resolve();
@@ -1168,9 +1451,10 @@ export class HttpBase implements DiskBase {
 			w.go();
 		}
 		const waits: Promise<void>[] = [];
+		const runs: [number, number][] = [];
 		let runStart = -1, miss = -1;
 		const flushRun = (end: number) => {
-			if (runStart >= 0) waits.push(this.#fetchRun(runStart, end));
+			if (runStart >= 0) runs.push([runStart, end]);
 			runStart = -1;
 		};
 		for (let c = c0; c <= c1; c++) {
@@ -1179,10 +1463,19 @@ export class HttpBase implements DiskBase {
 			if (p) { flushRun(c); waits.push(p); continue; }
 			if (runStart < 0) runStart = c;
 			if (miss < 0) miss = c;
-			if (c - runStart + 1 >= this.maxChunks) flushRun(c + 1);
+			if (c - runStart + 1 >= this.maxChunks || (c + 1) % this.#block === 0) flushRun(c + 1);
 		}
 		flushRun(c1 + 1);
-		if (this.#aheadMax) this.#readAhead(miss, c1);
+		const ahead = this.#aheadMax ? this.#readAhead(miss, c1) : null;
+		// cacheTurns: a window right after the last run, in its block, comes in its request (one turn, not two).
+		const last = runs.at(-1);
+		const fold = !!(this.#cacheTurns && ahead && last && ahead[0] === last[1]
+			&& ahead[1] <= Math.min(last[0] + this.maxChunks, this.#blockEnd(last[0])));
+		for (const [a, e] of runs) {
+			this.#fetchRun(a, fold && e === last![1] ? ahead![1] : e, e);
+			for (let c = a; c < e; c++) waits.push(this.pending.get(c)!);
+		}
+		if (ahead && !fold) this.#fetchRun(ahead[0], ahead[1], ahead[0]);
 		const assemble = () => {
 			if (c0 === c1) {
 				const s = off - c0 * cs;
@@ -1215,34 +1508,89 @@ export class HttpBase implements DiskBase {
 	#seen = "";
 
 	/**
-	 * Fetch a part of the image, from the browser's HTTP cache if it has it,
-	 * without asking the server again: open() already did, and `ok` holds
-	 * the response to that validator (#check). A cached copy that fails (it
-	 * is of another build of the image) is fetched again from the server.
-	 * Without a validator nothing could tell a stale copy, so the cache
-	 * mode is the browser's default.
+	 * Fetch a part of the image at `url`. With `cached` (the request has its
+	 * turn, #tryTurn), from the browser's HTTP cache if it has it, without
+	 * asking the server again: open() already did, and `ok` holds the
+	 * response to that validator (#check). A cached copy that fails (it is of
+	 * another build of the image) is fetched again from the server. Without
+	 * a validator nothing could tell a stale copy, so the cache mode is the
+	 * browser's default. Without `cached`: around the cache (`no-store`).
 	 */
-	async #get(headers: Record<string, string> | undefined, ok: (r: Response) => void): Promise<Response> {
+	async #get(url: string, headers: Record<string, string> | undefined, ok: (r: Response) => void, cached: boolean): Promise<Response> {
 		const init: RequestInit = headers ? { headers } : {};
-		if (!this.#seen) {
-			const r = await fetch(this.url, init);
+		if (!cached || !this.#seen) {
+			const r = await fetch(url, cached ? init : { ...init, cache: "no-store" });
 			ok(r);
 			return r;
 		}
-		const cached = await fetch(this.url, { ...init, cache: "force-cache" });
+		const c = await fetch(url, { ...init, cache: "force-cache" });
 		try {
-			ok(cached);
-			return cached;
+			ok(c);
+			return c;
 		} catch {}
-		const r = await fetch(this.url, { ...init, cache: "reload" });
+		const r = await fetch(url, { ...init, cache: "reload" });
 		ok(r);
 		return r;
 	}
 
-	/** Read-ahead (HttpBaseOptions.readAhead): the largest window in chunks (0: off), the chunk after the last window (-1: none) and its size. */
+	/**
+	 * A turn on `url`'s HTTP cache entry (HttpBaseOptions.cacheTurns): the
+	 * function that ends it, to call once the body is read or cancelled, or
+	 * null while another request has it (go around the cache). Without
+	 * cacheTurns every request has one.
+	 */
+	#tryTurn(url: string): (() => void) | null {
+		if (!this.#cacheTurns) return () => {};
+		if (this.#busy.has(url)) return null;
+		this.#busy.set(url, []);
+		return this.#holdTurn(url);
+	}
+
+	/** The turn on `url` once the requests before have ended theirs (#tryTurn returned null). */
+	#waitTurn(url: string): Promise<() => void> {
+		return new Promise((go) => this.#busy.get(url)!.push(() => go(this.#holdTurn(url))));
+	}
+
+	/** The end of a turn on `url` just taken: hands it to the next waiter, or frees it. Ends once. */
+	#holdTurn(url: string): () => void {
+		let held = true;
+		return () => {
+			if (!held) return;
+			held = false;
+			const next = this.#busy.get(url)!.shift();
+			if (next) next();
+			else this.#busy.delete(url);
+		};
+	}
+
+	/** cacheTurns: the URLs a request has the turn on (#tryTurn), each with the streams waiting for it. */
+	#cacheTurns = false;
+	#busy = new Map<string, (() => void)[]>();
+
+	/** cacheTurns: chunks per block with a URL of its own (Infinity: none), and the image's URL without and with its fragment. */
+	#block = Infinity;
+	#urlParts = ["", ""];
+
+	/** The URL of the block chunk `c` is in: the image's with `?kwb=<block>` (before a fragment), or the image's. */
+	#blockUrl(c: number): string {
+		return this.#block === Infinity ? this.url : `${this.#urlParts[0]}?kwb=${Math.floor(c / this.#block)}${this.#urlParts[1]}`;
+	}
+
+	/** The chunk after the block chunk `c` is in (Infinity: no blocks). */
+	#blockEnd(c: number): number {
+		return (Math.floor(c / this.#block) + 1) * this.#block;
+	}
+
+	/**
+	 * Read-ahead (HttpBaseOptions.readAhead): the largest window in chunks
+	 * (0: off), the chunk after the last window (-1: none), the size it was
+	 * asked with (the next one doubles it) and the size it got (cut at a
+	 * chunk here or the end of its block; the halfway mark).
+	 */
 	#aheadMax = 0;
 	#aheadEnd = -1;
 	#aheadWin = 0;
+	#aheadLen = 0;
 
 	/**
 	 * After a read of chunks up to `last` that fetched from chunk `miss` on
@@ -1250,37 +1598,41 @@ export class HttpBase implements DiskBase {
 	 * way starts a window after the read (or, when the reader caught up with
 	 * the last window, a window twice its size); a read halfway into the last
 	 * window asks for the next one, twice its size. A window stops before a
-	 * chunk that is here or on its way, and at the end of the image.
+	 * chunk that is here or on its way, at the end of its block (cacheTurns)
+	 * and at the end of the image. Returns the window [from, to) to fetch
+	 * (read() asks for it), or null.
 	 */
-	#readAhead(miss: number, last: number): void {
+	#readAhead(miss: number, last: number): [number, number] | null {
 		const max = this.#aheadMax;
 		let from: number, win: number;
 		if (miss > 0 && (this.chunks.has(miss - 1) || this.pending.has(miss - 1))) {
 			win = Math.min(max, miss === this.#aheadEnd ? this.#aheadWin * 2 : 4);
 			from = last + 1;
-		} else if (miss < 0 && last < this.#aheadEnd && last >= this.#aheadEnd - Math.ceil(this.#aheadWin / 2)) {
+		} else if (miss < 0 && last < this.#aheadEnd && last >= this.#aheadEnd - Math.ceil(this.#aheadLen / 2)) {
 			win = Math.min(max, this.#aheadWin * 2);
 			from = this.#aheadEnd;
-		} else return;
-		const n = Math.ceil(this.size / this.chunkSize);
+		} else return null;
+		const n = Math.min(Math.ceil(this.size / this.chunkSize), this.#blockEnd(from));
 		let to = from;
 		while (to < n && to - from < win && !this.chunks.has(to) && !this.pending.has(to)) to++;
-		if (to === from) return;
+		if (to === from) return null;
 		this.#aheadEnd = to;
 		this.#aheadWin = win;
-		void this.#fetchRun(from, to, true);
+		this.#aheadLen = to - from;
+		return [from, to];
 	}
 
 	/**
 	 * Fetch chunks [c0, c1) in one Range request, streamed: each chunk is
-	 * kept, and its readers resume, as soon as its bytes are in. If the
-	 * request fails, a read's chunks reject (the guest gets EIO), while a
-	 * read-ahead's (`ahead`) settle without data, so that their reads fetch
-	 * them lazily; the returned promise never rejects for a read-ahead.
+	 * kept, and its readers resume, as soon as its bytes are in (a reader
+	 * waits on its chunks in `pending`). Chunks from `aheadFrom` on are
+	 * read-ahead. If the request fails, a read's chunks reject (the guest
+	 * gets EIO), while read-ahead chunks settle without data, so that their
+	 * reads fetch them lazily.
 	 */
-	#fetchRun(c0: number, c1: number, ahead = false): Promise<void> {
+	#fetchRun(c0: number, c1: number, aheadFrom: number): void {
 		const cs = this.chunkSize;
-		const start = c0 * cs, end = Math.min(this.size, c1 * cs);
+		const start = c0 * cs, end = Math.min(this.size, c1 * cs), aheadAt = Math.min(end, aheadFrom * cs);
 		const settle = new Map<number, { p: Promise<void>; ok: () => void; fail: (e: unknown) => void }>();
 		for (let c = c0; c < c1; c++) {
 			let ok!: () => void, fail!: (e: unknown) => void;
@@ -1294,20 +1646,19 @@ export class HttpBase implements DiskBase {
 			if (!s) return;
 			settle.delete(c);
 			if (this.pending.get(c) === s.p) this.pending.delete(c);
-			if (err === undefined || ahead) s.ok();
+			if (err === undefined || c >= aheadFrom) s.ok();
 			else s.fail(err);
 		};
-		const what = `${ahead ? "read-ahead" : "range"} ${start}-${end - 1}`;
+		const what = `${aheadFrom === c0 ? "read-ahead" : "range"} ${start}-${end - 1}`;
+		const url = this.#blockUrl(c0), turn = this.#tryTurn(url);
 		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-		return (async () => {
-			this.stats.requests++;
-			if (ahead) this.stats.aheadRequests++;
-			else this.stats.lazyRequests++;
-			const r = await this.#get({ range: `bytes=${start}-${end - 1}` }, (r) => {
-				if (r.status !== 206) throw new Error(`${this.url}: ${what}: HTTP ${r.status}`);
-				if (this.validator !== null || this.#seen)
-					this.#check(r, totalOf(r) ?? -1, what, this.validator ?? this.#seen);
-			});
+		this.stats.requests++;
+		if (aheadFrom > c0) this.stats.lazyRequests++;
+		if (aheadFrom < c1) this.stats.aheadRequests++;
+		void (async () => {
+			const r = await this.#get(url, { range: `bytes=${start}-${end - 1}` }, (r) => {
+				this.#check(r, rangeSize(r, start, end, this.url), what, this.validator ?? this.#seen);
+			}, turn !== null);
 			if (!r.body) throw new Error(`${this.url}: ${what}: no response body`);
 			reader = r.body.getReader();
 			let pos = start, c = c0, cur = new Uint8Array(cs), fill = 0;
@@ -1323,22 +1674,27 @@ export class HttpBase implements DiskBase {
 					o += k;
 					if (fill === cs || pos + o === end) {
 						this.#put(c, fill === cs ? cur : cur.subarray(0, fill));
-						done(c++);
+						// Holding a turn, the last chunk settles once it has ended (below): its reader may ask next.
+						if (pos + o < end || !(this.#cacheTurns && turn)) done(c);
+						c++;
 						cur = new Uint8Array(cs);
 						fill = 0;
 					}
 				}
+				this.stats.aheadBytes += Math.max(0, pos + value.length - Math.max(pos, aheadAt));
 				pos += value.length;
 				this.stats.bytes += value.length;
-				if (ahead) this.stats.aheadBytes += value.length;
 			}
 			if (pos !== end) throw new Error(`${this.url}: ${what}: short range read`);
+			turn?.();
+			done(c1 - 1);
 		})().catch((e: unknown) => {
 			void reader?.cancel().catch(() => {});
+			turn?.();
 			const err = e ?? new Error(`${this.url}: ${what} failed`);
-			for (const c of [...settle.keys()]) done(c, err);
-			if (!ahead) throw err;
-			this.log(`[host] ${this.url}: ${what} failed (${(e as Error)?.message ?? e}); reading lazily`);
+			const left = [...settle.keys()];
+			for (const c of left) done(c, err);
+			if (left.some((c) => c >= aheadFrom)) this.log(`[host] ${this.url}: ${what} failed (${(e as Error)?.message ?? e}); reading ${aheadFrom > c0 ? "its read-ahead part " : ""}lazily`);
 		});
 	}
 
@@ -1361,7 +1717,7 @@ export class HttpBase implements DiskBase {
 		const whole = n >= this.size;
 		this.stats.prefetch = whole ? this.size : Math.min(this.size, Math.ceil(n / this.chunkSize) * this.chunkSize);
 		this.stats.prefetchState = "running";
-		return this.#stream(0, n, validator, "prefetch", (k) => { this.stats.prefetchBytes += k; }).then(() => {
+		return this.#stream(this.url, 0, n, validator, "prefetch", (k) => { this.stats.prefetchBytes += k; }).then(() => {
 			this.stats.prefetchState = "done";
 		}, (e: unknown) => {
 			this.stats.prefetchState = "failed";
@@ -1372,8 +1728,9 @@ export class HttpBase implements DiskBase {
 	/**
 	 * The background tier (HttpBaseOptions.background): [from, to) once
 	 * `boot` (the prefetch) has settled and a read() has asked for a chunk
-	 * of it, in pieces of maxChunks chunks, one after the other, from
-	 * `from`. A failed piece ends it (what is left is read lazily).
+	 * of it, in pieces of maxChunks chunks (cacheTurns: ending at block
+	 * ends), one after the other, from `from`. A failed piece ends it (what
+	 * is left is read lazily).
 	 */
 	async #background(from: number, to: number, validator: string, boot: Promise<void>): Promise<void> {
 		this.stats.background = to;
@@ -1388,8 +1745,11 @@ export class HttpBase implements DiskBase {
 		this.stats.backgroundState = "running";
 		const piece = this.maxChunks * this.chunkSize;
 		try {
-			for (let a = from; a < to; a += piece)
-				await this.#stream(a, Math.min(to, a + piece), validator, "background", (k) => { this.stats.backgroundBytes += k; });
+			for (let a = from; a < to;) {
+				const e = Math.min(to, a + piece, this.#blockEnd(Math.floor(a / cs)) * cs);
+				await this.#stream(this.#blockUrl(Math.floor(a / cs)), a, e, validator, "background", (k) => { this.stats.backgroundBytes += k; });
+				a = e;
+			}
 			this.stats.backgroundState = "done";
 		} catch (e) {
 			this.stats.backgroundState = "failed";
@@ -1398,30 +1758,23 @@ export class HttpBase implements DiskBase {
 	}
 
 	/**
-	 * Fetch [start, end) in one request, streamed: each chunk is kept as soon
-	 * as its bytes are in, and reads of a chunk not in yet wait for it. The
-	 * request starts at the first chunk not here and ends after the last one
+	 * Fetch [start, end) in one request to `url`, streamed: each chunk is
+	 * kept as soon as its bytes are in, and reads of a chunk not in yet wait
+	 * for it. With cacheTurns it first waits for its turn on the cache
+	 * (#waitTurn), and reads meanwhile fetch their own chunks. The request then
+	 * starts at the first chunk not here and ends after the last one
 	 * (nothing missing: no request); chunks in between that are here or on
-	 * their way are left as they are. [0, size): a plain GET (no Range
-	 * header). Every response is checked like a lazy range (size, and the
-	 * validator whether strict or not: a cached copy of another image must
-	 * not mix in). A failure rejects and settles the chunks that did not
-	 * arrive without data, so their reads fall back to lazy ranges.
+	 * their way are left as they are. [0, size): a plain GET (no Range header). Every response is
+	 * checked like a lazy range (size, and the validator whether strict or
+	 * not: a cached copy of another image must not mix in). A failure
+	 * rejects and settles the chunks that did not arrive without data, so
+	 * their reads fall back to lazy ranges.
 	 */
-	async #stream(start: number, end: number, validator: string, what: string, count: (n: number) => void): Promise<void> {
+	async #stream(url: string, start: number, end: number, validator: string, what: string, count: (n: number) => void): Promise<void> {
 		const cs = this.chunkSize, whole = start === 0 && end >= this.size;
-		let c0 = Math.floor(start / cs), c1 = Math.ceil(Math.min(end, this.size) / cs);
-		if (!whole) {
-			while (c0 < c1 && (this.chunks.has(c0) || this.pending.has(c0))) c0++;
-			while (c1 > c0 && (this.chunks.has(c1 - 1) || this.pending.has(c1 - 1))) c1--;
-		}
-		if (c0 >= c1) return;
+		// Free: taken at once, so that the prefetch's chunks are pending when open() returns.
+		const release = this.#tryTurn(url) ?? await this.#waitTurn(url);
 		const settle = new Map<number, () => void>();
-		for (let c = c0; c < c1; c++) {
-			if (this.chunks.has(c) || this.pending.has(c)) continue;
-			const p = new Promise<void>((resolve) => settle.set(c, resolve));
-			this.pending.set(c, p);
-		}
 		const done = (c: number) => {
 			const s = settle.get(c);
 			if (!s) return;
@@ -1429,20 +1782,30 @@ export class HttpBase implements DiskBase {
 			this.pending.delete(c);
 			s();
 		};
-		const from = whole ? 0 : c0 * cs, to = whole ? this.size : Math.min(this.size, c1 * cs);
 		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 		try {
+			let c0 = Math.floor(start / cs), c1 = Math.ceil(Math.min(end, this.size) / cs);
+			if (!whole) {
+				while (c0 < c1 && (this.chunks.has(c0) || this.pending.has(c0))) c0++;
+				while (c1 > c0 && (this.chunks.has(c1 - 1) || this.pending.has(c1 - 1))) c1--;
+			}
+			if (c0 >= c1) return;
+			for (let c = c0; c < c1; c++) {
+				if (this.chunks.has(c) || this.pending.has(c)) continue;
+				const p = new Promise<void>((resolve) => settle.set(c, resolve));
+				this.pending.set(c, p);
+			}
+			const from = whole ? 0 : c0 * cs, to = whole ? this.size : Math.min(this.size, c1 * cs);
 			this.stats.requests++;
-			const r = await this.#get(whole ? undefined : { range: `bytes=${from}-${to - 1}` }, (r) => {
+			const r = await this.#get(url, whole ? undefined : { range: `bytes=${from}-${to - 1}` }, (r) => {
 				if (whole) {
 					if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
 					const len = r.headers.get("content-encoding") ? null : r.headers.get("content-length");
 					this.#check(r, len === null ? undefined : Number(len), "GET", validator);
 				} else {
-					if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
-					this.#check(r, totalOf(r) ?? -1, `${what} ${from}-${to - 1}`, validator);
+					this.#check(r, rangeSize(r, from, to, this.url), `${what} ${from}-${to - 1}`, validator);
 				}
-			});
+			}, true);
 			if (!r.body) throw new Error("no response body");
 			reader = r.body.getReader();
 			let pos = from, cur = new Uint8Array(cs), fill = 0;
@@ -1460,7 +1823,7 @@ export class HttpBase implements DiskBase {
 					if (fill === cs || at === to) {
 						const c = Math.floor((at - 1) / cs);
 						if (!this.chunks.has(c)) this.#put(c, fill === cs ? cur : cur.subarray(0, fill));
-						done(c);
+						if (at < to || !this.#cacheTurns) done(c);   // with a turn, the last one once it has ended (finally)
 						cur = new Uint8Array(cs);
 						fill = 0;
 					}
@@ -1474,6 +1837,7 @@ export class HttpBase implements DiskBase {
 			void reader?.cancel().catch(() => {});
 			throw e;
 		} finally {
+			release();
 			for (const c of [...settle.keys()]) done(c);
 		}
 	}

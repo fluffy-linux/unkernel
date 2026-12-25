@@ -5,7 +5,7 @@
 // (no npm dependencies; see lib.mjs).
 //
 //   node web/test/headless.mjs [--dev] [--chrome /path/to/chrome]
-//        [--shots DIR] [--only desktop,mobile,nojspi,fetch404,modfail,lowmem] [--lan-ip A.B.C.D] [--verbose]
+//        [--shots DIR] [--only NAME,...] [--lan-ip A.B.C.D] [--verbose]
 //
 // Runs against the built output (web/.output, `pnpm build:web` first), or
 // with --dev against the Vite dev server.
@@ -35,6 +35,7 @@
 //             SDK falls back to 128 MiB and the default image still boots to the shell
 //             and runs a command. (kwtest is not in release bundles, which
 //             the built page runs.)
+//   term-find, term-resize, term-resume: terminal integration (terminals.mjs).
 // Layout checks (nothing overflows or overlaps) run at both viewports. The
 // page is the desktop (components/App.tsx): #desktop with the windows, the
 // key bar (#keys) and the Dock (#dock) below it, the top bar (#topbar) over
@@ -46,9 +47,9 @@ import { mkdirSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import path from "node:path";
 import { findChrome, opt, openPage as open, sleep, startServer } from "./lib.mjs";
+import { terminalScenarios } from "./terminals.mjs";
 
 const shots = opt("shots", path.join(process.env.TMPDIR ?? tmpdir(), "unkernel-shots"));
-const only = opt("only", "desktop,mobile,nojspi,fetch404,modfail,lowmem").split(",");
 mkdirSync(shots, { recursive: true });
 
 function lanIp() {
@@ -405,8 +406,10 @@ const scenarios = {
 		console.log(`  state=${r.state} (${r.label}), allocated ${r.mem} MiB`);
 		if (r.state !== "running" || r.mem !== 128) throw new Error(`unexpected: ${JSON.stringify(r)}`);
 	},
+	...terminalScenarios(`http://127.0.0.1:${port}/`),
 };
 
+const only = opt("only", Object.keys(scenarios).join(",")).split(",");
 let failed = 0;
 try {
 	console.log(`chrome: ${chromePath}\nserver: ${server.kind}, http://127.0.0.1:${port}/ (LAN ${lan ?? "none found"})\nscreenshots: ${shots}`);

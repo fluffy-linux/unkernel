@@ -221,7 +221,7 @@ pub fn kind(comptime h: ops.H, gen: Gen, opt: Opt) !void {
             T.cpu.priv.a64.excl_val2 != Rf.cpu.priv.a64.excl_val2) bad = true;
         // What was decoded and compiled.
         const arena = T.cpu.opArena(ops.Op);
-        for (&T.cpu.priv.blocks) |*b| {
+        for (T.cpu.blocks()) |*b| {
             if (b.pc == std.math.maxInt(u64)) continue;
             const o = arena[b.op..][0..b.n];
             var u: usize = 0;

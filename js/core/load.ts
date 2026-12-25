@@ -43,6 +43,28 @@ export interface LoadOptions {
 	 * without one, or a compiled Module, is used as it is.
 	 */
 	smp?: boolean;
+	/**
+	 * Options for a download's fetch(). `cache`, its HTTP cache mode, is the
+	 * only one so far. Default "no-cache": the browser may keep the file, but
+	 * asks the server whether it changed on every load, so a file rebuilt in
+	 * place under the same URL is fetched again. "default" follows the
+	 * server's caching headers: no request at all while a response is fresh
+	 * (immutable, or within its max-age), right for a URL that changes with
+	 * the content.
+	 */
+	fetch?: FetchInit;
+}
+
+/** Options for a download's fetch() (LoadOptions.fetch, CreateKernelOptions.kernelFetch): only `cache` so far. */
+export type FetchInit = Pick<RequestInit, "cache">;
+
+/**
+ * The fetch options of a kernel's download (CreateKernelOptions.kernelFetch):
+ * as given, with `cache` defaulting to "default" for the platform's bundled
+ * kernel (no `kernel`) and to "no-cache" for one the caller names.
+ */
+export function kernelFetchOf(opts: { kernel?: unknown; kernelFetch?: FetchInit }): FetchInit {
+	return { cache: opts.kernelFetch?.cache ?? (opts.kernel == null ? "default" : "no-cache") };
 }
 
 /** Why loading or booting failed: the step that failed. */
@@ -81,6 +103,24 @@ function toU8(src: ArrayBuffer | ArrayBufferView): Uint8Array {
 
 const isGzip = (b: Uint8Array) => b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b;
 
+/**
+ * The error for a kernel download whose first bytes are markup (`<` after
+ * a BOM and white space) rather than Wasm's or gzip's magic, or undefined.
+ * A dev server answers a file it does not have with its index.html, and
+ * Vite's dev server before Vite 8 pre-bundles the package into
+ * node_modules/.vite/deps/, where `new URL("./unkernel.wasm",
+ * import.meta.url)` names no file.
+ */
+function htmlPageError(head: Uint8Array, url: string): BootError | undefined {
+	let i = head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf ? 3 : 0;
+	while (i < head.length && (head[i] === 0x20 || head[i] === 0x09 || head[i] === 0x0a || head[i] === 0x0d)) i++;
+	if (head[i] !== 0x3c) return undefined;
+	const hint = /\/\.vite\/deps\//.test(url)
+		? `Vite's dependency optimizer moved unkernel away from unkernel.wasm: add "unkernel" to optimizeDeps.exclude in the Vite config, or use Vite 8 or later`
+		: "a server's answer for a file it does not have?";
+	return new BootError("download", `${url ? `${url} is` : "The kernel's bytes are"} an HTML page, not the kernel: ${hint}`);
+}
+
 /** `bytes` gunzipped if they are gzip (by the magic), else `bytes`. */
 export async function gunzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
 	if (!isGzip(bytes)) return bytes;
@@ -90,9 +130,10 @@ export async function gunzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
 
 /**
  * `r` with its body gunzipped if it starts with gzip's magic (streamed),
- * else as it is; with `headers`. It reads the first chunk to tell.
+ * else as it is; with `headers`. It reads the first chunk to tell, and
+ * rejects with htmlPageError() for a page.
  */
-async function gunzipBody(r: Response, headers: HeadersInit): Promise<Response> {
+async function gunzipBody(r: Response, headers: HeadersInit, url: string): Promise<Response> {
 	if (!r.body) return new Response(r.body, { status: r.status, headers });
 	const reader = r.body.getReader();
 	let head = new Uint8Array(0);
@@ -103,6 +144,11 @@ async function gunzipBody(r: Response, headers: HeadersInit): Promise<Response> 
 		n.set(head);
 		n.set(c.value, head.length);
 		head = n;
+	}
+	const page = htmlPageError(head, url);
+	if (page) {
+		await reader.cancel(page).catch(() => {});
+		throw page;
 	}
 	const body = new ReadableStream<Uint8Array>({
 		start(c) { if (head.length) c.enqueue(head); },
@@ -123,10 +169,10 @@ function expectedLength(r: Response): number {
 		(r.headers.get("content-encoding") ? 0 : r.headers.get("content-length"))) || 0;
 }
 
-async function fetchOk(url: URL | string, signal?: AbortSignal): Promise<Response> {
+async function fetchOk(url: URL | string, signal?: AbortSignal, init?: FetchInit): Promise<Response> {
 	let r: Response;
 	try {
-		r = await fetch(url, { cache: "no-cache", signal });
+		r = await fetch(url, { cache: init?.cache ?? "no-cache", signal });
 	} catch (e) {
 		throw new BootError("download", `Network error fetching ${url}: ${(e as Error).message}`, { cause: e });
 	}
@@ -184,7 +230,7 @@ function withProgress(r: Response, url: string, opts: LoadOptions, headers?: Hea
  * is unknown (0).
  */
 export async function download(url: URL | string, opts: LoadOptions = {}): Promise<Uint8Array> {
-	const r = await fetchOk(url, opts.signal);
+	const r = await fetchOk(url, opts.signal, opts.fetch);
 	return readResponse(r, String(url), opts);
 }
 
@@ -217,8 +263,10 @@ export async function loadKernelModule(src: KernelSource, opts: LoadOptions = {}
 	const checkAborted = () => {
 		if (opts.signal?.aborted) throw new BootError("download", "aborted", { cause: opts.signal.reason });
 	};
-	const compile = async (bytes: Uint8Array) => {
+	const compile = async (bytes: Uint8Array, url = "") => {
 		checkAborted();
+		const page = htmlPageError(bytes.subarray(0, 64), url);
+		if (page) throw page;
 		try {
 			bytes = await gunzipBytes(bytes);
 		} catch (e) {
@@ -243,17 +291,17 @@ export async function loadKernelModule(src: KernelSource, opts: LoadOptions = {}
 	let r: Response;
 	if (isLocation(src)) {
 		const local = opts.readFile?.(src);
-		if (local) return compile(await local);
-		r = await fetchOk(src, opts.signal);
+		if (local) return compile(await local, String(src));
+		r = await fetchOk(src, opts.signal, opts.fetch);
 	} else {
 		r = src;
 	}
 	const url = r.url || (isLocation(src) ? String(src) : "");
-	if (opts.smp || typeof WebAssembly.compileStreaming !== "function" || !r.body) return compile(await readResponse(r, url, { ...opts, what: "kernel" }));
+	if (opts.smp || typeof WebAssembly.compileStreaming !== "function" || !r.body) return compile(await readResponse(r, url, { ...opts, what: "kernel" }), url);
 	// Progress counts the bytes as they arrive (a .wasm.gz's, against its Content-Length).
 	const [counted, readError] = withProgress(r, url, { ...opts, what: "kernel" });
 	try {
-		return await WebAssembly.compileStreaming(await gunzipBody(counted, WASM_HEADERS));
+		return await WebAssembly.compileStreaming(await gunzipBody(counted, WASM_HEADERS, url));
 	} catch (e) {
 		if (e instanceof BootError) throw e;
 		if (opts.signal?.aborted) throw new BootError("download", "aborted", { cause: opts.signal.reason });

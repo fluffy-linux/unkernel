@@ -519,6 +519,30 @@
 }
 :root[data-term-theme="dark"] .wm-body[data-app="terminal"] { background: #000; }
 :root[data-term-theme="light"] .wm-body[data-app="terminal"] { background: #fff; }
+/* Whole rows, so that scrolled to the bottom the screen starts at its first row and not at a slice
+   of the history row above it. Not on touch devices, where wterm insets the grid for the on-screen
+   keyboard. */
+@media (pointer: fine) { #workspace .wterm { height: round(down, 100%, var(--term-row-height)); } }
+/* The find bar (termfind.ts), over the top right of the terminal's window. */
+.term-find {
+	position: absolute; top: 6px; right: 14px; z-index: 5; display: flex; align-items: center; gap: 2px;
+	padding: 3px 4px; border: 1px solid rgb(255 255 255 / 12%); border-radius: 6px;
+	background: rgb(20 20 20 / 92%); box-shadow: 0 4px 16px rgb(0 0 0 / 45%);
+	font: 12px var(--font-mono); color: var(--color-fg, #ededed);
+	& input { width: 16ch; padding: 2px 6px; border: 0; border-radius: 4px; background: rgb(255 255 255 / 8%); color: inherit; font: inherit; outline: none; }
+	& input:focus-visible { box-shadow: 0 0 0 1px var(--color-accent); }
+	& .term-find-count { min-width: 5ch; padding: 0 4px; text-align: right; color: rgb(255 255 255 / 50%); }
+	& button { width: 22px; height: 22px; border-radius: 4px; color: rgb(255 255 255 / 60%); }
+	& button:hover { background: rgb(255 255 255 / 10%); color: #fff; }
+}
+:root[data-term-theme="light"] .term-find {
+	border-color: rgb(0 0 0 / 12%); background: rgb(255 255 255 / 95%); box-shadow: 0 4px 16px rgb(0 0 0 / 18%); color: #24292f;
+	& input { background: rgb(0 0 0 / 6%); }
+	& .term-find-count { color: rgb(0 0 0 / 50%); }
+	& button { color: rgb(0 0 0 / 55%); }
+	& button:hover { background: rgb(0 0 0 / 8%); color: #000; }
+}
+#app.mobile .term-find input { font-size: 16px; } /* iOS zooms into a smaller field (below) */
 /* A Terminal window's content is glass, focused or not: the desktop and the
    windows behind show through the terminal, blurred. Only the content: the
    border, the title bar and the tab strip stay solid. Not maximized ones

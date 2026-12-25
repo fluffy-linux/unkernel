@@ -148,6 +148,8 @@ export const ShuffleIcon = ({ size = 16, ...p }: P) => <Icon size={size} {...p}>
 export const PinIcon = (p: P) => <Icon {...p}><path d="M9 4h6l-1 6 3 3H7l3-3-1-6ZM12 13v7" /></Icon>;
 /** An arrow out of a box: open in a new tab (the Browser). */
 export const ExternalIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><path d="M14 4h6v6M20 4l-9 9" /><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10" /></Icon>;
+/** A magnifier in the others' weight: find in a terminal (the shortcuts HUD). */
+export const FindIcon = (p: P) => <Icon {...p}><circle cx="11" cy="11" r="6.5" /><path d="m20 20-4.4-4.4" /></Icon>;
 /** A magnifier: the launcher's search field (a little heavier than the rest). */
 export const SearchIcon = ({ size = 14, className }: P) => (
 	<svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true" className={className}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>

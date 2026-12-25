@@ -15,7 +15,7 @@ break. Longer topics are in `.agents/kernel/`:
 ## Tree and patch workflow
 
 `vendor/src/linux-wasm-kernel` is a git tree on branch `kw-arm64-user`:
-base `5c986616994` (Linux v7.3.8 from kernel.org) plus one commit per
+base `87b69755cfd` (Linux v7.4 from kernel.org) plus one commit per
 patch in `kernel/patches/linux/`, applied in the order of its `series`
 file. On a fresh clone build.sh (`prepare_kernel_tree`) creates the
 branch with `git am` on a shallow fetch (`git fetch --deepen=100` for
@@ -26,10 +26,9 @@ the series has patches.
 `arch/wasm` grew from Joel Severin's linux-wasm series (`joelseverin/linux`,
 branch `wasm-7.0`); nothing is fetched from that fork. The first two
 patches (the arch panic hook, modpost on Wasm) are his as they were, and
-the arch patch, which keeps about a quarter of its lines from his port,
-names him in a `Co-developed-by` trailer (keep it when rewording that
-patch). The virtio-gpu damage-clip backports keep their upstream author,
-the BPF arena patch is Greg Bell's (from unLAB), the FUSE readdir patch
+the `arch/wasm:` patches, which keep about a quarter of their lines from
+his port, name him in a `Co-developed-by` trailer where they have such
+lines (keep it when rewording them). The BPF arena patch is Greg Bell's (from unLAB), the FUSE readdir patch
 is minchenlee's, a patch from another contributor keeps its author too
 (its `From:` line), and every other patch
 is Pooya Parsa's (set `user.name` and `user.email` in the kernel tree,
@@ -38,45 +37,56 @@ so new commits are too).
 ```sh
 cd vendor/src/linux-wasm-kernel
 git commit -a          # a new patch, or `git commit --fixup X` and then
-                       # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 5c986616994
+                       # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 87b69755cfd
 cd ../../..
 kernel/build.sh kernel
 kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and series
 ```
 
 - One patch per piece, in this order: generic changes (Joel's two, stock
-  LLVM, the mm changes (`VMALLOC_FLAT`, FUSE readdir replies of one page
+  LLVM, kallsyms's `nm` for a vmlinux that is not ELF, the mm changes (`VMALLOC_FLAT`, FUSE readdir replies of one page
   with it, percpu-km with it, BPF arena
-  maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
-  for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
-  device filters only), 9p `metatimeout`, the kthread park
+  maps left out with it, erofs's lz4 through a bounce buffer with it,
+  packet rings without a vmalloc fallback with it, zram's table from
+  `alloc_contig_pages()` with it,
+  the `folio_ref_add()` skip, `drop_caches()` for callers in the
+  kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
+  device filters only), 9p `metatimeout` and
+  the clunks reclaim leaves to a work item, the kthread park
   points, the cgroup freezer's trap left for a park cycle, the random
   vmfork reseed, the sched, cpuset fork, kthread,
-  workqueue and csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
+  workqueue and csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the fair server of a CPU
+  brought up after boot, the switch for NET_DEVMEM, the
   configurable default conntrack hash size and number of dummy
   devices, the switches for
   DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
-  damage-clip backports and capset wait); the arch (everything in
-  `arch/wasm` but its configs, with hvc_wasm: UP and SMP, the arm64 user
-  ABI, parking and snapshots, pc sampling); each driver, with its SMP
+  capset wait); the arch (everything in
+  `arch/wasm` but its configs, with hvc_wasm), as the `arch/wasm:` patches
+  in `arch-wasm/`, one per area (build, low-level headers, host interface,
+  page tables, kwemu and TLB, uaccess, the arm64 user ABI in five, tasks,
+  interrupts and time, SMP, parking and snapshots, pc sampling, the
+  console); each driver, with its SMP
   part (kwblk, kwnet, kwfb, kwinput, sysrq, kwsnd, kwcam, kwvsock, kwshm,
   kwvirtio, kwserial, kwbt, kwusb); and last `kw_defconfig` with `kw_smp.config`.
 - A fix or an extension of a piece is a `git commit --fixup` of its patch,
-  autosquashed: an arch, arm64 or kwemu ABI change is a fixup of `wasm:
-  add the Wasm (WebAssembly) architecture`, a config change one of `wasm:
+  autosquashed: an arch change is a fixup of the `arch/wasm:` patch
+  that adds the file (each file is in exactly one of them:
+  `git log --oneline --diff-filter=A -- FILE`; a change across areas is
+  one fixup per patch), a config change one of `wasm:
   add kw_defconfig`. A new piece (a driver, a generic change) is a new
   patch placed with its kind, with a kernel-style subject (`wasm: ...`);
   its config options go in the `kw_defconfig` patch. Each patch need not
   build on its own; the whole series must. Keep the commit messages
   describing what the patch does now, not how it got there.
 - The export is deterministic so that a change shows only in the patch
-  it changes: file names without numbers (the order is `series`), a zero
+  it changes: file names without numbers (the order is `series`; a subject that
+  starts with `arch/wasm: ` puts the patch in `arch-wasm/`), a zero
   commit hash, no git version signature and no `index` lines, with the
   diff options fixed whatever the git config says. Rewording a subject
   renames its file. `export-patches.sh --check TREE BASE..HEAD DIR` exits
   1 when DIR is not the export.
 - To check that the series applies to a clean base:
-  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 5c986616994 && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
+  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 87b69755cfd && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
   built with `KSRC=/path/x KOUT=vendor/build/kernel-x kernel/build.sh kernel`.
 - Kbuild runs the toolchain through
   `kernel/tools/fake-llvm/llvm-wrapper.py` (`LLVM=` is the wrapper,
@@ -93,7 +103,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 | SMP: CPU bring-up, `kw_host_call()`; IPIs; waits | `arch/wasm/kernel/smp.c`, `irq.c`, `wait.c` |
 | WASI wrappers, `wasi_ptr()` | `arch/wasm/kernel/wasi.c` |
 | sync IRQ | `arch/wasm/kernel/sync.c` |
-| kwemu glue, ABI check, `kw_cpu_storage` | `arch/wasm/mm/tlb.c` |
+| kwemu glue, ABI check, `kw.cache=`, `kw_cpu_alloc()` | `arch/wasm/mm/tlb.c` |
 | software uaccess and the fault path | `arch/wasm/mm/fault.c` |
 | flat vmalloc | `mm/vmalloc-flat.c` (`CONFIG_VMALLOC_FLAT`) |
 | arm64 syscall table | `arch/wasm/kernel/Makefile.syscalls`, `syscall_table.c` |
@@ -112,7 +122,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 4. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 9. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -123,16 +133,58 @@ a patch re-export.
   release whose number is not this one (web.md, The page's kernel).
 - ISA extensions: `kw_cpu_init` enables every one kwemu implements; `tlb.c`
   then calls `kw_isa_init()` (cpu.c), which calls `kw_set_isa()` once with
-  what `kw.isa=` leaves on and advertises exactly the set it returns.
+  what `kw.isa=` leaves on (by default every feature but FP16, arm64 user
+  ABI) and advertises exactly the set it returns.
   `kw_set_isa()` drops all decoded code, so it is for boot only.
 - `kw_host_reset()` is for a restored snapshot (`__kw_resume`, and each
   other CPU's `kw_secondary_restart()` on SMP): the memory
   belongs to a new module instance, so kwemu forgets its JIT slots without
   `kw_host_jit_free`, asks `kw_host_jit_caps` again and drops all decoded
   code.
-- `KW_CPU_SIZE` is 9 MiB, reserved statically (`kw_cpu_storage`), so it
-  comes out of guest RAM; about 28 KiB of it is spare with the JIT
-  (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
+- A `struct kw_cpu` is what `kw.cache=MiB` on the command line says, from
+  `KW_CPU_SIZE` (9 MiB) to `KW_CPU_SIZE_MAX` (24 MiB; `tlb.c`,
+  `kw_cpu_size`; another value is ignored with a `kw.cache:` message; the
+  SDK's `codeCacheMiB`, the CLI's `--code-cache`). Without one it is
+  `KW_CPU_SIZE_MAX`, or `KW_CPU_SIZE` where the reserves of all CPUs (15
+  MiB each) are more than an eighth of the memory that is free at boot
+  (`kw_cache_default()`: 1 CPU below about 140 MiB, 4 below 500, 8 below
+  980). `setup_arch()` takes every CPU's from memblock, and
+  `kw_cpu_init()` gets the size: kwemu's caches of decoded and compiled
+  code start with what `KW_CPU_SIZE` holds and take what is beyond it
+  when the guest needs it (kwemu.md, Interpreter machinery, Cache size).
+  `/proc/cpuinfo` has each CPU's current size (`kw cache`, from
+  `cpu->cache_size`).
+  **Lending the reserve** (`tlb.c`, `kw_cache_lend()`; `select CMA`):
+  while a CPU's caches can still grow, the whole pageblocks between
+  `KW_CPU_SIZE` and the last 64 KiB of its struct (kwemu's tags) are a
+  CMA area (`kwcacheN`; `CMA_AREAS` is `NR_CPUS` in `kw_smp.config`), so
+  the page allocator uses them for movable pages (page cache, anonymous
+  memory; not slab or page tables, hence the eighth above) and MemTotal
+  counts them: a CPU that never grows costs 256 KiB, not 15 MiB
+  (MemTotal at 512 MiB: 504,852 kB on 1 CPU and 474,616 on 4, against
+  505,132 and 475,656 before; 2026-12-20). The CPU has `cache_hold` set,
+  so kwemu sets `cache_ask` instead of growing; `user_mode_loop()` sees
+  it after `kw_run()` (`kw_cache_ask()`), and a work item takes the area
+  with `cma_alloc()`, which drops the clean page cache in it and
+  migrates the rest, and clears `cache_hold`: the next compile that is
+  due grows. Nothing is taken while the area is more than an eighth of
+  `MemAvailable` (118 MiB: the caches only save time, and a guest that
+  short of memory needs the 15 MiB more), and a take fails when a page
+  of the area cannot move right then (a folio under I/O); the caches
+  then stay as they are, and a request a second or more later tries
+  again. kwemu keeps `Grow.due` across `kw_host_reset()`, so a snapshot
+  taken between the take and the growth loses neither.
+  Pageblocks are 256 KiB on UP too for this (`kw_defconfig`; config.md).
+  Measured 2026-12-20 at 512 MiB with memory full of page cache and 127
+  MiB of anonymous memory (`MemFree` 4 to 8 MiB, `CmaFree` 0), sqlite3.c
+  on 1 CPU and a Lua build on 4, where every CPU grew: the work item ran
+  0.03 to 0.25 ms after the request and took the 14.75 MiB in 2 to 27
+  ms (15 takes, 10 of them timed, none failed), the object files were
+  the same as without, and nothing was killed. With 81 MiB available a
+  CPU asked and stayed at 9 MiB, and the build finished.
+  About 9 KiB of `KW_CPU_SIZE` is spare with the JIT, whose
+  emission state (8 KiB, jitcore.zig `EmitArea`) lives there rather than
+  on the 16 KiB kernel stack (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
   time through translate-c.
 - kwemu has no allocator and no globals: all state is in `struct kw_cpu`
   and `struct kw_regs`, which the kernel owns. The atomics build (SMP
@@ -174,7 +226,7 @@ a patch re-export.
   part of the ABI version (a host takes a missing `flags` argument of
   `compile` as 0), and the kernel never calls them. Only a kwemu built with
   `-Dkwemu-jit=true` (build.sh's default; `KWEMU_JIT=0` leaves it out)
-  imports them, and it then owns 1024 stub functions in the kernel's
+  imports them, and it then owns 4096 stub functions in the kernel's
   exported `__indirect_function_table` (kwemu.md; a64/jit.md). A host
   that returns 0 from `kw_host_jit_caps` gets the interpreter only.
 
@@ -186,7 +238,12 @@ a patch re-export.
   guest ISA (`_PAGE_PROT_NONE` = G, arch/riscv's swap format), in 4 levels
   with the P4D folded; kwemu walks them like hardware.
 - vmalloc returns direct-mapped memory (`mm/vmalloc-flat.c`), so `vmap()`
-  of scattered pages returns NULL (nothing in this config hits that).
+  of scattered pages returns NULL (FUSE readdir and erofs's lz4 avoid it
+  with VMALLOC_FLAT; nothing else in this config hits it). It is a
+  kmalloc: at most 4 MiB, in one free block (zram takes its table, 16
+  bytes a page, from `alloc_contig_pages()` instead), and its pages have
+  no refcount, so `vm_insert_page()` refuses them (packet rings do not
+  fall back to it).
   There is no `VMAP_STACK` and no stack guard; per-cpu memory is
   `percpu-km`. Kernel stacks are 16 KiB shadow stacks; overflow is not
   detected.
@@ -282,6 +339,7 @@ kernel registers nothing for it; any other throws when called (a trap).
   the kernel image or the bounce buffer.
 
 **`unkernel`**: `wasm_switch_to`, `wasm_snapshot_point` (parking.md),
+`wasm_sync_begin` and `wasm_sync_end` (the sync IRQ's work item; devices.md),
 `wasm_init_flag`, `wasm_cpu_count`, `wasm_cpu_start` (also from a
 restored snapshot's `__kw_resume()`, which the host answers with
 `kw_secondary_resume`) and `wasm_stack_drop` (SMP kernels only),
@@ -317,8 +375,11 @@ Node's `node:wasi`.
   CPU 0), bt = 14 (kwbt: packets received,
   room to send, a controller attached or detached; on SMP also another
   CPU's sends for CPU 0).
-  Bits without a handler are cleared and
-  ignored. SMP adds a word per CPU and IPI bits 24-27
+  A bit taken before its driver has a handler is cleared and marked
+  pending in its `irq_desc`; `request_irq()` (or `enable_irq()`) raises
+  it again on CPU 0 (`wasm_irq_retrigger()`, irq.c), so a snapshot asked
+  for while the kernel boots waits for kwparkd instead of being lost.
+  SMP adds a word per CPU and IPI bits 24-27
   (smp.md).
 - The timer is a one-shot deadline, checked against the host monotonic
   clock.
@@ -333,7 +394,11 @@ Node's `node:wasi`.
   Otherwise a loop of cheap syscalls never sees a timer tick and is never
   preempted (apt busy-polls dpkg's status pipe with `pselect()` after EOF,
   and dpkg would never run again).
-- While user code is busy, the kernel yields to the host every 20 ms.
+  The slice is also cut to end about when the CPU's timer expires (traps.c,
+  `kw_slice_cut()`).
+- While user code is busy, or while a task loops in the kernel
+  (`kw_cond_resched_poll()`, on UP and on CPU 0 of SMP), the kernel yields
+  to the host at most every 20 ms.
   After idle and after a yield it sets the console bit itself when stdin is
   readable, for hosts that never write `wasm_host_irqs`.
 - Every slice end reads the monotonic clock (`clock_time_get`) before
@@ -356,7 +421,8 @@ A second build of the same tree (`kw_smp.config`, `kernel/build.sh smp`):
 one module instance per CPU in its own host thread on one shared memory.
 **A task moves to another CPU only where its JSPI stack can be dropped**:
 a user task on its way to user mode, a kthread at a restart point. Device
-imports answer on CPU 0 only. Details: [kernel/smp.md](kernel/smp.md).
+imports answer on CPU 0 only, except kwblk's reads of a disk the host
+marks `KWBLK_F_ANY_CPU`. Details: [kernel/smp.md](kernel/smp.md).
 
 ## arm64 user ABI
 
@@ -388,32 +454,49 @@ MTE, PAC, BTI, GCS or POE.
   with an fpsimd_context record (FPSR, FPCR, V0..V31) and the null
   terminator in `__reserved`, and a frame record {x29, x30} above it that
   x29 points to; no ESR record. x30 is `sa_restorer` when SA_RESTORER is
-  set (musl and glibc always set it), else the `[sigpage]` page (`mov x8,
-  #139; svc #0`). sigreturn checks the records as arm64 does (one FPSIMD
+  set (musl always sets it), else the `[sigpage]` page (`mov x8, #139;
+  svc #0`), which is where glibc's handlers return: its `sigaction()`
+  sets no restorer of its own. A debugger's breakpoint in `[sigpage]` goes
+  to the process's own copy. sigreturn checks the records as arm64 does (one FPSIMD
   record of the right size, ESR ignored, anything else invalid), keeps
   NZCV of pstate, refuses a non-EL0t mode, and masks FPCR and FPSR to the
   bits kwemu keeps.
 - Features (cpu.c): AT_HWCAP is FP | ASIMD | CPUID (kwemu answers the ID
   registers; `KW_HWCAP_CPUID`) | the KW_ISA_* features `kw_set_isa()`
   enabled: AES, PMULL, SHA1, SHA2, CRC32 (HWCAP bits 3 to 7), LSE
-  (HWCAP_ATOMICS, bit 8, listed as `atomics`), SHA3 (bit 17), SHA512 (bit
-  21). The `/proc/cpuinfo` `Features` line lists the same names in HWCAP
-  order, with arm64's other fields for kwemu's MIDR_EL1 (implementer 0x00,
-  architecture 8, variant 0x0, part 0x000, revision 0) and BogoMIPS from
-  `loops_per_jiffy` (2000.00). User space picks code paths from these
-  (OpenSSL reads AT_HWCAP), so nothing beyond what kwemu runs is listed: no
-  SVE, SM3/SM4, FP16 arithmetic, RNG, PAC or BTI.
+  (HWCAP_ATOMICS, bit 8, listed as `atomics`), FP16 (HWCAP_FPHP and
+  HWCAP_ASIMDHP, bits 9 and 10, listed as `fphp` and `asimdhp`, one kwemu
+  feature: `fp16` also names it in `kw.isa=`, and either name turns both
+  on or off), JSCVT (bit 13), LRCPC
+  (HWCAP_LRCPC, bit 15, and HWCAP_ILRCPC, bit 26, listed as `lrcpc` and
+  `ilrcpc`: one KW_ISA_* bit for LDAPUR/STLUR, ID_AA64ISAR1_EL1.LRCPC = 2),
+  SHA3 (bit 17), DOTPROD (HWCAP_ASIMDDP, bit 20, listed as `asimddp`;
+  `dotprod` also names it in `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
+  the same names in HWCAP order, with arm64's other fields for kwemu's
+  MIDR_EL1 (implementer 0x00, architecture 8, variant 0x0, part 0x000,
+  revision 0) and BogoMIPS from `loops_per_jiffy` (2000.00). User space
+  picks code paths from these (OpenSSL reads AT_HWCAP), so nothing beyond
+  what kwemu runs is listed: no SVE, SM3/SM4, RNG, PAC or BTI.
 - `kw.isa=` masks features for A/B measurements and bisecting: a comma
   list applied left to right; `armv8` turns every optional feature off,
-  `-aes` one off, `+aes` (or `aes`) one back on; the names are the Features
-  line's (`lse` also names `atomics`). kwemu keeps SHA512 only with SHA2,
-  so `-sha2` turns both off. A masked feature raises SIGILL like an
-  unimplemented instruction. Every feature kwemu implements starts on.
+  `-aes` one off, `+aes` (or `aes`) one back on; the names are the
+  Features line's (`lse` also names `atomics`, `dotprod` names `asimddp`,
+  `fp16` names `fphp`).
+  kwemu keeps SHA512 only with SHA2, so `-sha2` turns both off; `lrcpc`
+  and `ilrcpc` are one feature, so either turns both off. A masked
+  feature raises SIGILL like an unimplemented instruction. Every feature
+  kwemu implements starts on except FP16, which stays off until it is
+  measured (kwemu runs half precision as interpreter calls, and glibc,
+  BLAS, ML runtimes or JS engines may take FP16 paths from HWCAP_FPHP or
+  HWCAP_ASIMDHP that would then run slower): `kw.isa=+fp16` turns it on
+  (`--append "kw.isa=+fp16"` with js/cli.ts). Off, `fphp` and `asimdhp`
+  are not listed, ID_AA64PFR0_EL1 reads 0x11, FPCR.FZ16 is RES0 and every
+  FP16 instruction raises SIGILL.
 - Address space: user page tables keep the Sv48 format, and TASK_SIZE is
   1 << 48 (256 TiB), arm64's 48-bit VA: all four levels' index bits, with
   no sign-extended upper half (kwemu faults any address at or above
   1 << 48), so large reservations such as .NET's 256 GiB GC regions range
-  and Ladybird's 4 TiB GC cage fit. kwemu has no top-byte-ignore, so tagged pointers fault (SIGSEGV),
+  and Ladybird's 4 TiB GC cage fit. kwemu ignores the top byte of branch targets and of the pc `kw_run` enters with, as TBI0 would, so only tagged data pointers fault (SIGSEGV),
   and there is no tagged address ABI (`PR_SET_TAGGED_ADDR_CTRL`).
   Randomisation is Linux's default (`randomize_va_space` 2); the base's
   `/init` turns it off unless `kw.aslr=1` (kernel/guest.md). Without it
@@ -437,7 +520,7 @@ MTE, PAC, BTI, GCS or POE.
   of 1, a stepped SVC reported at its exit); no hardware breakpoints or
   watchpoints. The kernel's writes into user code (POKETEXT,
   `/proc/PID/mem`) flush the page (`flush_icache_user_page`, tlb.c). No
-  modules, swap or kallsyms (config.md).
+  modules or kallsyms, and swap only on zram (config.md).
   A wasm trap in the kernel ends the session.
 
 ## Two builds: wasm64 and lowered
@@ -459,7 +542,8 @@ was no faster). The bundle, the page, the CLI's
 default and `createKernel()` use it; `vmlinux` stays the build input and
 the reference (`--kernel vendor/build/kernel/vmlinux`). `lower` is
 required: `wasm-opt` is `$WASM_OPT`, then `vendor/toolchain/binaryen`
-(build.sh fetches Binaryen 133 there), then `PATH`, and must know
+(build.sh fetches Binaryen 134.a there), then `PATH`, and must be version
+134+ (earlier versions drop `atomic.fence` under `-O2`) with
 `--table64-lowering`.
 
 ## Two kernels: UP and SMP
@@ -499,7 +583,7 @@ the quick loop and never builds SMP.
   `kernel/tools/fake-llvm`, the zig version and the JIT and stats options)
   and `_TIMESTAMP` (the newest author date on the tree, which a fresh `git
   am` reproduces), unless the environment sets them. The banner reads
-  `Linux version 7.3.8+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
+  `Linux version 7.4.0+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
   [SMP] <date>`. A snapshot is matched to its kernel by `linux_banner`, so
   every build whose module may differ needs another banner; a different
   clang or wasm-ld changes it through the compiler line. Libraries given as

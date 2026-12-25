@@ -133,6 +133,10 @@ function attachWorkspace(el: HTMLElement | null): void {
 	detach = el ? attachEl(core, el) : null;
 }
 
+/** Dispatched on document when an edge resize starts and ends. */
+export const WM_RESIZE = "kw-wm-resize";
+export interface WmResize { id: string; on: boolean }
+
 /** The WM's operations (see core/wm.ts). startMove and startResize follow a pointerdown (React's or the DOM's). */
 export const wm = {
 	open: core.open, close: core.close, remove: core.remove, focus: core.focus, minimize: core.minimize,
@@ -140,7 +144,10 @@ export const wm = {
 	/** Move it with the pointer (the title bar; xdg_toplevel.move); Esc puts it back. done(moved): false for a tap. */
 	startMove: (id: string, e: Press, done?: (moved: boolean) => void): void => { followMove(core, id, e, done); },
 	/** Resize it from an edge or corner with the pointer (xdg_toplevel.resize). */
-	startResize: (id: string, edge: Edge, e: Press): void => { followResize(core, id, edge, e); },
+	startResize: (id: string, edge: Edge, e: Press): void => {
+		const resizing = (on: boolean) => document.dispatchEvent(new CustomEvent<WmResize>(WM_RESIZE, { detail: { id, on } }));
+		if (followResize(core, id, edge, e, () => resizing(false))) resizing(true);
+	},
 	snap: core.snap, snapKey: core.snapKey, fitTile: core.fitTile,
 	setArea: core.setArea, setCompact: core.setCompact, attachWorkspace, reportSize: core.reportSize,
 	get: core.get,

@@ -34,6 +34,8 @@ export interface Command {
 	keys?: readonly string[];
 	/** Key combos that run it without the prefix (Combo: "Ctrl+Shift+KeyO", "Meta+KeyK"), in the order the chrome shows them. */
 	combos?: readonly Combo[];
+	/** Whether a combo takes the key. Keys after the prefix still run the command. */
+	comboWhen?(): boolean;
 	/** Left out of bindings(); its keys still run it. */
 	hidden?: boolean;
 	/** Why it cannot run now, or null: then run() is not called and the registry's onUnavailable() is. */
@@ -145,7 +147,7 @@ export function createCommands(options: CommandsOptions = {}): CommandRegistry {
 		state$: $, register, get, list, run, bindings, bind,
 		keyFor: (id) => get(id)?.keys?.[0],
 		byKey: (key) => list().find((c) => c.keys?.includes(key)),
-		byCombo: (e) => list().find((c) => c.combos?.some((k) => matchCombo(k, e))),
+		byCombo: (e) => list().find((c) => c.combos?.some((k) => matchCombo(k, e)) && (c.comboWhen?.() ?? true)),
 	};
 }
 

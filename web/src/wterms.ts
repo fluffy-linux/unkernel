@@ -55,7 +55,7 @@
 //   shows that it ended.
 // - Each has its own size, its Terminal window's box (shared by its tabs;
 //   hidden ones keep it, since they are hidden with visibility): wterm
-//   refits to it, and it goes to the shell with resize() (SIGWINCH).
+//   refits to it when the drag ends and sends resize() to the shell (SIGWINCH).
 // - A tty N one (opened without a name) shows the program in the
 //   foreground of its terminal as its tab's title (vim, top) while it is
 //   not the shell itself. Every second while such a terminal runs, one
@@ -67,6 +67,8 @@ import { APPLE, keyFor, PREFIX } from "./keys.ts";
 import { KW, type TerminalInfo, type TerminalsApi } from "./kw.ts";
 import { PtyError, type KernelHandle, type Pty } from "./sdk.ts";
 import { isHeld, ui$ } from "./store.ts";
+import { writePtyOutput } from "./termreplay.ts";
+import { WM_RESIZE, type WmResize } from "./wm.ts";
 import { FX_END } from "./wmfx.ts";
 import {
 	addTab, CONSOLE_WIN, currentTerminal, isTabShown, MAX_TERMINALS, removeTab, selectTab, setCurrent, setTermHooks, setTerms, showTab,
@@ -90,14 +92,41 @@ const FG_MS = 1000;
 const FG_SH = 'for p; do t=; c=; read -r s 2>/dev/null </proc/$p/stat && { set -- ${s##*\\) }; t=$6; }; ' +
 	'[ "$t" -gt 0 ] 2>/dev/null && [ "$t" != "$p" ] && read -r c 2>/dev/null </proc/$t/comm; echo "$c"; done';
 
+/**
+ * While a window's edge is dragged (wm.ts WM_RESIZE), keep its terminal box
+ * (.term-stack) at its size, so that the grids, and the programs in them
+ * (SIGWINCH), change once, when it is let go: a program that redraws its
+ * whole screen on every SIGWINCH lags behind a live drag.
+ * Two drags of one window (touch) hold it until both end.
+ */
+function holdDuringDrags(): void {
+	const drags = new Map<string, number>();
+	document.addEventListener(WM_RESIZE, (e) => {
+		const { id, on } = (e as CustomEvent<WmResize>).detail;
+		const n = (drags.get(id) ?? 0) + (on ? 1 : -1);
+		if (n > 0) drags.set(id, n);
+		else drags.delete(id);
+		const box = document.getElementById(`win-${id}`)?.querySelector<HTMLElement>(".term-stack");
+		if (!box) return;
+		if (on && n === 1) {
+			const cs = getComputedStyle(box);
+			box.style.width = cs.width;
+			box.style.height = cs.height;
+		} else if (n <= 0) box.style.width = box.style.height = "";
+	});
+}
+
 /** wterm's font: it takes the row height from --term-row-height, not from the font, so set both, at wterm's own ratio. */
 export function setTermFont(el: HTMLElement, px: number): void {
 	el.style.setProperty("--term-font-size", `${px}px`);
 	el.style.setProperty("--term-row-height", `${Math.round(px * 1.2)}px`);
 }
 
-/** The options every terminal on the page has (the console's in boot.ts too). */
-export const TERM_OPTIONS = { scrollbackLines: 5000, cursorBlink: true } as const;
+/**
+ * The options every terminal on the page has (the console's in boot.ts too).
+ * Terminals render as DOM text: wterm's "webgl" renderer is not used.
+ */
+export const TERM_OPTIONS = { scrollbackLines: 5000, cursorBlink: true, renderer: "dom" } as const;
 
 /**
  * On Apple devices Ctrl-C is never copy (⌘C is), but wterm leaves it to the
@@ -224,6 +253,7 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 	const terms = new Map<number, OpenTerm>();
 	const el0 = opts.term0.element;
 	const current = currentTerminal;
+	holdDuringDrags();
 	const termOf = (n: number): WTerm | null => (n === 0 ? opts.term0 : terms.get(n)?.term ?? null);
 	/** The terminals' font size (setFont follows the setting). */
 	let fontPx = KW.config.fontSize;
@@ -362,13 +392,14 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 	/** Read the session's output for as long as it lasts (see the top of this file). */
 	async function pump(t: OpenTerm, s: Pty) {
 		const reader = s.output.getReader();
+		let history = s.replayBytes ?? 0;
 		let since = performance.now(), bytes = 0;
 		try {
 			for (;;) {
 				const r = await reader.read();
 				if (r.done) return;
 				if (t.gone) { void reader.cancel(); return; } // closed: discard the rest, so `ended` settles
-				t.term.write(r.value);
+				history = writePtyOutput(t.term, r.value, history);
 				bytes += r.value.length;
 				if (bytes >= SLICE_BYTES || performance.now() - since >= SLICE_MS) {
 					await yieldTask();

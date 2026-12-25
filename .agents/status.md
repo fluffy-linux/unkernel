@@ -174,11 +174,11 @@ Open:
    materialisation. Not worth revisiting: the compile threshold and heat
    policy, the block-table size, the interpreter's dispatch.
 2. **A64 features**: ARMv8.0-A with AES, PMULL, SHA1, SHA2, CRC32, LSE,
-   SHA512 and SHA3 is in (a64/isa.md, What is implemented). Not implemented: SVE/SME, SM3
-   and SM4, FP16 arithmetic, RNDR, later-architecture encodings (the
-   coverage tool lists what corpora use). The interpreter's AES is
-   bitsliced; compiled AES reads data-indexed tables, so it is not
-   constant-time on the host.
+   SHA512, SHA3, DOTPROD, LRCPC2 and FP16 is in (a64/isa.md, What is
+   implemented). Not implemented: SVE/SME, SM3 and SM4, RNDR,
+   later-architecture encodings (the coverage tool lists what corpora
+   use). The interpreter's AES is bitsliced; compiled AES reads
+   data-indexed tables, so it is not constant-time on the host.
 3. A cheaper data-TLB fast path, which also helps without the JIT.
 4. **Worker mode** (`createKernel({ worker: true })`, CLI `--worker`, page
    default where the page is cross-origin isolated, `?worker=0` off;
@@ -246,9 +246,12 @@ Open:
      scheduler's whim.
    - Device I/O is serialised on CPU 0 and pays two cross-thread wakeups
      per request from another CPU (kernel/smp.md, Devices; a synchronous
-     4 KiB O_DIRECT read took 80-90 µs from CPU 1 against 30-40 µs from
-     CPU 0, riscv64 guest, 2026-11-16); adaptive idle polling
-     (below) or completing on the submitting CPU would cut that.
+     4 KiB O_DIRECT read took 48-65 µs from CPU 1 against 16-19 µs from
+     CPU 0, aarch64 guest, 2026-12-01), except reads of a read-only image
+     file under Node, which the reading CPU's host serves itself
+     (`KWBLK_F_ANY_CPU`: 13-22 µs from CPU 1). Writable disks, browser
+     disks and the other devices still go through CPU 0; adaptive idle
+     polling (below) or completing on the submitting CPU would cut that.
    - Snapshots work on SMP with the CPU count they were saved with (a
      park cycle costs 13-15 ms under load, mostly a grace period in
      flight finishing; kernel/parking.md, SMP), also the page's Suspend
@@ -328,10 +331,11 @@ Open:
        the blocking waits of kernel/smp.md, Waiting for another CPU, with
        them pipe ping-pong 1.5-3x slower). Rebased onto the load
        study's patch 1 as `load/load-3-idle-poll.patch`.
-     - Rejected: `sched_fork_local=1` (a fork child starts on its
+     - Rejected: `sched_fork_local=1` (every fork child starts on its
        parent's CPU) made two parallel fork+exec loops on two CPUs take
-       0.65 s against 0.39; `smp_rmb()`/`smp_wmb()` as compiler barriers
-       hold only on x86-64 hosts.
+       0.65 s against 0.39 (the conditional `kw_fork_local=1` of
+       kernel/smp.md, Placement, replaced it); `smp_rmb()`/`smp_wmb()`
+       as compiler barriers hold only on x86-64 hosts.
 9. **Listening-port detection** for the preview chip and CLI
    auto-forward: a `kwtty ports` subcommand in C that re-reads
    `/proc/net/tcp` every 3 s (a stdin byte rescans at once) and prints
@@ -344,15 +348,16 @@ Open:
     `snapshot({ stop })`, `snapshot({ commit })` (stops only once the
     caller stored it) and `restore` (inline and in worker mode), the
     CLI's `{save=FILE}`, `{suspend=FILE}` and `--restore`, and the page's
-    Suspend and resume (web.md). A snapshot stays restorable only
-    while its disks are unchanged; vsock sessions and guest TCP
+    Suspend and resume (web.md). By default a snapshot stays restorable
+    while its disks are unchanged. `snapshot({ forkDisks: true })` captures
+    in-memory CowDisk overlays, restored independently on the same base
+    images. vsock sessions and guest TCP
     connections do not survive a restore (the guest's ends are reset), but
-    host file systems do, with their open files (in worker mode only with
-    `commit`: other worker-mode snapshots refuse while anything is
+    host file systems do, with their open files (in worker mode a
+    snapshot waits as one with `commit` does while anything is
     mounted). Next, roughly in order:
-    - **Rewind and fork**: restore one snapshot again after the disk moved
-      on, or several times. Needs the disk state frozen at the seal, e.g.
-      the CowDisk overlay frozen as a read-only layer under a new one.
+    - **Persistent disk forks**: retain versions of writable disk state
+      for backends that write to persistent storage.
     - **Fewer EBUSY refusals**: a job-control-stopped task (^Z) never
       parks, because `arch_do_signal_or_restart` keeps the restart state
       in locals (moving `retval`, `restart_addr` and `continue_addr` into
@@ -415,8 +420,8 @@ Open:
   off it a call that stores only the V registers read), LD1/ST1, LDP/STP
   of V registers, AES, PMULL, SHA1, SHA256 and SHA512 (vec.zig); the
   other generic ops (among them the scalar AdvSIMD FP forms, pairwise and
-  across-lanes FP, FMULX, FABD, FACGE/FACGT, the reciprocal estimates and
-  steps, vector FRINT*, the other vector FCVT* and, without fused multiply-adds, the 2D
+  across-lanes FP, FABD, FACGE/FACGT, the reciprocal estimates and
+  steps without fused multiply-adds, vector FRINT*, the other vector FCVT* and, without fused multiply-adds, the 2D
   FMLA/FMLS, and conversions)
   are calls of the reference interpreter through the kernel's function
   table, with the module's registers spilled around them (2026-11-24).

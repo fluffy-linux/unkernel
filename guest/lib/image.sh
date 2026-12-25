@@ -19,10 +19,8 @@
 #           and its extraction must equal STAGE (diff -r). Not
 #           -Eztailpacking together with -Efragments and -C131072: in
 #           erofs-utils 1.9.4 one file of Debian's (var/log/apt/eipp.log.xz,
-#           kept whole in the fragment) then reads back wrong. Not lz4 or
-#           lz4hc: on this kernel (flat vmalloc) reads of lz4-compressed
-#           files fail with ENOMEM, and lz4 images with -C do not mount;
-#           zstd works on the UP and SMP kernels. One algorithm per image: mkfs.erofs 1.9.4 crashes on
+#           kept whole in the fragment) then reads back wrong. zstd
+#           works on the UP and SMP kernels. One algorithm per image: mkfs.erofs 1.9.4 crashes on
 #           --compress-hints lines that name an algorithm index.
 #   ext4    mke2fs -d STAGE, then debugfs sets every inode's owner, mode and
 #           times from the stream (mktree.py --debugfs); no journal, no
@@ -360,8 +358,12 @@ distro_ext4() {
 	# Blocks: a first image with plenty of room tells how many the tree
 	# takes (mke2fs -d leaves all-zero blocks out, so the tree's own size
 	# says little), the second has that many plus $KW_EXT4_SLACK percent;
-	# should it not fit after all, a little more.
-	blocks=$(du -s -B4096 "$stage" | cut -f1)
+	# should it not fit after all, a little more. du counts the blocks the
+	# build's file system allocated, which compression (ZFS, btrfs) makes
+	# fewer, so the files' own sizes bound the first guess too.
+	blocks=$( { du -s -B4096 "$stage" | cut -f1
+		find "$stage" -type f -printf '%s\n' | awk '{ b += int(($1 + 4095) / 4096) } END { print b + 0 }'
+	} | sort -n | tail -1)
 	blocks=$((blocks + blocks / 4 + inodes / 16 + 4096))
 	distro_mke2fs "$stage" "$img" "$blocks" "$inodes" "$uuid" "$epoch" || exit 1
 	blocks=$(dumpe2fs -h "$img" 2>/dev/null | awk -F: '/^Block count/ { n = $2 } /^Free blocks/ { f = $2 } END { print n - f }')

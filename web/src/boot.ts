@@ -29,7 +29,7 @@ import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
-import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
+import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, swapCmdline, vkAdapterBlocker } from "./config.ts";
 import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
 import { createDisplayUi } from "./display.ts";
 import { isPageChrome, ownsKeys } from "./focus.ts";
@@ -43,6 +43,8 @@ import { attachPreview, closePreview, openPreview, previewState, previewSupporte
 import { isRunning, isStopped, ui$ } from "./store.ts";
 import { desktop } from "./wm.ts";
 import { currentTerminal } from "./termtabs.ts";
+import { openFind } from "./termfind.ts";
+import { writeHistory } from "./termreplay.ts";
 import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, type SessionDevices, type SessionMeta } from "./session.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
@@ -690,6 +692,12 @@ export function start(): void {
 		send: (d) => terminals.sendCurrent(d),
 		appCursor: () => !!terminals.currentTerm().bridge?.cursorKeysApp(),
 		setFontSize: (px) => { setTermFont(termEl, px); terminals.setFont(px); },
+		find: () => {
+			const n = currentTerminal(), term = terminals.currentTerm();
+			if (!term) { ui.toast("The terminal is still opening"); return; }
+			terminals.select(n);
+			openFind(n, term);
+		},
 		notice: (m) => write(`\r\n\x1b[1;31m${m.replace(/\n/g, "\r\n")}\x1b[0m\r\n`), // the console's
 	};
 	KW.screenText = () => termText(term);
@@ -797,7 +805,7 @@ export function start(): void {
 				// Else (the boot lines showed after all: a plain load whose session took long to read) a line too.
 				if (quietResume) { quietResume = false; held = ""; }
 				else write(okLine(resumed.note) + "\r\n\r\n" + summary() + "\r\n");
-				if (resumed.screen?.length) write(resumed.screen); // the console as it was (the guest does not redraw it)
+				if (resumed.screen?.length) writeHistory(term, resumed.screen); // the guest does not redraw the console
 				write(replay);
 			} else {
 				unquiet(); // not the resume asked for (a fresh boot): its lines after all
@@ -1750,9 +1758,12 @@ export function start(): void {
 		const t0 = performance.now();
 		// The kernel downloads and compiles on this thread in both modes (the engine compiles
 		// off-thread while it streams), so it overlaps the terminal's start and, in worker
-		// mode, the data disk lock; the worker then gets the compiled Module.
+		// mode, the data disk lock; the worker then gets the compiled Module. From the HTTP cache
+		// without asking the server again: every kernel URL of the page names its content (a
+		// release's on the mirror, immutable; a build's hashed asset; the dev server's directory
+		// named by the bundle's hash), so a revalidation could only answer 304.
 		const load = (url: string) => {
-			const p = loadKernelModule(url, { what: "kernel", onProgress: onDownload }).catch((e: unknown) => {
+			const p = loadKernelModule(url, { what: "kernel", onProgress: onDownload, fetch: { cache: "default" } }).catch((e: unknown) => {
 				const compile = e instanceof BootError && e.stage === "compile";
 				throw tag(e, compile ? "compile" : "fetch", compile ? "compile" : "kernel");
 			});
@@ -1845,6 +1856,8 @@ export function start(): void {
 		// and give its shells the session (wland --boot and kw-wayland.sh in the base's kw layer).
 		// This load's own kwshm, like kw.gl=1: a resume keeps the saved kernel's command line.
 		if (cfg.shm) cfg.cmdline += " kw.wayland=1";
+		// Swap: zram, or a file on the data disk behind zswap (the base's /init); a resume keeps the saved command line.
+		if (cfg.swap) cfg.cmdline += swapCmdline(cfg.swap, cfg.memMiB, cfg.dataSizeGiB);
 		if (distroOpening) {
 			try {
 				const { d, ms } = await distroOpening;
@@ -1974,7 +1987,7 @@ export function start(): void {
 				// URL instead, absolute because the worker has no base of its own, and the
 				// worker downloads (from the HTTP cache) and compiles it.
 				const inWorker = (kernel: WebAssembly.Module | string) => createKernel({
-					...common, ...glDevices(), worker: true, kernel, compileInWorker: typeof kernel === "string",
+					...common, ...glDevices(), worker: true, kernel, compileInWorker: typeof kernel === "string", kernelFetch: { cache: "default" },
 					cpus: smp ? cfg.cpus : undefined, // the worker starts the other CPUs (js/web/cpu.ts)
 					shared: cfg.shared ? undefined : false, // shared memory where the page is cross-origin isolated (?shared=0: never)
 					disks: dataDisks as DiskSpec[], onDiskError: (_i, e) => saveError(e),
@@ -2049,6 +2062,7 @@ export function start(): void {
 		void vm.exited.then(() => { vmExited = true; wasi?.close(); });
 		g.vm = vm;
 		KW.vm = vm;
+		KW.wasi = wasi;
 		// The desktop's machine (desktop.has(), machine$): it follows vm.exited, and the next boot's replaces it.
 		desktop.setMachine(vm);
 		// The Tailscale node's status (Settings, Network) and its Environment row, from its events.

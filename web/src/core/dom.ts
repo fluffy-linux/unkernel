@@ -66,6 +66,7 @@ export function followDrag(drag: Drag, press: Press, opts: FollowOptions = {}): 
 		removeEventListener("pointerup", end, true);
 		removeEventListener("pointercancel", end, true);
 		removeEventListener("keydown", onKey, true);
+		removeEventListener("blur", onBlur);
 		try { el?.releasePointerCapture(press.pointerId); } catch { /* not held */ }
 		if (raf) { unframe(raf); raf = 0; if (!cancel) drag.move(last); }
 		if (cancel) { drag.cancel(); opts.done?.(true); return; }
@@ -79,6 +80,9 @@ export function followDrag(drag: Drag, press: Press, opts: FollowOptions = {}): 
 		ev.stopImmediatePropagation();
 		finish(true);
 	};
+	// Losing focus can prevent the release from reaching the page.
+	const onBlur = () => finish(true);
+	addEventListener("blur", onBlur);
 	addEventListener("pointermove", onMove, true);
 	addEventListener("pointerup", end, true);
 	addEventListener("pointercancel", end, true);

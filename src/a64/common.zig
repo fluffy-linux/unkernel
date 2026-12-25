@@ -55,12 +55,12 @@ pub const St = struct {
 // `has(s, .x)` (else `ill`), test it, then add it to `implemented`; the
 // kernel then advertises it (AT_HWCAP) through kw_set_isa.
 
-pub const Feature = enum(u6) { aes = 0, pmull = 1, sha1 = 2, sha2 = 3, crc32 = 4, lse = 5, sha512 = 6, sha3 = 7 };
+pub const Feature = enum(u6) { aes = 0, pmull = 1, sha1 = 2, sha2 = 3, crc32 = 4, lse = 5, sha512 = 6, sha3 = 7, jscvt = 8, dotprod = 9, lrcpc = 10, fp16 = 11 };
 pub inline fn featureBit(f: Feature) u64 {
     return @as(u64, 1) << @intFromEnum(f);
 }
 /// The features this build implements (kw_isa_supported()).
-pub const implemented: u64 = featureBit(.aes) | featureBit(.pmull) | featureBit(.sha1) | featureBit(.sha2) | featureBit(.crc32) | featureBit(.lse) | featureBit(.sha512) | featureBit(.sha3);
+pub const implemented: u64 = featureBit(.aes) | featureBit(.pmull) | featureBit(.sha1) | featureBit(.sha2) | featureBit(.crc32) | featureBit(.lse) | featureBit(.sha512) | featureBit(.sha3) | featureBit(.jscvt) | featureBit(.dotprod) | featureBit(.lrcpc) | featureBit(.fp16);
 /// The features of `isa` that can be on together: SHA512 needs SHA2 (the
 /// architecture has no SHA-512 without SHA-256, and ID_AA64ISAR0_EL1.SHA2
 /// = 2 means both), so a set without SHA2 loses SHA512.
@@ -103,6 +103,15 @@ pub fn breakpoint(s: St, inst: u32) Exit {
     s.h.trap = .breakpoint;
     s.h.trap_val = inst;
     return .trap;
+}
+
+/// The address a branch to `target` reaches (AArch64.BranchAddr). Linux
+/// sets TCR_EL1.TBI0 and clears TBI1, so the top byte of an address whose
+/// bit 55 is clear reads as zero, and an address whose bit 55 is set is
+/// kept whole, as Linux's untagged_addr() does. OCaml 5 marks scanned
+/// return addresses with bit 60 and returns through them.
+pub inline fn untag(target: u64) u64 {
+    return target & @as(u64, @bitCast(@as(i64, @bitCast(target << 8)) >> 8));
 }
 
 /// A taken branch to `target`.
@@ -453,9 +462,14 @@ pub const FPCR_FZ: u32 = 1 << 24;
 pub const FPCR_DN: u32 = 1 << 25;
 pub const FPCR_AHP: u32 = 1 << 26;
 /// FPCR bits that exist in ARMv8.0 without trapping support (the trap
-/// enables IOE..IXE, IDE read as zero: they are not implemented; FZ16 is
-/// FEAT_FP16, Len and Stride AArch32 only: RES0).
+/// enables IOE..IXE, IDE read as zero: they are not implemented; Len and
+/// Stride AArch32 only: RES0). FZ16 is FEAT_FP16's: `fpcrMask`.
 pub const FPCR_MASK: u32 = FPCR_AHP | FPCR_DN | FPCR_FZ | (3 << FPCR_RMODE_SHIFT);
+/// The FPCR bits MSR FPCR keeps: FPCR_MASK, and FZ16 while FP16 is on
+/// (RES0 without it).
+pub inline fn fpcrMask(s: St) u32 {
+    return FPCR_MASK | (if (has(s, .fp16)) FPCR_FZ16 else 0);
+}
 
 pub const FPSR_IOC: u32 = 1 << 0;
 pub const FPSR_DZC: u32 = 1 << 1;
@@ -464,6 +478,8 @@ pub const FPSR_UFC: u32 = 1 << 3;
 pub const FPSR_IXC: u32 = 1 << 4;
 pub const FPSR_IDC: u32 = 1 << 7;
 pub const FPSR_QC: u32 = 1 << 27;
+/// The five cumulative exception flags.
+pub const FPSR_CUMULATIVE: u32 = FPSR_IOC | FPSR_DZC | FPSR_OFC | FPSR_UFC | FPSR_IXC;
 /// FPSR bits that exist for AArch64 (the AArch32 NZCV bits read as zero).
 pub const FPSR_MASK: u32 = FPSR_QC | FPSR_IDC | FPSR_IXC | FPSR_UFC | FPSR_OFC | FPSR_DZC | FPSR_IOC;
 

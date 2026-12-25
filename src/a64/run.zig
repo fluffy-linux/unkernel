@@ -40,9 +40,9 @@ comptime {
     // common.zig's register views rely on sp following x30.
     std.debug.assert(@offsetOf(Regs, "sp") == 31 * 8);
     // Optional features: common.Feature matches the KW_ISA_* bits.
-    for (.{ "aes", "pmull", "sha1", "sha2", "crc32", "lse", "sha512", "sha3" }, .{ kw_h.KW_ISA_AES, kw_h.KW_ISA_PMULL, kw_h.KW_ISA_SHA1, kw_h.KW_ISA_SHA2, kw_h.KW_ISA_CRC32, kw_h.KW_ISA_LSE, kw_h.KW_ISA_SHA512, kw_h.KW_ISA_SHA3 }) |name, v|
+    for (.{ "aes", "pmull", "sha1", "sha2", "crc32", "lse", "sha512", "sha3", "jscvt", "dotprod", "lrcpc", "fp16" }, .{ kw_h.KW_ISA_AES, kw_h.KW_ISA_PMULL, kw_h.KW_ISA_SHA1, kw_h.KW_ISA_SHA2, kw_h.KW_ISA_CRC32, kw_h.KW_ISA_LSE, kw_h.KW_ISA_SHA512, kw_h.KW_ISA_SHA3, kw_h.KW_ISA_JSCVT, kw_h.KW_ISA_DOTPROD, kw_h.KW_ISA_LRCPC, kw_h.KW_ISA_FP16 }) |name, v|
         std.debug.assert(c.featureBit(@field(c.Feature, name)) == v);
-    std.debug.assert(@typeInfo(c.Feature).@"enum".fields.len == 8);
+    std.debug.assert(@typeInfo(c.Feature).@"enum".fields.len == 12);
 }
 
 fn event(cpu: *Cpu, kind: core.Kind, access: u32, addr: u64, insn: u64) u32 {
@@ -64,6 +64,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
         cpu.budget = left;
         cpu.icount +%= start - left;
     }
+    regs.pc = c.untag(regs.pc); // an exception return, as in tier.run
     const irq = cpu.irq_pending;
     if (irq) |p| if (p.* != 0) return tier.stopEvent(cpu, .interrupt, .entry, 0);
     const h = &cpu.priv.hart;
@@ -108,8 +109,8 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
     }
 }
 
-pub fn cpuInit(cpu: *Cpu) void {
-    kwemu.cpuInit(cpu);
+pub fn cpuInit(cpu: *Cpu, size: usize) void {
+    kwemu.cpuInit(cpu, size);
     cpu.priv.a64.isa = c.implemented;
     tier.epochInit(cpu);
 }
@@ -166,8 +167,8 @@ fn kw_debug_stats(cpu: *Cpu, out: *kwemu.Stats) callconv(.c) void {
     for (0..n) |i| dst[i] = src[i];
 }
 
-fn kw_cpu_init(cpu: *Cpu) callconv(.c) void {
-    cpuInit(cpu);
+fn kw_cpu_init(cpu: *Cpu, size: u64) callconv(.c) void {
+    cpuInit(cpu, @intCast(size));
 }
 fn kw_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
     return run(cpu, regs);

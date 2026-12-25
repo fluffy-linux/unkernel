@@ -33,6 +33,18 @@ rdinit=/init`, the data disk template, the SMP patch) and copies that to
   is part of CI's kernel cache key.
 - `/kw/layer/usr/lib/kw-base` is the base's id (`base-<hash of the
   tree>`).
+- `kw.zram=SIZE` (MiB, or `N%` of MemTotal): `/init` swaps on
+  `/dev/zram0` of that size (lz4, `swapon -p 100`) before anything else,
+  so the base shell has it too; a kernel without zram, or a size that is
+  not a number, leaves a `kw-zram:` message. The SDK's and CLI's `zram`
+  add it (true: `50%`), and so does the page's Swap option (config.md).
+- `kw.swapfile=SIZE` (the same sizes; 0 deletes the file): after `/data`
+  is mounted, swap on `/data/swapfile` (`swapon -p 10`), made with
+  `fallocate` again when its size differs, `mkswap` at every boot;
+  without a data disk a `kw-swap:` message. With `zswap.enabled=1` (the
+  SDK's and CLI's `zswap`, the page's Swap option) zswap keeps the pages
+  compressed in memory first. data-stop swaps the file off before it
+  unmounts or remounts `/data`.
 - `kw.root=base`, no image labelled kwroot (`createKernel()` without
   `distro`, the CLI's `--distro none`), or an image that does not mount or
   boot (also one whose init runs `/usr/bin/kwtty`: from before kwbox, Guest
@@ -281,7 +293,8 @@ upstream when the mirror fails; elsewhere from the upstreams only.
   opencode in `~/.opencode/bin` (symlinked). `KW_FX_VERSION`,
   `KW_CLAUDE_VERSION` (also `stable`) and `KW_OPENCODE_VERSION` pin one.
   The musl builds on a musl distro (`/lib/ld-musl-*`), else the glibc
-  ones. No published checksum is checked (each would come from the same
+  ones; opencode's musl build links `libstdc++.so.6` (2.4.5, 2026-12-08),
+  which the shim installs with apk first, as for bun. No published checksum is checked (each would come from the same
   host as the file, over the same verified TLS); gzip's CRC or zstd's
   frame checksum covers the stream, and the result must be an ELF
   program. claude comes as its `.zst` and needs zstd. The download

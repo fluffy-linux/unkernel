@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The worker's side of createKernel({ worker: true }): wait for the boot
-// message, load, compile and boot the kernel with createKernelOn() (so
+// message, load, compile and boot the kernel with bootWorkerKernel() (so
 // defaults, progress and errors are those of inline mode), and serve the
 // owner's messages (worker-protocol.ts). Universal: a platform binding
 // (js/node/worker-entry.ts) supplies the port and the file reader.
@@ -28,7 +28,7 @@
 // owners that send messages anyway.
 
 import { diskState, type DeviceRegistry, type DiskState } from "./devices.ts";
-import { createKernelOn, type InstanceStats, type KernelInstance, type Platform } from "./instance.ts";
+import { bootWorkerKernel, type InstanceStats, type KernelInstance, type Platform } from "./instance.ts";
 import type { ExitResult, Kernel } from "./kernel.ts";
 import { CowDisk, type BlockDevice } from "./block.ts";
 import { OpfsDisk } from "./opfs-disk.ts";
@@ -429,8 +429,10 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		if (spec.soundIn) soundIn = soundInSource(spec.soundIn, post);
 		if (spec.camera) camera = cameraSource(spec.camera, post);
 		if (spec.shared) shared = new SharedServer(spec.shared, post, (msg) => post({ t: "log", msg }));
+		const restore = spec.restore && receivedSnapshot(spec.restore);
+		spec.restore = undefined;
 		try {
-			vm = await createKernelOn({
+			vm = await bootWorkerKernel({
 				defaultKernel: () => { throw new BootError("boot", "the worker was not told where the kernel is"); },
 				readFile: options.readFile,
 				devices: options.devices,
@@ -447,18 +449,22 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 					post({ t: "disk-error", index, error: { name: e?.name ?? "Error", message: e?.message ?? String(err), stack: e?.stack } });
 				},
 				kernel: spec.kernel,
+				kernelFetch: spec.kernelFetch,
 				initrd: spec.initrd,
 				cmdline: spec.cmdline,
 				memoryMiB: spec.memoryMiB,
 				memoryFallbackMiB: spec.memoryFallbackMiB,
 				memory64: spec.memory64,
+				zram: spec.zram,
+				zswap: spec.zswap,
 				jit: spec.jit,
 				aslr: spec.aslr,
+				codeCacheMiB: spec.codeCacheMiB,
 				cpus: spec.cpus,
 				consoleRing: spec.console,
 				flushOutput: flush,
 				consoleSize: spec.consoleSize,
-				restore: spec.restore && receivedSnapshot(spec.restore),
+				restore,
 				profile: spec.profile,
 				// The owner sends the size its display function returns; the kernel asks at the first open.
 				display: typeof displaySize === "object" ? () => displaySize as DisplaySize : displaySize,
@@ -490,17 +496,25 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			post({ t: "boot-error", stage, message: stage === "support" ? `in the kernel worker: ${message}` : message });
 			return;
 		}
+		// The kernel's memory holds the snapshot now: the copy goes, so a restored tab does not keep
+		// the machine's memory twice. Not after a failed boot (the owner ends this worker then): a boot
+		// aborted while the kernel instantiated still loads the snapshot (Kernel.boot()).
+		if (restore) restore.memory = new Uint8Array(0);
 		instance = vm;
+		// The owner ends CPU 0's user code when it has written to the shared transport (worker-shared.ts, #ring()).
+		// Only on SMP (more than one CPU): a UP kernel takes no IPI bits, even on a shared memory.
+		const kernelMemory = vm.kernel.memory.buffer;
+		if (shared && vm.kernel.cpus > 1 && vm.kernel.irqAddr !== undefined && kernelMemory instanceof SharedArrayBuffer)
+			post({ t: "irq-share", memory: kernelMemory, irqWord: vm.kernel.irqAddr });
 		const shmDev = vm.kernel.shm;
 		if (spec.shm) {
 			// The API (ShmClient) is the owner's; announcements go there (posted from inside the import).
 			shmDev.onAttach = (info) => post({ t: "shm-attach", info });
 			shmDev.onDetach = (id) => post({ t: "shm-detach", id });
 			// The owner can hold the kernel's memory itself: it then reads in place (shm.ts, at the top).
-			const mem = vm.kernel.memory.buffer;
-			if (shared && shmDev.enabled && typeof SharedArrayBuffer === "function" && mem instanceof SharedArrayBuffer) {
+			if (shared && shmDev.enabled && typeof SharedArrayBuffer === "function" && kernelMemory instanceof SharedArrayBuffer) {
 				shmShare = new ShmShareServer(shmDev, (msg) => post({ t: "log", msg }));
-				post({ t: "shm-share", memory: mem, table: shmShare.table });
+				post({ t: "shm-share", memory: kernelMemory, table: shmShare.table });
 			}
 		}
 		shared?.attach({
@@ -620,6 +634,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				break;
 			}
 			if (snapshots.has(id)) break;
+			const { kernel } = instance;
 			// With commit: the snapshot goes to the owner (memory transferred) while the
 			// kernel waits at its consistent point, and the owner's verdict ends the wait.
 			const commit = msg.commit ? (snap: KernelSnapshot, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -629,7 +644,9 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 					reject(signal.reason as Error);
 				}, { once: true });
 				try {
-					post({ t: "snapshot-held", id, snapshot: sentSnapshot(snap), vsockIn }, snapshotTransfer(snap.memory));
+					// Counted as of the snapshot point: the device's queue was empty there (VsockDevice.blocker()),
+					// so what it holds now came while the kernel waited for its disks, after its state was saved.
+					post({ t: "snapshot-held", id, snapshot: sentSnapshot(snap), vsockIn: vsockIn - kernel.vsock.queued }, snapshotTransfer(snap.memory));
 				} catch (e) {
 					commits.delete(id);
 					reject(new Error(`the snapshot could not be posted: ${(e as Error)?.message ?? e}`));
@@ -647,7 +664,8 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				signal.addEventListener("abort", () => holds.delete(id), { once: true });
 			}) : undefined;
 			const opts: SnapshotOptions = commit ? { commit, commitTimeoutMs: msg.commitTimeoutMs, ...(hold ? { hold } : {}) } : { stop: msg.stop };
-			if (msg.dropCaches !== undefined) opts.dropCaches = msg.dropCaches;
+			opts.dropCaches = msg.dropCaches;
+			opts.forkDisks = msg.forkDisks;
 			snapshots.set(id, instance.snapshot(opts).then(
 				(snapshot) => commit ? answer({ t: "snapshot-result", id, ok: true }) : answer({ t: "snapshot-result", id, ok: true, snapshot: sentSnapshot(snapshot) }, snapshotTransfer(snapshot.memory)),
 				(e) => answer({
