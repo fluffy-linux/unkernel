@@ -1226,17 +1226,26 @@ parts that are easy to get wrong.
   declarations, `Program`'s `#linuxCalls()` this side): `syscall` (arm64
   numbers and structs; each argument a number, or an in, out or inout
   buffer), `spawn` (kwwasi's posix_spawn: argv, environment, cwd, file
-  actions, session, process group, signal mask), `sigaction` and `sigtake`
-  (a caught signal is a bit taken at a poll point), and `start_info` (pid,
-  ppid, uid, euid, gid, egid, cwd, as they were at START). Errors are
-  negative Linux errnos. The name is not `unkernel`, the module of the
+  actions, session, process group, uid, gid, groups, signal mask),
+  `sigaction` and `sigtake` (a caught signal is a bit taken at a poll
+  point), and `start_info` (pid, ppid, uid, euid, gid, egid, cwd, as they
+  were at START). Errors are negative Linux errnos. The name is not `unkernel`, the module of the
   kernel's own host imports, and has a version, as preview 1's.
   - kwwasi does the calls of its `rules[]` table only, else ENOSYS: a call
     is done with real pointers into kwwasi's buffers, so each needs a rule
     that says what its arguments are and how large. Add a call with a rule
-    there and a check in `test/wasi/linux.c`; one that may block also needs
-    a case in `do_syscall()` that waits in `wait_fds()`. No sendmsg or
-    recvmsg (pointers inside their struct); at most 1 MiB of buffers a call.
+    there and a check in `test/wasi/linux.c` or `linux-io.c`; one that may
+    block also needs a case in `do_syscall()` that waits in `wait_fds()`. At
+    most 1 MiB of buffers a call, and no pointers inside a struct: sendmsg
+    and recvmsg take the msghdr's name, data and control as buffers of their
+    own (one data buffer, no iovec; no sendmmsg or recvmmsg). Control
+    messages are copied by type (`cmsg_ok()`), and a descriptor of kwwasi's
+    in SCM_RIGHTS is EBADF.
+  - A wait for a file lock tries again every 20 ms at most (no poll()
+    reports a free lock), and F_SETLKW reports no deadlock.
+  - A spawned process's groups, gid and uid are set in posix_spawn's child
+    right before the exec, through musl's private `__fn` of the attribute
+    (`exec_as()`): check it when the libc kwwasi is built with changes.
   - Descriptors are WASI's, number for number; kwwasi's own are EBADF.
     `KWWASI_CWD` does not apply: descriptor 3 is "/" and paths on it are from
     "/"; the program makes relative ones absolute (`chdir()` in wasi-libc to

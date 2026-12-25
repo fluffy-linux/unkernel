@@ -18,7 +18,7 @@ enum {
 	NR_dup3 = 24, NR_ioctl = 29, NR_chdir = 49, NR_openat = 56, NR_close = 57, NR_pipe2 = 59, NR_ppoll = 73, NR_newfstatat = 79, NR_fstat = 80,
 	NR_exit_group = 94, NR_ptrace = 117, NR_kill = 129, NR_rt_sigaction = 134, NR_uname = 160, NR_getcwd = 17, NR_getpid = 172, NR_getppid = 173,
 	NR_getuid = 174, NR_getgid = 176, NR_socket = 198, NR_bind = 200, NR_listen = 201, NR_connect = 203, NR_getsockname = 204, NR_sendto = 206,
-	NR_recvfrom = 207, NR_setsockopt = 208, NR_getsockopt = 209, NR_sendmsg = 211, NR_brk = 214, NR_munmap = 215, NR_clone = 220, NR_execve = 221,
+	NR_recvfrom = 207, NR_setsockopt = 208, NR_getsockopt = 209, NR_brk = 214, NR_munmap = 215, NR_clone = 220, NR_execve = 221,
 	NR_mmap = 222, NR_mprotect = 226, NR_accept4 = 242, NR_wait4 = 260, NR_prctl = 167, NR_seccomp = 277,
 };
 // arm64 Linux errnos and signals (wasi-libc's differ).
@@ -496,7 +496,7 @@ static int do_refused(void)
 	static char big[(1 << 20) + 1];
 	struct ul_arg six[7] = { 0 };
 	const int no[] = { NR_execve, NR_clone, NR_exit_group, NR_mmap, NR_munmap, NR_mprotect, NR_brk, NR_rt_sigaction, NR_ptrace, NR_prctl, NR_seccomp,
-		NR_sendmsg, 435 /* clone3 */, 436 /* close_range */, 9999 };
+		269 /* sendmmsg */, 435 /* clone3 */, 436 /* close_range */, 9999 };
 	uint8_t st[128];
 	int p[2];
 	uint32_t alen = 1000;

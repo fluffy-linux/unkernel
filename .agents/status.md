@@ -94,9 +94,9 @@ Open:
   calls, loop, trap, clock and linux, from source, by hand (2026-12-25). No
   test in the tree does it, and other engines were not tried. A small
   request takes 15-24 µs there on the shared path, 25-36 µs as messages.
-- The Linux module (js.md, WASI programs): no sendmsg and recvmsg, no uid
-  or gid for a spawned process, no epoll, eventfd or timerfd, no file locks;
-  no real program has been built on it.
+- The Linux module (js.md, WASI programs): no sendmmsg, recvmmsg or
+  epoll_pwait2; a wait for a file lock polls; no real program has been
+  built on it.
 - The shared path's spin keeps the program's thread busy up to 200 µs per
   request it waits on; not measured on a phone or a host with few cores.
 - A busy guest stalls every request (2026-11-18, riscv64 guest): one
