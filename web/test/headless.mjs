@@ -158,9 +158,12 @@ const scenarios = {
 		// Clipboard: a paste into the terminal reaches the shell, and a selected row copies as its text.
 		await page.evaluate(`(() => {
 			const dt = new DataTransfer();
-			dt.setData("text/plain", "echo pasted-$((40+2))\\r");
+			dt.setData("text/plain", "echo pasted-$((40+2))");
 			document.querySelector("#term textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
 		})()`);
+		// The shell takes a paste in brackets, where a newline would not run it: Enter does.
+		await page.waitScreen("/echo pasted-/", "the pasted command");
+		await page.evaluate("globalThis.kernel.sendInput('\\r')");
 		await page.waitScreen("/^pasted-42\\s*$/m", "pasted command output");
 		// wterm selects only painted rows (its renderer refuses while a repaint is
 		// pending), and the output was read from the terminal core before the
@@ -359,7 +362,9 @@ const scenarios = {
 		console.log(`  System open=${r.open}, status icon=${r.dot}, message: ${r.msg}`);
 		if (!r.open) throw new Error("System's window did not open on the fatal error");
 		if (!/JSPI/.test(r.msg) || !/137/.test(r.hint)) throw new Error("System's Errors do not explain the missing JSPI");
-		if (r.dot !== "rgb(255, 97, 102)") throw new Error("the status icon is not red");
+		// Which red is the theme's.
+		const [red, green, blue] = r.dot.match(/\d+/g).map(Number);
+		if (red < 180 || green > 110 || blue > 110) throw new Error("the status icon is not red");
 		if (r.moduleLoaded) throw new Error("the boot module was loaded although the preflight failed");
 		await checkLayout(page, "phone error");
 		await page.shot("mobile-error-nojspi.png");
