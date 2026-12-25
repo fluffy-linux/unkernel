@@ -136,8 +136,8 @@ try {
 		"mkfifo /tmp/f; $P $W/cat.wasm < /tmp/f > /tmp/out & exec 5> /tmp/f; sleep 0.1; n=0; while [ $n -lt 100000 ]; do n=$((n+1)); done; " +
 		"echo counted, out has $(wc -c < /tmp/out); echo data >&5; exec 5>&-; wait $!; cat /tmp/out; rm /tmp/f", { stdout: "counted, out has 0\ndata\n" });
 	await check("beside a program that computes and polls, timers and other processes go on",
-		"$P $W/prog.wasm spin 1500 & a=$(date +%s%N); sleep 0.3; n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; b=$(date +%s%N); wait $!; echo $? $(((b-a)/1000000 < 1400))",
-		{ stdout: "0 1\n" });
+		"$P $W/prog.wasm spin 4000 & p=$!; read a x < /proc/uptime; sleep 0.3; read b x < /proc/uptime; n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; kill -0 $p && echo counted; wait $p; echo $? $((${b%.*}${b#*.} - ${a%.*}${a#*.} < 45))",
+		{ stdout: "counted\n0 1\n" });
 	await check("two programs that poll share the CPU", "$P $W/prog.wasm spin 300 & $P $W/prog.wasm spin 300; wait $!; echo $?", { stdout: "0\n" });
 
 	// 3. Kills.
