@@ -119,19 +119,33 @@ _Static_assert(sizeof(struct ul_spawn) == 64 && sizeof(struct ul_action) == 20, 
 UL_IMPORT("spawn") int32_t ul_spawn(const struct ul_spawn *);
 
 /*
- * What a signal does, and the caught ones since the last call (bit n-1:
- * signal n). A caught one ends one call that would wait with EINTR (4; that
- * of wasi-libc's errno is another), the one that waits or the next. Later
- * calls wait again, so look for signals after an EINTR.
+ * What a signal does. A caught one is noted until ul_sigtake() takes it. It
+ * also ends one call that would wait with EINTR (4; that of wasi-libc's
+ * errno is another), the one that waits or the next. Later calls wait again,
+ * so look for signals after an EINTR.
  */
 enum { UL_SIG_DFL, UL_SIG_IGN, UL_SIG_CATCH };
+#define UL_SIGBIT(n) (1ull << ((n) - 1))
+#define UL_SIG_ALL (~0ull)
 UL_IMPORT("sigaction") int32_t ul_sigaction(uint32_t signal, uint32_t how);
-UL_IMPORT("sigtake") uint64_t ul_sigtake(void);
+/* Takes the caught signals in `mask` (UL_SIGBIT()s, or UL_SIG_ALL) and returns them; the others stay. */
+UL_IMPORT("sigtake") uint64_t ul_sigtake(uint64_t mask);
+/*
+ * A new descriptor that is readable while any caught signal is not taken,
+ * for poll() or epoll in any thread. Only ul_sigtake() makes it unreadable:
+ * do not read or write it. Close-on-exec; close it as any other.
+ */
+UL_IMPORT("sigfd") int32_t ul_sigfd(void);
 
-/* Who and where the program was at its start; returns the size of it all. */
+/*
+ * Who the program was at its start. Later versions add fields at the end:
+ * pass sizeof(struct ul_start_info). Fields that the host does not know are
+ * 0. Returns the size that it knows.
+ */
 struct ul_start_info {
 	uint32_t pid, ppid, uid, euid, gid, egid;
-	char cwd[4096];
 };
-UL_IMPORT("start_info") int32_t ul_start_info(struct ul_start_info *, uint32_t len);
+UL_IMPORT("start_info") int32_t ul_start_info(struct ul_start_info *, uint32_t size);
+/* Its working directory then ("" if unknown). Returns the size with the NUL; nothing is written if that is more than `len`. */
+UL_IMPORT("start_cwd") int32_t ul_start_cwd(char *buf, uint32_t len);
 #endif

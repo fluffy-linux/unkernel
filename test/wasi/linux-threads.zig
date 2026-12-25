@@ -20,11 +20,13 @@ const Spawn = extern struct {
     sigmask: u64 = 0,
     sigdefault: u64 = 0,
 };
+const Pollfd = extern struct { fd: i32, events: i16 = 1, revents: i16 = 0 };
 const linux = struct {
     extern "unkernel_linux_v0" fn syscall(nr: u32, n: u32, args: [*]const Arg) i64;
     extern "unkernel_linux_v0" fn spawn(sp: *const Spawn) i32;
     extern "unkernel_linux_v0" fn sigaction(sig: u32, how: u32) i32;
-    extern "unkernel_linux_v0" fn sigtake() u64;
+    extern "unkernel_linux_v0" fn sigtake(mask: u64) u64;
+    extern "unkernel_linux_v0" fn sigfd() i32;
 };
 
 fn imm(v: i64) Arg {
@@ -47,6 +49,16 @@ fn waiter() void {
     reaped.store(if (r == pid and status == 5 << 8) 1 else 2, .release);
 }
 
+var taken = std.atomic.Value(u32).init(0);
+var sigfd: i32 = 0;
+
+/// Waits for a signal in a thread, which none interrupts: by the descriptor.
+fn watcher() void {
+    var pfd: Pollfd = .{ .fd = sigfd };
+    const args = [_]Arg{ .{ .kind = 3, .len = 8, .value = @intFromPtr(&pfd) }, imm(1), imm(0), imm(0), imm(8) };
+    if (linux.syscall(73, 5, &args) == 1) taken.store(@truncate(linux.sigtake(1 << 9)), .release);
+}
+
 /// Page-aligned, as std.Thread needs (threads.zig).
 var stacks: [256 << 10]u8 align(64 << 10) = undefined;
 
@@ -63,7 +75,14 @@ pub fn main() void {
     const poll = [_]Arg{ imm(0), imm(0), imm(0), imm(0), imm(8) };
     if (linux.syscall(73, 5, &poll) != -4) return write("ppoll was not interrupted\n");
     if (reaped.load(.acquire) != 0) return write("the thread did not wait\n");
-    if (linux.sigtake() != 1 << 9) return write("not SIGUSR1\n");
+    if (linux.sigtake(~@as(u64, 0)) != 1 << 9) return write("not SIGUSR1\n");
     t.join();
+    sigfd = linux.sigfd();
+    if (sigfd <= 3) return write("sigfd failed\n");
+    const w = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, watcher, .{}) catch return write("no second thread\n");
+    const kill = [_]Arg{ imm(linux.syscall(172, 0, &zero)), imm(10) };
+    if (linux.syscall(129, 2, &kill) != 0) return write("kill failed\n");
+    w.join();
+    if (taken.load(.acquire) != 1 << 9) return write("the thread did not see SIGUSR1\n");
     write(if (reaped.load(.acquire) == 1) "linux threads ok\n" else "wait4 failed\n");
 }

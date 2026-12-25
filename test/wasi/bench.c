@@ -92,14 +92,14 @@ static void op_spawn(void)
 	check(p > 0, "spawn");
 	check(ul_call(NR_wait4, ul_imm(p), ul_out(&status, 4), ul_imm(0), ul_imm(0)) == p && !status, "wait4");
 }
-static void op_sigtake(void) { check(ul_sigtake() == 0, "sigtake"); }
+static void op_sigtake(void) { check(ul_sigtake(UL_SIG_ALL) == 0, "sigtake"); }
 /* From before a kill() of this process to its bit: compare with kill0. */
 static void op_signal(void)
 {
 	uint64_t bits;
 
 	check(!ul_call(NR_kill, ul_imm(pid), ul_imm(10)), "kill");
-	while (!(bits = ul_sigtake()))
+	while (!(bits = ul_sigtake(UL_SIG_ALL)))
 		;
 	check(bits == 1 << 9, "the bit");
 }

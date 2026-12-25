@@ -22,7 +22,7 @@ enum {
 };
 // arm64 Linux errnos, flags and signals (wasi-libc's differ).
 enum { L_EPERM = 1, L_ENOENT = 2, L_EINTR = 4, L_E2BIG = 7, L_EBADF = 9, L_EAGAIN = 11, L_EACCES = 13, L_EFAULT = 14, L_EEXIST = 17, L_EINVAL = 22, L_ENOSYS = 38, L_EMSGSIZE = 90, L_ENOBUFS = 105 };
-enum { L_SIGUSR1 = 10 };
+enum { L_SIGUSR1 = 10, L_SIGUSR2 = 12 };
 #define L_CLOEXEC 02000000
 #define L_NONBLOCK 04000
 enum { AF_UNIX_ = 1, AF_INET_ = 2, STREAM = 1, DGRAM = 2, SOL_SOCKET_ = 1, SCM_RIGHTS_ = 1, SCM_CREDENTIALS_ = 2, SCM_PIDFD_ = 4 };
@@ -531,6 +531,76 @@ static int do_ids(int root)
 	return done("ids");
 }
 
+static int readable(int fd, int ms)
+{
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	int r = poll(&p, 1, ms);
+	return r < 0 ? -errno : r && (p.revents & POLLIN);
+}
+static void raise_(int sig) { want("kill itself", ul_call(NR_kill, ul_imm(ul_syscall(NR_getpid, 0, 0)), ul_imm(sig)), 0); }
+
+/* ul_sigfd(): readable while a caught signal is not taken. */
+static int do_sigfd(void)
+{
+	const char *sh[] = { "sh", "-c", "sleep 0.3; kill -USR1 $PPID", 0 };
+	struct ul_spawn sp = { .path = "/bin/sh", .argv = sh };
+	uint64_t one = UL_SIGBIT(L_SIGUSR1), two = UL_SIGBIT(L_SIGUSR2);
+	struct ul_epoll_event e;
+
+	want("catch", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH) | ul_sigaction(L_SIGUSR2, UL_SIG_CATCH), 0);
+	// One that came before the descriptor.
+	raise_(L_SIGUSR1);
+	int fd = ul_sigfd();
+	want("a descriptor", fd > 3 && fd < 512, 1);
+	want("readable from the start", readable(fd, 0), 1);
+	want("take it", ul_sigtake(UL_SIG_ALL), one);
+	want("not readable", readable(fd, 0), 0);
+	want("close-on-exec", ul_call(NR_fcntl, ul_imm(fd), ul_imm(1), ul_imm(0)), 1);
+	// It ends a poll() and an epoll_pwait() as an event, not with EINTR, and stays until the signal is taken.
+	int pid = ul_spawn(&sp);
+	want("poll", readable(fd, 10000), 1);
+	want("still readable", readable(fd, 0), 1);
+	want("the signal", ul_sigtake(UL_SIG_ALL), one);
+	want("the child", ul_call(NR_wait4, ul_imm(pid), ul_imm(0), ul_imm(0), ul_imm(0)), pid);
+	int ep = ul_call(NR_epoll_create1, ul_imm(0));
+	want("add", ep_ctl(ep, ADD, fd, EPIN, 7), 0);
+	want("epoll, none", ep_wait(ep, &e, 1, 0), 0);
+	pid = ul_spawn(&sp);
+	want("epoll", ep_wait(ep, &e, 1, 10000) == 1 && e.data == 7, 1);
+	want("the signal", ul_sigtake(UL_SIG_ALL), one);
+	want("the child", ul_call(NR_wait4, ul_imm(pid), ul_imm(0), ul_imm(0), ul_imm(0)), pid);
+	want("epoll, none again", ep_wait(ep, &e, 1, 0), 0);
+	// Taken by mask: readable while one is left.
+	raise_(L_SIGUSR1);
+	raise_(L_SIGUSR2);
+	want("take one", ul_sigtake(one), one);
+	want("one is left", readable(fd, 0), 1);
+	want("not the one taken", ul_sigtake(one), 0);
+	want("take the other", ul_sigtake(two), two);
+	want("none left", readable(fd, 0), 0);
+	want("no EINTR after", poll(0, 0, 50), 0);
+	// Ignored before it was taken.
+	raise_(L_SIGUSR2);
+	want("ignore it", ul_sigaction(L_SIGUSR2, UL_SIG_IGN), 0);
+	want("not readable", readable(fd, 0), 0);
+	// Made blocking by the program, taking does not wait on it.
+	want("F_SETFL", ul_call(NR_fcntl, ul_imm(fd), ul_imm(4), ul_imm(0)), 0);
+	want("nothing to take", ul_sigtake(UL_SIG_ALL), 0);
+	// Closed: its number is another file's, which signals do not touch; a second descriptor goes on.
+	int fd2 = ul_sigfd();
+	want("another descriptor", fd2 > 3 && fd2 != fd, 1);
+	want("close", close(fd), 0);
+	want("eventfd2", ul_call(NR_eventfd2, ul_imm(0), ul_imm(L_CLOEXEC)), fd);
+	raise_(L_SIGUSR1);
+	want("the other file", readable(fd, 0), 0);
+	want("the second", readable(fd2, 0), 1);
+	want("the signal", ul_sigtake(UL_SIG_ALL), one);
+	want("close", close(fd) | close(fd2) | close(ep), 0);
+	raise_(L_SIGUSR1);
+	want("with none open", ul_sigtake(UL_SIG_ALL), one);
+	return done("sigfd");
+}
+
 /* A call that blocks until the signal another process sends (as linux.c's do_signal()). */
 static int do_blocked(const char *mode)
 {
@@ -571,7 +641,7 @@ static int do_blocked(const char *mode)
 		r = lk(b, OFD_SETLKW, 0, 0, 1);
 	}
 	want("the blocked call", r, -L_EINTR);
-	want("the signal", ul_sigtake(), 1 << (L_SIGUSR1 - 1));
+	want("the signal", ul_sigtake(UL_SIG_ALL), 1 << (L_SIGUSR1 - 1));
 	return done(mode);
 }
 
@@ -581,6 +651,8 @@ int main(int argc, char **argv)
 
 	if (!strcmp(mode, "msg"))
 		return do_msg();
+	if (!strcmp(mode, "sigfd"))
+		return do_sigfd();
 	if (!strcmp(mode, "pass"))
 		return do_pass(argv[0]);
 	if (!strcmp(mode, "take"))

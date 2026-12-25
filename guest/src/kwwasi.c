@@ -84,7 +84,7 @@
  * tells neither the cwd nor a pid. A program that imports
  * unkernel_linux_v0 (its C declarations: test/wasi/unkernel-linux.h) can:
  * the host sends LINUX, and then takes system calls (R_SYSCALL), new
- * processes (R_SPAWN_PROC) and signals (R_SIGACTION, R_SIGTAKE) for it.
+ * processes (R_SPAWN_PROC) and signals (R_SIGACTION, R_SIGTAKE, R_SIGFD) for it.
  * None of this is there for a program that does not import it.
  *
  * - System calls run here, in this process, which is not the program's
@@ -165,7 +165,9 @@
  *   a library that calls again after EINTR (Rust's read_exact()) goes on
  *   waiting, as on Linux, and does not spin; the bit stays until it is
  *   taken. Signals that come before that call end it together, a later one
- *   ends another. That holds for the program's own thread; other wasm
+ *   ends another. A program with an event loop, or a thread that waits for
+ *   signals, polls the descriptor R_SIGFD gives instead: an eventfd that is
+ *   readable while a caught signal is not taken (sig_sync()). That holds for the program's own thread; other wasm
  *   threads are not interrupted. SIGCHLD always has a handler (for wait4),
  *   so it can be caught, not ignored; the signals of a fault (SIGSEGV...)
  *   can be neither.
@@ -356,7 +358,8 @@ enum {
 	R_SYSCALL = 45,   /* u32 nr, u32 n, n x (u32 kind, u32 len, u64 value; kind 0 with a len: a NULL buffer), the in and inout bytes -> i64 result, per out and inout u32 len, bytes */
 	R_SPAWN_PROC = 46, /* a process (not R_SPAWN's thread): do_spawn_proc() -> u32 pid */
 	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
-	R_SIGTAKE = 48,   /* -> u64 the caught signals since the last one (bit n-1: signal n) */
+	R_SIGTAKE = 48,   /* u64 mask -> u64 the caught signals in it that were not taken (bit n-1: signal n), u64 those left */
+	R_SIGFD = 49,     /* -> u32 fd, readable while a caught signal is not taken */
 };
 
 /*
@@ -398,10 +401,14 @@ static int linux_mode;
 static _Atomic int threaded, sig_on;
 /* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
 static _Atomic uint64_t sig_caught, sig_pending;
-/* One of sig_pending came and has ended no call yet: the next that would wait is EINTR (wait_fds()). */
-static _Atomic int sig_new;
+/* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()). */
+static _Atomic uint64_t sig_new;
 /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
 static int sig_ev = -1;
+/* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
+static _Atomic int sig_fd = -1;
+/* Held by what takes signals or makes sig_fd (any thread), never by on_signal(). */
+static pthread_mutex_t sig_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void die(const char *what)
 {
@@ -608,10 +615,30 @@ static void on_signal(int sig)
 
 	if (sig_caught & bit) {
 		sig_pending |= bit;
-		sig_new = 1;
+		sig_new |= bit;
+		if (sig_fd >= 0)
+			(void)!write(sig_fd, &one, sizeof(one));
 	}
 	(void)!write(sig_ev, &one, sizeof(one));
 	errno = e;
+}
+
+/*
+ * With sig_lock, after signals left sig_pending: sig_fd is readable only if
+ * some are still there. One that comes before the read is seen after it.
+ * The program shares the open file, and may have made it blocking.
+ */
+static void sig_sync(void)
+{
+	uint64_t n = 1;
+
+	if (sig_fd < 0)
+		return;
+	if (!sig_pending)
+		(void)!syscall(SYS_preadv2, sig_fd, &(struct iovec){ &n, sizeof(n) }, 1, -1L, -1L, RWF_NOWAIT);
+	n = 1;
+	if (sig_pending)
+		(void)!write(sig_fd, &n, sizeof(n));
 }
 
 /* sig_ev was readable: tell the host of signals not taken yet (EV_SIGNAL), as a program that computes makes no request. */
@@ -670,7 +697,7 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		return -ECANCELED;
 	}
 	for (;;) {
-		int pending = sig && sig_new && sig_pending, ms = pending || !ns ? 0 : -1, last = !ns, k;
+		int pending = sig && (sig_new & sig_pending), ms = pending || !ns ? 0 : -1, last = !ns, k;
 
 		if (!pending && ns > 0) {
 			int64_t left = end - mono_ns();
@@ -2024,10 +2051,56 @@ static int do_sigaction(uint32_t sig, uint32_t how)
 		return errno;
 	}
 	if (how != 2) {
+		pthread_mutex_lock(&sig_lock);
 		sig_caught &= ~bit;
 		sig_pending &= ~bit;
+		sig_sync();
+		pthread_mutex_unlock(&sig_lock);
 	}
 	return 0;
+}
+
+/* R_SIGTAKE: the caught signals in `mask`; the others stay, in `left`. */
+static uint64_t do_sigtake(uint64_t mask, uint64_t *left)
+{
+	uint64_t old;
+
+	pthread_mutex_lock(&sig_lock);
+	/* In this order: a signal that comes in between still ends a call, unless it is taken here. */
+	sig_new &= ~mask;
+	old = atomic_fetch_and(&sig_pending, ~mask);
+	sig_sync();
+	pthread_mutex_unlock(&sig_lock);
+	*left = old & ~mask;
+	return old & mask;
+}
+
+/*
+ * R_SIGFD: a new descriptor of sig_fd. on_signal() writes to kwwasi's own,
+ * so the program may close its one, whose number then is another file's.
+ */
+static int do_sigfd(int *fd)
+{
+	int e = 0;
+
+	pthread_mutex_lock(&sig_lock);
+	if (sig_fd < 0) {
+		int ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), hi = ev < 0 ? -1 : fcntl(ev, F_DUPFD_CLOEXEC, 540);
+
+		e = hi < 0 ? errno : 0;
+		if (ev >= 0)
+			close(ev);
+		if (!e) {
+			if (hi < OWN_MAX)
+				own[hi] = 1;
+			sig_fd = hi;
+			sig_sync();
+		}
+	}
+	if (!e && (*fd = fcntl(sig_fd, F_DUPFD_CLOEXEC, 0)) < 0)
+		e = errno;
+	pthread_mutex_unlock(&sig_lock);
+	return e;
 }
 
 /* OP_LINUX: the program imports the Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
@@ -2432,11 +2505,25 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		e = r->bad ? EINVAL : do_sigaction(sig, how);
 		break;
 	}
-	case R_SIGTAKE:
-		/* In this order: a signal that comes in between still ends a call, unless it is taken here. */
-		sig_new = 0;
-		bu64(out, atomic_exchange(&sig_pending, 0));
+	case R_SIGTAKE: {
+		uint64_t mask = ru64(r), left;
+
+		if (r->bad)
+			break;
+		bu64(out, do_sigtake(mask, &left));
+		bu64(out, left);
 		break;
+	}
+	case R_SIGFD: {
+		int fd;
+
+		e = do_sigfd(&fd);
+		if (!e) {
+			forget_kind(fd);
+			bu32(out, fd);
+		}
+		break;
+	}
 	default:
 		e = ENOSYS;
 	}

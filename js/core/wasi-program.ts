@@ -109,6 +109,7 @@ const R_SYSCALL = 45;
 const R_SPAWN_PROC = 46;
 const R_SIGACTION = 47;
 const R_SIGTAKE = 48;
+const R_SIGFD = 49;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -127,7 +128,7 @@ export const WASI_MEMORY = { module: "env", name: "memory" } as const;
  * it. `v0` may still change without another name.
  */
 export const LINUX_MODULE = "unkernel_linux_v0";
-export const LINUX_FUNCTIONS = ["syscall", "sendmsg", "recvmsg", "spawn", "sigaction", "sigtake", "start_info"];
+export const LINUX_FUNCTIONS = ["syscall", "sendmsg", "recvmsg", "spawn", "sigaction", "sigtake", "sigfd", "start_info", "start_cwd"];
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
 const LINUX_MAX = 1 << 20;
 /** struct ul_action's op that opens a path. */
@@ -1027,19 +1028,31 @@ class Program {
 			spawn: (ptr: number) => this.#spawn(ptr >>> 0),
 			// (u32 signal, u32 how: 0 default, 1 ignore, 2 catch) -> i32
 			sigaction: (sig: number, how: number) => then(this.#call(R_SIGACTION, new Enc().u32(sig).u32(how)), (r) => -r.linux),
-			// () -> u64, the signals caught since the last call (bit n-1: signal n)
-			sigtake: () => this.#sigtake(),
-			// (buf, len) -> u32, the whole size: u32 pid, ppid, uid, euid, gid, egid, then the cwd with its NUL
+			// (u64 mask) -> u64, the caught signals in it that were not taken yet (bit n-1: signal n)
+			sigtake: (mask: bigint) => this.#sigtake(mask),
+			// () -> i32 fd, readable while a caught signal is not taken
+			sigfd: () => then(this.#call(R_SIGFD, new Enc()), (r) => r.linux ? -r.linux : this.#u32(r)),
+			// (buf, len) -> i32, the size known here: u32 pid, ppid, uid, euid, gid, egid (later fields go after them; those a program knows and this does not are 0)
 			start_info: (buf: number, len: number) => {
-				const { ids, cwd } = this.#linux!;
-				const b = new Uint8Array(ids.length * 4 + cwd.length + 1), dv = new DataView(b.buffer);
-				ids.forEach((v, i) => dv.setUint32(i * 4, v, true));
-				b.set(cwd, ids.length * 4);
+				const { ids } = this.#linux!;
 				buf >>>= 0;
-				const n = Math.min(len >>> 0, b.length);
-				if (!this.#inside(buf, n)) return -EFAULT;
-				this.#u8.set(b.subarray(0, n), buf);
+				len >>>= 0;
+				if (!this.#inside(buf, len)) return -EFAULT;
+				const b = new Uint8Array(ids.length * 4), dv = new DataView(b.buffer);
+				ids.forEach((v, i) => dv.setUint32(i * 4, v, true));
+				this.#u8.fill(0, buf, buf + len).set(b.subarray(0, len), buf);
 				return b.length;
+			},
+			// (buf, len) -> i32, the size of the cwd with its NUL; written only if there is room for all of it
+			start_cwd: (buf: number, len: number) => {
+				const { cwd } = this.#linux!, size = cwd.length + 1;
+				buf >>>= 0;
+				if (len >>> 0 < size) return size;
+				if (!this.#inside(buf, size)) return -EFAULT;
+				const mem = this.#u8;
+				mem.set(cwd, buf);
+				mem[buf + cwd.length] = 0;
+				return size;
 			},
 		};
 	}
@@ -1222,14 +1235,20 @@ class Program {
 	}
 
 	/**
-	 * The signals caught since the last call. Where the owner can tell this
+	 * The caught signals in `mask`, which are then taken. Where the owner can tell this
 	 * thread that there are any (CH_SIGNAL), a call without one costs no
 	 * request. CH_SIGNAL is cleared first: a signal after kwwasi's answer sets
-	 * it again, and one before it that sets it late only costs a request.
+	 * it again, and one before it that sets it late only costs a request; so
+	 * do signals outside of `mask`, which stay. Not in a program with `sigfd`:
+	 * that can be seen readable, by any thread, before the owner has told.
 	 */
-	#sigtake(): Maybe<bigint> {
+	#sigtake(mask: bigint): Maybe<bigint> {
 		if (this.#sigHint && !Atomics.exchange(this.#ctl!, CH_SIGNAL, 0)) return 0n;
-		return then(this.#call(R_SIGTAKE, new Enc()), (r) => r.linux ? 0n : this.#u64(r));
+		return then(this.#call(R_SIGTAKE, new Enc().u64(mask)), (r) => {
+			if (r.linux) return 0n;
+			if (this.#sigHint && new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength).getBigUint64(8, true)) Atomics.store(this.#ctl!, CH_SIGNAL, 1);
+			return this.#u64(r);
+		});
 	}
 
 	/** The import object for `module`: the functions it imports from wasi_snapshot_preview1 and wasi_unstable (WASI0). */
@@ -1429,7 +1448,8 @@ class Program {
 			const ns = (out[imp.module] ??= {});
 			if (imp.module === LINUX_MODULE) {
 				const f = linux[imp.name];
-				if (f) ns[imp.name] = this.#ch || imp.name === "start_info" ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
+				if (imp.name === "sigfd") this.#sigHint = false;
+				if (f) ns[imp.name] = this.#ch || imp.name.startsWith("start_") ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
 				continue;
 			}
 			const r = (imp.module === "wasi_unstable" ? remote0 : remote)[imp.name];

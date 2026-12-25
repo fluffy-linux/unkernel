@@ -1228,9 +1228,10 @@ parts that are easy to get wrong.
   buffer), `sendmsg` and `recvmsg` (a wasm32 msghdr with iovecs), `spawn`
   (kwwasi's posix_spawn: argv, environment, cwd, file actions, session,
   process group, uid, gid, groups, signal mask),
-  `sigaction` and `sigtake` (a caught signal is a bit taken at a poll
-  point), and `start_info` (pid, ppid, uid, euid, gid, egid, cwd, as they
-  were at START). Errors are negative Linux errnos. The name is not `unkernel`, the module of the
+  `sigaction` and `sigtake` (a caught signal is a bit taken, by mask, at a
+  poll point), `sigfd` (a descriptor that is readable while one is not
+  taken), and `start_info` (pid, ppid, uid, euid, gid, egid; new fields go
+  at the end) and `start_cwd`, as they were at START. Errors are negative Linux errnos. The name is not `unkernel`, the module of the
   kernel's own host imports, and has a version, as preview 1's; `v0` may
   still change without another name.
   - kwwasi does the calls of its `rules[]` table only, else ENOSYS: a call
@@ -1252,12 +1253,13 @@ parts that are easy to get wrong.
   - Descriptors are WASI's, number for number; kwwasi's own are EBADF.
     `KWWASI_CWD` does not apply: descriptor 3 is "/" and paths on it are from
     "/"; the program makes relative ones absolute (`chdir()` in wasi-libc to
-    start_info's cwd first), or uses AT_FDCWD (-100), the process's cwd.
+    start_cwd's first), or uses AT_FDCWD (-100), the process's cwd.
   - Signals: kwwasi sends EV_SIGNAL when a caught one comes, also between
     requests, so the owner reads such a program's connection ahead
     (`Link.watch()`) and sets CH_SIGNAL in the channel, where `sigtake` sees
-    it without a request; on the message path, and in threads, `sigtake`
-    is a request each time. One that is not taken ends one call that would
+    it without a request; on the message path, in threads, and in a program
+    that imports `sigfd` (readable before CH_SIGNAL is set), `sigtake` is a
+    request each time. One that is not taken ends one call that would
     wait with EINTR (`sig_new`), `fd_read` and `poll_oneoff` too, not every
     one: libraries that call again after EINTR would spin; a `poll_oneoff` with clocks
     alone is therefore a request in such a program, not a wait in the worker.
