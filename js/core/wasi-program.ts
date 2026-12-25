@@ -18,7 +18,8 @@
 // the same module on the owner's shared memory, each with a channel and a
 // kwwasi connection of its own (wasi-exec.ts, Program; kwwasi.c, Threads).
 // thread-spawn is a request (R_SPAWN) that returns the new thread's tid
-// once kwwasi's pthread for it has connected; the owner then starts its
+// once kwwasi's pthread for it has connected; the spawning thread says that
+// it has the tid ("spawned"), and the owner then starts the new thread's
 // worker, whose "start" brings `thread`, and it calls
 // `wasi_thread_start(tid, arg)`. A thread that returns sends "done";
 // proc_exit or a trap in any thread sends "exit", which ends the program.
@@ -157,9 +158,12 @@ const MAX_IO = 1 << 20;
  * owner only once its event loop takes the request, which on a busy thread
  * is much later. CH_SIGNAL, an Int32 index (bytes 16-19): the owner sets it
  * to 1 on kwwasi's EV_SIGNAL (a signal the program catches has come).
+ * CH_SPAWNED, an Int32 index (bytes 20-23): how many thread-spawns of this
+ * thread have returned a tid, written by the worker as the last thing before
+ * each returns (after its "spawned", which can take long: it wakes the owner).
  */
 export const CH_REQ = 0, CH_REP = 1, CH_LEN = 2, CH_SLEEP = 3, CH_CPU0 = 4, CH_WAITED = 5, CH_WAITING = 6;
-export const CH_SIGNAL = 4;
+export const CH_SIGNAL = 4, CH_SPAWNED = 5;
 /**
  * @internal A request on the channel that the owner answers itself, never
  * sent to kwwasi (no payload): the CPU time of the program's threads but
@@ -450,6 +454,8 @@ export type WasiFromProgram =
 	| { t: "exit"; code: number; msg: string; failed: boolean }
 	/** A thread's `wasi_thread_start` returned (the program goes on); `cpu`: its CPU time (ns), where the engine tells it. */
 	| { t: "done"; cpu?: bigint }
+	/** This thread's `n`th thread-spawn returns `tid`: that thread may start once CH_SPAWNED is `n` (wasi-exec.ts, Program's #held). */
+	| { t: "spawned"; tid: number; n: number }
 	| { t: "log"; msg: string };
 
 /** What an embedder's import module (WasiExecOptions.imports) is made with. */
@@ -1329,11 +1335,16 @@ class Program {
 				continue;
 			}
 			if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") {
-				// The new thread's tid (kwwasi's pthread for it has connected; the owner starts its worker), or a negative errno.
+				// The new thread's tid (kwwasi's pthread for it has connected; the owner starts it on "spawned"), or a negative errno.
 				(out[imp.module] ??= {})[imp.name] = (arg: number) => {
 					if (!this.#ch) return -E.NOTSUP;
 					const r = this.#call(R_SPAWN, new Enc().u32(arg)) as Reply;
-					return r.err ? -r.err : this.#u32(r) | 0;
+					if (r.err) return -r.err;
+					const tid = this.#u32(r);
+					const n = Atomics.load(this.#ctl!, CH_SPAWNED) + 1;
+					this.#port.post({ t: "spawned", tid, n });
+					Atomics.store(this.#ctl!, CH_SPAWNED, n);
+					return tid | 0;
 				};
 				continue;
 			}

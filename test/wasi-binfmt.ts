@@ -489,6 +489,8 @@ async function threadChecks() {
 	await check("threads: eight computing and doing file I/O at once, positive unique tids", "cd / && /root/work/threads.wasm files 8 && echo \"files left: $(ls /tmp/w | grep -c thr-)\"",
 		{ stdout: /^(thread \d: sum \d+\n){8}tids positive and unique\nfiles left: 0\n$/, code: 0 });
 	await threadCpuChecks();
+	// A thread that ended before its thread-spawn returned would leave Zig's join() waiting forever.
+	await check("threads: 500 that return at once, each joined", "timeout -s KILL 60 /root/work/threads.wasm short 500", { stdout: "500 short threads joined\n", code: 0 });
 	await check("threads: one blocked reading stdin while four do file calls", "cd / && (sleep 2; echo late) | /root/work/threads.wasm stdin 4",
 		{ stdout: "4 threads did their file calls; the stdin reader still waited\nstdin: late\n", code: 0 });
 	await check("threads: proc_exit in a thread ends the program", "/root/work/threads.wasm exit", { stdout: "", code: 7 });

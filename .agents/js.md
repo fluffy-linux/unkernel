@@ -1214,7 +1214,12 @@ parts that are easy to get wrong.
   calls, and a program without threads pays nothing for them: thread-spawn
   is a request (R_SPAWN) on the spawning thread's connection, kwwasi's new
   pthread connects with THREAD (the program's token from MODULE), and the
-  owner hands that connection to its `Program`. Threads need
+  owner hands that connection to its `Program`. The new thread's worker
+  gets its "start" only 1 ms or more after the spawning thread's
+  thread-spawn returned the tid ("spawned", then CH_SPAWNED):
+  Zig's `std.Thread.spawn()` stores the tid after thread-spawn returns, over
+  the 0 of a thread that ended before, and its `join()` then never returns.
+  Threads need
   SharedArrayBuffer, so the shared path: on the message path such a module
   (or any with a shared memory) exits 126 at its start. zig 0.16's
   wasi-libc has only a thread stub (no C pthreads); `test/wasi/threads.zig`

@@ -61,7 +61,7 @@
 
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
-	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
+	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
 	LINUX_FUNCTIONS, LINUX_MODULE, OP_DATA, OP_END, OP_EXIT, OP_LINUX, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
@@ -866,6 +866,10 @@ class Link {
 	watch(): void {
 		this.#next = this.#head();
 	}
+	/** How many of this thread's thread-spawns returned a tid (CH_SPAWNED). */
+	spawned(): number {
+		return this.#ctl ? Atomics.load(this.#ctl, CH_SPAWNED) : 0;
+	}
 	#fail(): void {
 		this.conn.reset();
 		this.#broken();
@@ -951,6 +955,9 @@ interface Part {
 	final?: bigint;
 }
 
+/** How long after its spawner's thread-spawn returned a thread starts (ms; Program's #held). A new worker takes longer to start anyway. */
+const SPAWN_GRACE_MS = 1;
+
 /** How long a sample of a worker's CPU time may take (ms) before its last one stands in. */
 const CPU_SAMPLE_MS = 250;
 
@@ -996,6 +1003,18 @@ class Program {
 	#cpuLive: Int32Array | undefined;
 	#main: Part | undefined;
 	#parts = new Set<Part>();
+	/**
+	 * Threads by tid of which one of two things is there, which come in either
+	 * order: the spawner has the tid (`true`), or the thread's connection is
+	 * there (what starts it). A thread must not run before
+	 * its thread-spawn returns: Zig's std.Thread.spawn() stores the tid after
+	 * that, over the 0 of a thread that has ended by then, and its join()
+	 * waits forever. CH_SPAWNED is set just before the return, so the thread
+	 * starts SPAWN_GRACE_MS or more after it; a spawner that the host's OS
+	 * holds up for longer right there still loses the race, which only the
+	 * program could close.
+	 */
+	#held = new Map<number, true | (() => void)>();
 
 	constructor(ctx: RunContext, token: string, name: string, compiled: Compiled, start: ProgramStart, memory?: WebAssembly.Memory) {
 		this.#ctx = ctx;
@@ -1054,6 +1073,15 @@ class Program {
 					link.after(() => this.end({ code: m.code, msg: m.msg }, worker));
 				} else if (m.t === "done") {
 					this.#threadDone(part, m.cpu);
+				} else if (m.t === "spawned") {
+					// The worker is about to return the tid: wait until it is, then SPAWN_GRACE_MS.
+					const { tid, n } = m;
+					const returned = () => {
+						if (this.ended) return;
+						const on = link.spawned() >= n;
+						setTimeout(on ? () => this.#hold(tid, true) : returned, SPAWN_GRACE_MS);
+					};
+					returned();
 				} else if (m.t === "log") {
 					ctx.log(m.msg);
 				}
@@ -1073,8 +1101,25 @@ class Program {
 		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu };
 		if (this.#memory) start.memory = this.#memory;
 		else if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
-		worker.ep.post(start);
-		link.busyStart();
+		const go = () => {
+			worker.ep.post(start);
+			link.busyStart();
+		};
+		if (thread) this.#hold(thread.tid, go);
+		else go();
+	}
+
+	/** One of the two things that thread `tid` starts on (#held) is there: start it if the other one is too. */
+	#hold(tid: number, what: true | (() => void)): void {
+		if (this.ended) return;
+		const other = this.#held.get(tid);
+		if (other === undefined) {
+			this.#held.set(tid, what);
+			return;
+		}
+		this.#held.delete(tid);
+		if (other !== true) other();
+		else if (what !== true) what();
 	}
 
 	/** A thread returned (`cpu`: its CPU time, ns): its connection ends (and kwwasi's pthread for it), its worker can run something else. */
@@ -1128,6 +1173,7 @@ class Program {
 			ctx.pool.release(part.worker, part.worker === by);
 		}
 		this.#parts.clear();
+		this.#held.clear();
 	}
 }
 
