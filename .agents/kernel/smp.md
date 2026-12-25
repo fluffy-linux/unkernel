@@ -193,7 +193,9 @@ and returns at once. For a user task `arch_stay_move()` sets TIF_KW_MOVE
 on its next way to user mode, at once if it runs in user mode, at the end
 of the call for itself (`taskset -c 1 cmd`, `pthread_setaffinity_np()` on
 itself), at the wakeup if it sleeps in a system call. A task let go
-meanwhile moves the upstream way (stopper or `move_queued_task()`). A held
+meanwhile moves the upstream way (stopper or `move_queued_task()`); if it is
+held again before the stopper runs, `migration_cpu_stop()` marks it likewise
+and lets the caller go, which would else wait for its next sleep to end. A held
 kthread gets EBUSY, unless it is moving itself (`arch_kthread_move()`).
 
 ### Placement

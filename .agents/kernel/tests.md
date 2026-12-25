@@ -132,7 +132,8 @@ What it covers beyond syscalls:
   arrive once each; pipe and futex round trips between moving threads keep
   their order; a reader on a busy CPU 0 woken from CPU 1 must leave CPU 0
   within 40 wakeups; of 5 children that exec beside the busy thread at
-  least 4 start their new image elsewhere; 500 park cycles requested back to
+  least 4 start their new image elsewhere; `sched_setaffinity()` on processes
+  about to sleep in `pause()` must return (smp.md); 500 park cycles requested back to
   back while 4 processes change the affinity of 4 sleeping ones must all end
   (parking.md, SMP, Stoppers); `/proc/kwmove` shows moves and no lost drops.
 - `jit:` (more than one CPU; kwemu.md, JIT on several CPUs): `hot()` and
