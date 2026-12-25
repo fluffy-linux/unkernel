@@ -80,16 +80,84 @@
  * thread-local, so a program without threads pays nothing for them: no
  * locks and no other system calls.
  *
- * Protocol (version 3): frames both ways, u32 op, u32 payload length, then
+ * The Linux module: preview 1 cannot spawn, signal or make a socket, and
+ * tells neither the cwd nor a pid. A program that imports
+ * unkernel_linux_v1 (its C declarations: test/wasi/unkernel-linux.h) can:
+ * the host sends LINUX, and then takes system calls (R_SYSCALL), new
+ * processes (R_SPAWN_PROC) and signals (R_SIGACTION, R_SIGTAKE) for it.
+ * None of this is there for a program that does not import it.
+ *
+ * - System calls run here, in this process, which is not the program's
+ *   alone: it has threads, connections to the host, a heap. So there is a
+ *   list of those that are done (rules[], do_syscall()); any other is
+ *   ENOSYS. A list of refused ones would not do. A pointer argument crosses
+ *   as bytes, and only a rule per call tells which arguments are pointers
+ *   and how much the kernel reads or writes there: a call nobody described
+ *   could write past its buffer into this process's heap, and the program
+ *   would hang or fail later, somewhere else. Not on the list: what would
+ *   act on this process instead of the program (fork, clone, execve, exit,
+ *   mmap, brk, rt_sigaction, prctl, seccomp, setrlimit, and set*id, which
+ *   as a bare system call changes one thread), and what WASI has (read,
+ *   write, lseek...: a descriptor works in both). An ioctl or fcntl is
+ *   listed by its command.
+ * - An argument is a number, or a buffer that the kernel reads (in),
+ *   writes (out) or both; NULL is the number 0. A buffer may be larger than
+ *   the call needs, not smaller (EFAULT), nor may an address be given as a
+ *   number (EFAULT). A struct with pointers in it cannot be expressed:
+ *   sendmsg and recvmsg (so no SCM_RIGHTS; sendto and recvfrom are there)
+ *   and readv. ppoll's array has none. Buffers are at most LINUX_MAX (1 MiB)
+ *   per call together, else E2BIG.
+ * - Descriptors are one set: the program's WASI descriptors are this
+ *   process's, number for number, so a socket from R_SYSCALL works with
+ *   fd_read, fd_write and poll_oneoff, and a WASI one in a system call. This
+ *   process's own (own[]) are EBADF there, for fd_close and fd_renumber,
+ *   and as a child's. Descriptors that WASI makes are close-on-exec.
+ * - Paths: descriptor 3 is "/", every path on it is from "/", and KWWASI_CWD
+ *   does not apply: no guess, as START told the program its cwd, against
+ *   which it makes a relative path absolute (wasi-libc: chdir(cwd) first).
+ *   As a WASI call's directory or a system call's, AT_FDCWD (-100) is this
+ *   process's cwd, which chdir() changes, and which a child starts in.
+ * - A call that blocks (accept4, connect, recvfrom, sendto, ppoll, wait4)
+ *   holds up its connection, so its thread, as a WASI read does. It does
+ *   not block in the kernel (but an accept4 whose connection another process
+ *   takes first): each waits in wait_fds(), a poll() that also
+ *   watches the connection, so that a host that ended the program ends the
+ *   wait, and a caught signal. Hence a blocking sendto or MSG_WAITALL may
+ *   be short, SO_RCVTIMEO and SO_SNDTIMEO are kept here for these calls
+ *   (not for WASI's), and wait4 knows WNOHANG, WUNTRACED and WCONTINUED
+ *   only. Opening a FIFO does block in the kernel, as WASI's path_open does.
+ * - Signals keep their defaults (SIGTERM kills this process and so the
+ *   program) until R_SIGACTION ignores or catches one. A handler cannot run
+ *   in the program, whose stack is in the host's engine, in a computation or
+ *   a call: a caught signal is a bit that the program takes (R_SIGTAKE) at
+ *   a point of its choice. EV_SIGNAL tells the host, so that looking for one
+ *   costs a computing program no request. While a caught signal is not
+ *   taken, a call that would wait (WASI's too, a poll_oneoff that only
+ *   sleeps too) is EINTR: one that comes between the program's look and its
+ *   call is not missed. That holds for the program's own thread; other wasm
+ *   threads are not interrupted. SIGCHLD always has a handler (for wait4),
+ *   so it can be caught, not ignored; the signals of a fault (SIGSEGV...)
+ *   can be neither.
+ * - A child (do_spawn_proc()) is posix_spawn()'s: a program cannot fork, as
+ *   its memory is not here. It has this process's credentials; no uid or
+ *   gid can be set.
+ * - This gives the program nothing that its user lacks: this process has
+ *   the caller's credentials (binfmt_misc runs it without its C flag), the
+ *   guest's kernel checks each call as it would the user's own program's,
+ *   and no call here is made by the host. What a guest process can reach on
+ *   the host (its vsock ports, its network), this one can.
+ *
+ * Protocol (version 4): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (3), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (4), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
- *                             just before START is sent), then argc
- *                             strings, envc strings, preopens x (u32 fd,
- *                             string name)
+ *                             just before START is sent), u32 pid, ppid,
+ *                             uid, euid, gid, egid, then argc strings, envc
+ *                             strings, preopens x (u32 fd, string name),
+ *                             string cwd ("" when it cannot be told)
  *                  7 THREAD   the first frame of a wasm thread's
  *                             connection: u32 version, the program's
  *                             token (TOKEN bytes), u32 tid, u32 start
@@ -101,11 +169,16 @@
  *                  6 END      the module's identity once it was read (the
  *                             host remembers the identity only when it is
  *                             the one START gave)
+ *                  9 EV_SIGNAL (empty) a signal that the program catches has
+ *                             come; between requests, or before a REPLY,
+ *                             on the program's own connection only
  *   host -> guest  4 MODULE   u32 1: send the module (DATA until its size,
  *                             then END), 0: the host has it; then the
  *                             program's token (TOKEN bytes)
  *                  3 EXIT     u32 status, then a message for stderr
  *                             (may be empty); the guest exits with status
+ *                  8 LINUX    (empty) the program imports the Linux module
+ *                             (above); before its first request
  *                  16.. requests, one at a time, each answered by REPLY;
  *                             the ops and their layouts are the R_ values
  *                             below (wasi-program.ts has the same table)
@@ -161,22 +234,28 @@
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 3
+#define KWWASI_VERSION 4
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
@@ -188,6 +267,8 @@
 /* rx's size to start with (it grows to the largest frame), and the most rx and out keep between requests. */
 #define RX_MIN (4u << 10)
 #define KEEP (4u << 20)
+/* The most argument bytes (in and out together) one R_SYSCALL or R_SPAWN_PROC carries (wasi-program.ts LINUX_MAX). */
+#define LINUX_MAX (1u << 20)
 
 enum {
 	OP_START = 1,
@@ -197,6 +278,8 @@ enum {
 	OP_DATA = 5,
 	OP_END = 6,
 	OP_THREAD = 7,
+	OP_LINUX = 8,
+	EV_SIGNAL = 9,
 	R_READ = 16,      /* u32 fd, u32 len -> bytes */
 	R_PREAD = 17,     /* u32 fd, u32 len, u64 off -> bytes */
 	R_WRITE = 18,     /* u32 fd, bytes -> u32 n */
@@ -226,6 +309,11 @@ enum {
 	R_SHUTDOWN = 42,  /* u32 fd, u32 WASI sdflags (1 read, 2 write) */
 	R_SPAWN = 43,     /* u32 start argument -> u32 tid (its THREAD came on a connection of its own) */
 	R_ALLOCATE = 44,  /* u32 fd, u64 offset, u64 len (posix_fallocate: fallocate mode 0) */
+	/* Only after OP_LINUX (the Linux module, linux_*() below), else ENOSYS. */
+	R_SYSCALL = 45,   /* u32 nr, u32 n, n x (u32 kind, u32 len, u64 value), the in and inout bytes -> i64 result, per out and inout u32 len, bytes */
+	R_SPAWN_PROC = 46, /* a process (not R_SPAWN's thread): do_spawn_proc() -> u32 pid */
+	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
+	R_SIGTAKE = 48,   /* -> u64 the caught signals since the last one (bit n-1: signal n) */
 };
 
 /*
@@ -241,6 +329,28 @@ static uint8_t token[TOKEN];
 static int virt_fd = -1, root_fd = -1;
 /* KWWASI_CWD: undecided collisions go to "/" ("root"); warn about the first one (unset); no guessing ("cwd"). */
 static int prefer_root, warn_collision, strict_cwd;
+
+/*
+ * kwwasi's own descriptors (its connections, "/", the module, sig_ev), which
+ * the program may not name (own_fd()). They start at 512, but a program
+ * with that many open gets some of its own there too.
+ */
+#define OWN_MAX 65536
+static _Atomic uint8_t own[OWN_MAX];
+
+static int own_fd(int fd)
+{
+	return fd >= 0 && fd < OWN_MAX && own[fd];
+}
+
+/* The program imports the Linux module (OP_LINUX). */
+static int linux_mode;
+/* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
+static _Atomic int threaded, sig_on;
+/* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
+static _Atomic uint64_t sig_caught, sig_pending;
+/* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
+static int sig_ev = -1;
 
 static void die(const char *what)
 {
@@ -323,6 +433,7 @@ static void lost(int err)
 {
 	/* A wasm thread's connection ends this thread only: the host closes it when that thread returned, and the program's decides the rest. */
 	if (thread_conn) {
+		own[sock] = 0;
 		close(sock);
 		free(rx.p);
 		rx = (struct buf){ 0 };
@@ -373,6 +484,8 @@ static void host_exit(const uint8_t *payload, uint32_t len)
 }
 
 /* The next frame from the host: op and payload length in h, and its payload (valid until the next call). */
+static void idle(void);
+
 static uint8_t *recv_frame(uint32_t h[2])
 {
 	if (rx_at == rx.len) {
@@ -383,6 +496,8 @@ static uint8_t *recv_frame(uint32_t h[2])
 		rx.len -= rx_at;
 		rx_at = 0;
 	}
+	if (rx.len < HDR && !thread_conn && (threaded || sig_on))
+		idle();
 	if (rx_fill(HDR))
 		lost(errno);
 	memcpy(h, rx.p, HDR);
@@ -432,48 +547,129 @@ static void send_failed(int err)
 /* Set when the host sent a frame while a request was in flight (wait_ready()): that request gets no reply. */
 static __thread int host_spoke;
 
-/*
- * Before an operation that may block for long (a read or write of a
- * blocking pipe, tty or socket), wait for fd and the connection together,
- * so that a program whose host went away does not keep this process
- * waiting on its stdin. The host sends nothing while a request is in
- * flight, except EXIT for a program that ended there. Returns 0 to go on
- * with the operation, -1 to drop the request (host_spoke).
- */
-static int wait_ready(int fd, short events)
-{
-	struct pollfd p[2] = { { .fd = fd, .events = events }, { .fd = sock, .events = POLLIN } };
-	int fl = fcntl(fd, F_GETFL);
+static void send_all(const void *p, size_t n);
 
-	if (fl < 0 || (fl & O_NONBLOCK))
-		return 0;
+/* A signal the program catches, or a child's end (linux_enter()): note it, and wake whichever poll() waits. */
+static void on_signal(int sig)
+{
+	int e = errno;
+	uint64_t one = 1, bit = 1ull << (sig - 1);
+
+	if (sig_caught & bit)
+		sig_pending |= bit;
+	(void)!write(sig_ev, &one, sizeof(one));
+	errno = e;
+}
+
+/* sig_ev was readable: tell the host of signals not taken yet (EV_SIGNAL), as a program that computes makes no request. */
+static void announce(void)
+{
+	uint64_t n;
+
+	(void)!read(sig_ev, &n, sizeof(n));
+	if (sig_pending)
+		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
+}
+
+/* Wait for the next request, announcing the signals that come meanwhile. */
+static void idle(void)
+{
+	struct pollfd p[2] = { { .fd = sock, .events = POLLIN }, { .fd = sig_ev, .events = POLLIN } };
+
+	do {
+		p[0].revents = p[1].revents = 0;
+		if (poll(p, 2, -1) < 0)
+			continue;
+		if (p[1].revents)
+			announce();
+	} while (!p[0].revents);
+}
+
+static int64_t mono_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+
+/*
+ * poll() p[0, n) for `ns` (-1: for ever) together with the connection, so
+ * that a program whose host went away does not keep this process waiting,
+ * and on the program's own thread with sig_ev. p has room for two more.
+ * The host sends nothing while a request is in flight, except EXIT for a
+ * program that ended there. Returns how many are ready (0: the time is up),
+ * or -errno: -EINTR while a signal the program catches is not taken yet
+ * and nothing is ready; -ECANCELED when the host spoke (host_spoke: the
+ * request is dropped, no reply).
+ */
+static int wait_fds(struct pollfd *p, int n, int64_t ns)
+{
+	int sig = linux_mode && !thread_conn;
+	int64_t end = ns > 0 ? mono_ns() + ns : 0;
+
+	p[n] = (struct pollfd){ .fd = sock, .events = POLLIN };
+	if (sig)
+		p[n + 1] = (struct pollfd){ .fd = sig_ev, .events = POLLIN };
 	/* It came with the request (recv_frame() takes what has arrived). */
 	if (rx_pending()) {
 		host_spoke = 1;
-		return -1;
+		return -ECANCELED;
 	}
 	for (;;) {
-		int n = poll(p, 2, -1);
+		int pending = sig && sig_pending, ms = pending || !ns ? 0 : -1, last = !ns, k;
 
-		if (n < 0 && errno == EINTR)
+		if (!pending && ns > 0) {
+			int64_t left = end - mono_ns();
+
+			left = left > 0 ? (left + 999999) / 1000000 : 0;
+			last = left <= INT32_MAX;
+			ms = last ? left : INT32_MAX;
+		}
+		k = poll(p, n + 1 + sig, ms);
+		if (k < 0 && errno == EINTR)
 			continue;
-		if (n < 0)
+		if (k < 0)
+			return -errno;
+		if (!k && last)
 			return 0;
-		if (p[1].revents) {
+		if (p[n].revents) {
 			char c;
 			ssize_t r = recv(sock, &c, 1, MSG_PEEK | MSG_DONTWAIT);
 
 			if (r > 0) {
 				host_spoke = 1;
-				return -1;
+				return -ECANCELED;
 			}
-			if (r < 0 && (errno == EAGAIN || errno == EINTR))
-				continue;
-			lost(r < 0 ? errno : 0);
+			if (r == 0 || (errno != EAGAIN && errno != EINTR))
+				lost(r < 0 ? errno : 0);
+			k--;
 		}
-		if (p[0].revents)
-			return 0;
+		if (sig && p[n + 1].revents) {
+			announce();
+			k--;
+		}
+		if (k > 0)
+			return k;
+		if (pending)
+			return -EINTR;
 	}
+}
+
+/*
+ * Before an operation that may block for long (a read or write of a
+ * blocking pipe, tty or socket), wait until fd is ready (wait_fds()).
+ * Returns 0 to go on with the operation, else the errno to answer.
+ */
+static int wait_ready(int fd, short events)
+{
+	struct pollfd p[3] = { { .fd = fd, .events = events } };
+	int fl = fcntl(fd, F_GETFL), k;
+
+	if (fl < 0 || (fl & O_NONBLOCK))
+		return 0;
+	k = wait_fds(p, 1, -1);
+	return k == -EINTR || k == -ECANCELED ? -k : 0;
 }
 
 /*
@@ -869,6 +1065,606 @@ static int resolve(int dirfd, const char *path, int creating)
 }
 
 static int spawn_thread(uint32_t arg, int *tid);
+static int high(int fd, int at);
+
+/*
+ * The Linux module (the top): R_SYSCALL's system calls, by arm64 number.
+ * An argument is a number (KIND_IMM) or a buffer whose bytes cross the
+ * connection (in, out, both), which becomes a pointer here; `struct sarg`
+ * says for each call what each argument must be, so that no call reads or
+ * writes memory of this process beyond the program's own bytes.
+ */
+enum { KIND_IMM, KIND_IN, KIND_OUT, KIND_INOUT };
+
+enum {
+	T_INT,   /* a number */
+	T_FD,    /* a descriptor (not one of kwwasi's own) */
+	T_NULL,  /* a pointer this side takes as NULL only */
+	T_STR,   /* a NUL-terminated string */
+	T_FIXED, /* `n` bytes (a struct) */
+	T_COUNT, /* as many elements of `n` bytes as argument `k` says */
+	T_LEN,   /* a socklen_t, the size of the buffer before it (T_SOCK), updated */
+	T_SOCK,  /* as many bytes as the T_LEN that is argument `k` says */
+};
+
+struct sarg {
+	uint8_t t, dir, k;
+	uint16_t n;
+};
+
+#define I { T_INT, 0, 0, 0 }
+#define F { T_FD, 0, 0, 0 }
+#define NUL { T_NULL, 0, 0, 0 }
+#define S { T_STR, KIND_IN, 0, 0 }
+#define IN(n) { T_FIXED, KIND_IN, 0, n }
+#define OUT(n) { T_FIXED, KIND_OUT, 0, n }
+#define INOUT(n) { T_FIXED, KIND_INOUT, 0, n }
+#define INN(k, n) { T_COUNT, KIND_IN, k, n }
+#define OUTN(k, n) { T_COUNT, KIND_OUT, k, n }
+#define INOUTN(k, n) { T_COUNT, KIND_INOUT, k, n }
+#define SOCKN(k) { T_SOCK, KIND_OUT, k, 0 }
+#define LEN { T_LEN, KIND_INOUT, 0, 4 }
+
+#define ANY 0xffffffffu
+
+/* `cmd`: for this second argument only (ioctl, fcntl). `count`: its result counts the elements of a T_COUNT output that it wrote. */
+static const struct syscall_rule {
+	uint16_t nr;
+	uint8_t nargs, count;
+	uint32_t cmd;
+	struct sarg a[6];
+} rules[] = {
+	/* This process. */
+	{ SYS_getpid, 0, 0, ANY, { I } },
+	{ SYS_getppid, 0, 0, ANY, { I } },
+	{ SYS_gettid, 0, 0, ANY, { I } },
+	{ SYS_getuid, 0, 0, ANY, { I } },
+	{ SYS_geteuid, 0, 0, ANY, { I } },
+	{ SYS_getgid, 0, 0, ANY, { I } },
+	{ SYS_getegid, 0, 0, ANY, { I } },
+	{ SYS_getgroups, 2, 1, ANY, { I, OUTN(0, 4) } },
+	{ SYS_setpgid, 2, 0, ANY, { I, I } },
+	{ SYS_getpgid, 1, 0, ANY, { I } },
+	{ SYS_getsid, 1, 0, ANY, { I } },
+	{ SYS_setsid, 0, 0, ANY, { I } },
+	{ SYS_umask, 1, 0, ANY, { I } },
+	{ SYS_getpriority, 2, 0, ANY, { I, I } },
+	{ SYS_setpriority, 3, 0, ANY, { I, I, I } },
+	{ SYS_getrusage, 2, 0, ANY, { I, OUT(144) } },
+	{ SYS_prlimit64, 4, 0, ANY, { I, I, NUL, OUT(16) } }, /* reads only: this process needs its own limits */
+	{ SYS_times, 1, 0, ANY, { OUT(32) } },
+	{ SYS_getcwd, 2, 1, ANY, { OUTN(1, 1), I } },
+	{ SYS_chdir, 1, 0, ANY, { S } },
+	{ SYS_fchdir, 1, 0, ANY, { F } },
+	/* Others. */
+	{ SYS_kill, 2, 0, ANY, { I, I } },
+	{ SYS_wait4, 4, 0, ANY, { I, OUT(4), I, OUT(144) } },
+	{ SYS_pidfd_open, 2, 0, ANY, { I, I } },
+	{ SYS_pidfd_send_signal, 4, 0, ANY, { F, I, NUL, I } },
+	/* The system. */
+	{ SYS_uname, 1, 0, ANY, { OUT(390) } },
+	{ SYS_sysinfo, 1, 0, ANY, { OUT(112) } },
+	{ SYS_sched_getaffinity, 3, 1, ANY, { I, I, OUTN(1, 1) } },
+	/* Descriptors. */
+	{ SYS_close, 1, 0, ANY, { F } },
+	{ SYS_dup, 1, 0, ANY, { F } },
+	{ SYS_dup3, 3, 0, ANY, { F, F, I } },
+	{ SYS_pipe2, 2, 0, ANY, { OUT(8), I } },
+	{ SYS_ppoll, 5, 0, ANY, { INOUTN(1, 8), I, IN(16), NUL, I } },
+	{ SYS_fcntl, 3, 0, F_DUPFD, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_DUPFD_CLOEXEC, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_GETFD, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_SETFD, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_GETFL, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_SETFL, { F, I, I } },
+	{ SYS_ioctl, 3, 0, TCGETS, { F, I, OUT(36) } },
+	{ SYS_ioctl, 3, 0, TCSETS, { F, I, IN(36) } },
+	{ SYS_ioctl, 3, 0, TCSETSW, { F, I, IN(36) } },
+	{ SYS_ioctl, 3, 0, TCSETSF, { F, I, IN(36) } },
+	{ SYS_ioctl, 3, 0, TCSBRK, { F, I, I } },
+	{ SYS_ioctl, 3, 0, TCFLSH, { F, I, I } },
+	{ SYS_ioctl, 3, 0, TIOCGWINSZ, { F, I, OUT(8) } },
+	{ SYS_ioctl, 3, 0, TIOCSWINSZ, { F, I, IN(8) } },
+	{ SYS_ioctl, 3, 0, TIOCGPGRP, { F, I, OUT(4) } },
+	{ SYS_ioctl, 3, 0, TIOCSPGRP, { F, I, IN(4) } },
+	{ SYS_ioctl, 3, 0, TIOCSCTTY, { F, I, I } },
+	{ SYS_ioctl, 3, 0, TIOCGPTN, { F, I, OUT(4) } },
+	{ SYS_ioctl, 3, 0, TIOCSPTLCK, { F, I, IN(4) } },
+	{ SYS_ioctl, 3, 0, FIONREAD, { F, I, OUT(4) } },
+	{ SYS_ioctl, 3, 0, FIONBIO, { F, I, IN(4) } },
+	{ SYS_ioctl, 3, 0, SIOCGIFINDEX, { F, I, INOUT(40) } },
+	/* Files, where WASI has no call or says less (st_mode, modes, a FIFO, the cwd). */
+	{ SYS_openat, 4, 0, ANY, { F, S, I, I } },
+	{ SYS_fstat, 2, 0, ANY, { F, OUT(128) } },
+	{ SYS_newfstatat, 4, 0, ANY, { F, S, OUT(128), I } },
+	{ SYS_statx, 5, 0, ANY, { F, S, I, I, OUT(256) } },
+	{ SYS_statfs, 2, 0, ANY, { S, OUT(120) } },
+	{ SYS_fstatfs, 2, 0, ANY, { F, OUT(120) } },
+	{ SYS_faccessat, 3, 0, ANY, { F, S, I } },
+	{ SYS_faccessat2, 4, 0, ANY, { F, S, I, I } },
+	{ SYS_fchmod, 2, 0, ANY, { F, I } },
+	{ SYS_fchmodat, 3, 0, ANY, { F, S, I } },
+	{ SYS_fchown, 3, 0, ANY, { F, I, I } },
+	{ SYS_fchownat, 5, 0, ANY, { F, S, I, I, I } },
+	{ SYS_mknodat, 4, 0, ANY, { F, S, I, I } },
+	{ SYS_inotify_init1, 1, 0, ANY, { I } },
+	{ SYS_inotify_add_watch, 3, 0, ANY, { F, S, I } },
+	{ SYS_inotify_rm_watch, 2, 0, ANY, { F, I } },
+	/* Sockets. */
+	{ SYS_socket, 3, 0, ANY, { I, I, I } },
+	{ SYS_socketpair, 4, 0, ANY, { I, I, I, OUT(8) } },
+	{ SYS_bind, 3, 0, ANY, { F, INN(2, 1), I } },
+	{ SYS_listen, 2, 0, ANY, { F, I } },
+	{ SYS_accept4, 4, 0, ANY, { F, SOCKN(2), LEN, I } },
+	{ SYS_connect, 3, 0, ANY, { F, INN(2, 1), I } },
+	{ SYS_getsockname, 3, 0, ANY, { F, SOCKN(2), LEN } },
+	{ SYS_getpeername, 3, 0, ANY, { F, SOCKN(2), LEN } },
+	{ SYS_sendto, 6, 0, ANY, { F, INN(2, 1), I, I, INN(5, 1), I } },
+	{ SYS_recvfrom, 6, 1, ANY, { F, OUTN(2, 1), I, I, SOCKN(5), LEN } },
+	{ SYS_setsockopt, 5, 0, ANY, { F, I, I, INN(4, 1), I } },
+	{ SYS_getsockopt, 5, 0, ANY, { F, I, I, SOCKN(4), LEN } },
+	{ SYS_shutdown, 2, 0, ANY, { F, I } },
+};
+
+#undef I
+#undef F
+#undef NUL
+#undef S
+#undef IN
+#undef OUT
+#undef INOUT
+#undef INN
+#undef OUTN
+#undef INOUTN
+#undef SOCKN
+#undef LEN
+
+static const struct syscall_rule *rule_for(uint32_t nr, uint32_t cmd)
+{
+	for (size_t i = 0; i < sizeof(rules) / sizeof(*rules); i++)
+		if (rules[i].nr == nr && (rules[i].cmd == ANY || rules[i].cmd == cmd))
+			return &rules[i];
+	return NULL;
+}
+
+/* A socket's SO_RCVTIMEO or SO_SNDTIMEO (ns, -1 for none), which wait_fds() waits for in the kernel's place. */
+static int64_t sock_timeout(int fd, int opt)
+{
+	struct timeval tv = { 0 };
+	socklen_t n = sizeof(tv);
+
+	if (getsockopt(fd, SOL_SOCKET, opt, &tv, &n) < 0 || (!tv.tv_sec && !tv.tv_usec))
+		return -1;
+	return tv.tv_sec > INT32_MAX ? -1 : tv.tv_sec * 1000000000ll + tv.tv_usec * 1000ll;
+}
+
+/* Wait for a blocking socket: 0 to try again, else the call's -errno (`late` once its time is up). */
+static long sock_wait(int fd, short events, int opt, int late)
+{
+	struct pollfd p[3] = { { .fd = fd, .events = events } };
+	int k = wait_fds(p, 1, sock_timeout(fd, opt));
+
+	return k > 0 ? 0 : k ? k : -late;
+}
+
+static int blocking(int fd)
+{
+	int fl = fcntl(fd, F_GETFL);
+
+	return fl >= 0 && !(fl & O_NONBLOCK);
+}
+
+/* A system call's result as the kernel gives it (-errno). */
+static long raw(long r)
+{
+	return r < 0 ? -errno : r;
+}
+
+/* A blocking connect() that waits in wait_fds(): the connection goes on after an EINTR, as Linux's does. */
+static long do_connect(int fd, const void *addr, socklen_t n)
+{
+	int fl = fcntl(fd, F_GETFL), err = 0;
+	socklen_t en = sizeof(err);
+	long r;
+
+	if (fl < 0 || (fl & O_NONBLOCK))
+		return raw(connect(fd, addr, n));
+	for (;;) {
+		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+		r = raw(connect(fd, addr, n));
+		fcntl(fd, F_SETFL, fl);
+		if (r != -EAGAIN)
+			break;
+		/* A Unix socket whose backlog is full, which no poll() reports. */
+		struct pollfd p[2];
+		int k = wait_fds(p, 0, 10000000);
+
+		if (k < 0)
+			return k;
+	}
+	if (r != -EINPROGRESS)
+		return r;
+	r = sock_wait(fd, POLLOUT, SO_SNDTIMEO, EINPROGRESS);
+	if (r)
+		return r;
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &en) < 0)
+		return -errno;
+	return -err;
+}
+
+/*
+ * wait4() that waits in wait_fds(): a child's end writes sig_ev (SIGCHLD),
+ * which the program's own thread watches; others look again every 20 ms.
+ */
+static long do_wait4(pid_t pid, int *status, int options, void *usage)
+{
+	if (options & ~(WNOHANG | WUNTRACED | WCONTINUED))
+		return -EINVAL;
+	for (;;) {
+		/* sig_ev also as a descriptor of the call's own, so that its event ends the wait. */
+		struct pollfd p[3] = { { .fd = sig_ev, .events = POLLIN } };
+		long r = raw(syscall(SYS_wait4, pid, status, options | WNOHANG, usage));
+		int k;
+
+		if (r || (options & WNOHANG))
+			return r;
+		k = thread_conn ? wait_fds(p, 0, 20000000) : wait_fds(p, 1, -1);
+		if (k < 0)
+			return k;
+	}
+}
+
+/* R_SYSCALL. The reply has only what the call wrote; a call that fails replies with its errno alone. */
+static int do_syscall(struct req *r, struct buf *out)
+{
+	uint32_t nr = ru32(r), n = ru32(r), kind[6], len[6];
+	uint64_t v[6] = { 0 }, total = 0;
+	size_t base = out->len, off[6], at;
+	const struct syscall_rule *rule;
+	uint8_t *p[6] = { 0 };
+	long ret;
+	int fd;
+
+	if (r->bad || n > 6)
+		return EINVAL;
+	for (uint32_t i = 0; i < n; i++) {
+		kind[i] = ru32(r);
+		len[i] = ru32(r);
+		v[i] = ru64(r);
+		if (kind[i] > KIND_INOUT || (kind[i] == KIND_IMM && len[i]))
+			return EINVAL;
+		total += len[i];
+	}
+	if (r->bad)
+		return EINVAL;
+	if (total > LINUX_MAX)
+		return E2BIG;
+	rule = rule_for(nr, v[1]);
+	if (!rule)
+		return ENOSYS;
+	if (n != rule->nargs)
+		return EINVAL;
+
+	/* Where each buffer is: an in one in the request, one with output in the reply, at its full size for now. */
+	at = base + 8;
+	for (uint32_t i = 0; i < n; i++)
+		if (kind[i] & KIND_OUT) {
+			off[i] = at + 4;
+			at += 4 + len[i];
+		}
+	bspace(out, at - base);
+	memset(out->p + base, 0, 8);
+	for (uint32_t i = 0; i < n; i++) {
+		if (kind[i] == KIND_IMM)
+			continue;
+		if (kind[i] & KIND_OUT)
+			p[i] = out->p + off[i];
+		if (kind[i] & KIND_IN) {
+			if ((size_t)(r->end - r->p) < len[i])
+				return EINVAL;
+			if (p[i])
+				memcpy(p[i], r->p, len[i]);
+			else
+				p[i] = (uint8_t *)r->p;
+			r->p += len[i];
+		} else if (!rule->count || rule->a[i].t != T_COUNT) {
+			memset(p[i], 0, len[i]);
+		}
+	}
+
+	for (uint32_t i = 0; i < n; i++) {
+		const struct sarg *a = &rule->a[i];
+		uint64_t need = 0;
+
+		if (a->t == T_INT || a->t == T_FD) {
+			if (kind[i] != KIND_IMM)
+				return EINVAL;
+			if (a->t == T_FD && own_fd((int)v[i]))
+				return EBADF;
+			continue;
+		}
+		if (kind[i] == KIND_IMM) {
+			/* A pointer: only NULL can be given as a number. */
+			if (v[i])
+				return EFAULT;
+			continue;
+		}
+		if (a->t == T_NULL || (kind[i] & a->dir) != a->dir)
+			return EINVAL;
+		switch (a->t) {
+		case T_STR:
+			if (!memchr(p[i], 0, len[i]))
+				return EFAULT;
+			break;
+		case T_COUNT:
+			if (v[a->k] > LINUX_MAX)
+				return EFAULT;
+			need = v[a->k] * a->n;
+			break;
+		case T_SOCK:
+			if (p[a->k] && len[a->k] >= 4) {
+				uint32_t sl;
+
+				memcpy(&sl, p[a->k], 4);
+				need = sl;
+			}
+			break;
+		default:
+			need = a->n;
+		}
+		if (need > len[i])
+			return EFAULT;
+	}
+	for (uint32_t i = 0; i < n; i++)
+		if (p[i])
+			v[i] = (uintptr_t)p[i];
+
+	fd = (int)v[0];
+	switch (nr) {
+	case SYS_wait4:
+		ret = do_wait4(fd, (int *)p[1], (int)v[2], p[3]);
+		break;
+	case SYS_ppoll: {
+		struct timespec ts = { 0 };
+		struct pollfd *pf;
+		int64_t ns = -1;
+
+		if (p[2]) {
+			memcpy(&ts, p[2], sizeof(ts));
+			if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+				return EINVAL;
+			if (ts.tv_sec < INT32_MAX)
+				ns = ts.tv_sec * 1000000000ll + ts.tv_nsec;
+		}
+		if (v[1] && !p[0])
+			return EFAULT;
+		pf = calloc(v[1] + 2, sizeof(*pf)); /* and wait_fds()'s two */
+		if (!pf)
+			return ENOMEM;
+		if (v[1])
+			memcpy(pf, p[0], v[1] * sizeof(*pf));
+		for (uint64_t i = 0; i < v[1]; i++)
+			pf[i].revents = 0;
+		ret = wait_fds(pf, v[1], ns);
+		if (v[1])
+			memcpy(p[0], pf, v[1] * sizeof(*pf));
+		free(pf);
+		break;
+	}
+	case SYS_connect:
+		ret = do_connect(fd, p[1], v[2]);
+		break;
+	case SYS_accept4:
+		ret = 0;
+		if (blocking(fd))
+			ret = sock_wait(fd, POLLIN, SO_RCVTIMEO, EAGAIN);
+		if (!ret)
+			ret = raw(syscall(SYS_accept4, fd, v[1], v[2], v[3]));
+		break;
+	case SYS_sendto:
+		v[3] |= MSG_NOSIGNAL; /* EPIPE, not SIGPIPE, as for WASI's writes to a socket */
+		/* fallthrough */
+	case SYS_recvfrom: {
+		int once = (v[3] & MSG_DONTWAIT) || !blocking(fd), send = nr == SYS_sendto;
+
+		for (;;) {
+			ret = raw(syscall(nr, fd, v[1], v[2], v[3] | MSG_DONTWAIT, v[4], v[5]));
+			if (ret != -EAGAIN || once)
+				break;
+			ret = sock_wait(fd, send ? POLLOUT : POLLIN, send ? SO_SNDTIMEO : SO_RCVTIMEO, EAGAIN);
+			if (ret)
+				break;
+		}
+		break;
+	}
+	case SYS_getsockopt:
+		/* TCP_ZEROCOPY_RECEIVE's struct holds addresses that the kernel writes to. */
+		if ((int)v[1] == IPPROTO_TCP && (int)v[2] == 35)
+			return ENOPROTOOPT;
+		/* fallthrough */
+	default:
+		ret = raw(syscall(nr, v[0], v[1], v[2], v[3], v[4], v[5]));
+	}
+	if (nr == SYS_close || nr == SYS_dup3)
+		forget_kind((int)v[nr == SYS_dup3]);
+	if (ret < 0)
+		return -ret;
+
+	/* What was written, one buffer after the other. */
+	memcpy(out->p + base, &(int64_t){ ret }, 8);
+	at = base + 8;
+	for (uint32_t i = 0; i < n; i++) {
+		const struct sarg *a = &rule->a[i];
+		uint32_t used;
+
+		if (!(kind[i] & KIND_OUT))
+			continue;
+		used = a->t == T_FIXED || a->t == T_LEN ? a->n : len[i];
+		if (a->t == T_COUNT && rule->count && (uint64_t)ret * a->n < used)
+			used = ret * a->n;
+		if (a->t == T_SOCK && p[a->k]) {
+			uint32_t sl;
+
+			memcpy(&sl, p[a->k], 4);
+			if (sl < used)
+				used = sl;
+		}
+		memmove(out->p + at + 4, out->p + off[i], used);
+		memcpy(out->p + at, &used, 4);
+		at += 4 + used;
+	}
+	out->len = at;
+	return 0;
+}
+
+/* A string of R_SPAWN_PROC: u32 length and bytes, the last a NUL, used in place. */
+static char *rcstr(struct req *r)
+{
+	uint32_t n = ru32(r);
+	char *s = (char *)r->p;
+
+	if (r->bad || !n || (size_t)(r->end - r->p) < n || s[n - 1]) {
+		r->bad = 1;
+		return "";
+	}
+	r->p += n;
+	return s;
+}
+
+/*
+ * R_SPAWN_PROC: u32 flags (1: look the path up in $PATH, 2: a session of
+ * its own, 4: set its process group, 8: this process's environment), u32
+ * pgroup, u64 signal mask, u64 signals set to their default, string path,
+ * string cwd ("": this process's), u32 argc, strings, u32 envc, strings,
+ * u32 n, then n file actions in order, each u32 op, u32 fd, u32 arg, u32
+ * mode, string path (1 dup2: `arg` onto fd, 2 close fd, 3 open path at fd
+ * with the flags `arg`). The cwd comes first, so an action's path is
+ * relative to it. -> u32 pid; an exec that failed is the errno here, and
+ * leaves no child.
+ */
+static int do_spawn_proc(struct req *r, struct buf *out)
+{
+	enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_INHERIT_ENV = 8 };
+	extern char **environ;
+	uint32_t flags = ru32(r), pgroup = ru32(r), n;
+	uint64_t mask = ru64(r), dfl = ru64(r);
+	char *path = rcstr(r), *cwd = rcstr(r), **vec[2] = { 0 };
+	posix_spawn_file_actions_t fa;
+	posix_spawnattr_t at;
+	sigset_t set;
+	short fl = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+	pid_t pid = 0;
+	int e = 0;
+
+	if (r->bad || r->end - r->p > LINUX_MAX)
+		return r->bad ? EINVAL : E2BIG;
+	for (int i = 0; i < 2; i++) {
+		n = ru32(r);
+		if (r->bad || n > (size_t)(r->end - r->p) / 4) {
+			free(vec[0]);
+			return EINVAL;
+		}
+		vec[i] = calloc(n + 1, sizeof(char *));
+		if (!vec[i]) {
+			free(vec[0]);
+			return ENOMEM;
+		}
+		for (uint32_t j = 0; j < n; j++)
+			vec[i][j] = rcstr(r);
+	}
+	posix_spawn_file_actions_init(&fa);
+	posix_spawnattr_init(&at);
+	if (*cwd)
+		e = posix_spawn_file_actions_addchdir_np(&fa, cwd);
+	n = ru32(r);
+	for (uint32_t i = 0; !e && !r->bad && i < n; i++) {
+		uint32_t op = ru32(r), fd = ru32(r), arg = ru32(r), mode = ru32(r);
+		char *file = rcstr(r);
+
+		if (r->bad)
+			break;
+		if (op == 1)
+			e = own_fd(arg) ? EBADF : posix_spawn_file_actions_adddup2(&fa, arg, fd);
+		else if (op == 2)
+			e = posix_spawn_file_actions_addclose(&fa, fd);
+		else if (op == 3)
+			e = posix_spawn_file_actions_addopen(&fa, fd, file, arg, mode);
+		else
+			e = EINVAL;
+	}
+	if (flags & ~15u)
+		e = EINVAL;
+	if (flags & SP_SETSID)
+		fl |= POSIX_SPAWN_SETSID;
+	if (flags & SP_SETPGROUP)
+		fl |= POSIX_SPAWN_SETPGROUP;
+	posix_spawnattr_setflags(&at, fl);
+	posix_spawnattr_setpgroup(&at, pgroup);
+	/* sigset_t's first word is the kernel's mask. Handlers are reset by the exec; what this process ignores stays so unless `dfl` has it. */
+	sigemptyset(&set);
+	memcpy(&set, &mask, sizeof(mask));
+	posix_spawnattr_setsigmask(&at, &set);
+	memcpy(&set, &dfl, sizeof(dfl));
+	posix_spawnattr_setsigdefault(&at, &set);
+	if (!e && !r->bad)
+		e = (flags & SP_PATH ? posix_spawnp : posix_spawn)(&pid, path, &fa, &at, vec[0], flags & SP_INHERIT_ENV ? environ : vec[1]);
+	if (!e && !r->bad)
+		bu32(out, pid);
+	posix_spawn_file_actions_destroy(&fa);
+	posix_spawnattr_destroy(&at);
+	free(vec[0]);
+	free(vec[1]);
+	return r->bad ? EINVAL : e;
+}
+
+/* R_SIGACTION: what a signal does: its default, nothing, or a bit that R_SIGTAKE gives. */
+static int do_sigaction(uint32_t sig, uint32_t how)
+{
+	struct sigaction sa = { .sa_flags = SA_RESTART };
+	uint64_t bit;
+
+	if (!sig || sig > 64 || how > 2)
+		return EINVAL;
+	/* A fault here is kwwasi's, not the program's, and returning from its handler would repeat it. */
+	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
+		return EINVAL;
+	bit = 1ull << (sig - 1);
+	if (sig == SIGCHLD) {
+		/* Its handler stays (wait4() needs it), so ignoring it, with children reaped by the kernel, cannot be had. */
+		if (how == 1)
+			return EINVAL;
+	} else {
+		sa.sa_handler = how == 2 ? on_signal : how == 1 ? SIG_IGN : SIG_DFL;
+	}
+	if (how == 2) {
+		sig_caught |= bit;
+		sig_on = 1;
+	}
+	if (sig != SIGCHLD && sigaction(sig, &sa, NULL) < 0) {
+		sig_caught &= ~bit;
+		return errno;
+	}
+	if (how != 2) {
+		sig_caught &= ~bit;
+		sig_pending &= ~bit;
+	}
+	return 0;
+}
+
+/* OP_LINUX: the program imports the Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
+static void linux_enter(void)
+{
+	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
+
+	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
+	own[sig_ev] = 1;
+	linux_mode = 1;
+	virt_fd = -1;
+	if (dup3(root_fd, 3, O_CLOEXEC) < 0)
+		die("dup3");
+	forget_kind(3);
+	sigaction(SIGCHLD, &sa, NULL);
+}
 
 /* One request; the result goes to `out` (after the errno word). */
 static int serve(uint32_t op, struct req *r, struct buf *out)
@@ -876,6 +1672,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	char *owned[2] = { 0 };
 	int e = 0;
 
+	if (op >= R_SYSCALL && !linux_mode)
+		return ENOSYS;
 #define SYS(x) do { if ((x) < 0) e = errno; } while (0)
 	switch (op) {
 	case R_READ:
@@ -889,8 +1687,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 			return EINVAL;
 		if (len > MAX_FRAME / 2)
 			len = MAX_FRAME / 2;
-		if (op == R_READ && may_block(fd) && wait_ready(fd, POLLIN))
-			return 0;
+		if (op == R_READ && may_block(fd) && (e = wait_ready(fd, POLLIN)))
+			return e;
 		void *p = bspace(out, len);
 		do
 			n = op == R_PREAD ? pread(fd, p, len, off) : read(fd, p, len);
@@ -909,8 +1707,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 
 		if (r->bad)
 			return EINVAL;
-		if (k != KIND_NEVER && wait_ready(fd, POLLOUT))
-			return 0;
+		if (k != KIND_NEVER && (e = wait_ready(fd, POLLOUT)))
+			return e;
 		/* A socket whose peer went away: EPIPE, not SIGPIPE (see the top). */
 		do
 			n = op == R_PWRITE ? pwrite(fd, r->p, r->end - r->p, off) :
@@ -935,6 +1733,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	case R_CLOSE: {
 		int fd = ru32(r);
 
+		if (own_fd(fd))
+			return EBADF;
 		SYS(close(fd));
 		forget_kind(fd);
 		if (!e && fd == virt_fd)
@@ -981,7 +1781,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		int dirfd = ru32(r), fl = flags_from_wire(ru32(r)), fd;
 		char *path = rrest(r, owned);
 
-		fd = openat(resolve(dirfd, path, fl & O_CREAT), path, fl, 0666);
+		/* Close-on-exec, which WASI cannot ask for: only R_SPAWN_PROC execs, and its child gets what the program names. */
+		fd = openat(resolve(dirfd, path, fl & O_CREAT), path, fl | O_CLOEXEC, 0666);
 		if (fd < 0) {
 			e = errno;
 		} else {
@@ -1092,51 +1893,28 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 
 		if (r->bad || n > 4096)
 			return EINVAL;
-		/* The connection last: see wait_ready(). */
-		p = calloc(n + 1, sizeof(*p));
+		p = calloc(n + 2, sizeof(*p)); /* and wait_fds()'s two */
 		for (uint32_t i = 0; i < n; i++) {
 			p[i].fd = ru32(r);
 			p[i].events = ru32(r);
 		}
-		p[n].fd = sock;
-		p[n].events = POLLIN;
-		/* It came with the request (recv_frame() takes what has arrived). */
-		if (rx_pending())
-			host_spoke = 1;
-		while (!host_spoke) {
-			int k = poll(p, n + 1, timeout);
+		int k = wait_fds(p, n, timeout < 0 ? -1 : timeout * 1000000ll);
 
-			if (k < 0) {
-				e = errno;
-				break;
-			}
-			if (p[n].revents) {
-				char c;
-				ssize_t got = recv(sock, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-
-				if (got > 0) {
-					host_spoke = 1;
-					break;
-				}
-				if (got < 0 && (errno == EAGAIN || errno == EINTR)) {
-					p[n].revents = 0;
-					if (k == 1)
-						continue;
-				} else {
-					lost(got < 0 ? errno : 0);
-				}
-			}
+		if (k < 0)
+			e = -k;
+		else
 			for (uint32_t i = 0; i < n; i++)
 				bu32(out, p[i].revents);
-			break;
-		}
 		free(p);
 		break;
 	}
 	case R_RENUMBER: {
 		int from = ru32(r), to = ru32(r);
 
-		if (dup2(from, to) < 0) {
+		if (own_fd(from) || own_fd(to))
+			return EBADF;
+		/* As R_OPENAT's: only standard descriptors are for a spawned child. */
+		if (from == to ? fcntl(from, F_GETFD) < 0 : dup3(from, to, linux_mode && to > 2 ? O_CLOEXEC : 0) < 0) {
 			e = errno;
 		} else if (from != to) {
 			forget_kind(from);
@@ -1151,10 +1929,10 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 
 		if (r->bad)
 			return EINVAL;
-		if (may_block(fd) && wait_ready(fd, POLLIN))
-			return 0;
+		if (may_block(fd) && (e = wait_ready(fd, POLLIN)))
+			return e;
 		do
-			nfd = accept4(fd, NULL, NULL, fl & O_NONBLOCK ? SOCK_NONBLOCK : 0);
+			nfd = accept4(fd, NULL, NULL, SOCK_CLOEXEC | (fl & O_NONBLOCK ? SOCK_NONBLOCK : 0));
 		while (nfd < 0 && errno == EINTR);
 		if (nfd < 0) {
 			e = errno;
@@ -1180,8 +1958,11 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 			struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1 };
 			ssize_t n;
 
-			if (may_block(fd) && wait_ready(fd, POLLIN))
-				return 0;
+			if (may_block(fd) && (e = wait_ready(fd, POLLIN))) {
+				if (got && e == EINTR)
+					e = 0; /* what came before the signal */
+				break;
+			}
 			n = recvmsg(fd, &m, fl & 1 ? MSG_PEEK | (fl & 2 ? MSG_WAITALL : 0) : 0);
 			if (n < 0 && errno == EINTR)
 				continue;
@@ -1207,8 +1988,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		ru32(r); /* siflags: none defined */
 		if (r->bad)
 			return EINVAL;
-		if (may_block(fd) && wait_ready(fd, POLLOUT))
-			return 0;
+		if (may_block(fd) && (e = wait_ready(fd, POLLOUT)))
+			return e;
 		do
 			n = send(fd, r->p, r->end - r->p, MSG_NOSIGNAL);
 		while (n < 0 && errno == EINTR);
@@ -1243,11 +2024,27 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 
 		if (r->bad)
 			return EINVAL;
+		threaded = linux_mode;
 		e = spawn_thread(arg, &tid);
 		if (!e)
 			bu32(out, tid);
 		break;
 	}
+	case R_SYSCALL:
+		e = do_syscall(r, out);
+		break;
+	case R_SPAWN_PROC:
+		e = do_spawn_proc(r, out);
+		break;
+	case R_SIGACTION: {
+		uint32_t sig = ru32(r), how = ru32(r);
+
+		e = r->bad ? EINVAL : do_sigaction(sig, how);
+		break;
+	}
+	case R_SIGTAKE:
+		bu64(out, atomic_exchange(&sig_pending, 0));
+		break;
 	default:
 		e = ENOSYS;
 	}
@@ -1286,6 +2083,7 @@ static void preopen(void)
 	int fd;
 
 	root_fd = high(open_dir("/"), 520);
+	own[root_fd] = 1;
 	if (mode && !strcmp(mode, "root"))
 		prefer_root = 1;
 	if (mode && !strcmp(mode, "cwd"))
@@ -1303,8 +2101,8 @@ static void preopen(void)
 		virt_fd = 3;
 	}
 	fd = high(fd, 600);
-	if (dup2(fd, 3) < 0)
-		die("dup2");
+	if (dup3(fd, 3, O_CLOEXEC) < 0)
+		die("dup3");
 	close(fd);
 }
 
@@ -1411,10 +2209,13 @@ static int connect_host(void)
 		return -1;
 	}
 	hi = fcntl(s, F_DUPFD_CLOEXEC, 512);
-	if (hi < 0)
-		return s;
-	close(s);
-	return hi;
+	if (hi >= 0) {
+		close(s);
+		s = hi;
+	}
+	if (s < OWN_MAX)
+		own[s] = 1;
+	return s;
 }
 
 /* The module, kept open (above the program's descriptors) until the host has it; its path and size. */
@@ -1435,6 +2236,7 @@ static void module_asked(const uint8_t *payload, uint32_t len)
 		return;
 	if (want)
 		send_module(mod_fd, mod_path, mod_size);
+	own[mod_fd] = 0;
 	close(mod_fd);
 	mod_fd = -1;
 }
@@ -1456,10 +2258,16 @@ static _Noreturn void serve_requests(void)
 			module_asked(payload, h[1]);
 			continue;
 		}
+		if (h[0] == OP_LINUX && !thread_conn) {
+			linux_enter();
+			continue;
+		}
 		r = (struct req){ payload, payload + h[1], 0 };
 		bframe(&out);
 		bu32(&out, 0);
 		e = serve(h[0], &r, &out);
+		if (e)
+			out.len = HDR + 4; /* the errno alone */
 		memcpy(out.p + HDR, &e, 4);
 		if (!host_spoke)
 			send_frame(OP_REPLY, &out);
@@ -1504,6 +2312,7 @@ static void *wasm_thread(void *p)
 			continue;
 		if (w <= 0) {
 			sp->err = w < 0 ? errno : EPIPE;
+			own[sock] = 0;
 			close(sock);
 			free(f.p);
 			sem_post(&sp->done);
@@ -1549,6 +2358,7 @@ int main(int argc, char **argv)
 	struct stat st;
 	int envc = 0;
 	size_t clocks;
+	char cwd[4096];
 
 	if (argc < 3) {
 		fprintf(stderr, "usage: kwwasi PATH ARGV0 [ARG...] (run by binfmt_misc with flag P)\n");
@@ -1558,6 +2368,7 @@ int main(int argc, char **argv)
 	if (fd < 0 || fstat(fd, &st) < 0)
 		die(argv[1]);
 	mod_fd = high(fd, 530);
+	own[mod_fd] = 1;
 	mod_path = argv[1];
 	mod_size = st.st_size;
 
@@ -1578,6 +2389,12 @@ int main(int argc, char **argv)
 	put_identity(&start, &st, 0);
 	clocks = start.len;
 	bspace(&start, 16); /* the clocks, read last (below) */
+	bu32(&start, getpid());
+	bu32(&start, getppid());
+	bu32(&start, getuid());
+	bu32(&start, geteuid());
+	bu32(&start, getgid());
+	bu32(&start, getegid());
 	bstr(&start, strchr(argv[2], '/') ? argv[2] : argv[1]);
 	for (int i = 3; i < argc; i++)
 		bstr(&start, argv[i]);
@@ -1585,6 +2402,7 @@ int main(int argc, char **argv)
 		bstr(&start, environ[i]);
 	bu32(&start, 3);
 	bstr(&start, "/");
+	bstr(&start, getcwd(cwd, sizeof(cwd)) ? cwd : "");
 	{
 		/* As late as can be, so the host's offsets lag the guest's clocks only by the frame's delivery. */
 		struct timespec rt, mt;

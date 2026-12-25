@@ -97,7 +97,7 @@ export type { WorkerKernelOptions } from "./worker-host.ts";
 export { sharedMemoryAvailable } from "./worker-shared.ts";
 export type { KernelTransport } from "./worker-shared.ts";
 export { WASI_EXEC_PORT } from "./wasi-exec.ts";
-export type { WasiExecOptions, WasiExecServer, WasiExecStats } from "./wasi-exec.ts";
+export type { WasiExecOptions, WasiExecServer, WasiExecStats, WasiImportContext, WasiImportFactory } from "./wasi-exec.ts";
 export { DistroDisk, probeDistro } from "./distro.ts";
 export type { DistroIndex, DistroIndexEntry, DistroInfo, DistroSource } from "./distro.ts";
 export { DEVICE_SPEC_VERSION, isDiskSpec, isNetSpec } from "./devices.ts";

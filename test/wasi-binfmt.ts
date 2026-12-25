@@ -20,7 +20,9 @@
 // realtime and monotonic, CPU time, unknown clocks), preview 0 calls, sockets (KWWASI_TCPLISTEN's and
 // ones inherited from busybox nc), wasi-threads (file I/O in several
 // threads, one blocked on stdin beside them, proc_exit and a trap in a
-// thread, kills; on --messages a clean refusal), and that a module is sent only
+// thread, kills; on --messages a clean refusal), the Linux module (linux.c:
+// spawn, sockets, signals, the cwd, what is refused) and an embedder's import
+// module (extra.c), and that a module is sent only
 // when the host has not compiled it for that file (rewrites in the guest
 // and on the host). Each program runs in a worker of its own:
 // it checks that the guest and its console go on while one computes, the
@@ -60,7 +62,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "linux", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
 // Two modules of the same size that print different things.
 for (const v of ["A", "B"]) cc("wasm32-wasi", path.join(root, "test/wasi/ver.c"), `ver${v}.wasm`, [`-DVARIANT="${v}"`]);
@@ -69,14 +71,26 @@ cc("aarch64-linux-musl", path.join(root, "test/wasi/loop.c"), "loop.a64");
 cc("aarch64-linux-musl", path.join(root, "test/wasi/sockclient.c"), "sockclient");
 cc("aarch64-linux-musl", path.join(root, "test/wasi/clock.c"), "clock.a64");
 // wasi-threads: zig's wasi-libc has no pthreads (its thread stub), so this one is Zig (std.Thread).
-execFileSync(zig, ["build-exe", path.join(root, "test/wasi/threads.zig"), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
+for (const t of ["threads", "linux-threads"]) execFileSync(zig, ["build-exe", path.join(root, `test/wasi/${t}.zig`), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
 	"-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory", "--max-memory=67108864", "--export=wasi_thread_start",
-	`-femit-bin=${path.join(dir, "threads.wasm")}`], { cwd: dir });
+	`-femit-bin=${path.join(dir, `${t}.wasm`)}`], { cwd: dir });
+
+// An embedder's import module (serveWasiPrograms' `imports`), for extra.c.
+writeFileSync(path.join(dir, "host.mjs"), `export default (ctx) => ({
+	add: (a, b) => a + b,
+	name(buf, len) {
+		const s = new TextEncoder().encode(ctx.name + " tid " + ctx.tid).subarray(0, len);
+		new Uint8Array(ctx.memory.buffer).set(s, buf);
+		return s.length;
+	},
+});
+`);
+writeFileSync(path.join(dir, "partial.mjs"), "export default () => ({ add: (a, b) => a + b });\n");
 
 const mounts = () => ({ "/mnt/kw": { fs: nodeFs(dir), readOnly: true } });
 const hostLog = (m: string) => process.stderr.write(`${m}\n`);
 const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: mounts() });
-const serve = (v: typeof vm, opts: { idleWorkers?: number } = {}) => serveWasiPrograms(v.vsock!, { log: hostLog, sharedMemory: !messages, ...opts });
+const serve = (v: typeof vm, opts: { idleWorkers?: number; imports?: Record<string, URL> } = {}) => serveWasiPrograms(v.vsock!, { log: hostLog, sharedMemory: !messages, ...opts });
 let wasi = serve(vm);
 assert.equal(wasi.shared, !messages);
 console.log(`     requests ${wasi.shared ? "through a SharedArrayBuffer" : "as messages (JSPI)"}`);
@@ -150,6 +164,7 @@ try {
 	await check("preview 0 (wasi_unstable): fd_seek's whence, filestat, poll_oneoff", "cd / && /root/work/p0.wasm", { stdout: "p0 ok\n", code: 0 });
 	await socketChecks();
 	await threadChecks();
+	await linuxChecks();
 	await check("trap", "/root/work/trap.wasm", { stdout: "before trap\n", stderr: /wasm trap: unreachable/, code: 134 });
 	await check("not a module", "printf '\\0asm\\1\\0\\0\\0xx' > /tmp/w/bad.wasm && chmod +x /tmp/w/bad.wasm && /tmp/w/bad.wasm",
 		{ stderr: /not a valid WebAssembly module/, code: 126 });
@@ -518,6 +533,42 @@ async function threadCpuChecks() {
 		([p0, m0, t0, p1]) => p0! < 50 && m0! < 50 && t0! < 50 && p1! < 100);
 }
 
+/** A frame of kwwasi's protocol, its payload u32 words. */
+function frame(op: number, ...words: number[]) {
+	const b = new Uint8Array(8 + words.length * 4), dv = new DataView(b.buffer);
+	dv.setUint32(0, op, true);
+	dv.setUint32(4, words.length * 4, true);
+	words.forEach((w, i) => dv.setUint32(8 + i * 4, w, true));
+	return b;
+}
+function concat(...parts: Uint8Array[]) {
+	const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+	let at = 0;
+	for (const p of parts) {
+		out.set(p, at);
+		at += p.length;
+	}
+	return out;
+}
+/** The frames kwwasi sends on conn, one at a time. */
+function frames(conn: VsockConnection) {
+	const reader = conn.readable.getReader();
+	let have = new Uint8Array(0);
+	return async () => {
+		for (;;) {
+			const dv = new DataView(have.buffer, have.byteOffset, have.byteLength);
+			if (have.length >= 8 && have.length >= 8 + dv.getUint32(4, true)) {
+				const op = dv.getUint32(0, true), payload = have.slice(8, 8 + dv.getUint32(4, true));
+				have = have.slice(8 + dv.getUint32(4, true));
+				return { op, payload };
+			}
+			const { value, done } = await reader.read();
+			if (done) throw new Error("kwwasi closed the connection");
+			have = concat(have, value);
+		}
+	};
+}
+
 /**
  * kwwasi against a host of this test's own on its port (the server closed
  * meanwhile): the host's EXIT while a request is in flight (as when the
@@ -526,22 +577,6 @@ async function threadCpuChecks() {
 async function fakeHostChecks() {
 	wasi.close();
 	await until(quiet, 2000, "the idle workers to end");
-	const frame = (op: number, ...words: number[]) => {
-		const b = new Uint8Array(8 + words.length * 4), dv = new DataView(b.buffer);
-		dv.setUint32(0, op, true);
-		dv.setUint32(4, words.length * 4, true);
-		words.forEach((w, i) => dv.setUint32(8 + i * 4, w, true));
-		return b;
-	};
-	const cat = (...parts: Uint8Array[]) => {
-		const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-		let at = 0;
-		for (const p of parts) {
-			out.set(p, at);
-			at += p.length;
-		}
-		return out;
-	};
 	const exitFrame = (code: number, msg: string) => {
 		const m = new TextEncoder().encode(msg), b = new Uint8Array(12 + m.length), dv = new DataView(b.buffer);
 		dv.setUint32(0, 3, true);
@@ -551,32 +586,14 @@ async function fakeHostChecks() {
 		return b;
 	};
 	const MODULE0 = frame(4, 0), R_READ = 16, R_FSTAT = 22;
-	/** The ops of the frames kwwasi sends on conn, one at a time. */
-	const frames = (conn: VsockConnection) => {
-		const reader = conn.readable.getReader();
-		let have = new Uint8Array(0);
-		return async () => {
-			for (;;) {
-				const dv = new DataView(have.buffer, have.byteOffset, have.byteLength);
-				if (have.length >= 8 && have.length >= 8 + dv.getUint32(4, true)) {
-					const op = dv.getUint32(0, true);
-					have = have.slice(8 + dv.getUint32(4, true));
-					return op;
-				}
-				const { value, done } = await reader.read();
-				if (done) throw new Error("kwwasi closed the connection");
-				have = cat(have, value);
-			}
-		};
-	};
 	const listener = vm.vsock!.listen(1021);
 	try {
 		for (const [what, req] of [["a read of a regular file", frame(R_READ, 0, 16)], ["an fstat", frame(R_FSTAT, 0)]] as const) {
 			const run = sh("/root/work/hello.wasm < /etc/hostname");
 			const conn = (await listener.accept())!;
-			assert.equal(await frames(conn)(), 1); // START
+			assert.equal((await frames(conn)()).op, 1); // START
 			// MODULE 0, the request and EXIT at once, then the connection closed both ways.
-			void conn.writable.getWriter().write(cat(MODULE0, req, exitFrame(77, "kwwasi: the fake host ended it"))).catch(() => {});
+			void conn.writable.getWriter().write(concat(MODULE0, req, exitFrame(77, "kwwasi: the fake host ended it"))).catch(() => {});
 			conn.close();
 			const r = await run;
 			if (r.exitCode === 77 && /the fake host ended it/.test(r.stderr)) console.log(`ok   the host's EXIT during ${what}: kwwasi exits as it says`);
@@ -590,11 +607,11 @@ async function fakeHostChecks() {
 		const conn = (await listener.accept())!;
 		const w = conn.writable.getWriter();
 		const next = frames(conn);
-		assert.equal(await next(), 1); // START
+		assert.equal((await next()).op, 1); // START
 		void w.write(MODULE0);
 		for (let i = 0; i < 50; i++) {
 			void w.write(frame(R_READ, 0, 16));
-			assert.equal(await next(), 2); // REPLY
+			assert.equal((await next()).op, 2); // REPLY
 		}
 		void w.write(frame(R_READ, 0, 16)).catch(() => {});
 		conn.reset();
@@ -608,6 +625,123 @@ async function fakeHostChecks() {
 	} finally {
 		listener.close();
 		wasi = serve(vm);
+	}
+}
+
+/**
+ * The Linux module (test/wasi/unkernel-linux.h, linux.c): identity, spawn,
+ * sockets, credentials, the cwd, signals, and what kwwasi refuses, by the module's own
+ * checks and by kwwasi's against a host that does not check; and the
+ * embedder's import modules (extra.c).
+ */
+async function linuxChecks() {
+	const linux = "/root/work/linux.wasm";
+	// The subshell is its parent; exec makes the program that shell's child itself.
+	await check("linux: pid, ppid, uid, gid and cwd are the guest's",
+		`cd /usr/lib && ${linux} info > /tmp/w/info & p=$!; wait $p && [ "$(cat /tmp/w/info)" = "$p $$ 0 0 /usr/lib" ] && cd /tmp/w && cp ${linux} /tmp/w/ && su nobody -s /bin/sh -c "/tmp/w/linux.wasm info" | cut -d' ' -f3-`,
+		{ stdout: /^(\d+) \1 \/tmp\/w\n$/, code: 0 });
+	await check("linux: another user's program has that user's rights", `su nobody -s /bin/sh -c "/tmp/w/linux.wasm cred"`, { stdout: "cred ok\n", code: 0 });
+	const host = (await sh("cat /etc/hostname")).stdout;
+	await check("linux: uname -m through a pipe; env, cwd, descriptors, file actions, a session, a WASI child, failures",
+		`cd / && KW_INHERITED=yes ${linux} spawn`, {
+			stdout: `aarch64\n1,two words,\n/usr/lib\nyes\n0 1 2 3\nthrough cat\nto a file\nown session\nargv[0]=/root/work/hello.wasm\nargv[1]=child\nKW_GREETING=(unset)\ngetcwd=/\nspawn ok\n`,
+			code: 0,
+		});
+	await check("linux: a listener of its own, which a guest process connects to",
+		`rm -f /tmp/w/l.ready; ${linux} serve /tmp/w/l.ready 7011 > /tmp/w/l.out & p=$!; for i in $(seq 200); do [ -e /tmp/w/l.ready ] && break; sleep 0.05; done
+		echo hello | nc 127.0.0.1 7011; wait $p; echo "exit $?"; cat /tmp/w/l.out`,
+		{ stdout: "from wasm: hello\nexit 0\ngot hello\n\nserve ok\n", code: 0 });
+	await check("linux: connect to a guest's listener, a receive timeout, a refused connect",
+		`{ echo hi; sleep 1; } | nc -l -p 7012 & sleep 0.3; ${linux} client 7012; rc=$?; wait; exit $rc`, { stdout: "got hi\n\nclient ok\n", code: 0 });
+	await check("linux: fstat tells a FIFO, a file and a device on stdin", `echo x | ${linux} fstat; ${linux} fstat < /etc/hostname; ${linux} fstat < /dev/null`,
+		{ stdout: ["fifo", "file", "chr"].map((t) => `stdin: ${t}\n`).join(""), code: 0 });
+	// In a cwd that has an etc/hostname of its own, where any other program guesses (cwdChecks()).
+	await check("linux: paths are from / whatever KWWASI_CWD says, no guess and no warning; chdir",
+		`cd /tmp/w/col && for m in "" cwd; do KWWASI_CWD=$m ${linux} cwd || exit 1; done`, {
+			stdout: `/etc/hostname: ${host}etc/hostname: ${host}/etc/hostname: ${host}etc/hostname: fake-hostname\n/tmp/w/half\ncwd ok\n`.repeat(2),
+			stderr: /^$/, code: 0,
+		});
+	for (const mode of ["compute", "read", "poll", "sleep", "wait"]) {
+		await check(`linux: a signal from another process, ${mode === "compute" ? "seen while it computes" : `ends a blocked ${mode} with EINTR`}`,
+			`${linux} ${mode} > /tmp/w/s.out & p=$!; for i in $(seq 200); do grep -q ready /tmp/w/s.out && break; sleep 0.05; done; sleep 0.3; kill -USR1 $p; wait $p; rc=$?; sed 1d /tmp/w/s.out; exit $rc`,
+			{ stdout: `${mode} ok\n`, code: 0 });
+	}
+	await check("linux: an uncaught signal still kills it", `timeout -s TERM 0.5 ${linux} waitany; echo $?`, { stdout: "143\n", code: 0 });
+	await check("linux: SIGKILL while it waits for a child", `timeout -s KILL 0.5 ${linux} waitany; echo $?`, { stdout: "137\n", code: 0 });
+	console.log(`ok   its worker gone ${(await until(quiet, 2000, "the killed program's worker to end")).toFixed(0)} ms after the guest saw it exit`);
+	await check("linux: calls that are not done, arguments that do not fit, kwwasi's own descriptors", `${linux} refused`, { stdout: "refused ok\n", code: 0 });
+	if (!messages) await check("linux: with threads, one waiting for a child, the main one for a signal", "/root/work/linux-threads.wasm", { stdout: "linux threads ok\n", code: 0 });
+	const bench = await sh(`${linux} bench 3000`);
+	console.log(`     per call: ${bench.stdout.trim().replace("\n", ", ")}`);
+
+	await check("an import module nobody provides: exit 126", "/root/work/extra.wasm",
+		{ stdout: "", stderr: /^kwwasi: \/root\/work\/extra\.wasm: imports test_host\.\w+; only .* are provided\n$/, code: 126 });
+	const url = (f: string) => new URL(`file://${path.join(dir, f)}`);
+	const reserve = async (imports?: Record<string, URL>) => {
+		wasi.close();
+		await until(quiet, 2000, "the idle workers to end");
+		wasi = serve(vm, { imports });
+	};
+	await reserve({ test_host: url("host.mjs") });
+	await check("... with the embedder's module (imports)", "/root/work/extra.wasm && /root/work/extra.wasm",
+		{ stdout: "add 42, name /root/work/extra.wasm tid 0\n".repeat(2), code: 0 });
+	await reserve({ test_host: url("partial.mjs") });
+	await check("... one without a function that the program imports", "/root/work/extra.wasm", { stdout: "", stderr: /imports test_host\.name, which the host's import module does not have/, code: 126 });
+	await reserve({ test_host: url("missing.mjs") });
+	await check("... one that does not load", "/root/work/extra.wasm", { stdout: "", stderr: /missing\.mjs/, code: 126 });
+	await reserve();
+	assert.throws(() => serve(vm, { imports: { wasi_snapshot_preview1: url("host.mjs") } }), /the host's own/);
+	await kwwasiLinuxChecks();
+}
+
+/**
+ * kwwasi's own checks of the Linux module's requests, from a host of this
+ * test's own that makes none: refused before OP_LINUX, oversized, cut short,
+ * a length its bytes do not have; and it goes on serving.
+ */
+async function kwwasiLinuxChecks() {
+	wasi.close();
+	await until(quiet, 2000, "the idle workers to end");
+	const listener = vm.vsock!.listen(1021);
+	const bad: string[] = [];
+	try {
+		const run = sh("/root/work/linux.wasm info");
+		const conn = (await listener.accept())!;
+		const w = conn.writable.getWriter(), next = frames(conn);
+		assert.equal((await next()).op, 1); // START
+		const ask = async (what: string, f: Uint8Array, errno: number) => {
+			void w.write(f);
+			const r = await next();
+			const got = new DataView(r.payload.buffer).getInt32(0, true);
+			if (r.op !== 2 || got !== errno || (errno && r.payload.length !== 4)) bad.push(`${what}: op ${r.op}, errno ${got}, ${r.payload.length} bytes, want ${errno}`);
+		};
+		const SYSCALL = 45, SPAWN = 46, IN = 1, OUT = 2, getcwd = 17, getpid = 172, chdir = 49;
+		void w.write(frame(4, 0)); // MODULE: have it
+		await ask("a syscall before OP_LINUX", frame(SYSCALL, getpid, 0), 38);
+		await ask("a spawn before OP_LINUX", frame(SPAWN, 0, 0), 38);
+		void w.write(frame(8)); // OP_LINUX
+		await ask("getpid", frame(SYSCALL, getpid, 0), 0);
+		await ask("an output of 4 GiB", frame(SYSCALL, getcwd, 2, OUT, 0xffffffff, 0, 0, 0, 0, 0xffffffff, 0), 7);
+		await ask("two outputs whose sum wraps", frame(SYSCALL, 199, 4, OUT, 0x80000000, 0, 0, OUT, 0x80000000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 7);
+		await ask("an input whose bytes are not there", frame(SYSCALL, chdir, 1, IN, 4096, 0, 0, 0x706d742f), 22);
+		await ask("arguments cut short", frame(SYSCALL, getcwd, 2, OUT, 16), 22);
+		await ask("a million arguments", frame(SYSCALL, getcwd, 1000000), 22);
+		await ask("an unknown kind", frame(SYSCALL, chdir, 1, 7, 4, 0, 0, 0), 22);
+		await ask("an empty spawn", frame(SPAWN), 22);
+		await ask("a spawn with a string beyond its end", frame(SPAWN, 0, 0, 0, 0, 0, 0, 0xffffffff), 22);
+		await ask("a spawn with 2^32-1 arguments", frame(SPAWN, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0xffffffff), 22);
+		await ask("getpid after them", frame(SYSCALL, getpid, 0), 0);
+		void w.write(frame(3, 5)); // EXIT
+		const r = await run;
+		if (r.exitCode !== 5) bad.push(`exit ${r.exitCode}, ${JSON.stringify(r.stderr)}`);
+	} finally {
+		listener.close();
+		wasi = serve(vm);
+	}
+	if (!bad.length) console.log("ok   linux: kwwasi's own checks of requests from a host that makes none");
+	else {
+		failed++;
+		console.log(`FAIL linux: kwwasi's own checks: ${bad.join("; ")}`);
 	}
 }
 

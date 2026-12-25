@@ -24,6 +24,11 @@
 // proc_exit or a trap in any thread sends "exit", which ends the program.
 // Threads need the shared path (the owner refuses them on the other).
 //
+// A module importing the Linux module (LINUX_MODULE) also gets the guest's
+// system calls, processes and signals (#linuxCalls(); kwwasi.c's top), and
+// one importing a module of the embedder's (WasiExecOptions.imports) what
+// that ES module, imported here, makes.
+//
 // WASI imports are synchronous. Those answered here (args, environ,
 // clocks, random_get, preopens, proc_exit) are plain functions. The
 // realtime and monotonic clocks are the guest's: START brings kwwasi's
@@ -59,7 +64,7 @@
 // Universal: no node: imports, no DOM.
 
 /** @internal kwwasi.c's protocol version and the frames the owner handles. */
-export const WASI_PROTOCOL_VERSION = 3;
+export const WASI_PROTOCOL_VERSION = 4;
 export const OP_START = 1;
 export const OP_REPLY = 2;
 export const OP_EXIT = 3;
@@ -67,6 +72,8 @@ export const OP_MODULE = 4;
 export const OP_DATA = 5;
 export const OP_END = 6;
 export const OP_THREAD = 7;
+export const OP_LINUX = 8;
+export const EV_SIGNAL = 9;
 /** @internal The token in MODULE and THREAD frames (kwwasi.c TOKEN). */
 export const WASI_TOKEN_BYTES = 16;
 const R_READ = 16;
@@ -98,6 +105,10 @@ const R_SEND = 41;
 const R_SHUTDOWN = 42;
 const R_SPAWN = 43;
 const R_ALLOCATE = 44;
+const R_SYSCALL = 45;
+const R_SPAWN_PROC = 46;
+const R_SIGACTION = 47;
+const R_SIGTAKE = 48;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -107,6 +118,20 @@ export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
  */
 export const WASI_THREAD_SPAWN = { module: "wasi", name: "thread-spawn" } as const;
 export const WASI_MEMORY = { module: "env", name: "memory" } as const;
+/**
+ * @internal The Linux module: system calls, processes and signals of the
+ * guest, for a program that imports it (Program's #linuxCalls(); the C
+ * declarations are test/wasi/unkernel-linux.h, the design is in kwwasi.c's
+ * top). Not `unkernel`, the module of the kernel's own host imports; `v1`,
+ * as WASI's `preview1`, so that another layout can be served beside it.
+ */
+export const LINUX_MODULE = "unkernel_linux_v1";
+export const LINUX_FUNCTIONS = ["syscall", "spawn", "sigaction", "sigtake", "start_info"];
+/** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
+const LINUX_MAX = 1 << 20;
+const SYS_dup3 = 24, SYS_close = 57;
+/** Linux errno values this side gives itself. */
+const EBIG = 7, EFAULT = 14, EINVAL = 22;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -128,9 +153,11 @@ const MAX_IO = 1 << 20;
  * current wait began (hostClockNs(), 0 while it does not wait). The owner
  * reads them for WasiExecStats.busyMs: the worker knows when it waits, the
  * owner only once its event loop takes the request, which on a busy thread
- * is much later.
+ * is much later. CH_SIGNAL, an Int32 index (bytes 16-19): the owner sets it
+ * to 1 on kwwasi's EV_SIGNAL (a signal the program catches has come).
  */
 export const CH_REQ = 0, CH_REP = 1, CH_LEN = 2, CH_SLEEP = 3, CH_CPU0 = 4, CH_WAITED = 5, CH_WAITING = 6;
+export const CH_SIGNAL = 4;
 /**
  * @internal A request on the channel that the owner answers itself, never
  * sent to kwwasi (no payload): the CPU time of the program's threads but
@@ -399,6 +426,10 @@ export type WasiToProgram =
 		clock: ProgramClock;
 		/** A threaded program's CPU words (CPU_DONE, CPU_LIVE). */
 		cpu?: SharedArrayBuffer;
+		/** START's pid, ppid, uid, euid, gid, egid and cwd, for a program that imports LINUX_MODULE. */
+		linux?: { ids: number[]; cwd: Uint8Array };
+		/** The embedder's import modules that this one imports (WasiExecOptions.imports): the URL of each. */
+		imports?: Record<string, string>;
 	}
 	/** kwwasi's REPLY to the last request: i32 Linux errno, then the result. */
 	| { t: "reply"; body: Uint8Array };
@@ -413,6 +444,18 @@ export type WasiFromProgram =
 	/** A thread's `wasi_thread_start` returned (the program goes on); `cpu`: its CPU time (ns), where the engine tells it. */
 	| { t: "done"; cpu?: bigint }
 	| { t: "log"; msg: string };
+
+/** What an embedder's import module (WasiExecOptions.imports) is made with. */
+export interface WasiImportContext {
+	/** The program's path or name (its argv[0]). */
+	readonly name: string;
+	/** The wasi-threads thread this instance is for, 0 for the program's own. */
+	readonly tid: number;
+	/** The program's memory; throws until the module is instantiated (its imports can use it, the factory not yet). */
+	readonly memory: WebAssembly.Memory;
+}
+/** The default export of an embedder's import module: makes the functions a program may import, once per program and thread. */
+export type WasiImportFactory = (ctx: WasiImportContext) => WebAssembly.ModuleImports | Promise<WebAssembly.ModuleImports>;
 
 /** The owner's handle on a program's worker (WasiExecOptions.spawn). */
 export interface WasiProgramEndpoint {
@@ -461,7 +504,9 @@ export function serveWasiProgram(port: WasiProgramPort): void {
 }
 
 interface Reply {
+	/** The errno as WASI's, and as Linux's. */
 	err: number;
+	linux: number;
 	data: Uint8Array;
 }
 
@@ -493,6 +538,10 @@ class Program {
 	#cpuOthers = 0n;
 	#cpuAsked = -Infinity;
 	#cpuLast = 0n;
+	/** START's identity, when the program imports LINUX_MODULE. */
+	#linux: { ids: number[]; cwd: Uint8Array } | undefined;
+	/** This thread sees kwwasi's EV_SIGNAL in CH_SIGNAL (the shared path, the program's own thread); else #sigtake() asks. */
+	#sigHint = false;
 
 	constructor(port: WasiProgramPort, args: Uint8Array[], env: Uint8Array[], preopens: Map<number, Uint8Array>, channel?: SharedArrayBuffer) {
 		this.#port = port;
@@ -530,6 +579,8 @@ class Program {
 	 */
 	async run(start: Extract<WasiToProgram, { t: "start" }>): Promise<void> {
 		const { module, name, thread } = start;
+		this.#linux = start.linux;
+		this.#sigHint = !!this.#ctl && !thread;
 		this.#clock = start.clock;
 		this.#realBase = originNs + start.clock.real;
 		this.#monoBase = Number(originNs + start.clock.mono);
@@ -545,7 +596,9 @@ class Program {
 		try {
 			// env.memory: the owner's shared one, or one of this program's own.
 			this.memory = start.memory ?? (start.memoryType && new WebAssembly.Memory(start.memoryType));
-			instance = await WebAssembly.instantiate(module, this.imports(module));
+			const imports = this.imports(module);
+			for (const [mod, url] of Object.entries(start.imports ?? {})) imports[mod] = await this.#embedderModule(mod, url, module, name, thread?.tid ?? 0);
+			instance = await WebAssembly.instantiate(module, imports);
 		} catch (e) {
 			return this.#exit(126, `kwwasi: ${name}: ${(e as Error)?.message ?? e}`);
 		}
@@ -597,7 +650,7 @@ class Program {
 	#call(op: number, req: Enc, tail?: Uint8Array[]): Maybe<Reply> {
 		const toReply = (body: Uint8Array): Reply => {
 			const err = new DataView(body.buffer, body.byteOffset, body.byteLength).getInt32(0, true);
-			return { err: err ? wasiErrno(err) : 0, data: body.subarray(4) };
+			return { err: err ? wasiErrno(err) : 0, linux: err, data: body.subarray(4) };
 		};
 		const ch = this.#ch, ctl = this.#ctl;
 		if (!ch || !ctl) {
@@ -611,7 +664,7 @@ class Program {
 		}
 		const more = tail ? tail.reduce((n, t) => n + t.length, 0) : 0;
 		const head = req.frame(op, more);
-		if (!channelRoom(ch, head.length + more)) return { err: E.NAMETOOLONG, data: new Uint8Array() };
+		if (!channelRoom(ch, head.length + more)) return { err: E.NAMETOOLONG, linux: EBIG, data: new Uint8Array() };
 		const area = new Uint8Array(ch, CH_DATA, head.length + more);
 		area.set(head);
 		if (tail) {
@@ -884,7 +937,8 @@ class Program {
 			out.setUint32(neventsPtr, events.length, true);
 			return E.SUCCESS;
 		};
-		if (fdSubs.length) {
+		// A program with the Linux module sleeps in kwwasi, where a signal it catches ends the sleep (EINTR).
+		if (fdSubs.length || (this.#linux && min > 0)) {
 			const req = new Enc().u32(min === Infinity ? -1 : Math.ceil(min)).u32(fdSubs.length);
 			for (const s of fdSubs) req.u32(s.fd).u32(s.tag === 1 ? 1 : 4); // POLLIN, POLLOUT
 			return then(this.#call(R_POLL, req), (r) => {
@@ -900,6 +954,166 @@ class Program {
 			});
 		}
 		return min > 0 && min !== Infinity ? then(this.#sleep(min), finish) : finish();
+	}
+
+	/** An embedder's import module (WasiExecOptions.imports), made for this program: every function the program imports from it. */
+	async #embedderModule(mod: string, url: string, module: WebAssembly.Module, name: string, tid: number): Promise<WebAssembly.ModuleImports> {
+		const make = ((await import(/* @vite-ignore */ url)) as { default?: WasiImportFactory }).default;
+		if (typeof make !== "function") throw new TypeError(`the host's import module ${mod} (${url}) has no default export to make it with`);
+		const self = this;
+		const made = await make({
+			name,
+			tid,
+			get memory() {
+				if (!self.memory) throw new Error("the program is not instantiated yet");
+				return self.memory;
+			},
+		});
+		for (const imp of WebAssembly.Module.imports(module)) {
+			if (imp.module === mod && imp.kind === "function" && typeof made?.[imp.name] !== "function")
+				throw new TypeError(`imports ${mod}.${imp.name}, which the host's import module does not have`);
+		}
+		return made;
+	}
+
+	/** Is [ptr, ptr + len) in the program's memory? */
+	#inside(ptr: number, len: number): boolean {
+		return ptr + len <= this.memory!.buffer.byteLength;
+	}
+	/** The C string at `ptr` with its NUL, at most `max` bytes of it (undefined: none, or longer). */
+	#cstr(ptr: number, max: number): Uint8Array | undefined {
+		const u8 = this.#u8;
+		for (let end = ptr; end < u8.length && end - ptr < max; end++) if (!u8[end]) return u8.slice(ptr, end + 1);
+		return undefined;
+	}
+
+	/**
+	 * LINUX_MODULE's functions. Pointers are the program's (u32), errors are
+	 * negative Linux errnos (not WASI's), structs and numbers those of arm64.
+	 * kwwasi checks each system call's arguments against what the call takes;
+	 * here only that they are in the program's memory.
+	 */
+	#linuxCalls(): Record<string, (...a: any[]) => Maybe<number | bigint>> {
+		return {
+			// (u32 nr, u32 n, const struct ul_arg args[n]: u32 kind, u32 len, u64 value) -> i64
+			syscall: (nr: number, n: number, args: number) => this.#syscall(nr >>> 0, n >>> 0, args >>> 0),
+			// (const struct ul_spawn *) -> i32 pid
+			spawn: (ptr: number) => this.#spawn(ptr >>> 0),
+			// (u32 signal, u32 how: 0 default, 1 ignore, 2 catch) -> i32
+			sigaction: (sig: number, how: number) => then(this.#call(R_SIGACTION, new Enc().u32(sig).u32(how)), (r) => -r.linux),
+			// () -> u64, the signals caught since the last call (bit n-1: signal n)
+			sigtake: () => this.#sigtake(),
+			// (buf, len) -> u32, the whole size: u32 pid, ppid, uid, euid, gid, egid, then the cwd with its NUL
+			start_info: (buf: number, len: number) => {
+				const { ids, cwd } = this.#linux!;
+				const b = new Uint8Array(ids.length * 4 + cwd.length + 1), dv = new DataView(b.buffer);
+				ids.forEach((v, i) => dv.setUint32(i * 4, v, true));
+				b.set(cwd, ids.length * 4);
+				buf >>>= 0;
+				const n = Math.min(len >>> 0, b.length);
+				if (!this.#inside(buf, n)) return -EFAULT;
+				this.#u8.set(b.subarray(0, n), buf);
+				return b.length;
+			},
+		};
+	}
+
+	#syscall(nr: number, n: number, args: number): Maybe<bigint> {
+		if (n > 6) return BigInt(-EINVAL);
+		if (!this.#inside(args, n * 16)) return BigInt(-EFAULT);
+		const u8 = this.#u8, dv = this.#dv;
+		const req = new Enc().u32(nr).u32(n), data: Uint8Array[] = [], outs: Array<[number, number]> = [], imm: number[] = [];
+		let total = 0;
+		for (let i = 0; i < n; i++) {
+			const p = args + i * 16, kind = dv.getUint32(p, true), value = dv.getBigUint64(p + 8, true);
+			if (kind > 3) return BigInt(-EINVAL);
+			if (kind === 0) {
+				req.u32(0).u32(0).u64(value);
+				imm[i] = Number(BigInt.asIntN(32, value));
+				continue;
+			}
+			// A buffer (1 in, 2 out, 3 both): its bytes cross instead of its address.
+			const len = dv.getUint32(p + 4, true), ptr = Number(value);
+			total += len;
+			if (total > LINUX_MAX) return BigInt(-EBIG);
+			if (!this.#inside(ptr, len)) return BigInt(-EFAULT);
+			req.u32(kind).u32(len).u64(0n);
+			if (kind & 1) data.push(u8.subarray(ptr, ptr + len));
+			if (kind & 2) outs.push([ptr, len]);
+		}
+		return then(this.#call(R_SYSCALL, req, data), (r) => {
+			if (r.linux) return BigInt(-r.linux);
+			const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+			const mem = this.#u8;
+			let at = 8;
+			for (const [ptr, len] of outs) {
+				const got = v.getUint32(at, true);
+				mem.set(r.data.subarray(at + 4, at + 4 + Math.min(got, len)), ptr);
+				at += 4 + got;
+			}
+			if (nr === SYS_close) this.#preopens.delete(imm[0]!);
+			else if (nr === SYS_dup3) this.#preopens.delete(imm[1]!);
+			return v.getBigInt64(0, true);
+		});
+	}
+
+	/**
+	 * struct ul_spawn: u32 path, argv, envp (0: the program's own), cwd (0:
+	 * the same), actions, n_actions, flags (1 $PATH, 2 setsid, 4 setpgroup),
+	 * pgroup, u64 sigmask, u64 sigdefault; an action is u32 op, fd, arg, mode,
+	 * path (kwwasi.c, do_spawn_proc()).
+	 */
+	#spawn(ptr: number): Maybe<number> {
+		if (!this.#inside(ptr, 48)) return -EFAULT;
+		const dv = this.#dv, u32 = (i: number) => dv.getUint32(ptr + i * 4, true);
+		const envp = u32(2), nact = u32(5), flags = u32(6);
+		if (flags & ~7) return -EINVAL;
+		const none = new Uint8Array(1);
+		let room = LINUX_MAX, bad = 0;
+		const str = (p: number): Uint8Array => {
+			const s = bad ? undefined : this.#cstr(p, room);
+			if (s) room -= s.length + 4;
+			else bad ||= this.#inside(p, room) ? EBIG : EFAULT;
+			if (room <= 0) bad ||= EBIG;
+			return s ?? none;
+		};
+		const vector = (req: Enc, p: number) => {
+			const list: Uint8Array[] = [];
+			for (; p && !bad; p += 4) {
+				if (!this.#inside(p, 4)) bad = EFAULT;
+				const s = bad ? 0 : dv.getUint32(p, true);
+				if (!s) break;
+				list.push(str(s));
+			}
+			req.u32(list.length);
+			for (const s of list) req.str(s);
+		};
+		const req = new Enc().u32(flags | (envp ? 0 : 8)).u32(u32(7)).u64(dv.getBigUint64(ptr + 32, true)).u64(dv.getBigUint64(ptr + 40, true));
+		req.str(str(u32(0))).str(u32(3) ? str(u32(3)) : none);
+		vector(req, u32(1));
+		vector(req, envp);
+		if (nact * 24 > room) bad ||= EBIG;
+		const at = u32(4);
+		if (!bad && !this.#inside(at, nact * 20)) bad = EFAULT;
+		req.u32(nact);
+		for (let i = 0; i < nact && !bad; i++) {
+			const a = (j: number) => dv.getUint32(at + i * 20 + j * 4, true);
+			room -= 24;
+			req.u32(a(0)).u32(a(1)).u32(a(2)).u32(a(3)).str(a(4) ? str(a(4)) : none);
+		}
+		if (bad) return -bad;
+		return then(this.#call(R_SPAWN_PROC, req), (r) => r.linux ? -r.linux : this.#u32(r));
+	}
+
+	/**
+	 * The signals caught since the last call. Where the owner can tell this
+	 * thread that there are any (CH_SIGNAL), a call without one costs no
+	 * request. CH_SIGNAL is cleared first: a signal after kwwasi's answer sets
+	 * it again, and one before it that sets it late only costs a request.
+	 */
+	#sigtake(): Maybe<bigint> {
+		if (this.#sigHint && !Atomics.exchange(this.#ctl!, CH_SIGNAL, 0)) return 0n;
+		return then(this.#call(R_SIGTAKE, new Enc()), (r) => r.linux ? 0n : this.#u64(r));
 	}
 
 	/** The import object for `module`: the functions it imports from wasi_snapshot_preview1 and wasi_unstable (WASI0). */
@@ -1079,6 +1293,7 @@ class Program {
 				throw new ProcExit(code);
 			},
 		};
+		const linux = this.#linuxCalls();
 		const out: Record<string, Record<string, unknown>> = {};
 		for (const imp of WebAssembly.Module.imports(module)) {
 			if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") {
@@ -1094,8 +1309,13 @@ class Program {
 				};
 				continue;
 			}
-			if (!WASI_MODULES.includes(imp.module) || imp.kind !== "function") continue;
+			if ((!WASI_MODULES.includes(imp.module) && imp.module !== LINUX_MODULE) || imp.kind !== "function") continue;
 			const ns = (out[imp.module] ??= {});
+			if (imp.module === LINUX_MODULE) {
+				const f = linux[imp.name];
+				if (f) ns[imp.name] = this.#ch || imp.name === "start_info" ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
+				continue;
+			}
 			const r = (imp.module === "wasi_unstable" ? remote0 : remote)[imp.name];
 			const l = local[imp.name];
 			if (r) {

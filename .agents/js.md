@@ -1055,8 +1055,9 @@ parts that are easy to get wrong.
 - The owner (`wasi-exec.ts`) is wherever `vm.vsock`'s VsockHost runs: the
   kernel's thread inline, the owner's thread in worker mode and with
   several CPUs. It parses START, gets the module (below), checks its
-  imports (WASI preview 1 and 0; for wasi-threads `wasi.thread-spawn` and
-  `env.memory`, nothing else) and gives each running program (each of its
+  imports (WASI preview 1 and 0; the Linux module and the embedder's,
+  below; for wasi-threads `wasi.thread-spawn` and `env.memory`; any other
+  exits 126) and gives each running program (each of its
   threads, below) a worker of its own, started by the owner, not by the
   kernel worker, since the connection is the owner's (one thread boundary
   per request, not two).
@@ -1183,7 +1184,8 @@ parts that are easy to get wrong.
   WAITALL, RECV_DATA_TRUNCATED), sock_send, sock_shutdown, fd_read,
   fd_write, fd_close, poll_oneoff, fd_fdstat_set_flags, and fd_fdstat_get
   (socket_stream or socket_dgram, from SO_TYPE, with socket rights).
-  Preview 1 has no socket, bind, listen or connect; `KWWASI_TCPLISTEN=
+  Preview 1 has no socket, bind, listen or connect (the Linux module has);
+  `KWWASI_TCPLISTEN=
   ADDR:PORT[,...]` makes kwwasi open listening TCP sockets at descriptors 4,
   5, ... (as wasmtime's `--tcplisten`; exit 126 when one of those is already
   open). A write to a socket whose peer went
@@ -1208,6 +1210,47 @@ parts that are easy to get wrong.
   uses std.Thread, with the no_panic handler (the default one does not
   build for threaded wasm32-wasi) and a page-aligned allocator buffer
   (std.Thread aligns relative to its allocation's start).
+- The Linux module (import module `unkernel_linux_v1`; kwwasi.c's top has
+  the design and its reasons, `test/wasi/unkernel-linux.h` the C
+  declarations, `Program`'s `#linuxCalls()` this side): `syscall` (arm64
+  numbers and structs; each argument a number, or an in, out or inout
+  buffer), `spawn` (kwwasi's posix_spawn: argv, environment, cwd, file
+  actions, session, process group, signal mask), `sigaction` and `sigtake`
+  (a caught signal is a bit taken at a poll point), and `start_info` (pid,
+  ppid, uid, euid, gid, egid, cwd, as they were at START). Errors are
+  negative Linux errnos. The name is not `unkernel`, the module of the
+  kernel's own host imports, and has a version, as preview 1's.
+  - kwwasi does the calls of its `rules[]` table only, else ENOSYS: a call
+    is done with real pointers into kwwasi's buffers, so each needs a rule
+    that says what its arguments are and how large. Add a call with a rule
+    there and a check in `test/wasi/linux.c`; one that may block also needs
+    a case in `do_syscall()` that waits in `wait_fds()`. No sendmsg or
+    recvmsg (pointers inside their struct); at most 1 MiB of buffers a call.
+  - Descriptors are WASI's, number for number; kwwasi's own are EBADF.
+    `KWWASI_CWD` does not apply: descriptor 3 is "/" and paths on it are from
+    "/"; the program makes relative ones absolute (`chdir()` in wasi-libc to
+    start_info's cwd first), or uses AT_FDCWD (-100), the process's cwd.
+  - Signals: kwwasi sends EV_SIGNAL when a caught one comes, also between
+    requests, so the owner reads such a program's connection ahead
+    (`Link.watch()`) and sets CH_SIGNAL in the channel, where `sigtake` sees
+    it without a request; on the message path, and in threads, `sigtake`
+    is a request each time. While one is not taken, calls that would wait
+    are EINTR, `fd_read` and `poll_oneoff` too; a `poll_oneoff` with clocks
+    alone is therefore a request in such a program, not a wait in the worker.
+    Only the program's own thread is interrupted.
+  - Both paths work, the message path in a page without cross-origin
+    isolation too.
+- `serveWasiPrograms(vsock, { imports: { NAME: URL } })`: import modules of
+  the embedder's own. The URL is of an ES module whose default export
+  (`WasiImportFactory`) gets the program's name, tid and memory and returns
+  the functions; the program's worker imports it, because an import is
+  called synchronously there, on the program's memory, which the owner does
+  not have. It runs with the host's rights for any guest program that
+  imports it. The host's own modules cannot be replaced (a TypeError); a
+  function that is missing, or a module that does not load, is exit 126.
+- Workers (`js/node/exec-argv.ts`): a Node worker inherits the process's
+  options, and none starts from a URL under `--input-type`; a process run
+  with it gives its workers none.
 - Ending: "exit" (proc_exit, return, trap 134, failed instantiation 126,
   from any thread) becomes kwwasi's EXIT; that worker is idle and is kept
   for the next program (`idleWorkers`, default 2; a worker is reused only
