@@ -10,8 +10,8 @@
 //
 //   global $fuel   what may still be spent before the next poll, in units of
 //                  about one simple instruction
-//   more globals   what functions that V8 takes long to compile pay when they
-//                  are entered
+//   more globals   whether functions that V8 takes long to compile have run,
+//                  and locals while a loop refills
 //   table $refuel  one slot, exported as REFUEL_EXPORT, which the host fills
 //                  with prog-fuel.wat's "refuel": it polls and returns new
 //                  fuel, as much as it takes for the next poll to come in
@@ -24,24 +24,30 @@
 // The rule: whatever path control takes, all that it runs is paid for, but
 // for a bounded rest. scan() knows at each instruction the most that can have
 // run since something was paid, over all the paths that lead there (`run`),
+// and the most since something looked whether the fuel is used up (`since`),
 // and has it paid
-//   - where it gets to MOST, however the code branches;
-//   - before a branch back to a loop's start, which is thus free;
+//   - where `since` gets to MOST, however the code branches;
+//   - at a loop's start, for a turn: the most that a branch back owes. One
+//     that owes more than TURN pays the rest itself, before it branches;
 //   - before a call, but for at most REST: recursion leaves that much again
 //     and again before it returns to anything that pays;
-//   - before the function's end; a small function leaves it to its caller.
-// A price of the whole loop, or of what comes before its first branch, would
-// be wrong by any factor that a module likes: a body can be megabytes.
+//   - before the function's end, but for LEAVE; a small function leaves all
+//     to its caller. The caller counts either.
+// A price of what comes before a loop's first branch would be wrong by any
+// factor that a module likes: a body can be megabytes.
 //
-// A function with loops pays from one local counter for all of them, which
-// is what V8 makes the least of; a loop's start looks whether it is used up
-// and then takes SLICE units from $fuel, in advance. The counter must not
-// start anew with each loop: loops within loops that each end before they
-// owe a slice would never pay. It is FIRST where it is not in use, which is
-// nobody's. Before a call, and before the function's end, it settles with
-// $fuel for what was used or is left, if it may be in use there (`used`), and
-// looks whether that is used up: functions up the stack that hold slices could
-// run them all, one after the other, once they are returned to.
+// All this pays from $fuel, but for loops in which nothing is called. The
+// outermost of such a nest moves $fuel to a local (`inner`), from which the
+// nest pays, and every way out of the nest moves it back. Nothing can throw
+// there. What makes engines slow is not the counting but the call that
+// refills: values that live across it are kept in memory, and the loop works
+// there. Only V8 has a hint that the call is unlikely. So
+//   - it is in a loop put around the loop, which the start branches to:
+//     loop (if used up: refill) loop (if used up: branch out) ...;
+//   - the locals that a turn takes over from the one before are saved in
+//     globals before that call and loaded after it (#saved()), so that none
+//     lives across it.
+// The start looks before it takes, so that a turn follows any refill.
 //
 // A loop whose turns all call functions that pay needs none of that. Such a
 // function pays GIFT more than it must, which is taken off what its caller
@@ -49,11 +55,12 @@
 // (`head`) is then free, as something was paid in that turn.
 //
 // A call costs the caller CALL_WEIGHT and what the callee leaves unpaid
-// (`rest`: all that a small function can do, else nothing). Recursion needs no
-// loop: a function pays when it is entered if direct calls lead back to it
-// (one function of each cycle), if its address is taken and it, or what it
-// calls, makes indirect calls, if a chain of calls down from it could run for
-// UNPAID units before anything pays, or if V8 takes long to compile it.
+// (`rest`; LEAVE for one it does not know). Recursion needs no loop: a
+// function pays when it is entered if direct calls lead back to it (one
+// function of each cycle), if its address is taken and it, or what it calls,
+// makes indirect calls, or if a chain of calls down from it could run for
+// UNPAID units before anything pays. One that V8 takes long to compile polls
+// the first time it is entered.
 //
 // An exception skips the rest of all functions it leaves, so a handler counts
 // the most that can have been unpaid in them (`chain`).
@@ -83,17 +90,36 @@
 export const ENTRY_EXPORT = "kw_prog:entry";
 export const REFUEL_EXPORT = "kw_prog:refuel";
 
-/** What a function that pays when it is entered pays for its caller, too; and what a loop without a counter starts with unpaid, at least. */
+/** What a function that pays when it is entered pays for its caller, too; and what a loop that does not pay starts with unpaid, at least. */
 const GIFT = 64;
-/** Blocks.loop of a loop that has no counter. */
-const NO_COUNTER = 0x7fffffff;
+/** Blocks.loop of a loop that does not pay at its start. */
+const FREE = 0x7fffffff;
+/** What the first scan says of a loop (Rewriter.calling): each of its turns pays by its calls, or there are none; something in it calls; something branches back to it. */
+const TURNS_PAY = 1, CALLS = 2, TURNS = 4;
+/**
+ * nops in the function that refills. JavaScriptCore and SpiderMonkey put small functions in their
+ * callers' place, and then a program's main loop has an indirect call in its middle: QuickJS took
+ * 1.7 times as long in WebKit 27.2 as with this.
+ */
+const NOT_INLINED = 500;
+/** A loop that takes over more locals keeps some in memory anyway; and how many loops up the nest the scan looks which locals they take over. */
+const MAX_SAVED = 48, MAX_NEST = 8;
+/**
+ * Loops of a larger function pay from $fuel though nothing in them calls: such a function is mostly an
+ * interpreter's main loop, and JavaScriptCore makes slower code of all of it for the locals saved in a few small loops.
+ */
+const HUGE = 32768;
 
-/** What the counter of a function with loops takes from $fuel at a time, and what it starts with. */
-const SLICE = 8192, FIRST = 256;
+/** The most that a loop's start pays for each turn; a branch back pays what is more. */
+const TURN = 1024;
+/** Rewriter.#branch(): pay all, and look. */
+const PAY_ALL = 0x7fffffff;
 /** The most that goes unpaid on any path, about. */
 const MOST = 2048;
 /** The most that is unpaid at a call, and what a function may do unpaid at most to leave all of it to its caller. */
 const REST = 512;
+/** What any function may leave unpaid to its caller, which counts that for a callee it does not know, too. */
+const LEAVE = 64;
 /** The most that all functions of a chain of calls leave unpaid, each before its call. */
 const UNPAID = 2048;
 /** memory.fill, .copy and .init of a constant length up to this stay as they are. */
@@ -131,6 +157,8 @@ const MAX_IMPORTS = 1000, MAX_EXPORTS = 10000, MAX_MEMORIES = 8;
 const MAX_TAG_VALUES = 8;
 
 const I32 = 0x7f, VOID = 0x40;
+/** The constant 0 of each number type. */
+const ZERO: Record<number, number[]> = { 0x7f: [0x41, 0], 0x7e: [0x42, 0], 0x7d: [0x43, 0, 0, 0, 0], 0x7c: [0x44, 0, 0, 0, 0, 0, 0, 0, 0], 0x7b: [0xfd, 0x0c, ...Array<number>(16).fill(0)] };
 
 export class UnsupportedModule extends Error {}
 const refuse = (what: string, at: number): never => {
@@ -166,6 +194,12 @@ class Out {
 	put(...bytes: number[]): void {
 		this.room(bytes.length);
 		for (const x of bytes) this.b[this.n++] = x;
+	}
+	/** An instruction with one number. */
+	op(code: number, v: number): void {
+		this.room(6);
+		this.b[this.n++] = code;
+		this.u32(v);
 	}
 	u32(v: number): void {
 		this.room(5);
@@ -208,23 +242,31 @@ const sleb = (v: number): number[] => {
 const constant = (v: number): number[] => [0x41, ...sleb(v)];
 
 const Edit = {
-	/** Take the value from the function's counter, without a look. */
-	Sub: 0,
-	/** After a loop's header: look at the counter; the value is taken from it first. */
-	Loop: 1,
-	/** Pay the value, from the counter or $fuel. */
-	Pay: 2,
-	/** The same, where the counter is not in use: from $fuel. */
-	PayFuel: 6,
-	/** The function ends: give $fuel what is left in the counter, less the value; or it goes on, with FIRST. */
-	End: 7,
-	Settle: 8,
+	/** Pay the value from $fuel, and look at what is left; also after a loop's header, for a turn. */
+	Pay: 0,
+	/** The same without a look. */
+	Take: 1,
+	/** The same two from the counter. */
+	PayInner: 2,
+	TakeInner: 3,
+	/** Before a nest of loops without calls: the counter is what is in $fuel. */
+	Enter: 4,
+	/** Instead of the header of a loop in it: that, twice (the top of this file); the value is what a turn pays. */
+	Inner: 5,
+	/** The end of the loop that was put around it. */
+	EndInner: 6,
+	/** Control leaves the nest, or may: $fuel is what is left in the counter, less the value. */
+	Leave: 7,
+	/** Instead of a br_if out of the nest: the same if it is taken. The next edit has the new label. */
+	LeaveIf: 8,
+	/** Instead of a label: the value, as loops were put between. */
+	Label: 9,
 	/** Before an instruction that takes long: pay the value from $fuel, by a call. */
-	Spend: 3,
+	Spend: 10,
 	/** Before a table instruction whose operand on top is a length. */
-	Elements: 4,
+	Elements: 11,
 	/** Instead of a memory.fill, .copy or .init; the value is the helper's index. */
-	Bulk: 5,
+	Bulk: 12,
 } as const;
 
 /** What the scan of a body finds. The arrays are reused. */
@@ -234,7 +276,11 @@ class Scan {
 	kind = new Uint8Array(256);
 	value = new Int32Array(256);
 	edits = 0;
-	loops = 0;
+	/** Of each loop that has the counter: the locals that a turn takes over from the one before (at most MAX_SAVED); and the block of Blocks it is, while it is open. */
+	uses: (Set<number> | undefined)[] = [];
+	blocks: number[] = [];
+	/** The one of these that each is in, or -1. */
+	outer: number[] = [];
 	/** Edits that are a branch. */
 	branches = 0;
 	/** All instructions' weight, without what callees leave. */
@@ -270,14 +316,22 @@ class Blocks {
 	other = new Int32Array(64);
 	/** `run` where something in it may throw; -1: nothing does. */
 	thrown = new Int32Array(64);
-	/** Whether each turn of a loop pays by its calls, and the loop's place in `calling`. */
+	/** Whether each turn of a loop pays by its calls, whether there are any, and the loop's place in `calling`. */
 	pays = new Uint8Array(64);
+	turns = new Uint8Array(64);
 	order = new Int32Array(64);
-	/** What is unpaid at a loop's start, at most, if it has no counter. */
+	/** What is unpaid at a loop's start, at most, if it does not pay there. */
 	head = new Int32Array(64);
-	/** The counter may be in use where the branches to its end come from, and before an if. */
-	usedAtEnd = new Uint8Array(64);
-	usedBefore = new Uint8Array(64);
+	/** The same of what ran since something looked at the fuel. */
+	labelSince = new Int32Array(64);
+	otherSince = new Int32Array(64);
+	/** Something in it calls. */
+	calls = new Uint8Array(64);
+	/** How many loops were put around it and the blocks that it is in. */
+	added = new Int32Array(64);
+	/** Rewriter.written's length where it starts; and the least on the ways to its end, and since those. */
+	written = new Int32Array(64);
+	writtenAtEnd = new Int32Array(64);
 	/** Operands below it, and how many it leaves. */
 	height = new Int32Array(64);
 	results = new Int32Array(64);
@@ -288,9 +342,14 @@ class Blocks {
 		this.label = more(this.label);
 		this.other = more(this.other);
 		this.thrown = more(this.thrown);
-		this.usedAtEnd = more(this.usedAtEnd);
-		this.usedBefore = more(this.usedBefore);
+		this.labelSince = more(this.labelSince);
+		this.otherSince = more(this.otherSince);
+		this.calls = more(this.calls);
+		this.added = more(this.added);
+		this.written = more(this.written);
+		this.writtenAtEnd = more(this.writtenAtEnd);
 		this.pays = more(this.pays);
+		this.turns = more(this.turns);
 		this.head = more(this.head);
 		this.order = more(this.order);
 		this.height = more(this.height);
@@ -358,6 +417,7 @@ class Rewriter {
 	s = new Scan();
 	/** Parameters of each type, and results; -1: not a function's. */
 	params: number[] = [];
+	paramTypes: number[][] = [];
 	results: number[] = [];
 	memories: MemoryType[] = [];
 	tables = 0;
@@ -457,7 +517,12 @@ class Rewriter {
 			}
 			if (form !== 0x60) refuse(form === 0x5f || form === 0x5e ? "a struct or array type" : `an unknown type 0x${form.toString(16)}`, this.#p - 1);
 			const n = this.#u32();
-			for (let i = 0; i < n; i++) this.#valueType();
+			const types: number[] = [];
+			for (let i = 0; i < n; i++) {
+				types.push(this.b[this.#p]!);
+				this.#valueType();
+			}
+			this.paramTypes.push(types);
 			const results = this.#u32();
 			for (let i = 0; i < results; i++) this.#valueType();
 			this.params.push(n);
@@ -543,31 +608,64 @@ class Rewriter {
 	/** Of each loop of the code, in order: its calls pay for each turn if they can (1; the first scan's guess); and how many the current scan has met. */
 	calling: number[] = [];
 	met = 0;
-	/** Functions whose first call polls. */
+	/** Functions that poll the first time they are entered. */
 	fresh = new Uint8Array(0);
 	/** What the function scanned may leave unpaid when it ends. */
 	leaves = REST;
+	/** The loop of the nest that the scan is in, of Scan.uses; -1: none. */
+	nest = -1;
+	/** The locals surely written so far in this turn of the nest, in order, and where in that each was last. */
+	written: number[] = [];
+	writtenAt = new Int32Array(1024);
+
+	#write(x: number): void {
+		if (x >= this.writtenAt.length) this.writtenAt = new Int32Array(Math.max(this.locals, 1024));
+		this.writtenAt[x] = this.written.push(x) - 1;
+	}
+	/** Which loops of the nest take local `x`, which is read, over from the turn before? A few more or less only cost time. */
+	#read(x: number): void {
+		const { k, s, written } = this, at = this.writtenAt[x] ?? 0, since = written[at] === x ? at : -1;
+		for (let i = this.nest, n = 0; i >= 0 && n < MAX_NEST; i = s.outer[i]!, n++) {
+			const uses = s.uses[i] ??= new Set();
+			if (since >= k.written[s.blocks[i]!]! || uses.size === MAX_SAVED || uses.has(x)) return;
+			uses.add(x);
+		}
+	}
+
+	/** The label at `p` of a branch over `n` blocks counts the loops added between them, too. */
+	#label(p: number, n: number, depth: number): void {
+		const moved = this.#crossed(n, depth);
+		if (moved) this.s.add(p, this.skip(p), Edit.Label, n + moved);
+	}
+	#crossed(n: number, depth: number): number {
+		const { added } = this.k, d = depth - 1;
+		return n > d ? 0 : added[d]! - added[d - n]!;
+	}
+
 	/** The blocks of the current scan. */
 	k = new Blocks();
 	/** The most operands and locals times where V8 keeps its state, of the current scan. */
 	#state = 0;
 
-	/** `run` where a branch over `n` blocks goes; true if it goes back, or out of the function. */
-	#branch(n: number, depth: number, run: number, used: boolean): boolean {
-		const target = depth - 1 - n, k = this.k;
-		if (target <= 0) return true; // < 0: the engine's to refuse
-		if (k.loop[target]! >= 0) return true;
-		if (run > k.label[target]!) k.label[target] = run;
-		if (used) k.usedAtEnd[target] = 1;
-		return false;
-	}
-
-	/** A branch to the start of a loop: what may be unpaid there if that has no counter, else -1. In the first scan: notes whether it needs one. */
-	#free(label: number, depth: number, run: number): number {
-		const k = this.k, d = depth - 1 - label;
-		if (d <= 0) return -1; // the engine's to refuse
+	/**
+	 * Of a branch over `n` blocks that owes `run`: what it must pay before,
+	 * or PAY_ALL: everything, and look.
+	 */
+	#branch(n: number, depth: number, run: number, since: number): number {
+		const d = depth - 1 - n, k = this.k;
+		if (d <= 0) return run > this.leaves ? PAY_ALL : 0; // < 0: the engine's to refuse
+		const loop = k.loop[d]!;
+		if (loop < 0) {
+			if (run > k.label[d]!) k.label[d] = run;
+			if (since > k.labelSince[d]!) k.labelSince[d] = since;
+			if (this.written.length < k.writtenAtEnd[d]!) k.writtenAtEnd[d] = this.written.length;
+			return 0;
+		}
+		k.turns[d] = 1;
 		if (!this.rest && run > k.head[d]!) k.pays[d] = 0;
-		return k.loop[d] === NO_COUNTER ? k.head[d]! : -1;
+		if (loop === FREE) return run > k.head[d]! ? PAY_ALL : 0;
+		if (Math.min(run, TURN) > this.s.value[loop]!) this.s.value[loop] = Math.min(run, TURN);
+		return Math.max(run - TURN, 0);
 	}
 
 	/**
@@ -577,49 +675,42 @@ class Rewriter {
 	scan(p: number, limit: number, run = 0): number {
 		const b = this.b, s = this.s, k = this.k, locals = this.locals, known = this.rest;
 		let depth = 1, prev = 0, prevAt = 0, total = run, height = 0;
+		/** The most that has run since something looked at the fuel. */
+		let since = run;
+		/** The block that is the outermost loop of the nest that has the counter; 0: none. */
+		let inner = 0;
+		this.nest = -1;
 		k.loop[0] = k.label[0] = k.thrown[0] = -1;
-		k.height[0] = k.results[0] = 0;
-		s.edits = s.loops = s.branches = 0;
+		k.height[0] = k.results[0] = k.calls[0] = k.added[0] = 0;
+		s.edits = s.branches = 0;
+		s.uses = [];
+		s.outer = [];
+		s.blocks = [];
 		this.indirect = false;
 		this.#state = 0;
-		/** The counter may be other than FIRST. */
-		let used = false;
-		k.usedAtEnd[0] = 0;
-		/** Has `run` paid before the instruction at `at`. */
+		/** Has `run` paid, and a look taken, before the instruction at `at`. */
 		const pay = (at: number): void => {
 			s.branches++;
-			s.add(at, at, used ? Edit.Pay : Edit.PayFuel, run);
-			run = 0;
+			s.add(at, at, inner ? Edit.PayInner : Edit.Pay, run);
+			run = since = 0;
 		};
-		/** Before a loop's start, or a branch to it: that looks at the counter, if it is a branch in any case (`sure`) and not to a loop without one (`free`: what may be unpaid there). */
-		const back = (at: number, sure: boolean, free = -1): void => {
-			if (free >= 0) {
-				if (used) settle(at);
-				else if (run > free) pay(at);
-				return;
-			}
-			// An exception could take the counter with it.
-			if (!sure && this.throws) return pay(at);
-			if (run) {
-				s.add(at, at, Edit.Sub, run);
-				used = true;
-			}
-			run = 0;
+		/** Before a branch: what #branch() said. */
+		const before = (at: number, most: number): void => {
+			if (!most) return;
+			if (most === PAY_ALL) return pay(at);
+			s.add(at, at, inner ? Edit.TakeInner : Edit.Take, most);
+			run -= most;
 		};
-		/** Before a call, or where the function may end (`sure`: does). */
-		const settle = (at: number, sure = false): void => {
-			s.branches++;
-			s.add(at, at, sure ? Edit.End : Edit.Settle, run);
-			run = 0;
-			used = false;
+		const leave = (at: number): void => {
+			if (inner) {
+				s.add(at, at, Edit.Leave, run);
+				run = 0;
+			} else if (run > this.leaves) pay(at);
 		};
-		const leave = (at: number, sure = true): void => {
-			if (used) settle(at, sure);
-			else if (run > this.leaves) pay(at);
-		};
+		const from = p;
 		while (p < limit) {
 			const at = p, op = b[p++]!;
-			if (run > MOST) pay(at);
+			if (since > MOST) pay(at);
 			let weight = 1;
 			height -= POPS[op]!;
 			if (height < k.height[depth - 1]!) height = k.height[depth - 1]!;
@@ -639,9 +730,12 @@ class Rewriter {
 					}
 					if (depth === k.loop.length) k.grow();
 					k.loop[depth] = k.label[depth] = k.thrown[depth] = -1;
-					k.usedAtEnd[depth] = 0;
-					k.usedBefore[depth] = 0;
+					k.labelSince[depth] = k.calls[depth] = 0;
+					k.added[depth] = k.added[depth - 1]!;
+					k.written[depth] = this.written.length;
+					k.writtenAtEnd[depth] = op === 0x04 ? this.written.length : 0x7fffffff;
 					k.pays[depth] = 1;
+					k.turns[depth] = 0;
 					k.height[depth] = height;
 					k.results[depth] = results;
 					if (op === 0x03) {
@@ -650,23 +744,33 @@ class Rewriter {
 						total++;
 						weight = 0;
 						k.order[depth] = this.met++;
-						// A handler could come to its start with the counter in use.
-						if (known && !this.throws && this.calling[k.order[depth]!]) {
-							if (used) settle(at);
-							k.loop[depth] = NO_COUNTER;
+						const kind = known ? this.calling[k.order[depth]!]! : 0;
+						// Without a call the counter is cheaper, and what it shares with the loops around it.
+						if (!(kind & TURNS) || kind === (TURNS | CALLS | TURNS_PAY)) {
+							k.loop[depth] = FREE;
 							k.head[depth] = run = Math.max(run, GIFT);
 						} else {
-							if (!known) k.head[depth] = run = Math.max(run, GIFT);
-							s.loops++;
+							if (run > TURN) pay(at);
 							s.branches++;
-							if (known) back(at, true);
-							k.loop[depth] = s.add(p, p, Edit.Loop, 0);
-							used = true;
+							if (!(kind & CALLS) && limit - from <= HUGE) {
+								s.branches++;
+								if (!inner) {
+									inner = depth;
+									this.written.length = k.written[depth] = 0;
+									s.add(at, at, Edit.Enter, 0);
+								}
+								s.outer.push(this.nest);
+								s.blocks.push(depth);
+								this.nest = s.uses.push(undefined) - 1;
+								k.added[depth]!++;
+								k.loop[depth] = s.add(at, p, Edit.Inner, Math.max(run, 1));
+							} else k.loop[depth] = s.add(p, p, Edit.Pay, Math.max(run, 1));
+							run = since = 0;
 						}
 					} else if (op === 0x04) {
 						this.#state += locals + height;
 						k.other[depth] = run + 1;
-						k.usedBefore[depth] = used ? 1 : 0;
+						k.otherSince[depth] = since + 1;
 					} else if (op === 0x1f) {
 						let n = this.#number(p);
 						p = this.skip(p);
@@ -687,18 +791,20 @@ class Rewriter {
 				case 0x05: { // else
 					const d = depth - 1;
 					if (run > k.label[d]!) k.label[d] = run;
-					if (used) k.usedAtEnd[d] = 1;
+					if (since > k.labelSince[d]!) k.labelSince[d] = since;
+					if (inner) this.written.length = k.written[d]!;
 					run = k.other[d]!;
-					used = k.usedBefore[d] !== 0;
-					k.other[d] = k.usedBefore[d] = 0;
+					since = k.otherSince[d]!;
+					k.other[d] = k.otherSince[d] = 0;
 					height = k.height[d]!;
 					break;
 				}
 				case 0x07: case 0x19: { // catch, catch_all
 					const d = depth - 1;
 					if (run > k.label[d]!) k.label[d] = run;
+					if (since > k.labelSince[d]!) k.labelSince[d] = since;
 					run = Math.max(k.thrown[d]!, 0);
-					used = s.loops > 0;
+					since += run;
 					// The exception's values.
 					height = k.height[d]! + (op === 0x07 ? MAX_TAG_VALUES : 0);
 					if (op === 0x07) p = this.skip(p);
@@ -712,24 +818,42 @@ class Rewriter {
 						if (this.#state > MAX_STATE) refuse("a function with too many locals or operands for its branches", at);
 						return p;
 					}
-					const d = --depth, thrown = k.thrown[d]!, handlers = k.handlers[d];
-					if (!known && k.loop[d]! >= 0) this.calling[k.order[d]!] = k.pays[d]!;
-					// An if without an else, too; the others left 0 there.
-					if (k.loop[d]! < 0) {
-						run = Math.max(run, k.label[d]!, k.other[d]!);
-						used ||= k.usedAtEnd[d] !== 0 || k.usedBefore[d] !== 0;
+					if (inner) {
+						// An if's branches each have their own.
+						const least = Math.min(k.writtenAtEnd[depth - 1]!, this.written.length);
+						this.written.length = least;
+						if (depth > 1 && least < k.writtenAtEnd[depth - 2]!) k.writtenAtEnd[depth - 2] = least;
 					}
-					k.other[d] = 0;
+					const d = --depth, thrown = k.thrown[d]!, handlers = k.handlers[d];
+					if (k.loop[d]! >= 0) {
+						if (!known) this.calling[k.order[d]!] = (k.pays[d] ? TURNS_PAY : 0) | (k.calls[d] ? CALLS : 0) | (k.turns[d] ? TURNS : 0);
+						else if (inner === d) {
+							leave(at);
+							inner = 0;
+						}
+						if (k.added[d]! > k.added[d - 1]!) {
+							s.add(p, p, Edit.EndInner, 0);
+							this.nest = s.outer[this.nest]!;
+						}
+					} else { // an if without an else, too; the others left 0 there
+						run = Math.max(run, k.label[d]!, k.other[d]!);
+						since = Math.max(since, k.labelSince[d]!, k.otherSince[d]!);
+					}
+					if (k.calls[d]) k.calls[d - 1] = 1;
+					k.other[d] = k.otherSince[d] = 0;
 					if (thrown > k.thrown[d - 1]!) k.thrown[d - 1] = thrown;
 					if (handlers) {
 						k.handlers[d] = undefined;
 						for (const h of handlers) {
-							const loop = h >= 0 ? k.loop[h]! : -1;
+							if (h < 0 || thrown < 0) continue;
+							const loop = k.loop[h]!;
 							// No code runs before this branch back: the loop's start pays for it.
-							if (loop >= 0) s.value[loop] = Math.max(s.value[loop]!, thrown);
-							else if (h >= 0) {
+							k.turns[h] = 1;
+							if (loop === FREE) k.pays[h] = 0;
+							else if (loop >= 0) s.value[loop] = Math.max(s.value[loop]!, thrown);
+							else {
 								if (thrown > k.label[h]!) k.label[h] = thrown;
-								if (s.loops) k.usedAtEnd[h] = 1;
+								if (thrown > k.labelSince[h]!) k.labelSince[h] = thrown;
 							}
 						}
 					}
@@ -737,14 +861,12 @@ class Rewriter {
 					break;
 				}
 				case 0x00: // unreachable
-					run = 0;
-					used = false;
+					run = since = 0;
 					height = k.height[depth - 1]!;
 					break;
 				case 0x0f: // return
 					leave(at);
-					run = 0;
-					used = false;
+					run = since = 0;
 					height = k.height[depth - 1]!;
 					break;
 				// nop, drop, select
@@ -754,56 +876,73 @@ class Rewriter {
 				case 0x08: case 0x09: case 0x0a: // throw, rethrow, throw_ref
 					if (op !== 0x0a) p = this.skip(p);
 					this.throws = true;
+					k.calls[depth - 1] = 1;
 					s.add(at, at, Edit.Spend, run + THROW_WEIGHT);
-					run = 0;
-					used = false;
+					run = since = 0;
 					if (k.thrown[depth - 1]! < 0) k.thrown[depth - 1] = 0;
 					height = k.height[depth - 1]!;
 					break;
 				case 0x0c: case 0x0d: case 0xd5: case 0xd6: { // br, br_if, br_on_null, br_on_non_null
-					const label = this.#number(p);
+					const label = this.#number(p), immediate = p;
 					p = this.skip(p);
 					this.#state += locals + height;
 					run++;
+					since++;
 					total++;
 					weight = 0;
-					if (this.#branch(label, depth, run, used)) {
-						if (label === depth - 1) leave(at, op === 0x0c);
-						else back(at, op === 0x0c, this.#free(label, depth, run));
+					if (inner && depth - 1 - label < inner) {
+						this.#branch(label, depth, 0, since);
+						if (op === 0x0d && !(depth - 1 - label > 0 && k.results[depth - 1 - label])) {
+							// Only the way out saves the counter.
+							s.add(at, p, Edit.LeaveIf, run);
+							s.add(at, at, Edit.Label, label + 1 + this.#crossed(label, depth));
+						} else {
+							leave(at);
+							this.#label(immediate, label, depth);
+						}
+					} else {
+						before(at, this.#branch(label, depth, run, since));
+						this.#label(immediate, label, depth);
 					}
 					if (op === 0x0c) {
-						run = 0;
-						used = false;
+						run = since = 0;
 						height = k.height[depth - 1]!;
 					}
 					break;
 				}
 				case 0x0e: { // br_table
-					let n = this.#number(p), again = false, out = false, free = -1;
+					let n = this.#number(p), most = 0;
 					p = this.skip(p);
 					this.#state += (locals + height) * Math.min(n + 1, depth);
 					run++;
+					since++;
 					total++;
+					const first = p, labels = n;
+					let leaves = false;
 					for (; n >= 0 && p < limit; n--) {
-						const label = b[p]! < 128 ? b[p]! : this.#number(p);
-						if (this.#branch(label, depth, run, used)) {
-							if (label === depth - 1) out = true;
-							else {
-								const most = this.#free(label, depth, run);
-								if (most >= 0) free = again && free >= 0 ? Math.min(free, most) : most;
-								again = true;
-							}
-						}
-						p = this.skip(p);
+						const label = b[p]! < 128 ? b[p]! : this.#number(p), end = this.skip(p);
+						if (inner && depth - 1 - label < inner) {
+							this.#branch(label, depth, 0, since);
+							leaves = true;
+						} else most = Math.max(most, this.#branch(label, depth, run, since));
+						p = end;
 					}
-					if (out) leave(at, false);
-					if (again) back(at, false, free);
-					run = weight = 0;
-					used = false;
+					if (leaves) s.add(at, at, Edit.Leave, run);
+					before(at, most);
+					if (inner) for (let i = labels, q = first; i >= 0 && q < limit; i--, q = this.skip(q)) this.#label(q, this.#number(q), depth);
+					run = since = weight = 0;
 					height = k.height[depth - 1]!;
 					break;
 				}
-				case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: // local, global: get, set
+				case 0x20: case 0x21: case 0x22: // local.get, .set, .tee
+					if (inner) {
+						const x = this.#number(p);
+						if (op === 0x20) this.#read(x);
+						else this.#write(x);
+					}
+					p = this.skip(p);
+					break;
+				case 0x23: case 0x24: // global.get, .set
 				case 0x3f: // memory.size
 				case 0x41: case 0x42: // i32.const, i64.const
 					while (b[p++]! & 128);
@@ -822,6 +961,7 @@ class Rewriter {
 					break;
 				case 0x40: // memory.grow
 					p = this.skip(p);
+					k.calls[depth - 1] = 1;
 					s.add(at, at, Edit.Spend, ALL);
 					break;
 				case 0x10: case 0x12: // call, return_call
@@ -835,21 +975,23 @@ class Rewriter {
 					const params = this.params[type] ?? 0, results = this.results[type] ?? 0;
 					height += results - params;
 					weight = CALL_WEIGHT + ((params + results) >> 1);
-					if (op !== 0x12 && op !== 0x13 && op !== 0x15) {
-						if (used) settle(at);
-						else if (run > REST) pay(at);
-					}
+					k.calls[depth - 1] = 1;
+					if (op !== 0x12 && op !== 0x13 && op !== 0x15 && run > REST) pay(at);
 					let chain = run + weight;
 					if (f >= 0) {
 						if (known) {
 							chain += this.chain[f] ?? 0;
 							run += known[f] ?? 0;
 							// It has paid that much for this function, too.
+							since = this.pays[f] ? 0 : since + (known[f] ?? 0);
 							if (this.pays[f] && !this.throws) run = Math.max(run - GIFT, -weight);
 						} else {
 							this.#callee(f);
 							run = Math.max(run - GIFT, -weight); // if it is such a one
 						}
+					} else if (!direct) {
+						run += LEAVE;
+						since += LEAVE;
 					}
 					if (chain > k.thrown[depth - 1]!) k.thrown[depth - 1] = chain;
 					if (op === 0x12 || op === 0x13 || op === 0x15) {
@@ -857,8 +999,7 @@ class Rewriter {
 						run += weight;
 						leave(at);
 						total += weight;
-						run = weight = 0;
-						used = false;
+						run = since = weight = 0;
 						height = k.height[depth - 1]!;
 					}
 					break;
@@ -885,18 +1026,21 @@ class Rewriter {
 						if (b[p - 1]! > 3) refuse(`unknown cast flags ${b[p - 1]}`, p - 1);
 						this.#state += locals + height;
 						run += CALL_WEIGHT;
+						since += CALL_WEIGHT;
 						total += CALL_WEIGHT;
 						weight = 0;
-						if (this.#branch(label, depth, run, used)) {
-							if (label === depth - 1) leave(at, false);
-							else back(at, false, this.#free(label, depth, run));
-						}
+						if (inner && depth - 1 - label < inner) {
+							leave(at);
+							this.#branch(label, depth, 0, since);
+						} else before(at, this.#branch(label, depth, run, since));
+						this.#label(p, label, depth);
 						p = this.#heapType(this.#heapType(this.skip(p)));
 						break;
 					}
 					p = this.#prefixed(at, p, op, sub, prev === 0x41 ? this.#smallConst(prevAt + 1) : -1);
 					weight += this.extra;
 					height -= this.popped;
+					if (this.long) k.calls[depth - 1] = 1;
 					break;
 				}
 				default:
@@ -913,6 +1057,7 @@ class Rewriter {
 					} else refuse(`an unknown instruction 0x${op.toString(16)}`, at);
 			}
 			run += weight;
+			since += weight;
 			total += weight;
 			prev = op;
 			prevAt = at;
@@ -932,8 +1077,8 @@ class Rewriter {
 	chain = new Int32Array(0);
 	/** What each function pays when it is entered. */
 	pays = new Int32Array(0);
+	/** How many functions are `fresh`, and how many of them were met. */
 	payers = 0;
-	/** Payers met so far. */
 	paid = 0;
 	/** Exceptions are thrown or caught. */
 	throws = false;
@@ -948,11 +1093,11 @@ class Rewriter {
 		const size = new Uint32Array(n), sizes = new Uint32Array(LARGE + 1), fresh = new Uint8Array(n);
 		let p = code.body, pause = p;
 		for (let i = 0; i < n; i++) {
-			const [at, limit] = this.#locals(p, i);
+			const [at, limit] = this.#locals(p, i), met = this.met;
 			if (this.scan(at, limit, this.prelude) !== limit) refuse("instructions after a function's end", limit);
 			p = limit;
 			weight[i] = this.s.weight;
-			loops[i] = this.s.loops ? 1 : 0;
+			loops[i] = this.met > met ? 1 : 0;
 			indirect[i] = this.indirect ? 1 : 0;
 			size[i] = limit - at;
 			if (limit - at <= LARGE) sizes[limit - at]!++;
@@ -966,7 +1111,7 @@ class Rewriter {
 		// The smallest go without paying for their compilation: they are what is called most.
 		let most = 0;
 		for (let unpaid = 0; most <= LARGE && (unpaid += sizes[most]! * (most + COMPILE)) <= MAX_UNPAID_CODE;) most++;
-		for (let i = 0; i < n; i++) if (size[i]! >= most) cut[i] = fresh[i] = 1;
+		for (let i = 0; i < n; i++) if (size[i]! >= most) fresh[i] = 1;
 		// Depth first, callees before callers. 1: being looked at, 2: known.
 		const state = new Uint8Array(n), stack = new Int32Array(n), next = new Int32Array(n);
 		for (const f of this.taken) if (f >= this.imported) taken[f - this.imported] = 1;
@@ -1001,16 +1146,16 @@ class Rewriter {
 					sum += rest[g]!;
 					if (chain[g]! > deepest) deepest = chain[g]!;
 				}
-				// Of a small function, or one that pays when entered, exactly that is unpaid; others pay it all before they end.
-				rest[f] = sum > REST || loops[f] || taken[f] ? 0 : sum;
+				// Others than small functions pay before they end, but for LEAVE; so do those whose callers do not know them.
+				rest[f] = sum > REST || loops[f] || taken[f] ? Math.min(sum, LEAVE) : sum;
 				price[f] = Math.min(sum, REST);
-				chain[f] = Math.min(sum, REST) + (loops[f] ? FIRST : 0) + deepest;
+				chain[f] = Math.min(sum, REST) + deepest;
 				if (chain[f]! > UNPAID || (taken[f] && indirect[f])) cut[f] = 1;
 			}
 
 		}
+		for (let f = 0; f < n; f++) if (fresh[f]) this.payers++;
 		for (let f = 0; f < n; f++) if (cut[f]) {
-			if (fresh[f]) this.payers++;
 			pays[f] = this.throws ? chain[f]! : Math.max(price[f]!, chain[f]! >> 2, CALL_WEIGHT) + 2 * GIFT;
 			rest[f] = chain[f] = 0;
 		}
@@ -1041,11 +1186,14 @@ class Rewriter {
 	/** What the last instruction with a prefix weighs, and how many operands it leaves less. */
 	extra = 0;
 	popped = 0;
+	/** An edit calls something for it. */
+	long = false;
 
 	/** The end of an instruction with a prefix, whose immediates start at `p`. */
 	#prefixed(at: number, p: number, prefix: number, sub: number, constLength: number): number {
 		const s = this.s, unknown = (): never => refuse(`an unknown instruction 0x${prefix.toString(16)} 0x${sub.toString(16)}`, at);
 		this.extra = this.popped = 0;
+		this.long = prefix === 0xfc && sub > 0x07;
 		if (prefix === 0xfd || prefix === 0xfb) {
 			if (prefix === 0xfd) this.popped = SIMD_POPS[sub]!;
 			else this.extra = CALL_WEIGHT;
@@ -1140,7 +1288,7 @@ class Rewriter {
 	}
 
 	tick = 0;
-	pay = 0;
+	refill = 0;
 	charge = 0;
 	elementCharge = 0;
 	spend = 0;
@@ -1153,14 +1301,11 @@ class Rewriter {
 		this.helpers = this.types.length;
 		this.fuel = this.globals;
 		const t = this.typeBase, g = uleb(this.fuel);
-		// $fuel ran out.
-		this.tick = this.#helper(t, [0, ...constant(0), 0x11, ...uleb(t + 1), ...uleb(this.tables), 0x24, ...g, 0x0b]);
+		// $fuel ran out: more of it; and the same returned.
+		this.tick = this.#helper(t, [0, ...Array<number>(NOT_INLINED).fill(0x01), ...constant(0), 0x11, ...uleb(t + 1), ...uleb(this.tables), 0x24, ...g, 0x0b]);
+		this.refill = this.#helper(t + 1, [0, 0x10, ...uleb(this.tick), 0x23, ...g, 0x0b]);
 		const spend = (amount: number[]): number[] => [
 			0x23, ...g, ...amount, 0x6b, 0x24, ...g, 0x23, ...g, ...constant(0), 0x48, 0x04, VOID, 0x10, ...uleb(this.tick), 0x0b];
-		// (what is left in a counter, below 0) -> a counter with SLICE.
-		const spendSlice = spend([...constant(SLICE), 0x20, 0, 0x6b]);
-		// After a poll the slice is taken from what that gave.
-		this.pay = this.#helper(t + 2, [0, ...spendSlice.slice(0, -1), 0x23, ...g, ...constant(SLICE), 0x6b, 0x24, ...g, 0x0b, ...constant(SLICE), 0x0b]);
 		// A length: returns it.
 		this.charge = this.#helper(t + 2, [0, ...spend([0x20, 0, ...constant(BULK_SHIFT), 0x76]), 0x20, 0, 0x0b]);
 		// The same of elements; more than there can be traps, and may cost anything.
@@ -1187,7 +1332,10 @@ class Rewriter {
 		this.groupsAt = this.#p;
 		this.groups = this.#u32();
 		this.declsAt = this.#p;
-		this.locals = this.params[this.types[this.imported + index] ?? -1] ?? -1;
+		const type = this.types[this.imported + index] ?? -1;
+		this.localParams = this.paramTypes[type] ?? [];
+		this.typed = false;
+		this.locals = this.params[type] ?? -1;
 		if (this.locals < 0) refuse("a function without a function's type", p);
 		if (size > MAX_FUNCTION) refuse("a function that is too large", p);
 		let slots = 0;
@@ -1204,29 +1352,77 @@ class Rewriter {
 	groups = 0;
 	declsAt = 0;
 	locals = 0;
+	localParams: number[] = [];
 	/** What it costs to clear the locals. */
 	prelude = 0;
 
 	/**
 	 * What a function that pays does first, in the body that starts at `at`
-	 * in the output. The price of one that is `fresh` is a global of its own,
-	 * which is ALL until it paid once: at the first call V8 compiled the function
-	 * in this thread, and a program could call thousands of them for next to no
-	 * fuel (MAX_UNPAID_CODE).
+	 * in the output. One that is `fresh` polls the first time, which a global
+	 * of its own tells: V8 has just compiled it, in this thread, and a program
+	 * could call thousands of them for next to no fuel (MAX_UNPAID_CODE).
 	 */
 	#payEntry(at: number, price: number, fresh: boolean): void {
-		const l = uleb(this.locals), g = uleb(this.fuel), own = fresh ? uleb(this.fuel + 1 + this.paid++) : [];
-		this.out.put(0x23, ...g, ...(fresh ? [0x23, ...own] : constant(price)), 0x6b, 0x22, ...l, 0x24, ...g, 0x20, ...l, ...constant(0), 0x48);
-		this.#unlikely(this.out.n - at);
-		this.out.put(0x04, VOID, ...(fresh ? [...constant(price), 0x24, ...own] : []), 0x10, ...uleb(this.tick), 0x0b);
+		const { out } = this, l = uleb(this.locals), g = uleb(this.fuel);
+		if (fresh) {
+			const own = uleb(this.fuel + 1 + this.paid++);
+			out.put(0x23, ...own);
+			this.#unlikely(out.n - at);
+			out.put(0x04, VOID, ...constant(0), 0x24, ...own, 0x10, ...uleb(this.tick), 0x0b);
+		}
+		if (!price) return;
+		out.put(0x23, ...g, ...constant(price), 0x6b, 0x22, ...l, 0x24, ...g, 0x20, ...l, ...constant(0), 0x48);
+		this.#unlikely(out.n - at);
+		out.put(0x04, VOID, 0x10, ...uleb(this.tick), 0x0b);
 	}
 
-	/** Pay in the body that starts at `at` in the output: from its counter, or from $fuel. */
+	/** Pay in the body that starts at `at` in the output, and look at what is left; from the counter, or from $fuel. */
 	#payNow(at: number, price: number, counter: boolean): void {
-		const l = uleb(counter ? this.locals : this.locals + 1), g = uleb(this.fuel);
+		const l = uleb(this.locals), g = uleb(this.fuel);
 		this.out.put(...(counter ? [0x20, ...l] : [0x23, ...g]), ...constant(price), 0x6b, 0x22, ...l, ...(counter ? [] : [0x24, ...g, 0x20, ...l]), ...constant(0), 0x48);
 		this.#unlikely(this.out.n - at);
-		this.out.put(0x04, VOID, ...(counter ? [0x20, ...l, 0x10, ...uleb(this.pay), 0x21, ...l] : [0x10, ...uleb(this.tick)]), 0x0b);
+		this.out.put(0x04, VOID, ...(counter ? [0x10, ...uleb(this.refill), 0x21, ...l] : [0x10, ...uleb(this.tick)]), 0x0b);
+	}
+
+	/** Code that saves these locals in globals, and that loads them again. None once that has made the function twice as long. */
+	#saved(uses: Set<number>): [save: number[], load: number[]] {
+		const save: number[] = [], load: number[] = [], counts = new Map<number, number>();
+		if (this.savable < 0) return [save, load];
+		if (!this.typed) this.#typeLocals();
+		for (const x of uses) {
+			const type = this.localTypes[x]!, n = counts.get(type) ?? 0;
+			if (!ZERO[type]) continue; // a reference
+			counts.set(type, n + 1);
+			let pool = this.spare.get(type);
+			if (!pool) this.spare.set(type, pool = []);
+			const g = pool[n] ??= this.fuel + 1 + this.payers + this.spares.push(type) - 1;
+			save.push(0x20, ...uleb(x), 0x24, ...uleb(g));
+			load.push(0x23, ...uleb(g), 0x21, ...uleb(x));
+		}
+		this.savable -= save.length + load.length;
+		return [save, load];
+	}
+	savable = 0;
+	/** Globals for #saved(): their types in order, and their indexes by type. */
+	spares: number[] = [];
+	spare = new Map<number, number[]>();
+
+	/** The types of the locals of the function whose #locals() were read last, once #typeLocals() found them (`typed`). */
+	localTypes = new Uint8Array(1024);
+	typed = false;
+	#typeLocals(): void {
+		if (this.locals > this.localTypes.length) this.localTypes = new Uint8Array(this.locals);
+		this.localTypes.set(this.localParams);
+		const was = this.#p;
+		this.#p = this.declsAt;
+		for (let i = 0, n = this.localParams.length; i < this.groups; i++) {
+			const from = n;
+			n += this.#u32();
+			this.localTypes.fill(this.b[this.#p]!, from, n);
+			this.#valueType();
+		}
+		this.#p = was;
+		this.typed = true;
 	}
 
 	/** One body, its size included, from `p`; returns its end. */
@@ -1235,13 +1431,14 @@ class Rewriter {
 		const [code, limit] = this.#locals(p, index), { locals } = this;
 		this.leaves = this.pays[index] ? REST : this.rest![index]!;
 		this.scan(code, limit, this.prelude);
-		// The added locals: the counter, where there are loops, and one for the moment.
-		const pays = this.pays[index]!, counter = s.loops > 0, length = uleb(locals + 1);
-		if (!pays && !s.edits) {
+		// The added locals: the counter of loops without calls, elsewhere a number for the moment; and a length.
+		const pays = this.pays[index]!, length = uleb(locals + 1), l = uleb(locals), g = uleb(this.fuel);
+		const first = (pays ? 1 : 0) + this.fresh[index]!;
+		if (!first && !s.edits) {
 			out.copy(b, p, limit);
 			return limit;
 		}
-		const at = out.begin(), branches = s.branches + (pays ? 1 : 0);
+		const at = out.begin(), branches = s.branches + first;
 		out.room(limit - p + s.edits * 16 + 64);
 		out.u32(this.groups + 1);
 		out.copy(b, this.declsAt, code);
@@ -1251,50 +1448,57 @@ class Rewriter {
 			hints.u32(branches);
 			this.hinted++;
 		}
-		if (pays) this.#payEntry(at, pays, this.fresh[index] !== 0);
-		if (counter) out.put(...constant(FIRST), 0x21, ...uleb(locals));
-		let from = code;
+		if (first) this.#payEntry(at, pays, this.fresh[index] !== 0);
+		let from = code, loop = 0;
+		this.savable = limit - code;
 		for (let i = 0; i < s.edits; i++) {
 			const v = s.value[i]!, kind = s.kind[i]!;
 			out.copy(b, from, s.at[i]!);
 			from = s.end[i]!;
 			out.room(48);
-			const o = out.b;
-			if (kind === Edit.Pay || kind === Edit.PayFuel) this.#payNow(at, v, kind === Edit.Pay);
-			else if (kind === Edit.End || kind === Edit.Settle) {
-				const l = uleb(locals), g = uleb(this.fuel);
-				out.put(0x23, ...g, 0x20, ...l, ...constant(v + FIRST), 0x6b, 0x6a, 0x22, ...length, 0x24, ...g);
-				if (kind === Edit.Settle) out.put(...constant(FIRST), 0x21, ...l);
-				out.put(0x20, ...length, ...constant(0), 0x48);
-				this.#unlikely(out.n - at);
-				out.put(0x04, VOID, 0x10, ...uleb(this.tick), 0x0b);
-			}
-			else if (kind === Edit.Sub || kind === Edit.Loop) {
-				if (v) {
-					o[out.n++] = 0x20;
-					out.u32(locals);
-					o[out.n++] = 0x41;
-					out.s32(v);
-					o[out.n++] = 0x6b;
-					o[out.n++] = 0x21;
-					out.u32(locals);
+			if (kind === Edit.Pay || kind === Edit.PayInner) this.#payNow(at, v, kind === Edit.PayInner);
+			else if (kind === Edit.Take) out.put(0x23, ...g, ...constant(v), 0x6b, 0x24, ...g);
+			else if (kind === Edit.TakeInner) out.put(0x20, ...l, ...constant(v), 0x6b, 0x21, ...l);
+			else if (kind === Edit.Leave || kind === Edit.LeaveIf) {
+				if (kind === Edit.LeaveIf) out.put(0x04, VOID);
+				out.op(0x20, locals);
+				out.put(0x41);
+				out.s32(v);
+				out.put(0x6b);
+				out.op(0x24, this.fuel);
+				if (kind === Edit.LeaveIf) {
+					out.op(0x0c, s.value[++i]!);
+					out.put(0x0b);
 				}
-				if (kind === Edit.Sub) continue;
-				o[out.n++] = 0x20;
-				out.u32(locals);
-				o[out.n++] = 0x41;
-				o[out.n++] = 0;
-				o[out.n++] = 0x48; // i32.lt_s
+			} else if (kind === Edit.Label) out.u32(v);
+			else if (kind === Edit.Enter) out.put(0x23, ...g, 0x21, ...l);
+			else if (kind === Edit.EndInner) out.put(0x0b);
+			else if (kind === Edit.Inner) {
+				const header = s.at[i]!;
+				// What the loop around it needs, too, which has what the next one needs.
+				const outer = s.uses[s.outer[loop]!];
+				if (outer) for (const x of outer) if ((s.uses[loop] ??= new Set()).size < MAX_SAVED) s.uses[loop]!.add(x);
+				const uses = s.uses[loop++], saved = uses && this.#saved(uses);
+				out.copy(b, header, from);
+				out.op(0x20, locals);
+				out.put(0x41, 0, 0x48);
 				this.#unlikely(out.n - at);
-				o[out.n++] = 0x04;
-				o[out.n++] = VOID;
-				o[out.n++] = 0x20;
-				out.u32(locals);
-				o[out.n++] = 0x10;
-				out.u32(this.pay);
-				o[out.n++] = 0x21;
-				out.u32(locals);
-				o[out.n++] = 0x0b;
+				out.put(0x04, VOID);
+				if (saved) out.put(...saved[0]);
+				out.op(0x10, this.refill);
+				out.op(0x21, locals);
+				if (saved) out.put(...saved[1]);
+				out.put(0x0b);
+				out.copy(b, header, from);
+				out.op(0x20, locals);
+				out.put(0x41, 0, 0x48);
+				this.#unlikely(out.n - at);
+				out.put(0x0d, 1);
+				out.op(0x20, locals);
+				out.put(0x41);
+				out.s32(v);
+				out.put(0x6b);
+				out.op(0x21, locals);
 			} else if (kind === Edit.Bulk) {
 				out.put(0x22, ...length, 0x20, ...length, ...constant(SMALL_BULK), 0x4b); // i32.gt_u
 				this.#unlikely(out.n - at);
@@ -1383,7 +1587,7 @@ class Rewriter {
 			[1, [5, [0x60, 0, 0, 0x60, 0, 1, I32, 0x60, 1, I32, 1, I32, 0x60, 3, I32, I32, I32, 0, 0x60, 1, I32, 0]]],
 			[3, [this.bodies.length, this.bodies.flatMap((h) => uleb(h.type))]],
 			[4, [1, [0x70, 1, 1, 1]]],
-			[6, [1 + this.payers, Array.from({ length: 1 + this.payers }, (_, i) => [I32, 1, ...constant(i ? ALL : 0), 0x0b]).flat()]],
+			[6, [1 + this.payers + this.spares.length, [...Array.from({ length: 1 + this.payers }, (_, i) => [I32, 1, ...constant(i ? 1 : 0), 0x0b]).flat(), ...this.spares.flatMap((type) => [type, 1, ...ZERO[type]!, 0x0b])]]],
 			[7, [2, [...name(ENTRY_EXPORT), 0, ...uleb(this.main), ...name(REFUEL_EXPORT), 1, ...uleb(this.tables)]]],
 		]);
 		const tables = this.#limited();

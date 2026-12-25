@@ -235,6 +235,13 @@ export const attacks: Attack[] = [
 	attack("40 large functions never compiled before", () => build({ funcs: [{ locals: [[2, I32]], code: join(fast, ...Array.from({ length: 40 }, (_, i) => [CALL, i + 1]), forever([])) },
 		...Array.from({ length: 40 }, (): Func => ({ locals: [[1, I32]], code: join([GET, 0, IF, VOID], times(70000, [GET, 0, ...num(3), MUL, SET, 0]), [END]) }))] })),
 	attack("a start function that does not end", () => build({ start: 1, funcs: [{ code: [] }, { code: forever([]) }] })),
+	// Loops without calls have a counter of their own, a loop around each and code that saves locals.
+	simple("40000 loops one after another", () => forever(times(40000, [LOOP, VOID, ...num(0), BR_IF, 0, END]))),
+	simple("4000 loops that take over 40 locals each", () => forever(times(4000, join([LOOP, VOID], ...Array.from({ length: 40 }, (_, i) => [GET, i, DROP]), [...num(0), BR_IF, 0, END]))), {}, [[40, V128]]),
+	simple("500 loops within one another that read locals", () => forever(times(500, [LOOP, VOID]), ...Array.from({ length: 60 }, (_, i) => times(1000, [GET, i, DROP])), times(500, [...num(0), BR_IF, 0, END])), {}, [[60, I32]]),
+	attack("a loop left at once, in one that could call", () => build({ pages: PAGES, funcs: [{ locals: [[2, I32]], code: join(chaseSetup, forever([BLOCK, VOID, LOOP, VOID], misses(20), [...num(1), BR_IF, 1, ...num(0), BR_IF, 0, END, END, ...num(0), IF, VOID, CALL, 1, END])) }, { code: [] }] })),
+	attack("... by a br_table and by a return, in a function called again and again", () => build({ pages: PAGES, funcs: [{ locals: [[2, I32]], code: join(chaseSetup, forever([GET, 0, CALL, 1, SET, 0])) },
+		{ type: 3, code: join([BLOCK, VOID, LOOP, VOID, LOOP, VOID], misses(20), [GET, 0, ...num(1), BR_TABLE, 2, 0, 1, 2, END, END, END, GET, 0]) }] })),
 	// One instruction that takes long.
 	simple("memory.fill of 1 GiB", () => forever([...num(0), ...num(1), ...num(1 << 30), 0xfc, 0x0b, 0]), { pages: 16384 }),
 	simple("memory.copy of 512 MiB", () => forever([...num(1 << 29), ...num(0), ...num(1 << 29), 0xfc, 0x0a, 0, 0]), { pages: 16384 }),
@@ -270,6 +277,7 @@ export const attacks: Attack[] = [
 	...[1, 2, 3, 4].map((f) => invalid(`it calls function ${f}, which it does not have`, forever([...num(-0x7fffffff), CALL, f]))),
 	...[1, 2, 3, 4].map((f) => invalid(`it has function ${f} in a table`, forever([...num(-0x7fffffff), ...num(0), CALL_INDIRECT, 1, 0]), { tables: [funcTable(1)], elems: [active(f, 1)] })),
 	invalid("it sets a table that it does not have", [...num(0), 0xd0, FUNCREF, 0x26, 0, LOOP, VOID, BR, 0, END]),
+	...[1, 2, 3].map((l) => invalid(`it branches ${l} blocks further out than there are`, [LOOP, VOID, LOOP, VOID, ...num(1), BR_IF, 2 + l, BR, 0, END, END])),
 	invalid("it uses a type that it does not have", [BLOCK, 5, END, DROP, LOOP, VOID, BR, 0, END]),
 	invalid("it exports what the host looks for", forever([]), { exports: [[...str("kw_prog:refuel"), 0, 0]] }),
 	invalid("... the entry", forever([]), { exports: [[...str("kw_prog:entry"), 0, 0]] }),
