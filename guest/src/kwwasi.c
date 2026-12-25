@@ -1677,6 +1677,7 @@ static int do_sigaction(uint32_t sig, uint32_t how)
 static void linux_enter(void)
 {
 	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
+	sigset_t chld;
 
 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
 	own[sig_ev] = 1;
@@ -1686,6 +1687,10 @@ static void linux_enter(void)
 		die("dup3");
 	forget_kind(3);
 	sigaction(SIGCHLD, &sa, NULL);
+	/* It may have been started with SIGCHLD blocked, and do_wait4() waits for the handler. */
+	sigemptyset(&chld);
+	sigaddset(&chld, SIGCHLD);
+	sigprocmask(SIG_UNBLOCK, &chld, NULL);
 }
 
 /* One request; the result goes to `out` (after the errno word). */

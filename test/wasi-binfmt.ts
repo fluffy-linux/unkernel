@@ -669,6 +669,9 @@ async function linuxChecks() {
 	await check("linux: an uncaught signal still kills it", `timeout -s TERM 0.5 ${linux} waitany; echo $?`, { stdout: "143\n", code: 0 });
 	await check("linux: SIGKILL while it waits for a child", `timeout -s KILL 0.5 ${linux} waitany; echo $?`, { stdout: "137\n", code: 0 });
 	console.log(`ok   its worker gone ${(await until(quiet, 2000, "the killed program's worker to end")).toFixed(0)} ms after the guest saw it exit`);
+	for (const [mode, what] of [
+		["blocked", "wait4 in a program that started with SIGCHLD blocked"],
+	]) await check(`linux: ${what}`, `timeout -s KILL 15 ${linux} ${mode}`, { stdout: `${mode} ok\n`, code: 0 });
 	await check("linux: socket options that would reach beyond the call's buffers", `/root/work/sockclient ${linux} filter sockopts`, { stdout: "sockopts ok\n", code: 0 });
 	await check("linux: calls that are not done, arguments that do not fit, kwwasi's own descriptors", `${linux} refused`, { stdout: "refused ok\n", code: 0 });
 	if (!messages) await check("linux: with threads, one waiting for a child, the main one for a signal", "/root/work/linux-threads.wasm", { stdout: "linux threads ok\n", code: 0 });

@@ -309,6 +309,15 @@ static int do_signal(const char *mode)
 	return done(mode);
 }
 
+/* A child that starts with SIGCHLD blocked (it runs the mode "reap"): its wait4() ends all the same. */
+static int do_blocked(void)
+{
+	const char *self[] = { "/root/work/linux.wasm", "reap", 0 };
+
+	want("wait4 with SIGCHLD blocked", run(self, (struct ul_spawn){ .sigmask = bit(L_SIGCHLD) }, -1), 0);
+	return done("blocked");
+}
+
 /*
  * Options refused as they would reach other memory of kwwasi's: getsockopt()s
  * whose output is not sized by their optlen, zero-copy sends. And no more
@@ -409,6 +418,14 @@ int main(int argc, char **argv)
 		return do_cwd();
 	if (!strcmp(mode, "refused"))
 		return do_refused();
+	if (!strcmp(mode, "blocked"))
+		return do_blocked();
+	if (!strcmp(mode, "reap")) {
+		const char *nap[] = { "sleep", "0.3", 0 };
+		struct ul_spawn sp = { .path = "sleep", .argv = nap, .flags = UL_SPAWN_PATH };
+		int status, pid = ul_spawn(&sp);
+		return wait_for(pid, &status, 0) != pid || status;
+	}
 	if (!strcmp(mode, "sockopts"))
 		return do_sockopts();
 	if (!strcmp(mode, "cred")) {
