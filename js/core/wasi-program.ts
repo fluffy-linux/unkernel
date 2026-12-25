@@ -939,10 +939,18 @@ class Program {
 		};
 		// A program with the Linux module sleeps in kwwasi, where a signal it catches ends the sleep (EINTR).
 		if (fdSubs.length || (this.#linux && min > 0)) {
-			const req = new Enc().u32(min === Infinity ? -1 : Math.ceil(min)).u32(fdSubs.length);
-			for (const s of fdSubs) req.u32(s.fd).u32(s.tag === 1 ? 1 : 4); // POLLIN, POLLOUT
-			return then(this.#call(R_POLL, req), (r) => {
-				if (r.err) return r.err;
+			// kwwasi's timeout is an i32 of ms: a longer one takes several requests.
+			const wait = (left: number): Maybe<number> => {
+				const ms = Math.min(Math.ceil(left), 0x7fffffff);
+				const req = new Enc().u32(left === Infinity ? -1 : ms).u32(fdSubs.length);
+				for (const s of fdSubs) req.u32(s.fd).u32(s.tag === 1 ? 1 : 4); // POLLIN, POLLOUT
+				return then(this.#call(R_POLL, req), (r) => {
+					if (r.err) return r.err;
+					if (left > ms && r.data.every((b) => !b)) return wait(left - ms);
+					return ready(r);
+				});
+			};
+			const ready = (r: Reply) => {
 				const rv = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
 				fdSubs.forEach((s, i) => {
 					const revents = rv.getUint32(i * 4, true);
@@ -951,7 +959,8 @@ class Program {
 					else if (revents) events.push({ sub: s, flags: revents & 0x10 ? 1 : 0, error: 0 }); // POLLHUP
 				});
 				return finish();
-			});
+			};
+			return wait(min);
 		}
 		return min > 0 && min !== Infinity ? then(this.#sleep(min), finish) : finish();
 	}

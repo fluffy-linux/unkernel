@@ -10,6 +10,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <wasi/api.h>
 #include "unkernel-linux.h"
 
 // arm64 system call numbers.
@@ -461,6 +462,22 @@ static int do_sockopts(void)
 	return done("sockopts");
 }
 
+/* poll_oneoff for longer than poll()'s int of milliseconds: 50 ms more than 2^32 of them. */
+static int do_longsleep(void)
+{
+	__wasi_subscription_t sub = { .u = { .tag = __WASI_EVENTTYPE_CLOCK } };
+	__wasi_event_t ev;
+	__wasi_size_t n;
+
+	sub.u.u.clock.id = __WASI_CLOCKID_MONOTONIC;
+	sub.u.u.clock.timeout = ((1ull << 32) + 50) * 1000000;
+	want("catch SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH), 0);
+	signal_soon();
+	want("a sleep of 49 days", __wasi_poll_oneoff(&sub, &ev, 1, &n), __WASI_ERRNO_INTR);
+	want("the signal", ul_sigtake(), bit(L_SIGUSR1));
+	return done("longsleep");
+}
+
 /* What is not done, and arguments that do not fit: each an error, and the program goes on. */
 static int do_refused(void)
 {
@@ -540,6 +557,8 @@ int main(int argc, char **argv)
 		return do_atonce();
 	if (!strcmp(mode, "sockopts"))
 		return do_sockopts();
+	if (!strcmp(mode, "longsleep"))
+		return do_longsleep();
 	if (!strcmp(mode, "cred")) {
 		// As another user: the guest's kernel refuses what it refuses any process of that user.
 		want("root's file", ul_call(NR_openat, ul_imm(L_AT_FDCWD), ul_str("/etc/shadow"), ul_imm(0), ul_imm(0)), -13 /* EACCES */);

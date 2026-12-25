@@ -674,6 +674,7 @@ async function linuxChecks() {
 		["reconnect", "connect again on the same socket, after a refusal and after a signal"],
 		["unixfull", "Unix sockets with a full queue: timeouts, a signal, room again"],
 		["atonce", "accept and recvfrom calls that do not wait"],
+		["longsleep", "a sleep of more than 2^32 ms"],
 	]) await check(`linux: ${what}`, `timeout -s KILL 15 ${linux} ${mode}`, { stdout: `${mode} ok\n`, code: 0 });
 	await check("linux: socket options that would reach beyond the call's buffers", `/root/work/sockclient ${linux} filter sockopts`, { stdout: "sockopts ok\n", code: 0 });
 	await check("linux: calls that are not done, arguments that do not fit, kwwasi's own descriptors", `${linux} refused`, { stdout: "refused ok\n", code: 0 });
