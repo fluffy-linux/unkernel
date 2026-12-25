@@ -1255,8 +1255,22 @@ parts that are easy to get wrong.
   the kernel's `/dev/kwprog`, to every user: a guest process gives it a
   WASI module and becomes that program, which runs in the kernel's thread on
   the task's own JSPI stack (the design is at the top of
-  `arch/wasm/kernel/kwprog.c`). Inline and one CPU only: in worker mode the
-  SDK logs that there is no device, SMP and memory64 kernels have none.
+  `arch/wasm/kernel/kwprog.c`). Inline and in worker mode, with one CPU or
+  several; a memory64 kernel has no device.
+- Two halves (`prog.ts`): `ProgHost`, with CPU 0's kernel, receives, compiles
+  and keeps the modules, and each CPU's thread has a `ProgRunner`, which
+  makes the instances. An instance cannot leave its thread, a compiled
+  `WebAssembly.Module` can: for a program on another CPU the kernel asks CPU
+  0's host to post it there (`wasm_prog_send`), and that CPU returns to its
+  event loop (`wasm_yield`) until it has come. The module that is kept and
+  posted is the rewritten one (Preemption, below), and each instance gets a
+  fuel instance of its own in its thread, which finds its own poll interval. Each CPU's kernel instance has
+  its own function table, so the slot is set per thread, as the JIT's are.
+  The shim is one module: `shimBytes()` marks its import of the kernel's
+  memory as shared where it is. `vm.stats().wasmPrograms` counts over every
+  CPU (in worker mode as of the last second).
+- With several CPUs a program stays on the CPU it started on
+  (kernel/smp.md, Programs on their task's stack).
 - The carrier is kwwasi (`direct()` in `guest/src/kwwasi.c`), with all its
   knobs. `KWWASI_RUN=direct` in a program's environment selects this path,
   `worker` the other one, which is the default; `wasmPrograms: "binfmt"`

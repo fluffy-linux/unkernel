@@ -15,6 +15,7 @@ import { VsockHost, type Vsock, type VsockStats } from "./vsock.ts";
 import { inlineShm, type Shm, type ShmClient, type ShmStats } from "./shm.ts";
 import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialStats } from "./serial.ts";
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
+import type { ProgStats } from "./prog.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
@@ -280,9 +281,9 @@ export interface CreateKernelOptions {
 	/**
 	 * Experimental: /dev/kwprog, through which a guest process runs a
 	 * WebAssembly program (WASI preview 1 or 0, one thread) on its own stack
-	 * in the kernel, so that its system calls are direct calls (prog.ts). One
-	 * CPU and the kernel on this thread only (no worker mode). A snapshot
-	 * is refused while one runs. "binfmt":
+	 * in the kernel, so that its system calls are direct calls (prog.ts). A
+	 * program stays on the CPU it started on, and a snapshot is refused
+	 * while one runs. "binfmt":
 	 * the guest also runs executable .wasm files this way (KWWASI_RUN=worker
 	 * in a program's environment: not that one); what cannot run so goes to
 	 * serveWasiPrograms(), if that is there. true: only with
@@ -536,6 +537,8 @@ export interface InstanceStats extends KernelStats {
 	serial?: SerialStats;
 	bluetooth?: BluetoothStats;
 	usb?: UsbStats;
+	/** With the wasmPrograms option: the programs and their modules (prog.ts). */
+	wasmPrograms?: ProgStats;
 	/** virtio-gpu (gpu option): commands, transfers, flushes. */
 	gpu?: VirtioGpuStats;
 }
@@ -1175,6 +1178,7 @@ export class KernelInstance implements KernelHandle {
 			serial: this.#serial?.stats,
 			bluetooth: this.#bluetooth?.stats,
 			usb: this.#usb?.stats,
+			wasmPrograms: k.prog.enabled ? k.prog.stats : undefined,
 			gpu: k.gpu ? { ...k.gpu.stats } : undefined,
 		};
 	}

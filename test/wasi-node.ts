@@ -145,7 +145,9 @@ async function run(kernelPath: string, initrdPath: string, cmdline = "console=hv
 		wasm_prog_lookup: () => -ENODEV,
 		wasm_prog_compile: () => -ENODEV,
 		wasm_prog_status: () => -ENODEV,
+		wasm_prog_send: () => -ENODEV,
 		wasm_prog_attach: () => -ENODEV,
+		wasm_prog_detach: () => {},
 		wasm_prog_free: () => {},
 		// kwusb: no controller, so nothing else is called.
 		wasm_driver_usb_init: () => -ENODEV,

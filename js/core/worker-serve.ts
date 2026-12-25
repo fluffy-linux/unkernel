@@ -479,6 +479,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				// The protocol (VsockHost) runs on the owner; this side passes the packets.
 				vsock: spec.vsock ? { raw: { onPacket: onVsockPacket, onInit: (guestCid, rxMax) => post({ t: "vsock-ready", guestCid, rxMax }), keep: spec.vsockKeep } } : false,
 				shm: !!spec.shm,
+				wasmPrograms: spec.wasmPrograms,
 				serial: spec.serial ? { ports: spec.serial, raw: { send: onSerial } } : false,
 				bluetooth: spec.bluetooth ? { raw: { send: onBt } } : false,
 				usb: spec.usb ? { ports: spec.usb, bridge: { post: (m) => post({ t: "usb", m }, usbTransfer(m)), openLocal: options.openUsb } } : false,

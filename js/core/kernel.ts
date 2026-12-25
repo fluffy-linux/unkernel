@@ -41,7 +41,7 @@ import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type Sam
 import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJitStats, type JitStats, type KwemuStats } from "./jit.ts";
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
-import { ProgHost, type TaskStack } from "./prog.ts";
+import { PROG_COUNTER_WORDS, ProgHost, type TaskStack } from "./prog.ts";
 import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
@@ -495,13 +495,17 @@ export class Kernel {
 	cpuLimit: CpuLimit | undefined;
 	/** The other CPUs' threads, once started. */
 	secondaries: CpuEndpoint[] = [];
+	/** The same, by CPU number. */
+	cpuEndpoints = new Map<number, CpuEndpoint>();
+	/** wasmPrograms: what each secondary CPU's host counts (ProgRunner.counters). */
+	progCounters: Int32Array[] = [];
 	/** Their JIT hosts' counters (CpuInit.jitMirror), in the order they started. */
 	jitMirrors: Float64Array[] = [];
 	/**
 	 * The other CPUs' threads before the kernel starts them (startCpu()):
 	 * instantiated, each waiting on its CpuInit.go.
 	 */
-	standby = new Map<number, { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array; go: Int32Array }>();
+	standby = new Map<number, { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array; progCounters?: Int32Array; go: Int32Array }>();
 	/** Standby threads dropped after they failed: their later messages are ignored. */
 	abandoned = new WeakSet<CpuEndpoint>();
 	/** With more than one CPU: the console ring every CPU writes (console-ring.ts). */
@@ -596,8 +600,14 @@ export class Kernel {
 			driver: WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_driver_shm_init"),
 		});
 		this.prog = new ProgHost({
-			enabled: opts.wasmPrograms, memory: () => this.memory, supported: () => !this.memory64 && !this.sharedMemory,
-			raise: () => this.raiseIrq(IRQ_PROG), stackOf: (task) => this.stacks.get(task), log: this.log,
+			enabled: opts.wasmPrograms, memory: () => this.memory, supported: () => !this.memory64,
+			raise: () => this.raiseIrq(IRQ_PROG), log: this.log,
+			send: (cpu, id, compiled) => {
+				const ep = this.cpuEndpoints.get(cpu);
+				ep?.post({ t: "prog", id, compiled });
+				return !!ep;
+			},
+			others: () => this.progCounters,
 		});
 		this.virtio = new VirtioHost({ memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VIRTIO), log: this.log });
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });
@@ -746,17 +756,20 @@ export class Kernel {
 		const started = waiting ?? this.spawnCpuThread(cpu, idle, undefined, true);
 		if (!started) return -ENOSYS;
 		this.secondaries.push(started.ep);
+		this.cpuEndpoints.set(cpu, started.ep);
+		if (started.progCounters) this.progCounters.push(started.progCounters);
 		this.jitMirrors.push(started.jitMirror);
 		this.block.directCounters.push(started.blockCounters);
 		return 0;
 	}
 
 	/** Start CPU `cpu`'s thread (Platform.spawnCpu); undefined, logged, if the platform cannot. */
-	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array } | undefined {
+	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array; progCounters?: Int32Array } | undefined {
 		const spawn = this.opts.spawnCpu!;
 		const flag = this.exports?.__wasm_init_memory_flag;
 		const jitMirror = new Float64Array(new SharedArrayBuffer(JIT_MIRROR_WORDS * 8));
 		const blockCounters = new Float64Array(new SharedArrayBuffer(DIRECT_COUNTER_WORDS * 8));
+		const progCounters = this.prog.enabled ? new Int32Array(new SharedArrayBuffer(PROG_COUNTER_WORDS * 4)) : undefined;
 		let ep: CpuEndpoint;
 		try {
 			ep = spawn({
@@ -768,7 +781,7 @@ export class Kernel {
 				resume: this.restored,
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
-				blocks: this.block.directDisks(), blockCounters,
+				blocks: this.block.directDisks(), blockCounters, progCounters,
 			});
 		} catch (e) {
 			if (log) this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);
@@ -792,7 +805,7 @@ export class Kernel {
 				if (!dropped(msg)) this.fatal(msg);
 			},
 		});
-		return { ep, jitMirror, blockCounters };
+		return { ep, jitMirror, blockCounters, progCounters };
 	}
 
 	/**
@@ -1349,6 +1362,7 @@ export class Kernel {
 			// The task started on a fresh stack on another CPU: its old one
 			// here never runs again (kernel process.c, kw_stack_drain()).
 			wasm_stack_drop(task: bigint): void {
+				k.stackDone(task);
 				dropStack(k.resumers, task);
 			},
 			// IRQ_SYNC's work item, on CPU 0, around its ksys_sync() (kernel sync.c).
@@ -1362,20 +1376,18 @@ export class Kernel {
 			wasm_switch_to: new WebAssembly.Suspending((prev: bigint, next: bigint, isNew: unknown, prevDead: unknown) => {
 				if (k.result) return stackDropped(); // exited or stopped: unwind, never run again
 				k.stats.switches++;
-				if (prevDead) {
-					const stack = k.stacks.get(prev);
-					if (stack) stack.dropped = true;
-					k.stacks.delete(prev);
-				}
+				if (prevDead) k.stackDone(prev);
 				const parked = prevDead
 					? stackDropped()
 					: new Promise<bigint>((r) => k.resumers.set(prev, r));
 				if (isNew) {
 					// A parked task resumes on a fresh stack too (park.c): drop
 					// its old one, which never runs again.
+					k.stackDone(next);
 					dropStack(k.resumers, next);
-					const stack: TaskStack = {};
+					const stack: TaskStack = { task: next };
 					k.stacks.set(next, stack);
+					k.prog.countStacks(k.stacks.size);
 					queueMicrotask(() => {
 						k.retFromFork(prev, next).then(
 							() => k.fatal("task returned from ret_from_fork"),
@@ -1432,10 +1444,18 @@ export class Kernel {
 		return imports as WebAssembly.Imports;
 	}
 
+	/** The kernel runs nothing on `task`'s stack here any more. */
+	stackDone(task: bigint): void {
+		const stack = this.stacks.get(task);
+		if (!stack) return;
+		stack.dropped = true;
+		this.stacks.delete(task);
+		this.prog.countStacks(this.stacks.size);
+	}
+
 	onTrap(e: unknown, stack?: TaskStack): void {
 		if (e === STACK_DROPPED) return; // a dropped stack unwound (wasi.ts, stackDropped)
-		// With a program on it, that came as a trap (prog-shim.wat); and the program may have trapped itself.
-		if (stack?.prog && (this.result || this.prog.stackEnded(stack, e, (e) => this.onTrap(e)))) return;
+		if (stack && this.prog.stackEnded(stack, e, !!this.result, (e) => this.onTrap(e))) return;
 		this.log(`[host] wasm trap: ${errorText(e)}`);
 		this.exit({ code: 254, reason: String(e), kind: "trap", error: e });
 	}
