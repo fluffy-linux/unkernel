@@ -50,7 +50,8 @@ const calls: Record<string, (...a: Any[]) => unknown> = {
 	connWrite: (n: number, data: string) => { void things[n].w.write(unb64(data)).catch(() => {}); },
 	closeThing: (n: number) => (things[n].c ?? things[n]).close(),
 	reset: (n: number) => things[n].c.reset(),
-	snapshot: async (i: number, opts: Any) => snaps.push(await vms[i]!.vm.snapshot(opts)) - 1,
+	/** The last two are kept: each is a copy of the guest's memory. */
+	snapshot: async (i: number, opts: Any) => { const n = snaps.push(await vms[i]!.vm.snapshot(opts)) - 1; delete snaps[n - 2]; return n; },
 	unmount: (i: number, at: string) => vms[i]!.vm.mounts.get(at)!.unmount(),
 	stop: (i: number) => vms[i]!.vm.stop(),
 	serve: (i: number, opts: Any) => servers.push(serveWasiPrograms(vms[i]!.vm.vsock!, { ...opts, log: (m: string) => events.push({ vm: i, wasi: m }) })) - 1,
