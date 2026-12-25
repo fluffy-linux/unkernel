@@ -32,8 +32,8 @@ export const progEnterWasm =
 /** @internal What a program calls when it ran long enough (prog-fuel.wat), base64. */
 export const progFuelWasm =
 	"AGFzbQEAAAABDANgAABgAAF8YAABfwIZAgV0cmFtcARwb2xsAAAEaG9zdANub3cAAQMCAQIGPQV8AUQAAAAAAADgQAt8AUQAAAAAAAAAAAt8AEQzMzMzMzPD" +
-	"Pwt8AEQAAAAAAADQQAt8AEQAAAAAAABAQQsHCgEGcmVmdWVsAAIKPgE8ACMEIwMjAEQAAAAAAAAAQEQAAAAAAADAPyMCRAAAAAAAAAAAEAEjAaGlo6WkoqWk" +
-	"JAAQABABJAEjAKoL";
+	"Pwt8AEQAAAAAAADQQAt8AEQAAAAAAAAwQQsHCgEGcmVmdWVsAAIKRAFCAQF8EAAQASEAIwQjAyMARAAAAAAAAABARAAAAAAAAMA/IwJEAAAAAAAAAAAgACMB" +
+	"oaWjpaSipaQkACAAJAEjAKoL";
 
 /** @internal The module between a program and the kernel (prog-shim.wat), base64. */
 export const progShimWasm =

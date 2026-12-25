@@ -6,9 +6,6 @@
 ;; _start stores them all from address 1024 on and writes them to stdout.
 (module
   (type $f (func (param i32 i32) (result i32)))
-  (type $pair (struct (field $a (mut i32)) (field $b (mut i64))))
-  (type $list (array (mut i32)))
-  (type $bytes (array (mut i8)))
   (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
   (memory $m (export "memory") 40)
   (memory $n 40)
@@ -97,23 +94,20 @@
       (br_if $sw (i32.lt_u (local.get $r) (i32.const 100000))))
     (i32.add (local.get $q) (local.get $r)))
 
-  (func $gc (export "gc") (result i32) (local $i i32) (local $sum i32) (local $p (ref null $pair)) (local $x eqref) (local $l (ref null $list))
-    (local.set $l (array.new $list (i32.const 3) (i32.const 1000)))
+  ;; References without structs and arrays, which are refused; a cast that branches back.
+  (func $i31 (export "i31") (result i32) (local $i i32) (local $sum i32) (local $x anyref)
     (loop $l
-      (local.set $p (struct.new $pair (local.get $i) (i64.const 5)))
-      (struct.set $pair $b (local.get $p) (i64.extend_i32_u (struct.get $pair $a (local.get $p))))
-      (local.set $x (if (result eqref) (i32.and (local.get $i) (i32.const 1)) (then (local.get $p)) (else (ref.i31 (local.get $i)))))
-      (local.set $sum (i32.add (local.get $sum)
+      (local.set $x (if (result anyref) (i32.and (local.get $i) (i32.const 1)) (then (ref.null any)) (else (ref.i31 (local.get $i)))))
+      (local.set $sum (i32.add (i32.mul (local.get $sum) (i32.const 5))
         (block $int (result i32)
-          (drop (block $is (result (ref $pair))
-            (br $int (i31.get_u (ref.cast (ref i31) (br_on_cast $is eqref (ref $pair) (local.get $x)))))))
-          (i32.wrap_i64 (struct.get $pair $b (local.get $p))))))
-      (array.set $list (local.get $l) (i32.rem_u (local.get $i) (i32.const 1000)) (local.get $sum))
+          (drop (block $not (result anyref)
+            (br $int (i31.get_u (ref.cast (ref i31) (br_on_cast_fail $not anyref (ref i31) (local.get $x)))))))
+          (ref.test (ref null i31) (local.get $x)))))
       (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 100000))))
-    (array.copy $list $list (local.get $l) (i32.const 1) (local.get $l) (i32.const 0) (i32.const 900))
-    (array.fill $list (local.get $l) (i32.const 0) (i32.const 11) (i32.const 1))
-    (i32.add (array.len (array.new_data $bytes $d (i32.const 0) (i32.const 16)))
-      (i32.add (array.get $list (local.get $l) (i32.const 0)) (array.get $list (local.get $l) (i32.const 777)))))
+    (drop (loop $again (result (ref i31))
+      (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+      (br_on_null $again (if (result i31ref) (local.get $i) (then (ref.null i31)) (else (ref.i31 (i32.const 1)))))))
+    (i32.add (local.get $i) (local.get $sum)))
 
   ;; Ranges larger than what is done in one go: overlapping both ways, to and from the other memory.
   (func $hash (result i32) (local $i i32) (local $h i32)
@@ -143,7 +137,7 @@
     ;; bulk last but first stored: it writes over everything.
     (local $a i32) (local $b i32) (local $c i32) (local $d i32) (local $e i32) (local $f i32) (local $g i32) (local $h i32)
     (local.set $a (call $tail)) (local.set $b (call $legacy)) (local.set $c (call $exnref)) (local.set $d (call $simd))
-    (local.set $e (call $atomics)) (local.set $f (call $values)) (local.set $g (call $gc)) (local.set $h (call $bulk))
+    (local.set $e (call $atomics)) (local.set $f (call $values)) (local.set $g (call $i31)) (local.set $h (call $bulk))
     (i32.store offset=1024 (i32.const 0) (local.get $a)) (i32.store offset=1028 (i32.const 0) (local.get $b))
     (i32.store offset=1032 (i32.const 0) (local.get $c)) (i32.store offset=1036 (i32.const 0) (local.get $d))
     (i32.store offset=1040 (i32.const 0) (local.get $e)) (i32.store offset=1044 (i32.const 0) (local.get $f))

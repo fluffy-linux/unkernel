@@ -1311,19 +1311,31 @@ parts that are easy to get wrong.
   `kw_prog.poll` (no arguments) is one extra import, which no program needs;
   and a snapshot is refused while one runs.
 - Preemption: only a poll can interrupt a Wasm frame, so `prog-preempt.ts`
-  rewrites each module before it is compiled (design at its top): loops count
-  down in locals, recursive and indirect calls and long bulk memory
-  operations pay fuel, and when it is used up `prog-fuel.wat` calls
-  `kw_prog_poll` and sets the next lot for a poll about every 0.15 ms by the
-  clock. It fails closed (the module is ENOEXEC, and kwwasi runs it in a
-  worker) on whatever it has no rule for, 64-bit memories and tables,
-  shared tables and `memory.atomic.wait` with a shared memory. An opcode
-  that a new V8 accepts is refused until the tables have it;
-  `test/wasm-preempt.ts` lists those. One table or GC array instruction is
-  not divided: 10M table elements hold the CPU for up to 0.27 s.
+  rewrites each module before it is compiled (the rule and the accounting at
+  its top): every path pays fuel for what it runs, and when that is used up
+  `prog-fuel.wat` calls `kw_prog_poll` and sets the next lot for a poll about
+  every 0.15 ms by the clock. A loop's counter must never start anew within
+  its function (loops in loops that each end early would never poll), and
+  what a counter holds goes back to `$fuel` before calls and returns.
+- `/dev/kwprog` is open to every user, so a module is hostile until refused.
+  It fails closed (ENOEXEC, and kwwasi runs it in a worker) on whatever it
+  has no rule for; on 64-bit memories and tables, shared tables, struct and
+  array types (V8's own heap), tables and globals of `exnref`; and beyond
+  the limits at the file's top: tables of 2^18 elements together, a function
+  of 512 KiB, locals and operands times branches (Liftoff's time to compile
+  one, in this thread, when it is first called), sections before the code.
+  An opcode that a new V8 accepts is refused until the tables have it;
+  `test/wasm-preempt.ts` lists those.
+- The module as it was must be found valid by the engine too
+  (`compilePreemptible()`): an index one past its own locals, globals or
+  functions is one that the rewriter added, and `$fuel` could be set with it.
+- After a change to the rewriter: `test/wasm-preempt.ts` runs random control
+  flow and counts the instructions between two polls, and
+  `test/wasi/attacks.ts` holds the modules written to stall the guest (add
+  one for each idea); `test/wasm-programs-stress.ts` runs them in the guest.
 - V8 13.6 (Node 24) reads the branch hints the rewriter emits only with
   `--experimental-wasm-branch-hinting`, which `prog.ts` sets for the time of
-  its own `WebAssembly.compile()` call.
+  its own `WebAssembly.compile()` call; why that is safe is said there.
 
 ## vsock (`js/core/vsock.ts`)
 

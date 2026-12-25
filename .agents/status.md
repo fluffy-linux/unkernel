@@ -30,12 +30,18 @@ email and http.client 0.59 s (1.02). Open: SMP and worker mode, browsers, thread
 handlers, snapshots while one runs. A guest that runs out of memory may
 thrash for minutes before its OOM killer acts, whatever runs in it.
 
-A program
-is preempted however it computes: a 1 ms sleep beside one ends 0.05-0.16 ms
-late (median; p99 0.08-0.33 ms, at most 10 ms, as beside arm64 code). What
-that costs, against the same module not rewritten, in the guest (2026-12-25,
-Ryzen 9 9950X3D, best of 6, machine shared): numeric loops 1-7 %, recursion
-that does nothing else 35 %, QuickJS 8-31 %, CPython 7-13 %.
+A program is preempted however it computes: a 1 ms sleep beside one ends
+0.05-0.16 ms late (median; p99 0.06-0.33 ms, at most 10 ms, as beside arm64
+code), and 1 to 20 of them share the CPU with 1 to 10 arm64 processes within
+6 % of equal parts. Modules written to stall the guest, run by nobody
+(`test/wasi/attacks.ts`): another process wakes at most 20-40 ms late beside
+those that make V8 compile, 10 ms beside most. What it costs, against the same
+module not rewritten (2026-12-25, plain Node 24.22.1, Ryzen 9 9950X3D, best of
+6, machine shared, load 6-8; in brackets without V8's branch hints): numeric
+loops 0-6 % (0-10), loops over bytes and matrices 7-21 % (17-36), recursion
+14 % (40), QuickJS 20-30 % (25-46), CPython 23-29 % (30-38), sha256 in CPython
+none. The module grows by 3 % (CPython, 71 ms to rewrite) to 14 % (QuickJS).
+Open there: the cost for interpreters.
 
 WASI programs on the host's engine (prototype; js.md, WASI programs):
 `guest/src/kwwasi.c` is a binfmt_misc

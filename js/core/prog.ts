@@ -25,7 +25,7 @@
 // (ret_from_fork, a promising export), whose promise then rejects:
 // stackEnded() tells the program's end apart from a kernel's trap.
 
-import { ENTRY_EXPORT, makePreemptibleInSteps, REFUEL_EXPORT } from "./prog-preempt.ts";
+import { compilePreemptible, ENTRY_EXPORT, REFUEL_EXPORT } from "./prog-preempt.ts";
 import { progEnterWasm, progFuelWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
 import { type Compiled, ModuleCache } from "./wasi-exec.ts";
 import { WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-program.ts";
@@ -97,18 +97,22 @@ export interface ProgHostOptions {
 const unbase64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 /**
- * WebAssembly.compile() of a module made preemptible, with its branch hints.
- * Node 24's V8 reads those only with a flag, which it looks at during the call.
+ * compilePreemptible() with the branch hints. Node 24's V8 reads those only
+ * with a flag, which it looks at during the call. The flag is the process's,
+ * but nothing else of this thread runs while it is set, and a module that
+ * another thread compiles then has at most its own hints read, which change
+ * the order of its code and no result (a malformed section is ignored).
+ * Without the flag (browsers, other versions) programs are only slower.
  */
-async function compilePreemptible(bytes: Uint8Array): Promise<WebAssembly.Module> {
-	const own = await makePreemptibleInSteps(bytes, yieldToEventLoop);
+const compileProgram = (bytes: Uint8Array): Promise<WebAssembly.Module> => compilePreemptible(bytes as Uint8Array<ArrayBuffer>, yieldToEventLoop, (own) => {
 	const node = typeof process === "undefined" ? undefined : process;
-	const v8 = node?.versions?.v8?.startsWith("13.6.") ? node.getBuiltinModule?.("node:v8") : undefined;
+	const wanted = node?.versions?.v8?.startsWith("13.6.") && !/wasm[-_]branch[-_]hinting/.test(`${node.execArgv} ${node.env?.NODE_OPTIONS}`); // else as the user has it
+	const v8 = wanted ? node!.getBuiltinModule?.("node:v8") : undefined;
 	v8?.setFlagsFromString("--experimental-wasm-branch-hinting");
 	const module = WebAssembly.compile(own);
 	v8?.setFlagsFromString("--no-experimental-wasm-branch-hinting");
 	return module;
-}
+});
 
 export class ProgHost {
 	#opts: ProgHostOptions;
@@ -117,7 +121,7 @@ export class ProgHost {
 	#progs = new Map<number, Loaded>();
 	#counts = { cached: 0 };
 	/** As kwwasi's (WasiExecOptions.moduleCache). */
-	#cache = new ModuleCache(16, 512 << 20, this.#counts, compilePreemptible);
+	#cache = new ModuleCache(16, 512 << 20, this.#counts, compileProgram);
 	/** The key in #cache for a file's identity (as ModuleCache.acquire(), but lookup() must answer at once). */
 	#known = new Map<string, string>();
 	#received = 0;
