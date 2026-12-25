@@ -171,7 +171,8 @@ export default defineConfig({
 	build: { target: "esnext" },
 	// profile.html: the defaults profiler (src/profile.ts), smp-probe.html: the
 	// SMP slowdown probe (src/smp-probe.ts), and jit-probe.html: chaining off
-	// against on (src/jit-probe.ts), pages of their own. Nitro
+	// against on (src/jit-probe.ts), and prog-probe.html: what programs on their
+	// task's stack need (src/prog-probe.ts), pages of their own. Nitro
 	// builds the client environment from index.html alone (its renderer
 	// template), so they are a second client environment, which it builds
 	// into the same public directory.
@@ -179,7 +180,7 @@ export default defineConfig({
 	// the pages' bundles are a part of it).
 	environments: {
 		client: { build: { license: { fileName: BUNDLED_LICENSES } } },
-		pages: { consumer: "client", build: { rollupOptions: { input: { profile: path.join(import.meta.dirname, "profile.html"), "smp-probe": path.join(import.meta.dirname, "smp-probe.html"), "jit-probe": path.join(import.meta.dirname, "jit-probe.html") } } } },
+		pages: { consumer: "client", build: { rollupOptions: { input: { profile: path.join(import.meta.dirname, "profile.html"), "smp-probe": path.join(import.meta.dirname, "smp-probe.html"), "jit-probe": path.join(import.meta.dirname, "jit-probe.html"), "prog-probe": path.join(import.meta.dirname, "prog-probe.html") } } } },
 	},
 	// The SDK's worker mode (?worker=1): js/web/worker.ts starts a module worker.
 	worker: { format: "es" },
@@ -212,13 +213,13 @@ export default defineConfig({
 		},
 		{
 			// Nitro's dev renderer answers every page with index.html: profile.html,
-			// smp-probe.html and jit-probe.html here (a build emits them as pages of their own,
+			// smp-probe.html, jit-probe.html and prog-probe.html here (a build emits them as pages of their own,
 			// build.rollupOptions above).
 			name: "unkernel:profile-page",
 			configureServer(server) {
 				server.middlewares.use((req, res, next) => {
 					const url = (req.url ?? "").split("?")[0]!;
-					if (url !== "/profile.html" && url !== "/smp-probe.html" && url !== "/jit-probe.html") return next();
+					if (url !== "/profile.html" && url !== "/smp-probe.html" && url !== "/jit-probe.html" && url !== "/prog-probe.html") return next();
 					readFile(path.join(import.meta.dirname, url.slice(1)), "utf8")
 						.then((html) => server.transformIndexHtml(url, html))
 						.then((html) => {

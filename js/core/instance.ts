@@ -15,6 +15,7 @@ import { VsockHost, type Vsock, type VsockStats } from "./vsock.ts";
 import { inlineShm, type Shm, type ShmClient, type ShmStats } from "./shm.ts";
 import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialStats } from "./serial.ts";
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
+import { checkPrograms } from "./prog-check.ts";
 import type { ProgStats } from "./prog.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
@@ -1401,6 +1402,11 @@ export async function bootLocalKernel(
 		log,
 	}) : undefined;
 
+	// What the engine cannot run on a task's stack must not be offered: kwwasi then takes every program.
+	const unfit = opts.wasmPrograms ? await checkPrograms((opts.cpus ?? 1) > 1) : undefined;
+	if (unfit) log(`[prog] this engine cannot run programs on their task's stack (${unfit}); not offered`);
+	const wasmPrograms = !!opts.wasmPrograms && !unfit;
+
 	let instance: KernelInstance | undefined;
 	let started!: () => void;
 	const startedP = new Promise<void>((r) => (started = r));
@@ -1434,7 +1440,7 @@ export async function bootLocalKernel(
 			onVsockPacket: raw ? raw.onPacket : vsock && ((pkt) => vsock.receive(pkt)),
 			onVsockInit: raw ? raw.onInit : vsock && ((cid, rxMax) => vsock.deviceReady(cid, rxMax)),
 			shm: !!opts.shm,
-			wasmPrograms: !!opts.wasmPrograms,
+			wasmPrograms,
 			serialPorts: nSerial,
 			onSerial: serialOpt?.raw ? serialOpt.raw.send : serialHost && ((m) => serialHost.receive(m)),
 			bluetooth: !!opts.bluetooth,
