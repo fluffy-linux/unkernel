@@ -1299,7 +1299,9 @@ parts that are easy to get wrong.
   header kept in front of the payload), buffers kept between requests and
   no copies of the program's data (kwwasi.c's top).
 - `test/wasi-binfmt.ts` (`--messages` forces the fallback; state and
-  numbers in status.md).
+  numbers in status.md). `test/wasi-bench.ts` times the Linux module's calls
+  beside the nearest WASI ones, and with `--against DIR` this checkout by
+  turns with another.
 
 ## vsock (`js/core/vsock.ts`)
 
