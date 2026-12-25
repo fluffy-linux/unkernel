@@ -20,8 +20,6 @@
  *                         programs (/usr/lib/kw/rc registers this path,
  *                         and the kernel passes it as argv[0]; it cannot
  *                         pass a TOOL), a link to kwbox
- *   /usr/lib/kw/kwprog    the same, on the program's own stack in the kernel
- *                         where that is possible (kwwasi.c)
  *   kwbox growfs DEV DIR  grow the ext4 file system on DEV, mounted at DIR,
  *                         to DEV's size (EXT4_IOC_RESIZE_FS, online); says
  *                         so on stdout when it grew it, nothing when it
@@ -111,7 +109,7 @@ int main(int argc, char **argv)
 	const char *base = argc ? strrchr(argv[0], '/') : NULL;
 
 	base = base ? base + 1 : argc ? argv[0] : "kwbox";
-	if (argc && (!strcmp(argv[0], "/usr/lib/kw/kwwasi") || !strcmp(argv[0], "/usr/lib/kw/kwprog")))
+	if (argc && !strcmp(argv[0], "/usr/lib/kw/kwwasi"))
 		return kwwasi_main(argc, argv);
 	if (strcmp(base, "kwbox"))
 		return kwcmd_main(argc, argv);

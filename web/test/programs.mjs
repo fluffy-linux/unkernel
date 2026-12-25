@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Headless-Chromium test of WASI programs in the page: on their guest task's
-// stack (?wasmprog=1: js/core/prog.ts) and in workers of the page (kwwasi:
+// stack (js/core/prog.ts) and in workers of the page (kwwasi:
 // js/web/wasi.ts), over the DevTools protocol (lib.mjs). No internet access.
 //
 //   node web/test/programs.mjs [--dev] [--chrome path] [--verbose]
-//        [--only probe,worker,smp,inline,lan,binfmt,off,unfit] [--bench]
+//        [--only probe,worker,smp,inline,lan,default,off,unfit] [--bench]
 //
 // Runs against the built output (web/.output, `pnpm build:web` with Alpine
 // in vendor/build/distro) or, with --dev, the Vite dev server. ZIG names a Zig
@@ -18,8 +18,8 @@
 //   inline   ?worker=0: the kernel on the page's thread
 //   lan      the page from this machine's address over http: not cross-origin
 //            isolated, so the kernel is inline and kwwasi has no shared memory
-//   binfmt   ?wasmprog=binfmt: a program run by its name goes on its task's stack
-//   off      without ?wasmprog: no device, every program in a worker
+//   default  the page as it is: a program run by its name goes on its task's stack
+//   off      ?wasmprog=0: no device, every program in a worker
 //   unfit    an engine without multi-memory: the same, with a line in the log
 //   --bench  only the times, in `worker`, `smp` and `inline`
 import { execFileSync } from "node:child_process";
@@ -29,7 +29,7 @@ import path from "node:path";
 import { flag, openPage, opt, sleep, startServer, webDir } from "./lib.mjs";
 
 const bench = flag("bench");
-const only = opt("only", bench ? "worker,smp,inline" : "probe,worker,smp,inline,lan,binfmt,off,unfit").split(",");
+const only = opt("only", bench ? "worker,smp,inline" : "probe,worker,smp,inline,lan,default,off,unfit").split(",");
 const root = path.join(webDir, "..");
 const dir = mkdtempSync(path.join(tmpdir(), "kw-programs-"));
 const programs = ["hello", "cat", "calls", "prog", "compute"];
@@ -163,7 +163,7 @@ const modes = {
 			}
 		} finally { await page.close(); }
 	},
-	...Object.fromEntries(Object.entries(queries).map(([mode, q]) => [mode, () => withPage(server, `${q}&wasmprog=1`, async (vm) => {
+	...Object.fromEntries(Object.entries(queries).map(([mode, q]) => [mode, () => withPage(server, q, async (vm) => {
 		if (bench) return measure(mode, vm);
 		await smoke(mode, "on the task's stack", "KWWASI_RUN=direct-only", true, vm);
 		await smoke(mode, "in a worker", "KWWASI_RUN=worker", false, vm);
@@ -171,28 +171,28 @@ const modes = {
 	})])),
 	async lan() {
 		if (!lan) return console.log("skip lan: this machine has no address but the loopback one");
-		await withPage(server, "&wasmprog=1", async (vm) => {
+		await withPage(server, "", async (vm) => {
 			check("lan: the page is not cross-origin isolated", await vm.page.evaluate("!crossOriginIsolated && !isSecureContext"));
 			await smoke("lan", "on the task's stack", "KWWASI_RUN=direct-only", true, vm);
 			await smoke("lan", "in a worker", "KWWASI_RUN=worker", false, vm);
 			await refusals("lan", vm);
 		}, { host: lan });
 	},
-	binfmt: () => withPage(server, `${queries.worker}&wasmprog=binfmt`, async (vm) => {
-		await smoke("binfmt", "by its name", "", true, vm);
+	default: () => withPage(server, "", async (vm) => {
+		await smoke("default", "by its name", "", true, vm);
 		const before = (await vm.stats()).started, r = await vm.sh("KWWASI_RUN=worker ./hello.wasm > /dev/null");
-		check("binfmt: KWWASI_RUN=worker still means a worker", r.code === 41 && (await vm.stats()).started === before + 1);
+		check("default: KWWASI_RUN=worker means a worker", r.code === 41 && (await vm.stats()).started === before + 1);
 	}),
-	off: () => withPage(server, queries.worker, async (vm) => {
+	off: () => withPage(server, `${queries.worker}&wasmprog=0`, async (vm) => {
 		check("off: no /dev/kwprog", (await vm.sh("[ ! -e /dev/kwprog ]")).code === 0);
 		await smoke("off", "by its name", "", false, vm);
 	}),
 	// The page's thread, where a script gets in before the page: the check is the same in a worker.
-	unfit: () => withPage(server, `${queries.inline}&wasmprog=1`, async (vm) => {
+	unfit: () => withPage(server, queries.inline, async (vm) => {
 		const said = /\[prog\] this engine cannot run programs on their task's stack \([^)]*no multi-memory\)[^\n]*/.exec(await vm.log());
 		check("unfit: the log says so", !!said, said?.[0] ?? (await vm.log()).split("\n").filter((l) => /prog/.test(l)).join("; "));
 		check("unfit: no /dev/kwprog", (await vm.sh("[ ! -e /dev/kwprog ]")).code === 0);
-		await smoke("unfit", "KWWASI_RUN=direct", "KWWASI_RUN=direct", false, vm);
+		await smoke("unfit", "by its name", "", false, vm);
 	}, { init: `WebAssembly.Module = new Proxy(WebAssembly.Module, { construct(M, args, target) {
 		const m = Reflect.construct(M, args, target);
 		if (M.imports(m).filter((i) => i.kind === "memory").length > 1) throw new WebAssembly.CompileError("no multi-memory");

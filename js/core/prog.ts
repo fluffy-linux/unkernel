@@ -356,7 +356,7 @@ export class ProgHost {
 		};
 	}
 
-	/** Whether the guest was offered the device. */
+	/** Whether programs run here: the device is offered, or a resumed guest's takes programs. */
 	get enabled(): boolean {
 		return !!this.#opts.enabled && this.#opts.supported();
 	}
@@ -400,6 +400,7 @@ export class ProgHost {
 	}
 
 	#compile(id: number, ptr: number, len: number, more: number): number {
+		if (!this.enabled) return ENOEXEC; // a snapshot of a guest that was offered the device
 		const p = this.#program(id);
 		if (p.sent) return EINVAL;
 		p.chunks.push(new Uint8Array(this.#opts.memory().buffer, ptr, len).slice());

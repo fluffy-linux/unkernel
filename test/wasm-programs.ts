@@ -61,7 +61,7 @@ writeFileSync(path.join(dir, "import.wasm"), Uint8Array.from([0, 97, 115, 109, 1
 
 const hostLog: string[] = [];
 const boot = (opts: object = {}): Promise<KernelInstance> => createKernel({
-	kernel, distro, worker, cpus, wasmPrograms: true, log: (m: string) => hostLog.push(m),
+	kernel, distro, worker, cpus, log: (m: string) => hostLog.push(m),
 	mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } }, ...opts,
 }) as Promise<KernelInstance>;
 let vm = await boot();
@@ -134,7 +134,7 @@ try {
 		return (await timed(many) - await timed(few)) * 1e6 / (many - few);
 	};
 	const direct = await perCall("$P $W/calls.wasm stat", 200000, 1000000);
-	const kwwasi = await perCall("$W/kwwasi $W/calls.wasm calls.wasm stat", 5000, 25000);
+	const kwwasi = await perCall("KWWASI_RUN=worker $W/kwwasi $W/calls.wasm calls.wasm stat", 5000, 25000);
 	console.log(`     stat(): ${direct.toFixed(0)} ns on the task's stack, ${kwwasi.toFixed(0)} ns through kwwasi`);
 	if (direct < 2000) pass("a stat() takes less than 2 us");
 	else fail("a stat() takes less than 2 us", `${direct.toFixed(0)} ns`);
@@ -249,6 +249,18 @@ try {
 	const snap = await vm.snapshot({ stop: true });
 	vm = await boot({ restore: snap });
 	await healthy("a restore");
+	const { exitCode, stdout } = await sh("$W/hello.wasm again");
+	if (exitCode === 42 && stdout === HELLO) pass("a program run by its name, with nothing said about programs and no server for them");
+	else fail("a program run by its name, with nothing said about programs and no server for them", JSON.stringify([exitCode, stdout]));
+	const on = await vm.snapshot({ stop: true });
+	vm = await boot({ restore: on, wasmPrograms: false });
+	await check("a snapshot of a guest with the device where programs are off: none runs so", "$P $W/hello.wasm", { stderr: /kwprog: .*hello\.wasm: /, code: 126 });
+	const server = serveWasiPrograms(vm.vsock!);
+	await check("... and one run by its name runs in a worker", "$W/hello.wasm again", { stdout: HELLO, code: 42 });
+	if (server.stats.started !== 1) fail("... in a worker", JSON.stringify(server.stats));
+	vm.stop();
+	await vm.exited;
+	vm = await boot({ restore: on });
 
 	// 8. The machine stops with a program on a stack.
 	await sh("sleep 1000 | $P $W/cat.wasm > /dev/null 2>&1 &");
@@ -258,8 +270,8 @@ try {
 	await new Promise((r) => setTimeout(r, 50));
 	pass("the machine stops with a program waiting");
 
-	vm = await boot({ wasmPrograms: undefined });
-	await check("no device unless asked for", "/mnt/kw/kwprog /mnt/kw/hello.wasm", { stderr: /\/dev\/kwprog: No such file or directory/, code: 126 });
+	vm = await boot({ wasmPrograms: false });
+	await check("no device with wasmPrograms: false", "/mnt/kw/kwprog /mnt/kw/hello.wasm", { stderr: /\/dev\/kwprog: No such file or directory/, code: 126 });
 	vm.stop();
 } catch (e) {
 	fail("the test itself", (e as Error)?.stack ?? e);

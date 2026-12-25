@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Robustness of WebAssembly programs on their task's own stack
 // (/dev/kwprog; js/core/prog.ts), run as binfmt_misc runs them
-// (wasmPrograms: "binfmt"), on Alpine:
+// (the default), on Alpine:
 //
 //   node [--expose-gc] test/wasm-programs-stress.ts [--worker] [ROUNDS]
 //   --worker                        the kernel in a worker
@@ -57,7 +57,7 @@ execFileSync(zig, ["build-exe", path.join(root, "test/wasi/threads.zig"), "-targ
 	`-femit-bin=${path.join(dir, "threads.wasm")}`], { cwd: dir });
 
 const vm = await createKernel({
-	kernel, distro, worker, cpus, memoryMiB: 512, zram: false, wasmPrograms: "binfmt", log: () => {},
+	kernel, distro, worker, cpus, memoryMiB: 512, zram: false, log: () => {},
 	mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } },
 }) as KernelInstance;
 const wasi = serveWasiPrograms(vm.vsock!);
@@ -297,11 +297,11 @@ try {
 	vm.stop();
 	await vm.exited;
 
-	// Without the device, which the guest has only when asked for.
-	const other = await createKernel({ kernel, distro, worker, cpus, log: () => {} });
+	// Without the device.
+	const other = await createKernel({ kernel, distro, worker, cpus, wasmPrograms: false, log: () => {} });
 	const server = serveWasiPrograms(other.vsock!);
 	await other.exec("sh", ["-c", "cat > /tmp/hello.wasm; chmod 755 /tmp/hello.wasm"], { user: "root", input: readFileSync(path.join(dir, "hello.wasm")) });
-	const r = await other.exec("sh", ["-c", "ls /dev/kwprog 2> /dev/null; cat /proc/sys/fs/binfmt_misc/wasi | grep interpreter; KWWASI_RUN=direct /tmp/hello.wasm | head -1"], { user: "root" });
+	const r = await other.exec("sh", ["-c", "ls /dev/kwprog 2> /dev/null; cat /proc/sys/fs/binfmt_misc/wasi | grep interpreter; /tmp/hello.wasm | head -1"], { user: "root" });
 	report("no device: every program in a worker", (r.stdout !== "interpreter /usr/lib/kw/kwwasi\nargv[0]=/tmp/hello.wasm\n" || server.stats.started !== 1) && JSON.stringify([r, server.stats]));
 	other.stop();
 	await other.exited;

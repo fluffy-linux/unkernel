@@ -280,18 +280,17 @@ export interface CreateKernelOptions {
 	 */
 	shm?: boolean;
 	/**
-	 * Experimental: /dev/kwprog, through which a guest process runs a
-	 * WebAssembly program (WASI preview 1 or 0, one thread) on its own stack
-	 * in the kernel, so that its system calls are direct calls (prog.ts). A
-	 * program stays on the CPU it started on, and a snapshot is refused
-	 * while one runs. "binfmt":
-	 * the guest also runs executable .wasm files this way (KWWASI_RUN=worker
-	 * in a program's environment: not that one); what cannot run so goes to
-	 * serveWasiPrograms(), if that is there. true: only with
-	 * KWWASI_RUN=direct. Default false: no device, and every program needs
-	 * serveWasiPrograms().
+	 * The guest runs executable .wasm files (WASI preview 1 or 0, one
+	 * thread) on their process's own stack in the kernel, so that their
+	 * system calls are direct calls (/dev/kwprog, prog.ts). Such a program
+	 * stays on the CPU it started on, and a snapshot is refused while one
+	 * runs. What cannot run so (threads, a module that prog-preempt.ts
+	 * refuses, an engine that lacks something, which the log says) goes to
+	 * serveWasiPrograms(), if that is there, as does a program with
+	 * KWWASI_RUN=worker in its environment. Default true; false: no device,
+	 * and every program needs serveWasiPrograms().
 	 */
-	wasmPrograms?: boolean | "binfmt";
+	wasmPrograms?: boolean;
 	/**
 	 * Serial ports (kwserial, serial.ts): the guest gets /dev/ttyACM0 to
 	 * ttyACM3 (or `ports` of them), and `serial` on the instance attaches a
@@ -538,7 +537,7 @@ export interface InstanceStats extends KernelStats {
 	serial?: SerialStats;
 	bluetooth?: BluetoothStats;
 	usb?: UsbStats;
-	/** With the wasmPrograms option: the programs and their modules (prog.ts). */
+	/** Where the guest has /dev/kwprog (CreateKernelOptions.wasmPrograms): the programs and their modules (prog.ts). */
 	wasmPrograms?: ProgStats;
 	/** virtio-gpu (gpu option): commands, transfers, flushes. */
 	gpu?: VirtioGpuStats;
@@ -1363,7 +1362,7 @@ export async function bootLocalKernel(
 	}
 	const initArgs = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts)
-		+ (opts.aslr ? " kw.aslr=1" : "") + (opts.wasmPrograms === "binfmt" ? " kw.wasi=direct" : "");
+		+ (opts.aslr ? " kw.aslr=1" : "");
 	const cmdline = kernelArg(initArgs, codeCacheArg(opts.codeCacheMiB));
 
 	let tailscale: TailscaleClient | undefined;
@@ -1403,9 +1402,10 @@ export async function bootLocalKernel(
 	}) : undefined;
 
 	// What the engine cannot run on a task's stack must not be offered: kwwasi then takes every program.
-	const unfit = opts.wasmPrograms ? await checkPrograms((opts.cpus ?? 1) > 1) : undefined;
+	const offered = opts.wasmPrograms ?? true;
+	const unfit = offered ? await checkPrograms((opts.cpus ?? 1) > 1) : undefined;
 	if (unfit) log(`[prog] this engine cannot run programs on their task's stack (${unfit}); not offered`);
-	const wasmPrograms = !!opts.wasmPrograms && !unfit;
+	const wasmPrograms = offered && !unfit;
 
 	let instance: KernelInstance | undefined;
 	let started!: () => void;

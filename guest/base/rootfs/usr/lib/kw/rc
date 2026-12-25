@@ -6,8 +6,9 @@
 # every distro needs on top: cgroup2, devpts, /dev/shm, /run/lock, the
 # hostname (/etc/hostname, unless it is empty or localhost: unkernel), and
 # binfmt_misc with WebAssembly modules (binary format version 1, which WASI
-# preview 1 programs are) run on the host's wasm engine through kwwasi,
-# which needs a host serving vsock port 1021 (the CLI's --wasi; prototype).
+# preview 1 programs are) run on the host's wasm engine through kwwasi: on
+# their task's stack where there is /dev/kwprog, and otherwise by a host that
+# serves vsock port 1021 (the CLI's --wasi).
 # A distro registers its own formats after this (Alpine: qemu-user).
 # There is no udev, so this gives the console user's devices the groups
 # and modes udev's rules give them: the framebuffer, DRM's card nodes and
@@ -53,11 +54,7 @@ echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
 d=/proc/sys/fs/binfmt_misc
 if [ -d $d ] && { mountpoint -q $d || mount -t binfmt_misc binfmt_misc $d 2>/dev/null; } &&
 	[ -x /usr/lib/kw/kwwasi ] && [ ! -e $d/wasi ]; then
-	c=
-	read -r c 2>/dev/null < /proc/cmdline
-	i=kwwasi
-	case " $c " in *' kw.wasi=direct '*) i=kwprog ;; esac
-	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/'$i':P' > $d/register
+	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/kwwasi:P' > $d/register
 fi
 dev() {
 	g=$1 m=$2

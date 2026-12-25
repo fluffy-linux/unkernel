@@ -1950,7 +1950,7 @@ export function start(): void {
 			bluetooth: true,
 			// A USB root hub, for WebUSB devices attached later (usb.ts); nothing until one is.
 			usb: true,
-			// WASI programs on their task's stack, experimental (?wasmprog=).
+			// WASI programs on their task's stack (?wasmprog=0: none).
 			wasmPrograms: cfg.wasmPrograms,
 		};
 		// The network: Wisp (net.ts), as a spec in worker mode or with the Tailscale node (which runs on

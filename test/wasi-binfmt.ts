@@ -11,8 +11,9 @@
 //   --messages                      requests as messages and JSPI (the fallback),
 //                                   not through a SharedArrayBuffer
 //   --direct                        the programs on their task's own stack
-//                                   (wasmPrograms: "binfmt", js/core/prog.ts)
-//                                   instead of a worker. Each check also
+//                                   (js/core/prog.ts, the SDK's default)
+//                                   instead of a worker (wasmPrograms: false,
+//                                   what this checks otherwise). Each check also
 //                                   fails when its programs went to a worker
 //                                   and were not meant to (threads and bad
 //                                   modules are). What is about workers is
@@ -84,7 +85,7 @@ execFileSync(zig, ["build-exe", path.join(root, "test/wasi/threads.zig"), "-targ
 
 const mounts = () => ({ "/mnt/kw": { fs: nodeFs(dir), readOnly: true } });
 const hostLog = (m: string) => process.stderr.write(`${m}\n`);
-const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: mounts(), wasmPrograms: direct ? "binfmt" : undefined });
+const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: mounts(), wasmPrograms: direct });
 const serve = (v: typeof vm, opts: { idleWorkers?: number } = {}) => serveWasiPrograms(v.vsock!, { log: hostLog, sharedMemory: !messages, ...opts });
 let wasi = serve(vm);
 assert.equal(wasi.shared, !messages);
@@ -134,7 +135,7 @@ try {
 		cp /root/work/hello.wasm /root/bin/ && ln -s /root/work/hello.wasm /root/bin/hello-link
 		echo "file in work dir" > /root/work/sub/data.txt
 		cat /proc/sys/fs/binfmt_misc/wasi`);
-	assert.match(setup.stdout, direct ? /interpreter \/usr\/lib\/kw\/kwprog/ : /interpreter \/usr\/lib\/kw\/kwwasi/, setup.stderr);
+	assert.match(setup.stdout, /interpreter \/usr\/lib\/kw\/kwwasi/, setup.stderr);
 
 	await check("argv, env, exit status", "cd /root/work && KW_GREETING=hola ./hello.wasm one 'two words'",
 		{ stdout: "argv[0]=./hello.wasm\nargv[1]=one\nargv[2]=two words\nKW_GREETING=hola\ngetcwd=/\n", code: 43 });

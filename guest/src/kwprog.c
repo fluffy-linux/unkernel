@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 /*
  * kwprog: run a WebAssembly WASI program (wasm32-wasi, preview 1) on this
- * process's own stack in the kernel (static aarch64 musl; experimental):
+ * process's own stack in the kernel (static aarch64 musl):
  *
  *   kwprog PATH [ARG...]
  *
@@ -10,11 +10,11 @@
  * kwprog.h), passes it argv (PATH as argv[0]) and the environment, and
  * becomes it: the program's system calls are this process's, direct calls
  * from the program into the kernel, and its exit status or fatal signal is
- * this process's. The device exists only where the host offers it (the
- * SDK's wasmPrograms, the CLI's --wasm-programs).
+ * this process's. The device exists only where the host offers it (not with
+ * the SDK's wasmPrograms: false, the CLI's --no-wasm-programs).
  *
  * This is the smallest carrier, for tests and as an example; it is in no
- * image. kwwasi.c is what runs WASI programs: with KWWASI_RUN=direct it
+ * image. kwwasi.c is what runs WASI programs: it
  * does the same, with a cwd and all its other knobs, and it falls back to a
  * worker of the host for a program that cannot run here. This one exits
  * with 126 and a message then, and its programs find every path from "/",

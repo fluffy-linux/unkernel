@@ -97,7 +97,7 @@ export interface WorkerBootSpec {
 	/** kwshm: the worker's kernel offers it and runs the owner's "shm" calls (the copies happen there). */
 	shm?: boolean;
 	/** CreateKernelOptions.wasmPrograms: the worker's kernel offers kwprog, and compiles and runs the programs there. */
-	wasmPrograms?: boolean | "binfmt";
+	wasmPrograms?: boolean;
 	/**
 	 * kwserial: the ports the worker's kernel offers. The ports themselves
 	 * (SerialHost, the backends) are the owner's; "serial" batches carry the

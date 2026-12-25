@@ -49,7 +49,7 @@ for (const t of ["hello", "cat", "calls", "prog"]) cc("wasm32-wasi", `test/wasi/
 
 const hostLog: string[] = [];
 const boot = (opts: object = {}): Promise<KernelInstance> => createKernel({
-	kernel, distro, worker, cpus, wasmPrograms: true, log: (m: string) => hostLog.push(m),
+	kernel, distro, worker, cpus, log: (m: string) => hostLog.push(m),
 	mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } }, ...opts,
 }) as Promise<KernelInstance>;
 let vm = await boot();

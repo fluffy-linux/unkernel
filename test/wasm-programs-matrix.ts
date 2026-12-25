@@ -36,7 +36,7 @@ async function bench() {
 	console.log(`${new Date().toISOString().slice(0, 10)}, ${hostCpus()[0]?.model.trim()}, Node ${process.version}, load ${loadavg().map((l) => l.toFixed(1)).join(" ")}; on the task's stack / through kwwasi`);
 	table([["", "stat(), us", "pread() of 16 bytes, us", "write() of 1 byte, us", "read, 64 KiB, MB/s", "write, 64 KiB, MB/s", "hello.wasm, ms"], Array(7).fill("---")]);
 	for (const { worker, cpus, name } of modes) {
-		const vm = await createKernel({ kernel, distro, worker, cpus, wasmPrograms: true, log: () => {}, mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } } });
+		const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } } });
 		serveWasiPrograms(vm.vsock!);
 		const sh = async (cmd: string) => {
 			const t = performance.now(), r = await vm.exec("sh", ["-c", cmd], { user: "root" });

@@ -1337,7 +1337,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			camera: opts.camera ? { ...(cameraFrames && { frames: cameraFrames }), ...(cameraCodecs.length && { compressed: cameraCodecs }), ...(cameraChunks && { chunks: cameraChunks }) } : false,
 			vsock: !!(opts.vsock ?? true),
 			shm: !!opts.shm,
-			wasmPrograms: opts.wasmPrograms || undefined,
+			wasmPrograms: opts.wasmPrograms,
 			serial: serialPorts(opts.serial) || undefined,
 			bluetooth: !!opts.bluetooth || undefined,
 			usb: usbPorts(opts.usb) || undefined,

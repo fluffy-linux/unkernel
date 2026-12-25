@@ -30,17 +30,15 @@
  * is replaced; 4 and up stay). The connections and kwwasi's own
  * descriptors sit at 512 or above.
  *
- * On the task's own stack: with KWWASI_RUN=direct, or run as
- * /usr/lib/kw/kwprog (which /usr/lib/kw/rc registers instead of this name
- * when the kernel's command line has kw.wasi=direct), and where the host
- * offers /dev/kwprog, the program does not run in a worker: this process
- * becomes it (direct()), and its calls are direct calls into the kernel
- * (js/core/prog.ts, and the kernel's kwprog.c). All of the above and below
- * about descriptors, sockets, paths and arguments holds, and nothing about
- * connections. What the kernel or the host cannot run like that (threads, no
- * device, no memory) runs in a worker after all, without a word;
- * KWWASI_RUN=direct-only makes that an error (126), and KWWASI_RUN=worker
- * is the worker whatever the name.
+ * On the task's own stack: where the host offers /dev/kwprog, the program
+ * does not run in a worker: this process becomes it (direct()), and its
+ * calls are direct calls into the kernel (js/core/prog.ts, and the kernel's
+ * kwprog.c). All of the above and below about descriptors, sockets, paths
+ * and arguments holds, and nothing about connections. What the kernel or the
+ * host cannot run like that (threads, no device, no memory) runs in a worker
+ * after all, without a word. KWWASI_RUN in the environment: "direct" (as
+ * unset), "direct-only" makes that an error (126), "worker" is the worker
+ * always.
  *
  * Sockets are this process's too: one the program inherited (a listening
  * one, or a connection, as `nc -l -e` gives its program on 0 and 1) works
@@ -1629,7 +1627,7 @@ int main(int argc, char **argv)
 	extern char **environ;
 	struct stat st;
 	int envc = 0;
-	const char *run, *base;
+	const char *run;
 	size_t clocks;
 
 	if (argc < 3) {
@@ -1644,9 +1642,8 @@ int main(int argc, char **argv)
 	mod_size = st.st_size;
 
 	run = getenv("KWWASI_RUN");
-	base = strrchr(argv[0], '/');
 	if (!run || !*run)
-		run = !strcmp(base ? base + 1 : argv[0], "kwprog") ? "direct" : "worker";
+		run = "direct";
 
 	tcp_listen();
 	preopen();
