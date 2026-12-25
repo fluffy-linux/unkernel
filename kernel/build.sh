@@ -103,7 +103,7 @@
 #                  $LINUX_BASE with kernel/patches/linux applied, from a source archive),
 #                  built as it is; its builds need KBUILD_BUILD_VERSION and
 #                  KBUILD_BUILD_TIMESTAMP (the stamps come from git otherwise), and
-#                  LOCALVERSION=+ for the release a checkout's build has (7.3.8+:
+#                  LOCALVERSION=+ for the release a checkout's build has (7.4.0+:
 #                  setlocalversion's + for a git tree past its tag)
 #   KOUT=dir       UP kernel build output (default: vendor/build/kernel)
 #   KOUT_SMP=dir   SMP kernel build output (default: vendor/build/kernel-smp)
