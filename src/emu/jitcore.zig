@@ -114,6 +114,8 @@ pub const code_done_side = code_done + 1;
 pub const code_done_stop = code_done + 2;
 pub const code_syscall = code_done + 3;
 pub const code_retry = code_done + 4;
+/// Internal to enter: chainOut has charged the next block and set cur_slot.
+const code_chain = code_retry + 1;
 pub const code_side = 128;
 
 pub const cap_available: u32 = 1;
@@ -147,9 +149,8 @@ pub const cap_tail: u32 = 128;
 /// member, registers in kw_regs at function boundaries. Without it, a
 /// region is one function (a `loop` over a `br_table`).
 pub const cap_v2: u32 = 256;
-/// Transfers between modules stay in compiled code (`Emit.chainOut`): a
-/// module that leaves towards a compiled block enters that block's module
-/// itself, as `run` would (needs cap_tail and cap_table).
+/// Transfers between modules bypass `run` (`Emit.chainOut`): tail-call
+/// the next module or, in v1 without cap_tail, let `enter` call it.
 pub const cap_chain: u32 = 512;
 /// The engine compiles both WebAssembly wide multiply instructions.
 pub const cap_wide_mul: u32 = 1024;
@@ -204,7 +205,7 @@ pub const fp_time_shift = 24;
 /// Another block may take the entry of a marked one this long (2^32
 /// instructions, in that unit) after it was marked or its cap ran out: more
 /// marked blocks in a set than ways then cost a compile each that often, not
-/// one per `span_miss_limit` or `fp_miss_limit` hand-backs.
+/// one per `span_insns_limit` instructions or `fp_miss_limit` hand-backs.
 pub const fp_mark_hold = 1 << (32 - fp_time_shift);
 /// PoolEntry.fp_up: the module is never raised (nothing in it relies on a
 /// level, or compiling it again did not give a higher one).
@@ -230,10 +231,12 @@ pub const FpCap = extern struct {
     }
 };
 /// A span check across a page end misses on every pass, though each access
-/// would hit. This many such hand-backs of a module within
-/// 2^fp_window_shift instructions, and the block that made the last one is
-/// compiled again without span checks (`spanHandBack`).
-pub const span_miss_limit = 256;
+/// would hit, and the interpreter runs the rest of the block. Once it ran this
+/// many instructions after such hand-backs of a module within
+/// 2^fp_window_shift (1/1024 of all), the block that made the last one is
+/// compiled again without span checks (`spanHandBack`). Checking each access
+/// costs every pass, so a block that crosses only now and then keeps them.
+pub const span_insns_limit = 1 << 14;
 /// Page windows (A64 mem.zig `ivPlan`): a self-loop takes them only with
 /// at least this many passes per entry, as the interpreter counted them
 /// while its block counted towards the threshold (`ivCount`); a shorter
@@ -361,11 +364,12 @@ pub const State = if (enabled) extern struct {
     /// (`noteHot`; -Dkwemu-jit-grow, tests change it).
     grow_threshold: u32,
     /// Pool entry of the module that runs (or ran last): set by `enter` and
-    /// by chained entries (`chainOut`), read by `noteExit`.
+    /// by `chainOut`. The v1 loop in `enter` reads it to call the next module,
+    /// and `noteExit` uses it to identify the last one.
     cur_slot: u32,
     /// Dirty set count in `xfer` (0 = empty, <= xfer_log_cap = listed in `xfer_log`, > = full clear).
     xfer_log_n: u32,
-    /// cap_chain is usable: compiled code enters other modules itself.
+    /// cap_chain is usable: compiled code looks up the next module.
     chain: bool,
     /// Sets written into `xfer` since the last `clearXfer`.
     xfer_log: [xfer_log_cap]u16,
@@ -438,6 +442,9 @@ pub const State = if (enabled) extern struct {
     /// accesses that crosses a page end (`Emit.tlbCheckSpan`), read by
     /// `spanHandBack`.
     span_flag: u32,
+    /// Set by a hand-back that names an earlier op than the one whose check
+    /// failed (`Emit.handBack`): that op + 1. `missedOp` clears it.
+    miss_op: u32,
     buf: [buf_size]u8,
 } else extern struct {};
 
@@ -476,9 +483,10 @@ pub const PoolEntry = if (enabled) extern struct {
     /// The low 16 bits of each member's `op` when it was compiled (its
     /// code is that decode; see `noteHot`).
     member_op: [max_members]u16,
-    /// Hand-backs by span checks across a page end since `span_since` (the
-    /// instruction count >> 16, `spanHandBack`).
-    span_miss: u16,
+    /// Instructions the interpreter ran after hand-backs by span checks across
+    /// a page end since `span_since` (the instruction count >> 16,
+    /// `spanHandBack`).
+    span_insns: u16,
     span_since: u16,
 } else extern struct {};
 
@@ -575,7 +583,10 @@ fn stubRange(cpu: *Cpu) void {
     var hi: u32 = 0;
     for (0..cpu.priv.lay.npool) |i| hi = @max(hi, tableSlot(i));
     const fits = hi <= std.math.maxInt(u16);
-    st.chain = fits and st.caps & cap_available != 0 and st.caps & cap_chain != 0 and st.caps & cap_tail != 0 and st.caps & cap_table != 0;
+    // Only tail calls need the table index. The v1 loop indexes the stubs.
+    const required = cap_available | cap_chain | cap_table;
+    const can_transfer = if (st.caps & cap_tail != 0) fits else st.caps & cap_v2 == 0;
+    st.chain = st.caps & required == required and can_transfer;
 }
 
 /// kw_host_jit_compile's result r > 0: the host's compiles are costly, the
@@ -945,7 +956,15 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     st.cur = @intFromPtr(b);
     st.cur_slot = slot;
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
-    return stubs[slot](@intFromPtr(x), @intFromPtr(cpu), irqp, jl);
+    var next = slot;
+    var budget = jl;
+    while (true) {
+        const result = stubs[next](@intFromPtr(x), @intFromPtr(cpu), irqp, budget);
+        if (result & 0xff != code_chain) return result;
+
+        next = st.cur_slot;
+        budget = result >> 8;
+    }
 }
 
 /// Pool entry of the module whose code returned from `enter` (the entered
@@ -1047,7 +1066,7 @@ fn fpMark(cpu: *Cpu, pc: u64, insns: u64) ?*FpCap {
 }
 
 /// State.fp_flag: the check of the FP state where a member starts, or that
-/// of one op's result.
+/// of one op's result or of a run's (A64 vec.zig, FP check segments).
 pub const fp_fail_entry = 1;
 pub const fp_fail_value = 2;
 
@@ -1091,7 +1110,20 @@ pub fn fpHandBack(cpu: *Cpu, s: u32, b: *const Block, insns: u64) bool {
     return true;
 }
 
-/// After a hand-back before op `code` from pool entry s, b's own module. A
+/// After a hand-back before op `code`: the op whose check failed, which is a
+/// later one when the ISA had it name the start of a run of ops that is run
+/// again as a whole (A64 vec.zig, FP check segments). What counts per access
+/// (`ivHandBack`) takes this op; what resumes, or counts the instructions
+/// left to the interpreter, takes `code`.
+pub inline fn missedOp(cpu: *Cpu, code: u32) u32 {
+    const st = &cpu.priv.jit;
+    const m = st.miss_op;
+    if (m == 0) return code;
+    st.miss_op = 0;
+    return m - 1;
+}
+
+/// After a hand-back at op `code` (`missedOp`) from pool entry s, b's own module. A
 /// hand-back that per-access checks would not have (`iv_flag`: two groups
 /// whose fills evict each other's TLB entry, or a vector load's group
 /// across the end of a readable page) counts against the module; at `iv_miss_limit` the self-loop keeps no
@@ -1126,25 +1158,26 @@ pub fn ivHandBack(cpu: *Cpu, s: u32, b: *const Block, code: u32, fp: bool) void 
     freeSlot(cpu, s, .other);
 }
 
-/// After a hand-back from pool entry s in block b, `insns` instructions
-/// retired so far: a span check across a page end (`span_flag`) counts
-/// against the module; at `span_miss_limit` b keeps no span checks and the
-/// module is compiled again at the start of the next `run` (`fpRelevel`).
-pub fn spanHandBack(cpu: *Cpu, s: u32, b: *const Block, insns: u64) void {
+/// After a hand-back before op `code` from pool entry s in block b, `insns`
+/// instructions retired so far: after a span check across a page end
+/// (`span_flag`) the instructions left to the interpreter count against the
+/// module; at `span_insns_limit` b keeps no span checks and the module is
+/// compiled again at the start of the next `run` (`fpRelevel`).
+pub fn spanHandBack(cpu: *Cpu, s: u32, b: *const Block, code: u32, insns: u64) void {
     const st = &cpu.priv.jit;
     if (st.span_flag == 0) return;
     st.span_flag = 0;
     const p = &pool(cpu)[s];
     if (p.owner == 0) return; // `ivHandBack` freed it
     const t: u16 = @truncate(insns >> 16);
-    if (p.span_miss == 0 or t -% p.span_since >= 1 << (fp_window_shift - 16)) {
-        p.span_miss = 0;
+    if (p.span_insns == 0 or t -% p.span_since >= 1 << (fp_window_shift - 16)) {
+        p.span_insns = 0;
         p.span_since = t;
     }
-    p.span_miss +|= 1;
-    if (p.span_miss < span_miss_limit or st.fp_again != 0) return;
+    p.span_insns +|= @intCast(b.ninsn -| code);
+    if (p.span_insns < span_insns_limit or st.fp_again != 0) return;
     const e = fpMark(cpu, b.pc, insns) orelse {
-        p.span_miss = 0;
+        p.span_insns = 0;
         return;
     };
     e.narrow = 1;
@@ -1240,8 +1273,8 @@ pub const Jx = struct {
 };
 
 /// -Dkwemu-stats: counters of module format v2 and chaining, in the unused
-/// tail of JitStats.hb (indices past every op kind): modules entered by
-/// compiled code (`chainOut`), "done" exits that returned to `run` all the
+/// tail of JitStats.hb (indices past every op kind): transfers between
+/// modules (`chainOut`), "done" exits that returned to `run` all the
 /// same (not compiled, budget, interrupt, ...), and branches between the
 /// clusters of a v2 module (`transferV2`).
 pub const Cx = struct {
@@ -1683,7 +1716,7 @@ pub fn Jit(comptime I: type) type {
             /// 1 + m, and a branch to another member stores the running
             /// member's registers and calls that function.
             v2: bool = false,
-            /// v2: tail calls (cap_tail).
+            /// Tail calls between modules and between v2 members (cap_tail).
             tail: bool = false,
             /// cap_chain usable (State.chain): `chainOut` at every exit.
             chain: bool = false,
@@ -1708,6 +1741,7 @@ pub fn Jit(comptime I: type) type {
                     .wide_mul = st.caps & cap_wide_mul != 0,
                     .rg = region,
                     .chain = st.chain,
+                    .tail = st.caps & cap_tail != 0,
                 };
             }
 
@@ -1881,8 +1915,21 @@ pub fn Jit(comptime I: type) type {
                 e.k64(code);
                 e.set(I.l_code);
             }
-            /// Leave the function: hand op k (at pc) back to the interpreter.
+            /// Leave the function: hand op k (at pc) back to the interpreter,
+            /// or the earlier op that the ISA goes back to (`handBackStart`:
+            /// it has put the registers back, and `missedOp` tells k).
             pub fn handBack(e: *Emit, k: usize, pc: u64) void {
+                if (@hasDecl(I, "handBackStart")) if (I.handBackStart(e)) |s| {
+                    if (s.k != k) {
+                        e.get(l_cpu);
+                        e.addr();
+                        e.k32(@intCast(k + 1));
+                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "miss_op"));
+                    }
+                    e.exit(s.pc, s.k);
+                    e.brExit();
+                    return;
+                };
                 e.exit(pc, k);
                 e.brExit();
             }
@@ -2292,13 +2339,12 @@ pub fn Jit(comptime I: type) type {
 
             /// At a function's single exit (registers stored, x[32] = l_npc,
             /// cpu.jit.cur named), with cap_chain: if the code is "done" (not
-            /// code_syscall) and l_npc's block is compiled, enter it here
-            /// instead of returning to `run`, exactly as `run` would: its
-            /// lookup fast path (pc and a
-            /// generation of the exec-TLB set of its page), compiled, the
-            /// budget covers it, `I.poll` (interrupts, the code epoch) says
-            /// nothing stops it; then charge it, mark it referenced (the
-            /// clock), name it in cpu.jit.cur and tail-call its slot. Anything
+            /// code_syscall) and the transfer cache (`State.xfer`) has l_npc,
+            /// go on to its block without returning to `run`: the region need
+            /// not grow, the budget covers the block, `I.poll` (interrupts,
+            /// the code epoch) says nothing stops it; then charge it, name it
+            /// in cpu.jit.cur and cur_slot and transfer to its slot (a tail
+            /// call, or with cap_tail clear through `enter`'s loop). Anything
             /// else returns to `run`, which does the rest (lookupSlow, the
             /// threshold, single steps, events). `side_ninsn`: a module of
             /// one block, whose side exits return code_side + k: refund the
@@ -2485,6 +2531,23 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_and);
                 e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
                 e.statCx(Cx.chained);
+                if (e.tail) {
+                    e.tailCallSlot(lt);
+                } else {
+                    // Unwind to enter before the next call so chains use constant stack.
+                    e.get(l_jl);
+                    e.k64(8);
+                    e.op(W.i64_shl);
+                    e.k64(code_chain);
+                    e.op(W.i64_or);
+                    e.op(W.@"return");
+                }
+                e.close(); // leave
+                e.statCx(Cx.chain_left);
+                e.close(); // if done
+            }
+
+            fn tailCallSlot(e: *Emit, lt: u32) void {
                 e.get(l_x);
                 e.get(l_cpu);
                 e.get(l_irq);
@@ -2496,9 +2559,6 @@ pub fn Jit(comptime I: type) type {
                 e.op(0x13); // return_call_indirect
                 e.uleb(0); // type 0
                 e.uleb(0); // table 0
-                e.close(); // leave
-                e.statCx(Cx.chain_left);
-                e.close(); // if done
             }
 
             /// -Dkwemu-stats: count JitStats.hb[Cx.base + i] (`Cx`).
@@ -2709,7 +2769,7 @@ pub fn Jit(comptime I: type) type {
             pool(cpu)[i].owner = rg.idx[0] + 1;
             pool(cpu)[i].fp_level = st.fp_emit_level;
             pool(cpu)[i].fp_miss = 0;
-            pool(cpu)[i].span_miss = 0;
+            pool(cpu)[i].span_insns = 0;
             pool(cpu)[i].fp_up = if (st.fp_emit_can) 0 else fp_no_raise;
             pool(cpu)[i].fp_hold = st.fp_emit_hold;
             pool(cpu)[i].iv_miss = 0;
@@ -2874,7 +2934,7 @@ pub fn Jit(comptime I: type) type {
             const old = p.fp_level;
             // (Its blocks were capped, or one was marked `calls`.)
             const lower = p.fp_miss >= fp_miss_limit;
-            const narrow = p.span_miss >= span_miss_limit;
+            const narrow = p.span_insns >= span_insns_limit;
             // (A module that could not be raised is still lowered.)
             if (!lower and !narrow and p.fp_up == fp_no_raise) return;
             var level = I.fpStateLevel(cpu);
@@ -3204,7 +3264,6 @@ pub fn Jit(comptime I: type) type {
             const e = newEmit(cpu, rg);
             if (@hasDecl(I, "beginModule")) I.beginModule(e, cpu, rg.block(0), rg);
             e.v2 = true;
-            e.tail = cpu.priv.jit.caps & cap_tail != 0;
 
             e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
             // type 0: (i64 i64 i64 i64) -> i64: f, the clusters, env.table's kwemu functions

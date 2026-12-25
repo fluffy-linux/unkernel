@@ -13,8 +13,9 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import { gzipSync } from "node:zlib";
-import { CowDisk, DirectBlocks, HttpBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { BaseDisk, CowDisk, DirectBlocks, HttpBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { createKernel } from "../js/node.ts";
@@ -23,6 +24,7 @@ import { isZeroBytes } from "../js/core/zero-scan.ts";
 import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
 import { buildDisks, coreDevices, type DeviceRegistry, type DiskSpec } from "../js/core/devices.ts";
 import { openDisks } from "../js/core/distro.ts";
+import { until } from "./net-helpers.ts";
 
 const B = 4096;
 
@@ -644,6 +646,110 @@ test("FileDisk.directRead: only a read-only image read through FileDisk's own re
 	}
 });
 
+test("CowDisk and BaseDisk: untouched ranges read directly through DiskBase.readInto; overlay writes fall back cleanly", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-direct-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "base.img");
+	const img = new Uint8Array(4 * B);
+	for (let b = 0; b < 4; b++) img.set(fill(b + 1), b * B);
+	fs.writeFileSync(file, img);
+
+	const fileBase = new FileBase(file);
+	t.after(() => fileBase.close());
+	let readCalls = 0, readIntoCalls = 0;
+	const spyBase: DiskBase = {
+		size: fileBase.size,
+		read(off, len) {
+			readCalls++;
+			return fileBase.read(off, len);
+		},
+		readInto(off, views) {
+			readIntoCalls++;
+			return fileBase.readInto(off, views);
+		},
+	};
+	const cow = new CowDisk(spyBase);
+
+	// Untouched multi-view read uses readInto directly without calling read().
+	const v0 = new Uint8Array(B), v1 = new Uint8Array(B);
+	await cow.read(0, [v0, v1]);
+	assert.equal(readIntoCalls, 1);
+	assert.equal(readCalls, 0);
+	assert.deepEqual(v0, fill(1));
+	assert.deepEqual(v1, fill(2));
+
+	// Write block 1 to overlay; untouched blocks 2..3 still take readInto.
+	await wr(cow, B, fill(0x99));
+	const v2 = new Uint8Array(B), v3 = new Uint8Array(B);
+	await cow.read(2 * B, [v2, v3]);
+	assert.equal(readIntoCalls, 2);
+	assert.equal(readCalls, 0);
+	assert.deepEqual(v2, fill(3));
+	assert.deepEqual(v3, fill(4));
+
+	// Spanning written block 1 falls back and merges base + overlay.
+	const mixed = await rd(cow, 0, 3 * B);
+	assert.equal(readIntoCalls, 2);
+	assert.equal(readCalls, 1);
+	assert.deepEqual(mixed.subarray(0, B), fill(1));
+	assert.deepEqual(mixed.subarray(B, 2 * B), fill(0x99));
+	assert.deepEqual(mixed.subarray(2 * B, 3 * B), fill(3));
+
+	// BaseDisk also forwards directly to readInto.
+	const bd = new BaseDisk(spyBase);
+	const bv0 = new Uint8Array(B), bv1 = new Uint8Array(B);
+	await bd.read(B, [bv0, bv1]);
+	assert.equal(readIntoCalls, 3);
+	assert.equal(readCalls, 1);
+	assert.deepEqual(bv0, fill(2));
+	assert.deepEqual(bv1, fill(3));
+
+	// ZeroBase.readInto zeroes views directly.
+	const zcow = new CowDisk(new ZeroBase(2 * B));
+	const zv = new Uint8Array(B).fill(0x5a);
+	await zcow.read(0, [zv]);
+	assert.deepEqual(zv, new Uint8Array(B));
+});
+
+test("CowDisk and BaseDisk: a base subclass that overrides only read() is not bypassed by the inherited readInto", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-override-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "base.img");
+	fs.writeFileSync(file, fill(1));
+
+	class XorBase extends FileBase {
+		override read(off: number, len: number): Uint8Array {
+			return super.read(off, len).map((x) => x ^ 0xff);
+		}
+	}
+	class OnesBase extends ZeroBase {
+		override read(_off: number, len: number): Uint8Array {
+			return new Uint8Array(len).fill(1);
+		}
+	}
+	// Overriding both keeps the direct path.
+	class BothBase extends OnesBase {
+		override readInto(_off: number, views: Uint8Array[]): void {
+			for (const v of views) v.fill(2);
+		}
+	}
+	const xor = new XorBase(file);
+	t.after(() => xor.close());
+	const cases: Array<[DiskBase, Uint8Array]> = [
+		[xor, fill(1).map((x) => x ^ 0xff)],
+		[new OnesBase(B), new Uint8Array(B).fill(1)],
+		[new BothBase(B), new Uint8Array(B).fill(2)],
+	];
+	for (const [base, want] of cases) {
+		for (const disk of [new CowDisk(base), new BaseDisk(base)]) {
+			const a = new Uint8Array(512), b = new Uint8Array(B - 512);
+			await disk.read(0, [a, b]);
+			assert.deepEqual(a, want.subarray(0, 512));
+			assert.deepEqual(b, want.subarray(512));
+		}
+	}
+});
+
 // ---------------------------------------------------------------------------
 // Machine snapshots: the disk side.
 
@@ -957,6 +1063,146 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 	}
 });
 
+test("snapshots: of two FileDisks of one image at one generation, only the first to write it goes on", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-snap-"));
+	try {
+		const file = path.join(dir, "disk.img");
+		fs.writeFileSync(file, new Uint8Array(16 * B));
+		const d = new FileDisk(file);
+		const snap = d.snapshotSeal().state;
+		d.close();
+		// Two machines restored from the snapshot: both find the disk as it was.
+		const a = new FileDisk(file), b = new FileDisk(file);
+		assert.equal(snapshotDiskMismatch([snap], [a]), null);
+		assert.equal(snapshotDiskMismatch([snap], [b]), null);
+		a.write(0, [fill(1)]);
+		const taken = /another machine has written this image or taken a snapshot of it/;
+		for (let i = 0; i < 2; i++) assert.throws(() => b.write(0, [fill(2)]), taken);
+		assert.throws(() => b.snapshotSeal(), taken);
+		assert.equal(fs.readFileSync(file)[0], 1, "the first one's data");
+		// The first goes on, through a snapshot of its own too.
+		a.write(B, [fill(1)]);
+		const s2 = a.snapshotSeal().state;
+		a.write(2 * B, [fill(1)]);
+		assert.equal(a.gen, s2.gen + 1);
+		assert.deepEqual(JSON.parse(fs.readFileSync(a.sidecar, "utf8")), { uid: a.uid, gen: a.gen });
+		a.close();
+		b.close();
+		assert.deepEqual(fs.readdirSync(dir).sort(), ["disk.img", "disk.img.kwsnap"], "no lock left");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("snapshots: a FileDisk takes over the sidecar lock of a process that died with it", (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-snap-"));
+	try {
+		const file = path.join(dir, "disk.img");
+		fs.writeFileSync(file, new Uint8Array(16 * B));
+		const d = new FileDisk(file);
+		d.snapshotSeal();
+		fs.writeFileSync(`${d.sidecar}.lock`, "");
+		// A clock that goes 100 ms on each time it is read, so the wait is short.
+		let clock = 0;
+		const now = t.mock.method(performance, "now", () => (clock += 100));
+		d.write(0, [fill(1)]);
+		now.mock.restore();
+		assert.ok(clock > 5000, "not before the lock has been there for a while");
+		assert.equal(d.gen, 1);
+		assert.equal(fs.existsSync(`${d.sidecar}.lock`), false);
+		d.close();
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("snapshots: a FileDisk whose sidecar was written but not synced can write again", (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-snap-"));
+	try {
+		const file = path.join(dir, "disk.img");
+		fs.writeFileSync(file, new Uint8Array(16 * B));
+		const d = new FileDisk(file);
+		const snap = d.snapshotSeal().state;
+		const other = new FileDisk(file);
+		const sync = t.mock.method(fs, "fdatasyncSync", () => { throw new Error("sync failed"); });
+		for (let i = 0; i < 2; i++) assert.throws(() => d.write(0, [fill(1)]), /sync failed/);
+		assert.equal(fs.readFileSync(file)[0], 0, "no data before its generation is durable");
+		sync.mock.restore();
+		d.write(0, [fill(1)]);
+		assert.equal(fs.readFileSync(file)[0], 1);
+		assert.ok(d.gen > snap.gen);
+		assert.deepEqual(JSON.parse(fs.readFileSync(d.sidecar, "utf8")), { uid: d.uid, gen: d.gen });
+		assert.throws(() => other.write(0, [fill(2)]), /another machine has written this image/);
+		d.close();
+		other.close();
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("snapshots: of two FileDisks that wait for one stale sidecar lock, only one writes", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-snap-"));
+	try {
+		const file = path.join(dir, "disk.img");
+		fs.writeFileSync(file, new Uint8Array(16 * B));
+		const d = new FileDisk(file);
+		d.snapshotSeal();
+		d.close();
+		const lock = `${d.sidecar}.lock`;
+		fs.writeFileSync(lock, "");
+		// Worker 0 stops right before it removes the stale lock, until worker 1
+		// has passed the generation check; worker 1 stops there until worker 0
+		// is done. Each goes on after a while if the other cannot get there.
+		// Once both have found the stale lock, their clocks jump past the wait
+		// for it; any later lock is waited for in real time.
+		const flags = new Int32Array(new SharedArrayBuffer(12)); // worker 1 checked, worker 0 done, workers at the stale lock
+		const code = `
+			const { parentPort, workerData: { url, file, sidecar, lock, flags, id } } = require("node:worker_threads");
+			const fs = require("node:fs");
+			const set = (i) => { Atomics.store(flags, i, 1); Atomics.notify(flags, i); };
+			const { rmSync, openSync } = fs;
+			let stopped = false;
+			if (id === 0) fs.rmSync = (p, o) => {
+				if (p === lock && !stopped) { stopped = true; Atomics.wait(flags, 0, 0, 2000); }
+				return rmSync(p, o);
+			};
+			else fs.openSync = (p, ...a) => {
+				if (p === sidecar && a[0] === "w") { set(0); Atomics.wait(flags, 1, 0, 2000); }
+				return openSync(p, ...a);
+			};
+			import(url).then(({ FileDisk }) => {
+				const disk = new FileDisk(file);
+				const now = performance.now.bind(performance);
+				let reads = 0; // the first is before the lock is tried, the second after it was found
+				performance.now = () => {
+					if (++reads === 2) {
+						if (Atomics.add(flags, 2, 1) === 0) Atomics.wait(flags, 2, 1);
+						else Atomics.notify(flags, 2);
+					}
+					return now() + (reads > 2 ? 5001 : 0);
+				};
+				let error = null;
+				try { disk.write(0, [new Uint8Array(512).fill(id + 1)]); } catch (e) { error = e.message; }
+				if (id === 0) set(1);
+				disk.close();
+				parentPort.postMessage(error);
+			});`;
+		const url = new URL("../js/node/disk.ts", import.meta.url).href;
+		const errors = await Promise.all([0, 1].map((id) => new Promise<string | null>((resolve, reject) => {
+			const w = new Worker(code, { eval: true, workerData: { url, file, sidecar: d.sidecar, lock, flags, id } });
+			w.once("message", resolve);
+			w.once("error", reject);
+		})));
+		const refused = errors.filter((e) => e !== null);
+		assert.equal(refused.length, 1, "exactly one is refused");
+		assert.match(refused[0]!, /another machine has written this image/);
+		assert.equal(fs.readFileSync(file)[0], errors.indexOf(null) + 1, "the other one's data");
+		assert.deepEqual(fs.readdirSync(dir).sort(), ["disk.img", "disk.img.kwsnap"], "no lock left");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("HttpBase keeps a range only if its Content-Range is the interval it asked for", async (t) => {
 	// A 10-byte image (byte i is i + 1) in chunks of 4. `lie` makes the server
 	// answer with another interval of the same length and the right total size.
@@ -1127,6 +1373,7 @@ test("HttpBase read-ahead: chunks arrive streamed, so a read waits only for its 
 		const b = await HttpBase.open(s.url, { prefetch: false });
 		await b.read(4 * CS, 4096);   // chunk 4: lazy (chunk 3 is not here)
 		await b.read(5 * CS, 4096);   // chunk 5: lazy, after chunk 4: read-ahead of chunks 6-9, held after chunk 6
+		await until(() => s.ranges.at(-1)?.[0] === 6 * CS);   // read() does not wait for the read-ahead request
 		assert.deepEqual(s.ranges.at(-1), [6 * CS, 10 * CS]);
 		const r6 = await Promise.race([Promise.resolve(b.read(6 * CS, 4096)), new Promise((r) => setTimeout(() => r("timeout"), 2000))]);
 		assert.deepEqual(r6, s.img.subarray(6 * CS, 6 * CS + 4096));

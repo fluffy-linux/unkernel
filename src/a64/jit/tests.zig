@@ -809,7 +809,9 @@ test "a64 jit: fused FMLA/FMLS behind the FP entry check match the interpreter a
         const in_single = i < 9;
         const in_double = i < 5 or i >= 9;
         if (in_single) {
-            try fpLevelCase(&single, c.FPSR_IXC, 1, case.l1, &S.setSingle);
+            // The .4s ops form a check segment, whose test passes an exact
+            // zero from a cancellation (row 3).
+            try fpLevelCase(&single, c.FPSR_IXC, 1, case.l1 and i != 3, &S.setSingle);
             try fpLevelCase(&single, c.FPSR_CUMULATIVE, 2, case.l2, &S.setSingle);
         }
         if (in_double) {
@@ -1866,15 +1868,25 @@ fn modulesLoop(m: *Machine) void {
     }
 }
 
-test "a64 jit: modules entered by compiled code (chaining): budgets, interrupts" {
+test "a64 jit: chaining between modules: budgets, interrupts" {
     var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
     defer for (&ms) |*m| m.deinit();
     for (&ms) |*m| modulesLoop(m);
     const T = &ms[0];
     const R = &ms[1];
+    if (jc.enabled) {
+        // Without tail calls only v1 can chain. Don't silently skip the
+        // entry-count checks below if the host requests that path.
+        const st = &T.cpu.priv.jit;
+        const required = jc.cap_available | jc.cap_table | jc.cap_chain;
+        if (st.caps & required == required and st.caps & jc.cap_tail == 0) {
+            try t.expectEqual(st.caps & jc.cap_v2 == 0, st.chain);
+        }
+    }
+
     try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
-    // Chaining: the loop stays in compiled code, `run` enters it about once
-    // per kw_run (cap_chain; else once per block).
+    // Both chaining paths keep control inside `enter` for many blocks.
+    // Without chaining, `run` calls `enter` once per block.
     if (jc.enabled and T.cpu.priv.jit.chain) {
         const e0 = T.cpu.priv.jit.entries;
         try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
@@ -1928,8 +1940,8 @@ test "a64 jit: modules entered by compiled code (chaining): budgets, interrupts"
 test "a64 jit: a million nested guest calls between modules keep the host stack flat" {
     // A (0x10000): subs x0, x0, #1; b.eq D; bl B. B (0x20000): bl A. D:
     // svc. Two million calls that never return, each into another module:
-    // with chaining every one is a tail call (no wasm frame stays behind),
-    // without it each returns to `run`. Either way the result is exact.
+    // each tail-calls the next module or returns to `enter` or `run`.
+    // No wasm frame stays behind.
     var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
     defer for (&ms) |*m| m.deinit();
     for (&ms) |*m| {
@@ -3863,35 +3875,42 @@ fn spanRuns(ms: *[2]Machine, va: u64, n: usize) !u64 {
 }
 
 test "a64 jit: a block whose shared TLB check keeps crossing a page end is compiled again with a check for each access" {
+    // Instructions the interpreter runs after a hand-back.
+    const rest = [_]u32{0xd503_201f} ** 40; // nop
     const progs = [_][]const u32{
         // A cluster of a block.
-        &.{
+        &[_]u32{
             0xf900_00a1, // str x1, [x5]
             0xf900_08a2, // str x2, [x5, #16]
             0xf940_00a3, // ldr x3, [x5]
             0xf940_08a4, // ldr x4, [x5, #16]
-            svc,
-        },
+        } ++ rest ++ [_]u32{svc},
         // A self-loop's preheader.
-        &.{
+        &[_]u32{
             0xf940_00a3, // ldr x3, [x5]
             0xf940_08a4, // ldr x4, [x5, #16]
+        } ++ rest ++ [_]u32{
             0x8b03_00c6, // add x6, x6, x3
             0xf100_0400, // subs x0, x0, #1
-            0x54ff_ff81, // b.ne the first ldr
+            0x54ff_ff81 - (rest.len << 5), // b.ne the first ldr
             svc,
         },
         // A loop of two blocks (a region's hoisted check).
-        &.{
+        &[_]u32{
             0xf940_00a3, // ldr x3, [x5]
             0xf940_08a4, // ldr x4, [x5, #16]
+        } ++ rest ++ [_]u32{
             0x1400_0001, // b the next word
             0x8b03_00c6, // add x6, x6, x3
             0xf100_0400, // subs x0, x0, #1
-            0x54ff_ff61, // b.ne the first ldr
+            0x54ff_ff61 - (rest.len << 5), // b.ne the first ldr
             svc,
         },
     };
+    // Hand-backs that reach the limit (at most 64 instructions follow one),
+    // and more than it takes.
+    const least = jc.span_insns_limit / 64;
+    const enough = jc.span_insns_limit / rest.len;
     for (progs) |words| {
         var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
         defer for (&ms) |*m| m.deinit();
@@ -3910,35 +3929,44 @@ test "a64 jit: a block whose shared TLB check keeps crossing a page end is compi
                 _ = try spanRuns(&ms, 0x40100, 8);
                 const was = jitStats(&ms[0]).compiles;
                 for (set) |*cap| cap.* = other;
-                try t.expect(try spanRuns(&ms, 0x40ff0, 3 * jc.span_miss_limit) >= 3 * jc.span_miss_limit);
+                try t.expect(try spanRuns(&ms, 0x40ff0, 2 * enough) >= 2 * enough);
                 try t.expectEqual(was, jitStats(&ms[0]).compiles);
                 for (set) |cap| try t.expectEqual(other.key, cap.key);
             }
             // One entry with an old mark is enough, next to live caps.
             set[2] = .{ .key = ~@as(u64, 0x7000_0000), .until = 0, .level = 2, .backoff = 0, .narrow = 1 };
-            ms[0].cpu.icount += 1 << 32;
-            ms[1].cpu.icount += 1 << 32;
+            // (And past the window of the last hand-backs, whose stamp wraps
+            // at 2^32.)
+            for (&ms) |*m| m.cpu.icount += (1 << 32) + (1 << jc.fp_window_shift);
         }
         // Within a page nothing is handed back once the TLB is filled.
         _ = try spanRuns(&ms, 0x40100, 4);
         const in_page = try spanRuns(&ms, 0x40100, 300);
         if (jc.enabled) try t.expectEqual(@as(u64, 0), in_page);
-        // One access on each side of the page end.
-        const crossing = try spanRuns(&ms, 0x40ff0, 2 * jc.span_miss_limit);
+        // One access on each side of the page end, now and then: too few in
+        // any window, and nothing is compiled again.
+        const rare = if (jc.enabled) jitStats(&ms[0]).compiles else 0;
+        for (0..4) |_| {
+            _ = try spanRuns(&ms, 0x40ff0, least / 8);
+            for (&ms) |*m| m.cpu.icount += 1 << jc.fp_window_shift;
+        }
+        if (jc.enabled) try t.expectEqual(rare, jitStats(&ms[0]).compiles);
+        // On every pass.
+        const crossing = try spanRuns(&ms, 0x40ff0, 2 * enough);
         const compiles = if (jc.enabled) jitStats(&ms[0]).compiles else 0;
         const after = try spanRuns(&ms, 0x40ff0, 600);
         if (jc.enabled) {
             errdefer std.debug.print("{d} words: {d} hand-backs, then {d}\n", .{ words.len, crossing, after });
-            try t.expect(crossing >= jc.span_miss_limit and crossing < 2 * jc.span_miss_limit);
+            try t.expect(crossing >= least and crossing < 2 * enough);
             try t.expect(jc.narrowChecks(ms[0].cpu, 0x10000));
             try t.expectEqual(@as(u64, 0), after);
             try t.expectEqual(compiles, jitStats(&ms[0]).compiles);
         }
         // An access that crosses the end itself is still handed back, and
         // compiles nothing again.
-        const own = try spanRuns(&ms, 0x40ffc, 2 * jc.span_miss_limit);
+        const own = try spanRuns(&ms, 0x40ffc, 2 * enough);
         if (jc.enabled) {
-            try t.expect(own >= 2 * jc.span_miss_limit);
+            try t.expect(own >= 2 * enough);
             try t.expectEqual(compiles, jitStats(&ms[0]).compiles);
         }
     }
@@ -4204,4 +4232,182 @@ test "a64 jit: inline FCMP/FCCMP NaN compares match the interpreter and hand bac
         }
     }
     if (jc.enabled) try t.expect(inline_nan > 1000);
+}
+
+test "a64 jit: FP check segments match the interpreter on random runs of loads, .4s FP and ALU ops" {
+    // (`-Dkwemu-a64-fuzz=N`: N / 10 rounds of 60 programs, from its seed.)
+    const fuzz = @import("kwemu_options").a64_fuzz;
+    var prng = std.Random.DefaultPrng.init(0x5e9 +% @import("kwemu_options").a64_fuzz_seed);
+    const r = prng.random();
+    const edge = [_]u32{
+        0,           0x8000_0000, 1,           0x8000_0001, 0x007f_ffff, 0x0080_0000, 0x0100_0000,
+        0x2580_0000, 0x25ff_ffff, 0x2600_0000, 0x2600_0001, 0xa600_0000, 0x1f80_0001, 0x3f80_0000,
+        0xbf80_0001, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000, 0xff80_0000, 0x7fc0_1234, 0xffa0_0001,
+    };
+    const lane = struct {
+        fn f(q: std.Random, wild: bool) u32 {
+            if (wild and q.uintLessThan(u32, 6) == 0) return edge[q.uintLessThan(usize, edge.len)];
+            if (q.uintLessThan(u32, 8) == 0) return 0;
+            return q.int(u32) & 0x807f_ffff | (100 + q.uintLessThan(u32, 50)) << 23;
+        }
+    }.f;
+    var handed: u64 = 0;
+    for (0..if (fuzz != 0) fuzz / 10 + 1 else 30) |_| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.mapData(0x40000, 2); // 0x42000: not mapped
+        for (0..60) |p| {
+            var words: [44]u32 = undefined;
+            const n = 4 + r.uintLessThan(usize, 34);
+            for (words[0..n]) |*w| {
+                const d = r.uintLessThan(u32, 8);
+                const a = r.uintLessThan(u32, 8) << 5;
+                const vm = r.uintLessThan(u32, 8) << 16;
+                const x = r.uintLessThan(u32, 3) + 1;
+                const el = r.uintLessThan(u32, 4);
+                const l = (el & 1) << 21 | (el >> 1) << 11;
+                w.* = switch (r.uintLessThan(u32, 16)) {
+                    0 => 0x3dc0_0000 | r.uintLessThan(u32, 4) << 10 | x << 5 | d, // ldr q, [x, #imm]
+                    1 => 0x3cc1_0400 | x << 5 | d, // ldr q, [x], #16
+                    2 => 0xad40_0000 | r.uintLessThan(u32, 4) << 15 | x << 5 | ((d + 1) & 7) << 10 | d, // ldp q
+                    3 => 0x9100_4000 | x << 5 | x, // add x, x, #16
+                    4 => 0x4f80_1000 | l | vm | a | d, // fmla by element
+                    5 => 0x4f80_5000 | l | vm | a | d, // fmls by element
+                    6, 7 => 0x4f80_9000 | l | vm | a | d, // fmul by element
+                    8, 9 => 0x4e20_cc00 | vm | a | d, // fmla
+                    10 => 0x4ea0_cc00 | vm | a | d, // fmls
+                    11 => 0x6e20_dc00 | vm | a | d, // fmul
+                    12, 13 => 0x4e20_d400 | vm | a | d, // fadd
+                    14 => 0x4ea0_d400 | vm | a | d, // fsub
+                    else => if (r.uintLessThan(u32, 4) == 0) 0x6e20_fc00 | vm | a | d else 0x4e20_dc00 | vm | a | d, // fdiv, fmulx
+                };
+            }
+            // Half of them loop on X0, run in small random slices.
+            const loop = p % 2 == 1;
+            const len = if (loop) n + 3 else n + 1;
+            if (loop) {
+                words[n] = 0xf100_0400; // subs x0, x0, #1
+                words[n + 1] = 0x5400_0001 | (@as(u32, @truncate(0 -% (n + 1))) & 0x7_ffff) << 5; // b.ne the first
+            }
+            words[len - 1] = svc;
+            const pc = 0x10_0000 + 0x1000 * @as(u64, p);
+            for (&ms) |*m| m.code(pc, words[0..len]);
+            const all = r.uintLessThan(u32, 3) == 0;
+            for (0..8) |round| {
+                const wild = round >= 3;
+                var regs: c.Regs = .{ .pc = pc, .fpsr = if (all) c.FPSR_CUMULATIVE else c.FPSR_IXC };
+                for (1..4) |i| regs.x[i] = 0x40000 + 16 * r.uintLessThan(u64, 0x100) + (if (round & 1 != 0) @as(u64, 0xf00) else 0) + (if (round == 7) @as(u64, 0x1008) else 0);
+                for (0..8) |i| regs.v[i] = @bitCast([4]u32{ lane(r, wild), lane(r, wild), lane(r, wild), lane(r, wild) });
+                for (0..2) |pg| for (0..1024) |i| {
+                    const v = lane(r, wild);
+                    for (&ms) |*m| std.mem.writeInt(u32, m.at(0x40000 + 4096 * pg)[4 * i ..][0..4], v, .little);
+                };
+                regs.x[0] = 1 + r.uintLessThan(u64, 12);
+                for (&ms) |*m| m.regs = regs;
+                errdefer std.debug.print("program {d} round {d}: {any}\n", .{ p, round, words[0..len] });
+                while (true) {
+                    const budget: u64 = if (loop) 1 + r.uintLessThan(u64, 150) else 1000;
+                    const et = ms[0].run(budget);
+                    const er = ms[1].runRef(budget);
+                    try t.expectEqual(er, et);
+                    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+                    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+                    if (er != mach.EV_BUDGET) break;
+                }
+            }
+        }
+        if (jc.enabled) handed += jitStats(&ms[0]).handbacks;
+    }
+    if (jc.enabled and jc.simd_ok) try t.expect(handed != 0);
+}
+
+test "a64 jit: a block whose FP check segment keeps failing is compiled again once and calls the interpreter for its results" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const words = [_]u32{
+        0x4e2c_cd6e, // fmla v14.4s, v11.4s, v12.4s
+        0x4e2e_d5cd, // fadd v13.4s, v14.4s, v14.4s
+        0x6e2c_ddb0, // fmul v16.4s, v13.4s, v12.4s
+        svc,
+    };
+    // A NaN, and a factor below 2^-51 whose result passes its own check.
+    for ([_]f32{ std.math.nan(f32), 0x1p-60 }, 0..) |bad, i| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        if (!jc.simd_ok or !jc.fma_ok or !jc.table_ok) return error.SkipZigTest;
+        for (&ms) |*m| m.code(0x10000, &words);
+        const st = jitStats(&ms[0]);
+        for (0..4 * jc.fp_miss_limit) |_| {
+            for (&ms) |*m| {
+                m.regs.pc = 0x10000;
+                m.regs.fpcr = 0;
+                m.regs.fpsr = c.FPSR_IXC;
+                m.regs.v[11] = @bitCast([4]f32{ 1.5, bad, 1.5, 1.5 });
+                m.regs.v[12] = splat4(2.0);
+                m.regs.v[14] = splat4(1.0);
+            }
+            try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (st.fp_emit_level == 0) break; // module format v2 takes no level
+        }
+        if (st.fp_emit_level == 0) return;
+        errdefer std.debug.print("case {d}: {d} hand-backs, {d} compiles\n", .{ i, st.handbacks, st.compiles });
+        try t.expect(jc.fpCalls(ms[0].cpu, 0x10000));
+        try t.expectEqual(@as(u8, 1), st.fp_emit_level);
+        try t.expectEqual(@as(u64, jc.fp_miss_limit), st.handbacks);
+        try t.expectEqual(@as(u64, 2), st.compiles);
+        try t.expectEqual(@as(u32, 0), st.miss_op);
+    }
+}
+
+test "a64 jit: a fault inside an FP check segment counts for the access that faulted" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Too short a loop for page windows, so its loads are window sites. They
+    // are in a segment that starts one op before them. (A load into V
+    // registers that only misses the TLB runs on.)
+    const words = [_]u32{
+        0x9100_0442, // add x2, x2, #1
+        0x3dc0_0281, // ldr q1, [x20]
+        0x3dc0_0682, // ldr q2, [x20, #16]
+        0x4e22_d420, // fadd v0.4s, v1.4s, v2.4s
+        0x4e22_d400, // fadd v0.4s, v0.4s, v2.4s
+        0x4e21_d400, // fadd v0.4s, v0.4s, v1.4s
+        0x9100_8294, // add x20, x20, #32
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff01, // b.ne the first add
+        svc,
+    };
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    if (!jc.simd_ok or !jc.table_ok) return error.SkipZigTest;
+    const miss = jc.iv_up_limit - 1;
+    for (&ms) |*m| {
+        m.code(0x10000, &words);
+        m.mapData(0x40000, 1);
+    }
+    ms[0].cpu.priv.jit.threshold = 100;
+    const st = jitStats(&ms[0]);
+    // 12 entries of 4 passes compile it; then no page is mapped.
+    for (0..12 + miss) |i| {
+        for (&ms) |*m| {
+            m.regs.pc = 0x10000;
+            m.regs.x[0] = if (i < 12) 4 else 1;
+            m.regs.x[2] = 0;
+            m.regs.x[20] = @as(u64, if (i < 12) 0x40000 else 0x80000);
+            m.regs.fpcr = 0;
+            m.regs.fpsr = c.FPSR_CUMULATIVE;
+        }
+        const hb = st.handbacks;
+        const er = ms[1].runRef(1000);
+        try t.expectEqual(@as(u32, if (i < 12) mach.EV_SYSCALL else mach.EV_FAULT), er);
+        try t.expectEqual(er, ms[0].run(1000));
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        if (st.fp_emit_level == 0 and i >= 12) return; // module format v2 takes no level
+        if (i >= 12) try t.expectEqual(hb + 1, st.handbacks);
+    }
+    const p = for (ms[0].cpu.blocks()) |*blk| {
+        if (blk.pc == 0x10000 and jc.slotOf(blk) != 0) break &jc.pool(ms[0].cpu)[jc.slotOf(blk) - 1];
+    } else return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u64, 2), p.iv_sites & 3); // the ldr, not the add
+    try t.expectEqual(@as(u8, miss), p.iv_up);
+    try t.expectEqual(@as(u32, 0), st.miss_op);
 }

@@ -4520,6 +4520,87 @@ static void smp_unpin_self(unsigned long old)
 }
 
 /*
+ * CLOCK_MONOTONIC across CPUs (more than one online): one thread per CPU
+ * (2 to 4, each pinned to its own, smp_pin_self) reads it for 200 ms and
+ * publishes every reading in a shared maximum; no reading may be below one
+ * that any CPU published before it. Each CPU's host thread serves the
+ * clock itself (js/core/cpu.ts).
+ */
+#define CLK_SMP_NS 200000000LL
+static struct {
+	int64_t latest, worst;
+	uint64_t reads, back;
+	int go;
+} clk_sh;
+
+static int64_t clk_smp_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void *clk_smp_worker(void *arg)
+{
+	unsigned long aff = smp_pin_self((uintptr_t)arg), cpus = 0;
+	uint64_t reads = 0, back = 0;
+	int64_t worst = 0, end, now, seen;
+	unsigned cpu;
+
+	while (!__atomic_load_n(&clk_sh.go, __ATOMIC_ACQUIRE))
+		;
+	end = clk_smp_now() + CLK_SMP_NS;
+	do {
+		seen = __atomic_load_n(&clk_sh.latest, __ATOMIC_ACQUIRE);
+		now = clk_smp_now();
+		if (!(reads++ & 4095) && !syscall(SYS_getcpu, &cpu, NULL, NULL) && cpu < 64)
+			cpus |= 1UL << cpu;
+		if (now < seen) {
+			back++;
+			if (seen - now > worst)
+				worst = seen - now;
+		}
+		while (seen < now && !__atomic_compare_exchange_n(&clk_sh.latest, &seen, now, 1, __ATOMIC_ACQ_REL,
+								  __ATOMIC_ACQUIRE))
+			;
+	} while (now < end);
+	__atomic_fetch_add(&clk_sh.reads, reads, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&clk_sh.back, back, __ATOMIC_RELAXED);
+	for (seen = __atomic_load_n(&clk_sh.worst, __ATOMIC_RELAXED);
+	     seen < worst && !__atomic_compare_exchange_n(&clk_sh.worst, &seen, worst, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED);)
+		;
+	smp_unpin_self(aff);
+	return (void *)cpus;
+}
+
+static void clock_smp_checks(void)
+{
+	long online = sysconf(_SC_NPROCESSORS_ONLN);
+	int n = online > 4 ? 4 : (int)online, made;
+	unsigned long cpus;
+	pthread_t th[4];
+	void *r;
+
+	if (online < 2) {
+		printf("ok   clock smp: one CPU online (skipped)\n");
+		return;
+	}
+	memset(&clk_sh, 0, sizeof(clk_sh));
+	for (made = 1; made < n; made++)
+		if (pthread_create(&th[made], NULL, clk_smp_worker, (void *)(uintptr_t)made))
+			break;
+	__atomic_store_n(&clk_sh.go, 1, __ATOMIC_RELEASE);
+	cpus = (unsigned long)clk_smp_worker((void *)0);
+	for (int i = 1; i < made; i++)
+		if (!pthread_join(th[i], &r))
+			cpus |= (unsigned long)r;
+	CHECK(made == n && __builtin_popcountl(cpus) >= 2 && !clk_sh.back,
+	      "clock smp: %d threads on CPUs %#lx: %lu CLOCK_MONOTONIC readings, %lu below an earlier one (by up to %lld ns)",
+	      made, cpus, (unsigned long)clk_sh.reads, (unsigned long)clk_sh.back, (long long)clk_sh.worst);
+}
+
+/*
  * LSE atomics on several CPUs (also run on one, where preemption
  * interleaves the threads): one thread per CPU (2 to 4), each pinned to
  * its own (smp_pin_self), hammers shared
@@ -5862,6 +5943,7 @@ int main(int argc, char **argv)
 		uaccess_checks();
 		fb_checks();
 		smp_checks();
+		clock_smp_checks();
 		cpuset_fork_checks();
 		lse_smp_checks();
 		excl_smp_checks();
@@ -5997,6 +6079,7 @@ int main(int argc, char **argv)
 	park_freeze_check();
 	park_vfork_check();
 	smp_checks();
+	clock_smp_checks();
 	cpuset_fork_checks();
 	lse_smp_checks();
 	excl_smp_checks();

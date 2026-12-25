@@ -1114,11 +1114,12 @@ export class KernelInstance implements KernelHandle {
 	 * sessions survive in the guest and are listed in `ttys` for attach(). Host file systems are:
 	 * each mount's 9p session and the guest's open files on it (not the
 	 * files themselves; restore with the same `mounts`). Rejects while a
-	 * mount or unmount runs, or when a 9p request is in flight at the
-	 * snapshot point. `commit` stores the snapshot while the kernel waits
-	 * at that point, and the kernel stops only once it succeeded (with
-	 * `hold`, or waits on there until told to stop or go on); if it fails
-	 * the guest goes on (SnapshotOptions, SnapshotCommitError).
+	 * mount or unmount runs, or when a 9p request is still in flight at the
+	 * snapshot point after a few tries (Kernel.snapshot()). `commit` stores
+	 * the snapshot while the kernel waits at that point, and the kernel
+	 * stops only once it succeeded (with `hold`, or waits on there until
+	 * told to stop or go on); if it fails the guest goes on
+	 * (SnapshotOptions, SnapshotCommitError).
 	 */
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		const why = this.#mounts.snapshotBlocker();

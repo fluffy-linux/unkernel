@@ -457,6 +457,24 @@ test("TCP retransmits unacknowledged data after the RTO and respects the guest w
 	stack.close();
 });
 
+test("TCP answers an empty segment from before the window (a keepalive or zero window probe), not an ordinary ACK", async () => {
+	const { stack, out } = mkStack({
+		connect(_, e) {
+			queueMicrotask(() => e.onConnect());
+			return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+		},
+	});
+	const dst = ip4("93.184.215.14");
+	stack.send(tcp(40006, dst, 80, 1, 0, 2, undefined, [2, 4, 0x05, 0xb4]));
+	await until(() => out.length === 1);
+	const rcv = out.shift()!.seq! + 1;
+	stack.send(tcp(40006, dst, 80, 2, rcv, 16));
+	assert.equal(out.length, 0);
+	stack.send(tcp(40006, dst, 80, 1, rcv, 16));
+	assert.deepEqual(out.splice(0).map((r) => [r.flags, r.seq, r.ack, r.payload.length]), [[16, rcv, 2, 0]]);
+	stack.close();
+});
+
 test("Wisp backend: fake DNS, flow-controlled writes, clean and refused closes", async () => {
 	await withWisp(async (b, seen) => {
 		const [ip] = await b.lookup("echo.test");

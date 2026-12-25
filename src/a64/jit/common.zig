@@ -86,13 +86,21 @@ pub const n_q = 8;
 /// needs them starts, the smallest magnitude with a biased exponent of 2 and
 /// infinity, .4s.
 pub const l_fpk: u32 = l_q + n_q;
-pub const l_w: u32 = l_fpk + 3;
+/// The FP check segments of vec.zig (`segBefore`): the least factor and the
+/// greatest result so far, then the V registers to put back.
+pub const l_seg: u32 = l_fpk + 3;
+pub const n_seg = 2 + 20;
+pub const l_w: u32 = l_seg + n_seg;
 pub const n_w = 16;
 pub const n_locals_simd: u32 = l_w + n_w;
-/// With SIMD, a fourth group (i64): only a self-loop with page windows
-/// declares it (emit.zig `locals`).
+/// With SIMD, a fourth group (i64): only a self-loop with page windows, or a
+/// module with an FP check segment that writes X registers, declares it
+/// (emit.zig `locals`).
 pub const l_iv: u32 = n_locals_simd;
-pub const n_iv = 9;
+pub const n_iv = 9 + n_segx;
+/// The X registers that an FP check segment may have to put back.
+pub const l_segx: u32 = l_iv + 9;
+pub const n_segx = 6;
 /// mem.zig's TLB fill request at the exit (size | write << 8 | vector load
 /// << 9 | ninsn << 16) and its address.
 pub const l_fill: u32 = l_iv + 7;
@@ -300,6 +308,7 @@ pub const S = struct {
     pub const i8x16_sub = 0x71;
     pub const i16x8_shl = 0x8b;
     pub const i32x4_all_true = 0xa3;
+    pub const i32x4_bitmask = 0xa4;
     pub const i32x4_extend_low_i16x8_u = 0xa9;
     pub const i32x4_extend_high_i16x8_u = 0xaa;
     pub const i32x4_shl = 0xab;
@@ -308,6 +317,7 @@ pub const S = struct {
     pub const i32x4_add = 0xae;
     pub const i32x4_sub = 0xb1;
     pub const i64x2_all_true = 0xc3;
+    pub const i64x2_bitmask = 0xc4;
     pub const i64x2_shl = 0xcb;
     pub const i64x2_shr_u = 0xcd;
     pub const i64x2_add = 0xce;

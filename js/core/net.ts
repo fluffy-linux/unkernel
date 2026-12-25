@@ -548,6 +548,8 @@ class TcpConn implements TcpEndpoint {
 				this.handle!.end();
 			}
 			needAck = true;
+		} else if (seqLt(seq, this.rcvNxt)) {
+			needAck = true; // a keepalive or a zero window probe: the guest counts it as lost without an answer
 		}
 		const before = this.sndNxt;
 		this.flush();

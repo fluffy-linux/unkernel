@@ -20,11 +20,12 @@ The host side: js.md, CPU threads.
   (setup_arch) makes them possible and present, capped by `nr_cpus=`, and
   takes kwemu's state for each from memblock (`kw_cpu_alloc()`, as
   `setup_arch()` did for CPU 0).
-- `__cpu_up()` calls `wasm_cpu_start(cpu, idle)`: the host starts a thread
-  with a new instance, or lets the one it started with the first CPU run
-  (js.md, CPU threads), which enters the export `kw_secondary_entry(idle)`
-  (entry.S), then `kw_secondary_start()` (smp.c). `__cpu_up()` waits up to
-  30 s for it to come online.
+- `__cpu_up()` calls `wasm_cpu_start(cpu, idle)`: the host lets the CPU's
+  thread run, which it started right before `_start` and which has its own
+  instance, or starts one afresh if that one failed (js.md, CPU threads).
+  The thread enters the export `kw_secondary_entry(idle)` (entry.S), then
+  `kw_secondary_start()` (smp.c). `__cpu_up()` waits up to 30 s for it to
+  come online.
 - **After boot.** By default `smp_init()` brings up CPU 0 only
   (`kw_smp_init_cpus()` sets `setup_max_cpus` to 1 unless `maxcpus=` is
   given), and the first time CPU 0 idles for 20 ms or more once init

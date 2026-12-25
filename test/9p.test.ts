@@ -507,6 +507,29 @@ test("nodeFs: a hung rename holds back links in its own host directory only", as
 	assert.equal(statSync(joinPath(free, "f3")).ino, statSync(joinPath(free, "f")).ino);
 });
 
+test("nodeFs: a closed file answers EBADF and closes once, so it never reaches the file that got its descriptor", async (t) => {
+	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-closed-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(joinPath(dir, "a"), "aaaa");
+	writeFileSync(joinPath(dir, "b"), "bbbb");
+	const fs = nodeFs(dir);
+	const a = await fs.open("/a", { read: true, write: true, truncate: false, append: false });
+	await a.close!();
+	// The host hands out the lowest free descriptor: b gets the one a had.
+	const b = await fs.open("/b", { read: true, write: true, truncate: false, append: false });
+	const ops: Record<string, () => unknown> = {
+		read: () => a.read(0, 4),
+		write: () => a.write!(0, enc.encode("XXXX")),
+		getattr: () => a.getattr!(),
+		setattr: () => a.setattr!({ size: 0 }),
+		fsync: () => a.fsync!(),
+	};
+	for (const [name, op] of Object.entries(ops)) await assert.rejects(async () => op(), (e: { code?: string }) => e.code === "EBADF", name);
+	await a.close!();
+	assert.equal(dec.decode(await b.read(0, 4)), "bbbb", "b is still open, with its data");
+	await b.close!();
+});
+
 test("nodeFs modes: a Windows host's files and directories get x where they have r; elsewhere the host's bits stand", async (t) => {
 	// Node on Windows reports 0o666, or 0o444 for a read-only file, directories included.
 	assert.equal(hostMode("dir", 0o40666, "win32"), 0o777);

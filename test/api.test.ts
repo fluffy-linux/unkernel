@@ -408,6 +408,17 @@ console.log(r.stdout + r.stderr);
 		assert.equal(stdout.trim(), `${cpus}\nwasi 0`);
 	});
 
+	test("CLI: a kernel worker that fails while the SMP kernel is still made from the bundle is a failed boot",
+		{ skip: !hasSmpPatch && "the kernel under test carries no SMP kernel" }, async () => {
+		const cli = fileURLToPath(new URL(process.env.UNKERNEL_DIST ? "../dist/cli.mjs" : "../js/cli.ts", import.meta.url));
+		const fail = `import { isMainThread } from "node:worker_threads"; if (!isMainThread) throw new Error("no worker today");`;
+		const r = await promisify(execFile)(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(fail)}`, cli,
+			"--distro", "none", "--cpus", "2", "--timeout", "60", ...(testKernel ? ["--kernel", testKernel] : [])], { timeout: 90_000 })
+			.then(() => ({ code: 0, stderr: "" }), (e: { code?: number; stderr?: string }) => ({ code: e.code, stderr: e.stderr ?? "" }));
+		assert.equal(r.code, 1, r.stderr);
+		assert.match(r.stderr, /\[host\] boot failed: [^\n]*no worker today/, r.stderr);
+	});
+
 	// The CLI's {suspend=FILE} stops the machine only once FILE is written, and replaces FILE
 	// as a whole: a file it cannot write leaves the guest running and the input going on.
 	test("CLI {suspend=FILE}: stops after the file is written, and runs on when it cannot be", async (t) => {
@@ -1268,8 +1279,10 @@ console.log(r.stdout + r.stderr);
 		host.attach({ __indirect_function_table: table });
 		// available, 32-bit memory, env.table, SIMD, fused multiply-adds, tail calls, module format v2 (KW_JIT_V2=1), chaining (KW_JIT_CHAIN=0: off), wide multiply
 		const simd = sdk.jitSimd(), tail = sdk.jitTail();
+		const v2 = process.env.KW_JIT_V2 === "1";
+		const loop = !v2 && process.env.KW_JIT_TAIL === "loop";
 		assert.equal(host.caps(), 3 | 16 | (simd ? 32 : 0) | (simd && sdk.jitFma() ? 64 : 0) | (tail ? 128 : 0) |
-			(process.env.KW_JIT_V2 === "1" ? 256 : 0) | (tail && process.env.KW_JIT_CHAIN !== "0" ? 512 : 0) | (sdk.jitWideMul() ? 1024 : 0));
+			(v2 ? 256 : 0) | ((tail || loop) && process.env.KW_JIT_CHAIN !== "0" ? 512 : 0) | (sdk.jitWideMul() ? 1024 : 0));
 		// Finalizers never run inside one synchronous loop, so nothing is collected here.
 		const results: number[] = [];
 		for (let i = 0; i < 6; i++) {
@@ -2085,6 +2098,14 @@ console.log(r.stdout + r.stderr);
 		assert.equal((await vm.exec("cat", ["/good/g.txt"])).stdout, "good");
 	});
 
+	for (const { worker, name } of MODES) test(`mounts: ones inside another are reachable, in any order (${name})`,
+		{ skip: (!kernelHasVsock && "the kernel under test has no kwvsock") || (!kernelHas9p && "the kernel under test has no 9p") }, async (t) => {
+		const vm = await boot(t, { worker, log: () => {}, mounts: { "/a/b/c": { "c.txt": "c" }, "/a": { "a.txt": "a" }, "/a/b": { "b.txt": "b" } } });
+		const r = await vm.exec("cat", ["/a/a.txt", "/a/b/b.txt", "/a/b/c/c.txt"]);
+		assert.deepEqual([r.stdout, r.stderr], ["abc", ""]);
+		assert.equal(vm.mounts.size, 3);
+	});
+
 	/** Collects a terminal session's output and lets a test wait for a pattern in it. */
 	const termScreen = (sess: import("../js/node.ts").Pty) => {
 		const dec = new TextDecoder();
@@ -2691,6 +2712,30 @@ console.log(r.stdout + r.stderr);
 		// The snapshot may come after the shell printed its prompt, and the restore then prints none: its answer shows it boots on.
 		vm2.write("echo restored-$((6*7))\n");
 		await b.waitFor(/restored-42/);
+	});
+
+	test("snapshot() asks again for a snapshot point that host queues keep busy: refused 3 times, it resolves; refused every time, it rejects and the guest goes on", async (t) => {
+		const vm = await boot(t, { vsock: false, log: () => {} });
+		assert.ok(vm instanceof sdk.KernelInstance);
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		// Only the snapshot point asks the vsock device; it answers as with packets waiting for the guest.
+		const dev = vm.kernel.vsock;
+		const blocker = dev.blocker.bind(dev);
+		let asked = 0, busyFor = 3;
+		dev.blocker = () => (++asked <= busyFor ? "vsock packets" : blocker());
+		t.after(() => { dev.blocker = blocker; });
+		const snap = await vm.snapshot();
+		assert.equal(asked, 4, "three busy snapshot points, then the one taken");
+		assert.equal(snap.memory.byteLength, 2048 * 1048576);
+		vm.write("echo ran-$((6*7))\n");
+		await a.waitFor(/ran-42/);
+		asked = 0;
+		busyFor = Infinity;
+		await assert.rejects(vm.snapshot(), /^Error: snapshot: vsock packets in flight$/);
+		assert.equal(asked, 11, "the first snapshot point and SNAPSHOT_BUSY_RETRIES (10) more");
+		vm.write("echo still-$((6*7))\n");
+		await a.waitFor(/still-42/);
 	});
 
 	test("snapshot() leaves out the free pages: after a memory-heavy workload the file stays small, and tmpfs and a running process survive", async (t) => {
@@ -4046,6 +4091,30 @@ console.log(r.stdout + r.stderr);
 		assert.deepEqual(vm.stats().cpuLimit, { requested: 2, reason: hasSmpPatch ? "module-not-smp" : "kernel-not-smp" });
 		assert.equal((await vm.exec("nproc")).stdout.trim(), "1");
 		assert.ok(logs.some((l) => /this kernel is not SMP: 2 CPUs asked, it runs on one/.test(l)), logs.join("\n"));
+	});
+
+	test("SMP: boot() starts the other CPUs' threads before the kernel asks for them, but not those the command line keeps offline",
+		{ skip: (!hasSmpPatch && "the kernel under test carries no SMP kernel") || (!!process.env.UNKERNEL_DIST && "a platform from the sources") }, async (t) => {
+		const [{ createKernelOn }, { nodePlatform }] = await Promise.all([import("../js/core/create-kernel.ts"), import("../js/node/platform.ts")]);
+		const smp = smpTestKernel ?? await sdk.loadKernelModule(readFileSync(kernelFile), { smp: true });
+		const platform = nodePlatform(new URL(`file://${kernelFile}`));
+		const ahead = (n: number) => Array.from({ length: n }, (_, i) => ({ cpu: i + 1, waits: true }));
+		await Promise.all([
+			{ args: "", nproc: 3 }, { args: " nosmp", nproc: 1 }, { args: " maxcpus=1", nproc: 1 },
+			{ args: " maxcpus=2", nproc: 2 }, { args: " nr_cpus=2", nproc: 2 }, { args: " -- nosmp", nproc: 3 },
+		].map(async ({ args, nproc }) => {
+			const started: Array<{ cpu: number; waits: boolean }> = [];
+			const vm = await createKernelOn({ ...platform, spawnCpu: (init) => {
+				started.push({ cpu: init.cpu, waits: !!init.go });
+				return platform.spawnCpu!(init);
+			} }, { kernel: smp, cpus: 3, memoryMiB: 512, vsock: false, cmdline: bundledBoot(kernelModule).cmdline + args, log: () => {} });
+			t.after(() => vm.stop({ reason: "test cleanup" }));
+			assert.deepEqual(started, ahead(nproc - 1), `started by boot():${args}`);
+			const a = screen(vm as Instance);
+			await a.waitFor(PROMPT);
+			assert.equal((await shell(vm as Instance, a)(nprocAt(nproc), 30000)).trim(), String(nproc), args);
+			assert.deepEqual(started, ahead(nproc - 1), `started later:${args}`);
+		}));
 	});
 
 	for (const { worker, name } of MODES) test(`stats().cpus is what the guest runs on (${name}): 2 as asked; more than MAX_CPUS gives MAX_CPUS (nproc), with stats().cpuLimit${worker ? "" : ", and a snapshot records and restores that many"}`,

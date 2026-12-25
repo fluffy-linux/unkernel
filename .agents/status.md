@@ -200,8 +200,6 @@ Open:
    - A `display` function is re-asked only on resize(),
      `updateDisplaySize()` and the page's resize and rotate toggle, not
      when a program opens /dev/fb0.
-   - The CLI's `--worker` compiles the kernel before it creates the
-     worker, so it pays the worker's startup in series (about 34 ms).
    - The page's fallback for an engine that cannot post a compiled module
      to a worker (boot.ts, `inWorker`) has never run: no such engine was
      found.

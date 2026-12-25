@@ -18,8 +18,9 @@
 // finds the engine's relaxed multiply-adds fused (kwemu may emit them;
 // default true, `KWEMU_JIT_FMA=0` turns it off); tail: caps bit 7 (tail calls are cheap; default true,
 // `KWEMU_JIT_TAIL=0` turns it off); v2: caps bit 8 (regions in module format v2,
-// one function per cluster of members; `KWEMU_JIT_V2=1`); chain: caps bit 9 (modules
-// enter the next module themselves; `KWEMU_JIT_CHAIN=1`); bit 10: the engine
+// one function per cluster of members; `KWEMU_JIT_V2=1`); chain: caps bit 9
+// (tail calls between modules or the v1 loop in enter when tail calls are
+// disabled; `KWEMU_JIT_CHAIN=1`); bit 10: the engine
 // validates both wide multiply instructions; strict: a compile into a
 // slot that is already installed is an error (it is legal after a second
 // kw_cpu_init, which forgets its slots). Errors are collected in stats.errors.

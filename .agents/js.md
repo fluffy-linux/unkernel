@@ -172,7 +172,7 @@ parts that are easy to get wrong.
   if the host's wall clock moved more than its monotonic clock over the
   wait (`HOLD_CLOCK_LAG_MS`: a device that slept), `Kernel.advanceClock()`
   moves the guest's monotonic clock on by the difference, on every CPU
-  (`CpuInit.clock`, a shared copy of `epochMs`), so its wall clock stays
+  (`CpuInit.clock`, a shared copy of `monoOffset`), so its wall clock stays
   right. Making the hold invisible to the monotonic clock, as a restore
   does, would leave the wall clock behind by the wait: the kernel reads the
   host's wall clock only at boot and in a restore's kwparkd work. No kernel
@@ -190,7 +190,11 @@ parts that are easy to get wrong.
   before its consistent point rejects. It rejects when a disk cannot be in a
   snapshot, when a task does not park (the error names it), when block,
   net, vsock or shm queues are not empty at that point, or a 9p request
-  is in flight (`VsockDevice.blocker()`), and while a mount or unmount
+  is in flight (`VsockDevice.blocker()`), there and at each of
+  `SNAPSHOT_BUSY_RETRIES` (10) more points, each asked for
+  `SNAPSHOT_BUSY_RETRY_MS` (10 ms) after the kernel next suspends (it
+  resumes every task in between and takes what waits for it; virtio-gpu
+  state that a program holds gets no retry), and while a mount or unmount
   runs (`MountTable.snapshotBlocker()`); mounted host file systems do not
   refuse it, inline or in worker mode (Host file systems below).
   `createKernel({ restore })` checks the CPU count
@@ -208,7 +212,7 @@ parts that are easy to get wrong.
   (`wasm_cpu_start`), and each CPU thread of a restored kernel enters
   `kw_secondary_resume` (`CpuInit.resume`; CPU threads, below).
   `WasiHost.monoOffset` keeps the guest's monotonic clock going from the
-  saved value, on every CPU (`CpuInit.epochMs` is taken from it).
+  saved value, on every CPU (`CpuInit.clock` holds it).
   `encodeSnapshot()`
   leaves out zero 64 KiB chunks (4 KiB pages would save another 6%,
   2026-11-15, so the format stays). Its JSON header has `cpus`; a file
@@ -255,10 +259,15 @@ parts that are easy to get wrong.
   them with its uid and generation (`migrateDataDisk()`) resumes the same
   snapshot. FileDisk keeps it in `<image>.kwsnap` (`{"uid", "gen"}`, created
   by the first snapshot that includes the image, then rewritten and
-  synced before the first write of each generation); the image's size and
-  mtime are the stamp. A CowDisk without a store can be in a snapshot only
-  over a base with an identity (FileBase: path, size, mtime; HttpBase: URL,
-  size, ETag) and while unwritten unless `forkDisks` is set. A disk without these methods (a
+  synced before the first write of each generation, under
+  `<image>.kwsnap.lock`); the image's size and mtime are the stamp. Two
+  machines restored from one snapshot at once both pass the check: the first
+  to write stores the next generation, and the other's writes (EIO in its
+  guest) and snapshots then fail, because the sidecar has a generation it
+  does not know. A CowDisk without a store can be in a snapshot only over a
+  base with an identity (FileBase: path, size, mtime; HttpBase: URL, size,
+  ETag) and while unwritten unless `forkDisks` is set. A disk without these
+  methods (a
   custom BlockDevice) makes `snapshot()` reject. The distro image
   (Disks, below) is the snapshot's first disk; its identity is its
   content (`DistroDisk`), with the underlying disk's stamp, or the
@@ -845,17 +854,19 @@ parts that are easy to get wrong.
   `Platform.spawnCpu`: Node `js/node/cpu.ts`, a `worker_threads` Worker
   on `cpu-entry.ts`, unref'd) with a `CpuInit`: the compiled module, the
   shared memory, the idle task, the CPU count, the address of
-  `__wasm_init_memory_flag` (the module's export) and `epochMs`, so that
-  the CPU's monotonic clock, `performance.timeOrigin +
-  performance.now() - epochMs`, is CPU 0's (one clock across Node's
-  threads: a worker's value never ran ahead of the main thread's,
-  2026-11-16). In worker mode the kernel worker starts the CPU threads
-  itself (`ServeKernelOptions.spawnCpu`). The first `wasm_cpu_start`
-  also starts the threads of the CPUs after it, which instantiate the
-  module and wait on their `CpuInit.go` (a SharedArrayBuffer: the flag,
-  then the idle task) for their turn: the kernel brings its CPUs up one
-  after another, and a thread takes tens of milliseconds to start (about
-  75 ms for a Node worker from source, 2026-12-04). One that fails while
+  `__wasm_init_memory_flag` (the module's export), and CPU 0's
+  `performance.timeOrigin` and monotonic offset, so that the CPU's
+  monotonic clock is CPU 0's: in Node the same sum of `performance.now()`
+  and the offset on every thread, so readings never go back across CPUs
+  (`CpuInit.timeOrigin`). In worker mode the kernel worker starts the CPU threads
+  itself (`ServeKernelOptions.spawnCpu`). `Kernel.boot()` starts the
+  secondary CPU threads (`1..cpus-1`) in standby right before `_start`
+  (or `kw_resume`), except those the command line keeps offline (`nosmp`,
+  `maxcpus=`, `nr_cpus=`). They instantiate the module and wait on their
+  `CpuInit.go` (a SharedArrayBuffer: the flag, then the idle task) for
+  their turn, overlapping their startup with CPU 0's early boot (a
+  thread takes tens of milliseconds to start: about 75 ms for a Node
+  worker from source, 2026-12-04). One that fails while
   it waits (no JSPI in a worker) sets the flag to 2 instead of stopping
   CPU 0; the host drops it and starts that CPU afresh at its turn (the
   kernel may never ask: `maxcpus=`). Exit terminates them, waiting ones
@@ -1588,7 +1599,7 @@ parts that are easy to get wrong.
   `getattr`, `readdir`, `open(path, flags)` returning an `FsFile` (`read`,
   optional `write`, `getattr`, `setattr`, `fsync`, `close`), used for that
   fid's I/O until it is clunked, so it must keep working after the path is
-  renamed or removed (MemoryFs holds the node, nodeFs the FileHandle).
+  renamed or removed (MemoryFs holds the node, nodeFs the fd).
   Optional `create` (returns the file open), `mkdir`, `symlink`,
   `readlink`, `remove`, `rename`, `link` (a hard link: a second name for a
   regular file), `setattr` (by path: chmod, utimes, truncate by name),
@@ -1617,7 +1628,9 @@ parts that are easy to get wrong.
   one that waits gets the error after up to about three deadlines, because
   netfs retries a failed read-ahead with two synchronous reads (2026-11-15,
   `requestTimeout: 1000`: about 3 s). Poweroff completes with such a
-  reader left.
+  reader left. The deadline does not cover nodeFs's synchronous calls: on a
+  slow or hung host mount (NFS, sshfs, FUSE) they block the Node thread that
+  serves the mount, its timers included, until the host answers.
 - Names: names and link targets from the guest are decoded as strict
   UTF-8, and one that is not is answered EILSEQ (lookup, create, rename,
   unlink, symlink), never decoded lossily, so two byte names cannot alias
@@ -1653,10 +1666,12 @@ parts that are easy to get wrong.
   evaluates it for the size. Computed files are read-only (EACCES) and
   have version 0, so the guest reads them uncached: its cached size can be
   up to 1 s old (metatimeout).
-- nodeFs(dir) (Node only): `node:fs/promises`; lstat, never follows
-  symlinks (they are listed and read as links; the guest resolves them in
-  its own tree), opens with O_NOFOLLOW and O_NONBLOCK and only regular
-  files, one FileHandle per open fid, owners shown as uid and gid 1000
+- nodeFs(dir) (Node only): synchronous `node:fs` on the hot path
+  (lstat, readdir, open/create, positional fd read/write/fstat/close) with
+  async `fsync` and `node:fs/promises` behind SwapLock (link, rename, remove,
+  symlink); never follows symlinks (they are listed and read as links; the
+  guest resolves them in its own tree), opens with O_NOFOLLOW and O_NONBLOCK
+  and only regular files, one fd per open fid, owners shown as uid and gid 1000
   (`FS_DEFAULT_OWNER`, the server's answer for a backend that reports
   none, MemoryFs's too until chowned: the distro images' user may then
   write; root may anyway) and chown

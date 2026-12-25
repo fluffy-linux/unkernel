@@ -497,22 +497,27 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             // handling (FPCompare flushes inputs first). NaN operands are
             // handled inline (unordered = C|V, IOC on FCMPE/FCCMPE or sNaN).
             // One branch leaves the ordered case, as before NaNs were inline.
-            fzOk(e, if (f.zero) &.{f.n} else &.{ f.n, f.m }, dbl, null, .registers);
-            e.op(W.i64_ext_u);
-            e.tee(cm.l_t);
-            e.op(W.i64_eqz);
+            const checked = e.x.fp_checked; // FZ is clear
+            if (!checked) {
+                fzOk(e, if (f.zero) &.{f.n} else &.{ f.n, f.m }, dbl, null, .registers);
+                e.op(W.i64_ext_u);
+                e.tee(cm.l_t);
+                e.op(W.i64_eqz);
+            }
             isNan(e, f.n, dbl);
             if (!f.zero) {
                 isNan(e, f.m, dbl);
                 e.op(W.i32_or);
             }
-            e.op(W.i32_or);
+            if (!checked) e.op(W.i32_or);
             e.open(W.@"if", W.void_t);
-            e.get(cm.l_t);
-            e.op(W.i64_eqz);
-            e.open(W.@"if", W.void_t);
-            e.handBack(at.k, at.pc);
-            e.close();
+            if (!checked) {
+                e.get(cm.l_t);
+                e.op(W.i64_eqz);
+                e.open(W.@"if", W.void_t);
+                e.handBack(at.k, at.pc);
+                e.close();
+            }
             // FPSR.IOC (bit 0) always for the E forms, else for a
             // signalling NaN; ORing in 0 needs no branch.
             comptime std.debug.assert(c.FPSR_IOC == 1);
@@ -900,6 +905,7 @@ fn fzOk(e: *Emit, ls: []const u32, dbl: bool, saved: ?u32, comptime source: enum
 /// Append the FZ condition for fpFast's arithmetic and conversion
 /// operands. An integer source needs no check.
 fn guardFz(e: *Emit, f: Fast, dbl: bool, ln: u32, lm: u32) void {
+    if (e.x.fp_checked) return;
     const saved = if (f.kind == .fcvt and !dbl) null else cm.l_t + 7;
     switch (f.kind) {
         .farith => fzOk(e, &.{ ln, lm }, dbl, saved, .locals),
@@ -1311,11 +1317,11 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
         pushF(e, lm, dbl);
         fop(e, dbl, if (f.op & 1 != 0) Fo.f64_min else Fo.f64_max, if (f.op & 1 != 0) Fo.f32_min else Fo.f32_max);
         popF(e, t0, dbl);
-        fzOk(e, &.{ ln, lm }, dbl, null, .locals);
+        if (!e.x.fp_checked) fzOk(e, &.{ ln, lm }, dbl, null, .locals);
         pushF(e, t0, dbl);
         pushF(e, t0, dbl);
         e.op(if (dbl) W.f64_eq else W.f32_eq);
-        e.op(W.i32_and);
+        if (!e.x.fp_checked) e.op(W.i32_and);
         e.open(W.@"if", W.void_t);
         e.get(t0);
         cm.setScalar(e, vlo(f.d));
@@ -1535,8 +1541,14 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
     }
     // The hot path: FPSR.IXC set already (FCVT to double is never inexact),
     // so the result is all there is to write. t7 keeps FPCR and FPSR.
-    if (f.kind == .fcvt and !dbl) fpcrFast(e) else fastIxc(e, t7);
-    e.op(W.i32_and);
+    if (e.x.fp_checked and f.kind == .cvtf) { // RMode nearest, IXC set: always
+        e.op(W.drop);
+        return putRes(e, f, t0);
+    }
+    if (!(e.x.fp_checked and f.kind == .fcvt)) {
+        if (f.kind == .fcvt and !dbl) fpcrFast(e) else fastIxc(e, t7);
+        e.op(W.i32_and);
+    }
     guardFz(e, f, dbl, ln, lm);
     e.open(W.@"if", W.void_t);
     putRes(e, f, t0);
@@ -1586,8 +1598,10 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
             inRange(e, t0, false);
             isZero(e, ln, true);
             e.op(W.i32_or);
-            fastFrom(e, t7);
-            e.op(W.i32_and);
+            if (!e.x.fp_checked) {
+                fastFrom(e, t7);
+                e.op(W.i32_and);
+            }
             guardFz(e, f, dbl, ln, lm);
             e.open(W.@"if", W.void_t);
             pushSD(e, t0);
@@ -1943,7 +1957,7 @@ fn fpToInt(e: *Emit, f: Fast, at: At) void {
     // saturated: NaN 0, negative min, positive max
     const smin: u64 = if (f.op == 1) 0 else @as(u64, 1) << width;
     const smax: u64 = if (f.op == 1) umax else (@as(u64, 1) << width) - 1;
-    fzOk(e, &.{ln}, f.h == 1, null, .locals);
+    if (e.x.fp_checked) e.k32(1) else fzOk(e, &.{ln}, f.h == 1, null, .locals);
     e.open(W.@"if", W.void_t);
     pushF(e, rounded, true);
     e.kf(lo);
@@ -2087,8 +2101,10 @@ fn frint(e: *Emit, f: Fast, at: At) void {
     pushF(e, t2, true);
     pushF(e, t2, true);
     e.op(W.f64_eq);
-    fzOk(e, &.{ln}, dbl, if (dyn) t7 else null, .locals);
-    e.op(W.i32_and);
+    if (!e.x.fp_checked) {
+        fzOk(e, &.{ln}, dbl, if (dyn) t7 else null, .locals);
+        e.op(W.i32_and);
+    }
     e.open(W.@"if", W.void_t);
     if (f.rnd == 6) { // FRINTX: IXC when the value changed
         if (dbl) pushF(e, t0, true) else pushSD(e, t0);

@@ -10,7 +10,7 @@ base-test`), not in release bundles (guest.md). Run as `rdinit=/usr/bin/kwtest` 
 SMP), with and without `--no-jit`; it powers off on success (`kwtest: 0
 failure(s)`) and halts (exit 1) on failure. `kwtest isa` runs only the ISA
 checks; `kwtest smp` (as `rdinit=/usr/bin/kwtest -- smp`) runs only
-`cpus:`, `uaccess:`, `kwfb:`, `smp:`, `cpuset fork:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
+`cpus:`, `uaccess:`, `kwfb:`, `smp:`, `clock smp:`, `cpuset fork:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
 `cpus:` (more than one CPU present, no `nosmp` or `maxcpus=`) sleeps until
 every present CPU is in the affinity mask: the kernel brings the other CPUs
 up only once CPU 0 idles or a second after init starts (smp.md), so as
@@ -99,6 +99,10 @@ What it covers beyond syscalls:
   handler besides evdev and sysrq is registered.
 - `smp:` (more than one CPU): three threads count to 900000 through atomic
   adds, a CAS loop and a pthread mutex, and must have run on two CPUs.
+- `clock smp:` (more than one CPU): one pinned thread per CPU (2 to 4)
+  reads CLOCK_MONOTONIC for 200 ms and publishes each reading in a shared
+  maximum; none may be below the largest one published before it, and the
+  threads must have run on two CPUs.
 - `cpuset fork:` (more than one CPU): in a cgroup2 cpuset it makes
   (`/tmp/kwcg/kwtest`, +cpuset), after a sleep that leaves it held on its
   CPU, a fork child's `sched_getaffinity()` must have every online CPU

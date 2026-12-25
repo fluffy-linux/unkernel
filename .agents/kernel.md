@@ -29,7 +29,9 @@ patches (the arch panic hook, modpost on Wasm) are his as they were, and
 the `arch/wasm:` patches, which keep about a quarter of their lines from
 his port, name him in a `Co-developed-by` trailer where they have such
 lines (keep it when rewording them). The BPF arena patch is Greg Bell's (from unLAB), the FUSE readdir patch
-is minchenlee's, a patch from another contributor keeps its author too
+is minchenlee's, the sched/deadline fix for a CPU brought up after boot
+is Hui Su's as posted to LKML (drop it once the base has it), a patch
+from another contributor keeps its author too
 (its `From:` line), and every other patch
 is Pooya Parsa's (set `user.name` and `user.email` in the kernel tree,
 so new commits are too).

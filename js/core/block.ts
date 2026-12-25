@@ -500,6 +500,26 @@ export interface DiskBase {
 	/** Block indices with content, ascending (SparseBase; used by exportParts). */
 	keys?(): number[];
 	read(off: number, len: number): MaybePromise<Uint8Array>;
+	/**
+	 * Optional direct read into caller-provided views (avoids intermediate allocations and copies).
+	 * It must give the same bytes as read(). Not used on a subclass that overrides only read().
+	 */
+	readInto?(off: number, views: Uint8Array[]): MaybePromise<void>;
+}
+
+/**
+ * Read a base into views, with its readInto() unless a read() that overrides
+ * it is nearer on the prototype chain (a subclass that changes only read()).
+ */
+function readBase(base: DiskBase, off: number, len: number, views: Uint8Array[]): MaybePromise<void> {
+	if (base.readInto) {
+		for (let o: object | null = base; o; o = Object.getPrototypeOf(o)) {
+			if (Object.hasOwn(o, "readInto")) return base.readInto(off, views);
+			if (Object.hasOwn(o, "read")) break;
+		}
+	}
+	const r = base.read(off, len);
+	return r instanceof Promise ? r.then((buf) => scatter(views, buf)) : scatter(views, r);
 }
 
 /** What OverlayStore.open() found. */
@@ -550,6 +570,10 @@ export class ZeroBase implements DiskBase {
 
 	read(_off: number, len: number): Uint8Array {
 		return new Uint8Array(len);
+	}
+
+	readInto(_off: number, views: Uint8Array[]): void {
+		for (const v of views) v.fill(0);
 	}
 }
 
@@ -748,8 +772,20 @@ export class CowDisk implements BlockDevice {
 	// --- reads ---------------------------------------------------------------
 
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
-		const len = views.reduce((n, v) => n + v.length, 0);
+		let len = 0;
+		for (const v of views) len += v.length;
+		if (!len) return;
 		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
+		let allBase = true;
+		if (this.mem.size || this.ahead.size || this.stored.size) {
+			for (let b = b0; b <= b1; b++) {
+				if (this.mem.has(b) || this.ahead.has(b) || this.stored.has(b)) {
+					allBase = false;
+					break;
+				}
+			}
+		}
+		if (allBase) return readBase(this.base, off, len, views);
 		const out = new Uint8Array(len);
 		const fromStore: number[] = [], fromBase: number[] = [];
 		// Blocks in memory are copied now: by the time a store or base read
@@ -1868,9 +1904,7 @@ export class BaseDisk implements BlockDevice {
 	}
 
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
-		const len = views.reduce((n, v) => n + v.length, 0);
-		const r = this.base.read(off, len);
-		return r instanceof Promise ? r.then((buf) => scatter(views, buf)) : scatter(views, r);
+		return readBase(this.base, off, views.reduce((n, v) => n + v.length, 0), views);
 	}
 
 	write(): never {

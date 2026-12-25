@@ -94,7 +94,7 @@ bundle) runs the same checks:
 - `node test/glimmer-check.mjs --run --kernel <it> --cpus 2` (on Alpine;
   `--distro none` for the base shell).
 
-kwtest's `smp:`, `lse smp:`, `excl smp:`, `move:` and `jit:` checks race
+kwtest's `smp:`, `clock smp:`, `lse smp:`, `excl smp:`, `move:` and `jit:` checks race
 by design, so one pass proves little: run `rdinit=/usr/bin/kwtest -- smp`
 (only those checks, a few seconds a boot) 5 times, and 20 or more only
 when chasing a race.

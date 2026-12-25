@@ -298,7 +298,8 @@ entry, which falls through into the member, and the member itself (only
 for the member `run` entered). A member that leaves towards a member
 (terminator, side exit, or an indirect branch whose target matches a
 member's pc) sets the index and branches to the loop; other exits return
-to `run`, or enter the next module themselves (Chaining). Members are
+to `run` or chain to the next module, by tail call or through `enter`
+(Chaining). Members are
 emitted in reverse post-order of their static edges, so a branch to a
 later member is a structured `br` straight to its checked entry and only
 backward and indirect ones go through the `br_table`. An indirect branch
@@ -385,26 +386,29 @@ region left from.
   it, so a target first reached by a chained exit returns to `run` once.
   On a hit where the budget covers the block and `I.poll` says nothing
   stops it, the code charges the block, names it in `cpu.jit.cur` and
-  `cur_slot` and tail-calls its table index (`return_call_indirect`; the
-  table index is the stub's, `tableSlot`: the linker places the stubs in
-  no order; an index past 16 bits is not cached). Anything else
-  returns to `run`. A hit does not check the exec TLB: every event that
-  could make an entry wrong clears it instead (`clearXfer`: `flushAll`
-  and so every `kw_set_pgd`, `retireAll`, `flushRange` of a page in the
-  exec TLB or in the cache's 1024-bit page filter, IC IVAU of a code
-  page, `unmarkPage`, a dropped mark, every cache reset, `forgetHost`;
-  `freeSlot` and `dropMember` drop their blocks' entries). Chained
-  entries do not set the clock bit: only entries through `run` count as
-  references. Tail calls keep the wasm stack
-  flat, so the host stack does not grow with the guest's call depth;
-  where tail calls do not pay (JavaScriptCore on a phone or in Bun:
-  `jitTail()`) there is no chaining. Growth
-  along exits goes on: `State.cur_slot` names the module that runs (set by
-  `enter` and by every chained entry), `chainOut` counts an exit from an
-  open region to another module's block in that block's `hits` (emitted
-  only in modules that can still grow), and the
-  exit that reaches the threshold returns to `run`, whose `noteExit`
-  (with `cur_slot`) grows the region.
+  `cur_slot`, and transfers to its module. With bit 7 it tail-calls its
+  table index (`return_call_indirect`; the table index is the stub's,
+  `tableSlot`: the linker places the stubs in no order; an index past 16
+  bits is not cached). Without bit 7 (format v1
+  only) it returns the remaining budget and `code_chain` to `enter`,
+  whose loop calls the pool entry in `cur_slot`: desktop WebKit runs
+  this way, because a tail call to another instance can reload the tab
+  on iPadOS (#211). Anything else returns to `run`. A hit does not check
+  the exec TLB: every event that could make an entry wrong clears it
+  instead (`clearXfer`: `flushAll` and so every `kw_set_pgd`,
+  `retireAll`, `flushRange` of a page in the exec TLB or in the cache's
+  1024-bit page filter, IC IVAU of a code page, `unmarkPage`, a dropped
+  mark, every cache reset, `forgetHost`; `freeSlot` and `dropMember`
+  drop their blocks' entries). Chained entries do not set the clock bit:
+  only entries through `run` count as references. Both ways keep the
+  wasm stack flat, so the host stack does not grow with the guest's call
+  depth; where chaining does not pay (JavaScriptCore on a phone or in
+  Bun: `jitTransfer()`) there is none. Growth along exits goes on:
+  `State.cur_slot` names the module that runs (set by `enter` and by
+  every chained entry), `chainOut` counts an exit from an open region to
+  another module's block in that block's `hits` (emitted only in modules
+  that can still grow), and the exit that reaches the threshold returns
+  to `run`, whose `noteExit` (with `cur_slot`) grows the region.
 - **Module format v2** (caps bit 8, `emitRegionV2`, off by default). A
   region's members are split into clusters, the strongly connected
   components of their branches (`I.clusterEdges`), and each cluster is a
@@ -513,7 +517,7 @@ These imports exist only with `-Dkwemu-jit`. The kernel host is
 
 | Import | |
 | --- | --- |
-| `kw_host_jit_caps() -> u32` | Called once from `kw_cpu_init`, by each CPU on its own host. Bit 0 = JIT available (0: never compile). Bit 1 = 32-bit memory (lowered kernel: the code imports a 32-bit `env.memory` and wraps addresses). Bit 2 = eager. Bit 3 = shared memory (the code declares `env.memory` shared, with a maximum of 65536 pages for memory32 and 262144 for memory64, and reads `*irqp` atomically; set when the kernel's memory is a SharedArrayBuffer). Bit 4 = the host passes the kernel's function table as `env.table` (A64 calls its interpreter through it; `jit.ts` always sets it). Bit 5 = the engine compiles fixed-width SIMD (`jit.ts` sets it when `WebAssembly.validate` accepts a small SIMD module; the test host unless `KWEMU_JIT_SIMD=0`). Bit 6 (only with bit 5) = the engine compiles relaxed SIMD and its f32x4/f64x2 `relaxed_madd`/`relaxed_nmadd` are fused here (both hosts set it after a start-up probe whose operands give 2^-54 and 2^-24 fused and 0 unfused: V8 on an x86-64 without FMA3 is unfused, Safari 27.2 has no relaxed SIMD; the test host unless `KWEMU_JIT_FMA=0`). Bit 7 = tail calls pay on the engine (`jit.ts` `jitTail()`: they validate and the engine is not JavaScriptCore on a phone or in Bun; `KW_JIT_TAIL=1` or `0` answers instead; the test host unless `KWEMU_JIT_TAIL=0`). Bit 8 = regions in module format v2 (`jit.ts` with `KW_JIT_V2=1`, the test host with `KWEMU_JIT_V2=1`). Bit 9 = chaining, with bits 4 and 7 (`jit.ts` unless `KW_JIT_CHAIN=0`, the test host with `KWEMU_JIT_CHAIN=1`). Bit 10 = wide multiply (each host validates a module containing both `i64.mul_wide_s` and `i64.mul_wide_u`). |
+| `kw_host_jit_caps() -> u32` | Called once from `kw_cpu_init`, by each CPU on its own host. Bit 0 = JIT available (0: never compile). Bit 1 = 32-bit memory (lowered kernel: the code imports a 32-bit `env.memory` and wraps addresses). Bit 2 = eager. Bit 3 = shared memory (the code declares `env.memory` shared, with a maximum of 65536 pages for memory32 and 262144 for memory64, and reads `*irqp` atomically; set when the kernel's memory is a SharedArrayBuffer). Bit 4 = the host passes the kernel's function table as `env.table` (A64 calls its interpreter through it; `jit.ts` always sets it). Bit 5 = the engine compiles fixed-width SIMD (`jit.ts` sets it when `WebAssembly.validate` accepts a small SIMD module; the test host unless `KWEMU_JIT_SIMD=0`). Bit 6 (only with bit 5) = the engine compiles relaxed SIMD and its f32x4/f64x2 `relaxed_madd`/`relaxed_nmadd` are fused here (both hosts set it after a start-up probe whose operands give 2^-54 and 2^-24 fused and 0 unfused: V8 on an x86-64 without FMA3 is unfused, Safari 27.2 has no relaxed SIMD; the test host unless `KWEMU_JIT_FMA=0`). Bit 7 = tail calls pay on the engine (`jit.ts` `jitTail()`: they validate and the engine is neither WebKit nor Bun; `KW_JIT_TAIL=1`, `loop` or `0` overrides the default; the test host unless `KWEMU_JIT_TAIL=0`). Bit 8 = regions in module format v2 (`jit.ts` with `KW_JIT_V2=1`, the test host with `KWEMU_JIT_V2=1`). Bit 9 = chaining, requires bit 4 and for v2 also bit 7 (`jit.ts` on desktop WebKit and on engines with bit 7 unless `KW_JIT_CHAIN=0`, the test host with `KWEMU_JIT_CHAIN=1`). Bit 10 = wide multiply (each host validates a module containing both `i64.mul_wide_s` and `i64.mul_wide_u`). |
 | `kw_host_jit_compile(ptr, len, slot, flags) -> i32` | Compile the module at `ptr` (imports `env.memory`, maybe `env.table`, exports `f`) synchronously with `new WebAssembly.Module` and `table.set` its `f` into `slot` (a BigInt for table64). 0 = installed, < 0 = failed (slot untouched, that block is never compiled), > 0 = installed, and the threshold of blocks decoded from now on is the built-in one times 2^(result - 1), at most one step up (`jit.ts`: 2 while its compiles are slow, else 1; kwemu.md When; the test host always 0). `flags` bit 0: `f(0, 0, 0, 0)` returns at once, and the host calls it once so V8 compiles it inside the compile window. |
 | `kw_host_jit_free(slot)` | Put back the stub that was there before the first compile, and drop the module. |
 

@@ -45,7 +45,11 @@ export interface MountOptions {
 	readOnly?: boolean;
 	/** How long mounting (or unmounting) may take, in ms, kwtty's start included. Default 30000; 120000 for createKernel's mounts. */
 	timeout?: number;
-	/** How long a handler may take before the guest's request fails with ETIMEDOUT (and a log line), in ms; 0 for never. Default 30000. */
+	/**
+	 * How long a handler may take before the guest's request fails with ETIMEDOUT (and a log line), in ms;
+	 * 0 for never. Default 30000. It does not cover nodeFs()'s synchronous calls, which block the Node
+	 * thread while a slow or hung host mount (NFS, sshfs, FUSE) does not answer.
+	 */
 	requestTimeout?: number;
 	/**
 	 * Where the guest's inode numbers come from: the file system's own
@@ -339,10 +343,21 @@ export class MountTable {
 		return this.#boot ? this.#boot.then(fn) : fn();
 	}
 
-	/** Mount createKernel's `mounts` (already parsed) once kwtty answers. */
+	/** Mount createKernel's `mounts` (already parsed) once kwtty answers: all at once, but one inside others after them, which would hide it. */
 	mountAll(list: Parsed[]): void {
 		if (!list.length) return;
-		const boot = Promise.allSettled(list.map((m) => this.mount(m.path, m.fs, { timeout: BOOT_TIMEOUT_MS, ...m.opts }))).then((rs) => {
+		const started = new Map<Parsed, Promise<Mount>>();
+		const start = (m: Parsed): Promise<Mount> => {
+			let p = started.get(m);
+			if (!p) {
+				const mount = () => this.mount(m.path, m.fs, { timeout: BOOT_TIMEOUT_MS, ...m.opts });
+				const outer = list.filter((o) => m.path.startsWith(`${o.path}/`));
+				p = outer.length ? Promise.allSettled(outer.map(start)).then(mount) : mount();
+				started.set(m, p);
+			}
+			return p;
+		};
+		const boot = Promise.allSettled(list.map(start)).then((rs) => {
 			if (this.#boot === boot) this.#boot = undefined;
 			const failed = rs.flatMap((r) => (r.status === "rejected" ? [r.reason as Error] : []));
 			for (const e of failed) this.#log(`[host] ${e?.message ?? e}`);
