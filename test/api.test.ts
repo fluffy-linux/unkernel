@@ -369,8 +369,8 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 
 	// Workers inherit the flag, so the dist's inlined workers must not depend on Node detecting
 	// ES module syntax (each is a data:text/javascript URL; build.config.ts). The child runs a
-	// script file, not -e with --input-type=module: workers inherit that flag too, which would
-	// hide the failure. From source the workers are .ts files of a "type": "module" package.
+	// script file, not -e with --input-type=module: with that flag the workers get none of the
+	// process's (js/node/exec-argv.ts), which would hide the failure. From source the workers are .ts files of a "type": "module" package.
 	test("worker mode under node --no-experimental-detect-module: the kernel worker and its CPU workers start", async (t) => {
 		const cpus = testCpus ?? (hasSmpPatch ? 2 : 1);
 		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-detect-"));
@@ -387,6 +387,25 @@ console.log(stdout.trim());
 			timeout: 120_000, env: { ...process.env, KERNEL: testKernel ?? "" },
 		});
 		assert.equal(stdout.trim(), String(cpus));
+	});
+
+	// Workers inherit --input-type too, and Node refuses to load one from a URL under it (js/node/exec-argv.ts).
+	test("under node --input-type=module -e: the kernel worker, its CPU workers and a WASI program's worker start",
+		{ skip: !kernelHasVsock && "the kernel under test has no vsock" }, async () => {
+		const cpus = testCpus ?? (hasSmpPatch ? 2 : 1);
+		// A module with a memory and an empty _start.
+		const wasm = "\\0asm\\1\\0\\0\\0\\1\\4\\1\\140\\0\\0\\3\\2\\1\\0\\5\\3\\1\\0\\1\\7\\23\\2\\6memory\\2\\0\\6_start\\0\\0\\12\\4\\1\\2\\0\\13";
+		const script = `const { createKernel, serveWasiPrograms } = await import(${JSON.stringify(import.meta.resolve(spec))});
+const vm = await createKernel({ worker: true, kernel: process.env.KERNEL || undefined, cpus: ${cpus}, log: () => {} });
+serveWasiPrograms(vm.vsock);
+const r = await vm.exec("sh", ["-c", ${JSON.stringify(`nproc; printf '${wasm}' > /tmp/e.wasm; chmod +x /tmp/e.wasm; /tmp/e.wasm; echo "wasi $?"`)}], { user: "root" });
+await vm.stop();
+console.log(r.stdout + r.stderr);
+`;
+		const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
+			timeout: 120_000, env: { ...process.env, KERNEL: testKernel ?? "" },
+		});
+		assert.equal(stdout.trim(), `${cpus}\nwasi 0`);
 	});
 
 	// The CLI's {suspend=FILE} stops the machine only once FILE is written, and replaces FILE
