@@ -13,16 +13,20 @@
 // is left of them afterwards, on the host (instances, table entries, stacks,
 // file descriptors, address space) and in the guest (memory, processes);
 // memories grown to 4 GiB; the guest out of memory; signals, a terminal, job
-// control and ptrace; programs that go to a worker, and every one where there
-// is no device; and
+// control and ptrace; programs that compute without a call: killed at random
+// moments, sharing the CPU with aarch64 processes, out of memory, and as an
+// unprivileged user that means to stall the guest (test/wasi/attacks.ts; WORST:
+// how late, in ms, another process may wake, default 60); programs that go to a
+// worker, and every one where there is no device; and
 // that the kernel's tests pass on stacks a quarter of what the shim reserves
 // for the kernel (prog-shim.build.mjs), with each of V8's compilers.
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { attacks } from "./wasi/attacks.ts";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance, type Pty } from "../js/node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -38,6 +42,10 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwprog-"));
 const cc = (target: string, src: string, out: string) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), "-o", path.join(dir, out), path.join(root, src)]);
 cc("aarch64-linux-musl", "test/wasi/tracer.c", "tracer");
+cc("aarch64-linux-musl", "test/wasi/wake.c", "wake");
+cc("aarch64-linux-musl", "test/wasi/loop.c", "loop.a64");
+mkdirSync(path.join(dir, "attacks"));
+for (const [i, a] of attacks.entries()) writeFileSync(path.join(dir, "attacks", `${i}.wasm`), a.module());
 for (const t of ["hello", "cat", "calls", "prog", "hostile", "loop"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
 execFileSync(zig, ["build-exe", path.join(root, "test/wasi/threads.zig"), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
 	"-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory", "--max-memory=67108864", "--export=wasi_thread_start",
@@ -148,6 +156,64 @@ try {
 	await check("... or another process, and the program goes on", `${oom(-1000, 1000)} wait $q; echo $?; echo data >&5; sleep 0.1; kill $p; wait $p; echo $?; rm /tmp/p`, "137\ndata\n143\n");
 	await check("a program fills a file system: an error",
 		"mount -t tmpfs -o size=200m t /mnt; $W/calls.wasm copy 1000000 < /dev/zero > /mnt/x; echo $?; wc -c < /mnt/x; umount /mnt", "1\n209715200\n");
+
+	// Programs that never call: only js/core/prog-preempt.ts stops them.
+	{
+		const before = await left();
+		const kills = Array.from({ length: 200 }, (_, i) => {
+			const signal = [[9, 137], [15, 143], [1, 129], [9, 137]][i % 4]!;
+			return `$W/loop.wasm 1000000000000 & p=$!; sleep 0.0${String(Math.floor(Math.random() * 60)).padStart(2, "0")}; kill -${signal[0]} $p; wait $p; s=$?; [ $s = ${signal[1]} ] || echo ${i}: $s`;
+		}).join("\n");
+		await check("200 that compute without a call, killed at random moments", kills, "");
+		await check("30 at a time, killed in any order", "i=0; while [ $i -lt 30 ]; do $W/loop.wasm 1000000000000 & i=$((i+1)); done; sleep 1; pidof loop.wasm | wc -w; for p in $(pidof loop.wasm | tr ' ' '\\n' | shuf); do kill -9 $p; sleep 0.01; done; wait; pidof loop.wasm | wc -w", "30\n0\n");
+		clean("those", before, await left());
+	}
+	for (const [wasm, a64] of [[1, 1], [4, 4], [10, 10], [20, 2]] as const) {
+		const name = `${wasm} that compute without a call and ${a64} aarch64 processes: equal shares of the CPU`;
+		const ticks = (n: number) => `for p in $w; do awk '{ print "w", $14 + $15 }' /proc/$p/stat; done; for p in $a; do awk '{ print "a", $14 + $15 }' /proc/$p/stat; done; echo end${n}`;
+		try {
+			const { stdout } = await sh(`w=; a=; i=0; while [ $i -lt ${wasm} ]; do $W/loop.wasm 1000000000000 & w="$w $!"; i=$((i+1)); done; i=0; while [ $i -lt ${a64} ]; do $W/loop.a64 1000000000000 & a="$a $!"; i=$((i+1)); done; ` +
+				`sleep 2; ${ticks(1)}; sleep 10; ${ticks(2)}; kill -9 $w $a; wait`);
+			const [first, second] = stdout.split(/end\d\n/).map((t) => t.trim().split("\n").map((l) => Number(l.slice(2))));
+			const used = second!.map((t, i) => t - first![i]!), sum = used.reduce((a, b) => a + b, 0), fair = 1 / (wasm + a64);
+			const shares = used.map((t) => t / sum / fair), of = (a: number[]) => `${Math.min(...a).toFixed(2)} to ${Math.max(...a).toFixed(2)}`;
+			console.log(`     of an equal share: wasm ${of(shares.slice(0, wasm))}, aarch64 ${of(shares.slice(wasm))}; ${sum} ticks in 10 s`);
+			report(name, shares.some((s) => !(s > 0.75 && s < 1.25)) && shares.map((s) => s.toFixed(2)).join(" "));
+		} catch (e) {
+			report(name, e);
+		}
+	}
+	const spinning = (adj: number, other: number) => `$W/loop.wasm 1000000000000 & p=$!; sleep 100 & q=$!; sleep 0.3; echo ${adj} > /proc/$p/oom_score_adj; echo ${other} > /proc/$q/oom_score_adj; echo f > /proc/sysrq-trigger; sleep 0.3;`;
+	await check("the OOM killer takes one that computes without a call", `${spinning(1000, 0)} wait $p; echo $?; kill $q`, "137\n");
+	await check("... or another process, and it goes on", `${spinning(-1000, 1000)} wait $q; echo $?; a=$(awk '{ print $14 }' /proc/$p/stat); sleep 0.3; [ $a -lt $(awk '{ print $14 }' /proc/$p/stat) ] && echo on; kill -9 $p; wait $p; echo $?`, "137\non\n137\n");
+	{
+		const limit = Number(process.env.WORST ?? 60);
+		/** Lateness at the 99th percentile and at most (us), samples, and the status; then what it said. */
+		const late = async (cmd: string) => {
+			const [numbers, said] = (await sh(`${cmd} > /tmp/said 2>&1 & p=$!; $W/wake 3000 $p; kill -9 $p 2> /dev/null; pkill -9 -u nobody; wait $p; echo $?; echo; head -c 300 /tmp/said`, 60)).stdout.split("\n\n");
+			return { n: numbers!.trim().split(/\s+/).map(Number), said: said ?? "" };
+		};
+		await sh("cp -r $W/attacks /tmp/attacks"); // nobody does not get into /root
+		const ms = (us: number) => (us / 1000).toFixed(1);
+		for (const [name, cmd] of [["nothing", "sleep 3"], ["an aarch64 process", "$W/loop.a64 1000000000000"]] as const) {
+			const [p99, max] = (await late(cmd)).n;
+			console.log(`     beside ${name} a process wakes ${ms(p99!)} ms late (99 %), ${ms(max!)} at most`);
+		}
+		for (const [i, a] of attacks.entries()) {
+			const name = `attack by nobody: ${a.name}`, before = wasi.stats.started;
+			try {
+				const { n: [p99, max, n, status], said } = await late(`su nobody -s /bin/sh -c 'KWWASI_RUN=direct-only exec /tmp/attacks/${i}.wasm'`);
+				const ran = `${ms(p99!)} ms late (99 %), ${ms(max!)} at most, of ${n}, ends with ${status}`;
+				const refused = status === 126 && /: Exec format error\n$/.test(said);
+				// One that runs is killed after 3 s, or ends by itself.
+				report(`${name}: ${ran}`, (!(max! / 1000 < limit) && "too late") || (refused !== !!a.refused && `refused: ${refused}`) || (status === 126 && !refused && said) || (wasi.stats.started !== before && "a worker ran it"));
+			} catch (e) {
+				report(name, e);
+				if (/no answer|kernel ended/.test(`${e}`)) throw e;
+			}
+		}
+		await check("... the guest is well", "pidof -x nothing; $W/hello.wasm | head -1", /hello\.wasm\n$/);
+	}
 
 	// Signals.
 	await check("SIGPIPE on a closed pipe: its default action", "{ $W/cat.wasm /dev/zero; echo $? >&2; } | head -c 10 | wc -c", /^(141\n10|10\n141)\n$/);
