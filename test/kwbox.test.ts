@@ -51,9 +51,12 @@ const run = (bin: string, ...args: string[]) => {
 };
 const usage = (tools: string) => `usage: kwbox TOOL [ARG...], TOOL one of ${tools} growfs\n`;
 
+/** kwwasi is musl's alone (its spawn sets the ids by posix_spawnattr_t's __fn): with another C library every tool is all but it. */
+const musl = !/^#define __GLIBC__ /m.test(execFileSync(cc, ["-E", "-dM", "-include", "features.h", "-x", "c", "/dev/null"], { encoding: "utf8" }));
+
 test("kwbox linked with every tool runs each", () => {
-	const bin = kwbox("all", ["kwvsock", "kwshm", "kwtty", "kw9p", "kwwasi", "kwcmd", "kwhotplug", "vtest_bridge"]);
-	assert.deepEqual(run(bin), { code: 2, err: usage("tty 9p vsock shm wasi cmd hotplug vtest") });
+	const bin = kwbox("all", ["kwvsock", "kwshm", "kwtty", "kw9p", ...musl ? ["kwwasi"] : [], "kwcmd", "kwhotplug", "vtest_bridge"]);
+	assert.deepEqual(run(bin), { code: 2, err: usage(`tty 9p vsock shm ${musl ? "wasi " : ""}cmd hotplug vtest`) });
 	assert.deepEqual(run(bin, "9p"), { code: 2, err: "usage: kwbox 9p NAME MOUNTPOINT [ro]\n" });
 	assert.match(run(bin, "vsock").err, /^usage: kwbox vsock /);
 });
