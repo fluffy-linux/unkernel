@@ -371,7 +371,7 @@ export interface CreateKernelOptions {
 	/**
 	 * Guest Vulkan (vk.ts, vk/PROTOCOL.md): the guest's ICD
 	 * (/usr/lib/kw/libvulkan_kw.so, found by the Vulkan loader through
-	 * /usr/share/vulkan/icd.d/kw_icd.json) sends Vulkan over vsock port 1021
+	 * /usr/share/vulkan/icd.d/kw_icd.json) sends Vulkan over vsock port 1018
 	 * to a renderer on this thread's WebGPU device; SPIR-V is translated to
 	 * WGSL by kwvk-naga.wasm (next to the web entry). The device, the
 	 * renderer and the translator load only on the guest's first Vulkan
