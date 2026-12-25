@@ -21,7 +21,7 @@ enum {
 	NR_mmap = 222, NR_mprotect = 226, NR_accept4 = 242, NR_wait4 = 260, NR_prctl = 167, NR_seccomp = 277,
 };
 // arm64 Linux errnos and signals (wasi-libc's differ).
-enum { L_EBADF = 9, L_ECHILD = 10, L_EAGAIN = 11, L_EINTR = 4, L_ENOENT = 2, L_E2BIG = 7, L_EFAULT = 14, L_EINVAL = 22, L_ENOSYS = 38, L_ENOPROTOOPT = 92, L_ECONNREFUSED = 111 };
+enum { L_EBADF = 9, L_ECHILD = 10, L_EAGAIN = 11, L_EINTR = 4, L_ENOENT = 2, L_E2BIG = 7, L_EFAULT = 14, L_EINVAL = 22, L_ENOSYS = 38, L_ENOPROTOOPT = 92, L_EOPNOTSUPP = 95, L_ECONNREFUSED = 111 };
 enum { L_SIGINT = 2, L_SIGKILL = 9, L_SIGUSR1 = 10, L_SIGSEGV = 11, L_SIGPIPE = 13, L_SIGCHLD = 17 };
 #define L_O_CLOEXEC 02000000
 #define L_AT_FDCWD -100
@@ -309,6 +309,23 @@ static int do_signal(const char *mode)
 	return done(mode);
 }
 
+/* Its own SIGUSR1, a while from now, from a child that wait_for(-1) reaps. */
+static void signal_soon(void)
+{
+	const char *sh[] = { "sh", "-c", "sleep 0.4; kill -USR1 $PPID", 0 };
+	struct ul_spawn sp = { .path = "sh", .argv = sh, .flags = UL_SPAWN_PATH };
+
+	want("spawn", ul_spawn(&sp) > 0, 1);
+}
+
+static int64_t now_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000ll + t.tv_nsec / 1000000;
+}
+
 /* A child that starts with SIGCHLD blocked (it runs the mode "reap"): its wait4() ends all the same. */
 static int do_blocked(void)
 {
@@ -316,6 +333,95 @@ static int do_blocked(void)
 
 	want("wait4 with SIGCHLD blocked", run(self, (struct ul_spawn){ .sigmask = bit(L_SIGCHLD) }, -1), 0);
 	return done("blocked");
+}
+
+/* connect() again on the same socket: after a refusal, and after a signal, when it goes on waiting. */
+static int do_reconnect(void)
+{
+	int one = 1, s = ul_call(NR_socket, ul_imm(2), ul_imm(1), ul_imm(0)), l, first;
+	struct sockaddr4 a = local(1); // nobody listens there
+	uint32_t alen = sizeof(a);
+	int status;
+
+	for (int i = 0; i < 3; i++)
+		want("a refused connect, on the same socket", ul_call(NR_connect, ul_imm(s), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), -L_ECONNREFUSED);
+	// A listener whose queue one connection fills: the next one waits.
+	a = local(0);
+	l = ul_call(NR_socket, ul_imm(2), ul_imm(1), ul_imm(0));
+	want("bind", ul_call(NR_bind, ul_imm(l), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 0);
+	want("listen", ul_call(NR_listen, ul_imm(l), ul_imm(0)), 0);
+	want("getsockname", ul_call(NR_getsockname, ul_imm(l), ul_out(&a, sizeof(a)), ul_inout(&alen, 4)), 0);
+	first = ul_call(NR_socket, ul_imm(2), ul_imm(1), ul_imm(0));
+	want("the first connect", ul_call(NR_connect, ul_imm(first), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 0);
+	want("catch SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH), 0);
+	signal_soon();
+	want("a connect that a signal ends", ul_call(NR_connect, ul_imm(s), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), -L_EINTR);
+	want("the signal", ul_sigtake(), bit(L_SIGUSR1));
+	want("accept", ul_call(NR_accept4, ul_imm(l), ul_imm(0), ul_imm(0), ul_imm(0)) > 0, 1);
+	want("connect again", ul_call(NR_connect, ul_imm(s), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 0);
+	want("write", write(s, &one, 4), 4);
+	want("wait4", wait_for(-1, &status, 0) > 0, 1);
+	return done("reconnect");
+}
+
+struct sockaddr_unix {
+	uint16_t family;
+	char path[14];
+};
+
+/* Unix sockets whose receiver's queue is full, which poll() does not tell the sender: its timeout, a signal, room again. */
+static int do_unixfull(void)
+{
+	struct sockaddr_unix a = { 1, "\0kw-dgram" }, b = { 1, "\0kw-stream" };
+	int r = ul_call(NR_socket, ul_imm(1), ul_imm(2), ul_imm(0)), s = ul_call(NR_socket, ul_imm(1), ul_imm(2), ul_imm(0)), l, c, status;
+	int64_t tv[2] = { 0, 200000 }, none[2] = { 0, 0 }, n, t;
+
+	want("bind", ul_call(NR_bind, ul_imm(r), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 0);
+	while ((n = ul_call(NR_sendto, ul_imm(s), ul_in("x", 1), ul_imm(1), ul_imm(0x40 /* MSG_DONTWAIT */), ul_in(&a, sizeof(a)), ul_imm(sizeof(a)))) == 1)
+		;
+	want("a full queue", n, -L_EAGAIN);
+	want("SO_SNDTIMEO", ul_call(NR_setsockopt, ul_imm(s), ul_imm(1), ul_imm(21), ul_in(tv, 16), ul_imm(16)), 0);
+	t = now_ms();
+	want("a send that times out", ul_call(NR_sendto, ul_imm(s), ul_in("x", 1), ul_imm(1), ul_imm(0), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), -L_EAGAIN);
+	t = now_ms() - t;
+	want("after its time", t >= 195 && t < 1500, 1);
+	want("no SO_SNDTIMEO", ul_call(NR_setsockopt, ul_imm(s), ul_imm(1), ul_imm(21), ul_in(none, 16), ul_imm(16)), 0);
+	want("catch SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH), 0);
+	signal_soon();
+	want("a send that a signal ends", ul_call(NR_sendto, ul_imm(s), ul_in("x", 1), ul_imm(1), ul_imm(0), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), -L_EINTR);
+	want("the signal", ul_sigtake(), bit(L_SIGUSR1));
+	want("wait4", wait_for(-1, &status, 0) > 0, 1);
+	const char *sh[] = { "sh", "-c", "sleep 0.3; dd bs=64 count=1 of=/dev/null 2>/dev/null", 0 };
+	struct ul_action in = { .op = UL_DUP2, .fd = 0, .arg = (uint32_t)r };
+	struct ul_spawn sp = { .path = "sh", .argv = sh, .flags = UL_SPAWN_PATH, .actions = &in, .n_actions = 1 };
+	want("a reader", ul_spawn(&sp) > 0, 1);
+	want("a send once there is room", ul_call(NR_sendto, ul_imm(s), ul_in("x", 1), ul_imm(1), ul_imm(0), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 1);
+	want("wait4", wait_for(-1, &status, 0) > 0, 1);
+
+	l = ul_call(NR_socket, ul_imm(1), ul_imm(1), ul_imm(0));
+	want("bind", ul_call(NR_bind, ul_imm(l), ul_in(&b, sizeof(b)), ul_imm(sizeof(b))), 0);
+	want("listen", ul_call(NR_listen, ul_imm(l), ul_imm(0)), 0);
+	c = ul_call(NR_socket, ul_imm(1), ul_imm(1), ul_imm(0));
+	want("connect", ul_call(NR_connect, ul_imm(c), ul_in(&b, sizeof(b)), ul_imm(sizeof(b))), 0);
+	c = ul_call(NR_socket, ul_imm(1), ul_imm(1), ul_imm(0));
+	want("SO_SNDTIMEO", ul_call(NR_setsockopt, ul_imm(c), ul_imm(1), ul_imm(21), ul_in(tv, 16), ul_imm(16)), 0);
+	t = now_ms();
+	want("a connect that times out", ul_call(NR_connect, ul_imm(c), ul_in(&b, sizeof(b)), ul_imm(sizeof(b))), -L_EAGAIN);
+	t = now_ms() - t;
+	want("after its time", t >= 195 && t < 1500, 1);
+	return done("unixfull");
+}
+
+/* Calls on a blocking socket that Linux answers at once. */
+static int do_atonce(void)
+{
+	int s = ul_call(NR_socket, ul_imm(2), ul_imm(2), ul_imm(0)), t = ul_call(NR_socket, ul_imm(2), ul_imm(1), ul_imm(0));
+	char buf[64];
+
+	want("accept on a UDP socket", ul_call(NR_accept4, ul_imm(s), ul_imm(0), ul_imm(0), ul_imm(0)), -L_EOPNOTSUPP);
+	want("accept without listen", ul_call(NR_accept4, ul_imm(t), ul_imm(0), ul_imm(0), ul_imm(0)), -L_EINVAL);
+	want("MSG_ERRQUEUE", ul_call(NR_recvfrom, ul_imm(s), ul_out(buf, sizeof(buf)), ul_imm(sizeof(buf)), ul_imm(0x2000), ul_imm(0), ul_imm(0)), -L_EAGAIN);
+	return done("atonce");
 }
 
 /*
@@ -426,6 +532,12 @@ int main(int argc, char **argv)
 		int status, pid = ul_spawn(&sp);
 		return wait_for(pid, &status, 0) != pid || status;
 	}
+	if (!strcmp(mode, "reconnect"))
+		return do_reconnect();
+	if (!strcmp(mode, "unixfull"))
+		return do_unixfull();
+	if (!strcmp(mode, "atonce"))
+		return do_atonce();
 	if (!strcmp(mode, "sockopts"))
 		return do_sockopts();
 	if (!strcmp(mode, "cred")) {

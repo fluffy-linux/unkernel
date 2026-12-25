@@ -671,6 +671,9 @@ async function linuxChecks() {
 	console.log(`ok   its worker gone ${(await until(quiet, 2000, "the killed program's worker to end")).toFixed(0)} ms after the guest saw it exit`);
 	for (const [mode, what] of [
 		["blocked", "wait4 in a program that started with SIGCHLD blocked"],
+		["reconnect", "connect again on the same socket, after a refusal and after a signal"],
+		["unixfull", "Unix sockets with a full queue: timeouts, a signal, room again"],
+		["atonce", "accept and recvfrom calls that do not wait"],
 	]) await check(`linux: ${what}`, `timeout -s KILL 15 ${linux} ${mode}`, { stdout: `${mode} ok\n`, code: 0 });
 	await check("linux: socket options that would reach beyond the call's buffers", `/root/work/sockclient ${linux} filter sockopts`, { stdout: "sockopts ok\n", code: 0 });
 	await check("linux: calls that are not done, arguments that do not fit, kwwasi's own descriptors", `${linux} refused`, { stdout: "refused ok\n", code: 0 });

@@ -1240,13 +1240,30 @@ static int64_t sock_timeout(int fd, int opt)
 	return tv.tv_sec > INT32_MAX ? -1 : tv.tv_sec * 1000000000ll + tv.tv_usec * 1000ll;
 }
 
-/* Wait for a blocking socket: 0 to try again, else the call's -errno (`late` once its time is up). */
-static long sock_wait(int fd, short events, int opt, int late)
+/* When a call that begins to wait now has to end for that timeout (mono_ns()), 0 for never. */
+static int64_t sock_end(int fd, int opt)
+{
+	int64_t ns = sock_timeout(fd, opt);
+
+	return ns < 0 ? 0 : mono_ns() + ns;
+}
+
+/*
+ * Wait for a blocking socket: 0 to try again, else the call's -errno
+ * (`late` once it is `end`, sock_end()'s). `blind`: for what poll() does
+ * not tell, a Unix socket's receiver whose queue is full; try again in
+ * 10 ms.
+ */
+static long sock_wait(int fd, short events, int64_t end, int late, int blind)
 {
 	struct pollfd p[3] = { { .fd = fd, .events = events } };
-	int k = wait_fds(p, 1, sock_timeout(fd, opt));
+	int64_t left = end ? end - mono_ns() : -1;
+	int nap = blind && (!end || left > 10000000), k;
 
-	return k > 0 ? 0 : k ? k : -late;
+	if (end && left <= 0)
+		return -late;
+	k = wait_fds(p, !blind, nap ? 10000000 : left);
+	return k > 0 || (!k && nap) ? 0 : k ? k : -late;
 }
 
 static int blocking(int fd)
@@ -1254,6 +1271,15 @@ static int blocking(int fd)
 	int fl = fcntl(fd, F_GETFL);
 
 	return fl >= 0 && !(fl & O_NONBLOCK);
+}
+
+/* Does accept() wait on it? On any other descriptor it fails at once. */
+static int listening(int fd)
+{
+	int on = 0;
+	socklen_t n = sizeof(on);
+
+	return !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &on, &n) && on;
 }
 
 /* A system call's result as the kernel gives it (-errno). */
@@ -1267,30 +1293,35 @@ static long do_connect(int fd, const void *addr, socklen_t n)
 {
 	int fl = fcntl(fd, F_GETFL), err = 0;
 	socklen_t en = sizeof(err);
+	int64_t end = 0;
 	long r;
 
 	if (fl < 0 || (fl & O_NONBLOCK))
 		return raw(connect(fd, addr, n));
-	for (;;) {
+	for (int first = 1;; first = 0) {
 		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 		r = raw(connect(fd, addr, n));
 		fcntl(fd, F_SETFL, fl);
 		if (r != -EAGAIN)
 			break;
-		/* A Unix socket whose backlog is full, which no poll() reports. */
-		struct pollfd p[2];
-		int k = wait_fds(p, 0, 10000000);
-
-		if (k < 0)
-			return k;
+		/* A Unix socket whose backlog is full. */
+		if (first)
+			end = sock_end(fd, SO_SNDTIMEO);
+		r = sock_wait(fd, 0, end, EAGAIN, 1);
+		if (r)
+			return r;
 	}
-	if (r != -EINPROGRESS)
+	/* EALREADY: begun by a call that a signal or its timeout ended. */
+	if (r != -EINPROGRESS && r != -EALREADY)
 		return r;
-	r = sock_wait(fd, POLLOUT, SO_SNDTIMEO, EINPROGRESS);
+	r = sock_wait(fd, POLLOUT, sock_end(fd, SO_SNDTIMEO), -r, 0);
 	if (r)
 		return r;
 	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &en) < 0)
 		return -errno;
+	/* A blocking connect() that fails leaves the socket ready for another; this one, begun as a nonblocking one, would fail the next too. */
+	if (err)
+		connect(fd, &(struct sockaddr){ .sa_family = AF_UNSPEC }, sizeof(struct sockaddr));
 	return -err;
 }
 
@@ -1458,8 +1489,8 @@ static int do_syscall(struct req *r, struct buf *out)
 		break;
 	case SYS_accept4:
 		ret = 0;
-		if (blocking(fd))
-			ret = sock_wait(fd, POLLIN, SO_RCVTIMEO, EAGAIN);
+		if (blocking(fd) && listening(fd))
+			ret = sock_wait(fd, POLLIN, sock_end(fd, SO_RCVTIMEO), EAGAIN, 0);
 		if (!ret)
 			ret = raw(syscall(SYS_accept4, fd, v[1], v[2], v[3]));
 		break;
@@ -1468,13 +1499,18 @@ static int do_syscall(struct req *r, struct buf *out)
 		v[3] &= ~(uint64_t)MSG_ZEROCOPY; /* on a socket inherited with SO_ZEROCOPY: see SYS_setsockopt */
 		/* fallthrough */
 	case SYS_recvfrom: {
-		int once = (v[3] & MSG_DONTWAIT) || !blocking(fd), send = nr == SYS_sendto;
+		int send = nr == SYS_sendto;
+		/* The error queue and urgent data are not waited for, on a blocking socket either. */
+		int once = (v[3] & (send ? MSG_DONTWAIT : MSG_DONTWAIT | MSG_ERRQUEUE | MSG_OOB)) || !blocking(fd);
+		int64_t end = 0;
 
-		for (;;) {
+		for (int first = 1;; first = 0) {
 			ret = raw(syscall(nr, fd, v[1], v[2], v[3] | MSG_DONTWAIT, v[4], v[5]));
 			if (ret != -EAGAIN || once)
 				break;
-			ret = sock_wait(fd, send ? POLLOUT : POLLIN, send ? SO_SNDTIMEO : SO_RCVTIMEO, EAGAIN);
+			if (first)
+				end = sock_end(fd, send ? SO_SNDTIMEO : SO_RCVTIMEO);
+			ret = sock_wait(fd, send ? POLLOUT : POLLIN, end, EAGAIN, send && !first);
 			if (ret)
 				break;
 		}
