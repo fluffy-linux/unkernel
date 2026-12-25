@@ -236,7 +236,11 @@ var thread_start_cpu = std.atomic.Value(u32).init(0);
 fn startReader() void {
     thread_start_cpu.store(@intCast(clockNs(3) / 1000), .seq_cst);
     _ = work(10, 1);
+    while (spawned.load(.seq_cst) == 0) sleepMs(1);
 }
+/// std.Thread.spawn() (0.16) stores the thread's id after it started it, over
+/// the 0 of one that has ended already, for which join() then waits forever.
+var spawned = std.atomic.Value(u32).init(0);
 
 // std.Thread.spawn() aligns its thread's stack, TLS and atomics relative to
 // the start of a byte allocation, so that start must be aligned: each spawn
@@ -340,6 +344,7 @@ pub fn main() void {
         const p0 = clockNs(2) / 1_000_000;
         const m0 = clockNs(3) / 1_000_000;
         const t = std.Thread.spawn(cfg, startReader, .{}) catch fail("spawn", .{});
+        spawned.store(1, .seq_cst);
         t.join();
         print("process {d} ms, main {d} ms at the start; the thread {d} ms at its start; process {d} ms after the join\n", .{ p0, m0, thread_start_cpu.load(.seq_cst) / 1000, clockNs(2) / 1_000_000 });
     } else {
