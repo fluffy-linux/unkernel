@@ -11,7 +11,7 @@
  * becomes it: the program's system calls are this process's, direct calls
  * from the program into the kernel, and its exit status or fatal signal is
  * this process's. The device exists only where the host offers it (the
- * SDK's wasmPrograms, the CLI's --wasm-programs; one CPU, no worker mode).
+ * SDK's wasmPrograms, the CLI's --wasm-programs).
  *
  * This is the smallest carrier, for tests and as an example; it is in no
  * image. kwwasi.c is what runs WASI programs: with KWWASI_RUN=direct it

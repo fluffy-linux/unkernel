@@ -34,8 +34,8 @@ calls.
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/configs/kw_defconfig  | 296 ++++++++++++++++++++++++++++++++
- arch/wasm/configs/kw_smp.config |  51 ++++++
- 2 files changed, 347 insertions(+)
+ arch/wasm/configs/kw_smp.config |  49 ++++++
+ 2 files changed, 345 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -344,15 +344,13 @@ diff --git a/arch/wasm/configs/kw_smp.config b/arch/wasm/configs/kw_smp.config
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_smp.config
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,49 @@
 +# unkernel SMP build: merged over kw_defconfig (make kw_defconfig kw_smp.config).
 +# One wasm instance per CPU on a shared memory; see arch/wasm/Kconfig, SMP.
 +CONFIG_SMP=y
 +CONFIG_NR_CPUS=16
 +# One per CPU: the reserve of kwemu's caches (arch/wasm/mm/tlb.c)
 +CONFIG_CMA_AREAS=16
-+# Its programs run in the one CPU's thread
-+# CONFIG_KWPROG is not set
 +
 +# A Kubernetes node (k3s refuses to start without cpuset, which needs SMP),
 +# so only this kernel pays for it (+128 KB gzip, 8 bytes of struct page per

@@ -38,7 +38,9 @@
 ;;  16384  a struct stat, or another small result ($ST)
 ;;  20480  a message, or readlink's result ($TX; the longest is under 17 KiB)
 (module
-  (import "kernel" "memory" (memory $k 1))
+  ;; The kernel's, whose size never changes. prog.ts makes this import a shared
+  ;; memory's (the SMP kernel's): one bit of its limits.
+  (import "kernel" "memory" (memory $k 1 65536))
   (import "prog" "memory" (memory $p 0))
   ;; [0, 256): a Linux errno's WASI one (prog.ts fills it). Every shim has the same one.
   (import "own" "memory" (memory $own 1))

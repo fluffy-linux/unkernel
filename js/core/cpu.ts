@@ -12,7 +12,9 @@
 // CPU shares, console-ring.ts), panic text (posted to CPU 0's host), and
 // kwemu's JIT tier: this CPU's kwemu compiles what it
 // finds hot into this instance's own function table (jit.ts), whose
-// counters it mirrors for CPU 0's stats(). The one device call it serves is
+// counters it mirrors for CPU 0's stats(), and the WebAssembly programs of
+// the tasks here (prog.ts), whose compiled modules CPU 0's host sends (the one
+// message after the first). The one device call it serves is
 // kwblk's submit, for reads of disks that its platform can read on this
 // thread (block.ts, F_ANY_CPU; CpuHooks); it hands the rest back to the
 // kernel, which sends them to CPU 0. Its idle blocks the thread in
@@ -24,6 +26,8 @@
 import { DirectBlocks, type DirectDisk, type DirectReader, type DirectReadSpec } from "./block.ts";
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
+import { ProgRunner, type TaskStack } from "./prog.ts";
+import type { Compiled } from "./wasi-exec.ts";
 import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
@@ -122,7 +126,14 @@ export interface CpuInit {
 	blocks?: DirectDisk[];
 	/** Where this CPU counts those reads (DIRECT_COUNTER_WORDS on a SharedArrayBuffer), for CPU 0's stats. */
 	blockCounters?: Float64Array;
+	/** WebAssembly programs may run here (KernelConfig.wasmPrograms): PROG_COUNTER_WORDS on a SharedArrayBuffer. */
+	progCounters?: Int32Array;
 }
+
+/** From CPU 0's host to a running CPU, which gets it when the kernel next yields to its host there. */
+export type CpuDown =
+	/** The module of a program that will run there (ProgRunner.give()). */
+	{ t: "prog"; id: number; compiled: Compiled };
 
 /** What the platform's CPU entry adds (Node: cpu-entry.ts). */
 export interface CpuHooks {
@@ -145,12 +156,16 @@ export type CpuMessage =
 /** CPU 0's handle on a started CPU (Platform.spawnCpu). */
 export interface CpuEndpoint {
 	listen(h: { message: (msg: CpuMessage) => void; error: (e: unknown) => void }): void;
+	/** After CpuInit, which spawnCpu() sends. */
+	post(msg: CpuDown): void;
 	terminate(): void;
 }
 
 /** This CPU's way to CPU 0's host. */
 export interface CpuPort {
 	post(msg: CpuMessage, transfer?: ArrayBuffer[]): void;
+	/** Call `h` for each message after the first, those that came before too. */
+	listen(h: (msg: CpuDown) => void): void;
 }
 
 /**
@@ -259,8 +274,9 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	const postBatch = (b: ConsoleBatch) => port.post({ t: "out", seq: b.seq, bytes: b.bytes }, [b.bytes.buffer as ArrayBuffer]);
 	let exited = false;
 	let retFromFork!: (prev: bigint, next: bigint) => Promise<unknown>;
-	const trap = (e: unknown) => {
+	const trap = (e: unknown, stack?: TaskStack) => {
 		if (exited || e === STACK_DROPPED) return;
+		if (stack && prog.stackEnded(stack, e, false, trap)) return;
 		exited = true;
 		port.post({ t: "trap", error: `CPU ${cpu}: ${errorText(e)}` });
 		stopCpu0();
@@ -332,16 +348,29 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		enabled: init.jit, memory: () => memory, memory64: () => init.memory64, mirror: init.jitMirror,
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
 	});
+	const prog = new ProgRunner({ memory: () => memory, log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }), counters: init.progCounters });
+	port.listen((m) => prog.give(m.id, m.compiled));
+	const stacks = new Map<bigint, TaskStack>();
+	/** The kernel runs nothing on `task`'s stack here any more. */
+	const stackDone = (task: bigint) => {
+		const stack = stacks.get(task);
+		if (!stack) return;
+		stack.dropped = true;
+		stacks.delete(task);
+		prog.countStacks(stacks.size);
+	};
 	const unkernel: Record<string, unknown> = {
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		wasm_cpu_count: (): number => init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs
 		...jit.imports(),
+		...prog.imports(),
 		// kwblk on this CPU: reads of F_ANY_CPU disks, served here; anything
 		// else goes back to the kernel, which hands it to CPU 0.
 		wasm_driver_block_submit: (req: bigint): number => blocks.submit(dv(), u8(), req, (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` })),
 		// A task started on a fresh stack on another CPU: its old one here never runs again.
 		wasm_stack_drop(task: bigint): void {
+			stackDone(task);
 			dropStack(resumers, task);
 		},
 		wasm_dump_stacktrace(buf: bigint, max: bigint): void {
@@ -353,11 +382,16 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		// (JSPI) Park prev, run next, as on CPU 0 (kernel.ts), with this thread's stacks.
 		wasm_switch_to: new WebAssembly.Suspending((prev: bigint, next: bigint, isNew: unknown, prevDead: unknown) => {
 			if (exited) return never();
+			if (prevDead) stackDone(prev);
 			const parked = prevDead ? stackDropped() : new Promise<bigint>((r) => resumers.set(prev, r));
 			if (isNew) {
+				stackDone(next);
 				dropStack(resumers, next);
+				const stack: TaskStack = { task: next };
+				stacks.set(next, stack);
+				prog.countStacks(stacks.size);
 				queueMicrotask(() => {
-					retFromFork(prev, next).then(() => trap(new Error("task returned from ret_from_fork")), trap);
+					retFromFork(prev, next).then(() => trap(new Error("task returned from ret_from_fork")), (e) => trap(e, stack));
 				});
 			} else {
 				const resume = resumers.get(next);
@@ -396,6 +430,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		return;
 	}
 	jit.attach(ex);
+	prog.attach(ex);
 	retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as typeof retFromFork;
 	const entry = WebAssembly.promising(ex[entryName] as (idle: bigint) => unknown);
 	let idle = init.idle;

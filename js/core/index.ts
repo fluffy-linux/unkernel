@@ -90,6 +90,7 @@ export { FAKE_LOOPBACK_CHAR, FAKE_LOOPBACK_SERVICE, FakeGattCentral, GATT_PROP_B
 export type { FakeCharacteristic, FakeDescriptor, FakeGattCall, FakePeripheral, FakeService, GattCentral, GattCharacteristicInfo, GattConnection, GattDescriptorInfo, GattDeviceInfo, GattErrorKind, GattPath, GattServiceInfo } from "./bluetooth-gatt.ts";
 export { IRQ_USB, USB_DEFAULT_PORTS, USB_MAX_PORTS, USB_PROTECTED_CLASSES, UsbDevice, UsbHost, deriveSpeed, filterConfig, parseConfig } from "./usb.ts";
 export type { Usb, UsbAttachOptions, UsbBackend, UsbBackendInfo, UsbConfigInfo, UsbControlSetup, UsbDeviceKey, UsbDeviceStats, UsbEndpointInfo, UsbInResult, UsbIsoInResult, UsbIsoOutResult, UsbOption, UsbOutResult, UsbPhase, UsbPortState, UsbSnapshot, UsbSpeed, UsbStats, UsbTransferStatus } from "./usb.ts";
+export type { ProgStats } from "./prog.ts";
 export { FakeUsbBackend } from "./usb-fake.ts";
 export type { FakeUsbCall, FakeUsbOptions } from "./usb-fake.ts";
 export { WorkerKernel } from "./worker-host.ts";

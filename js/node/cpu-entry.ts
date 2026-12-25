@@ -5,13 +5,13 @@
 // that name a file descriptor itself (block.ts, F_ANY_CPU).
 
 import { parentPort } from "node:worker_threads";
-import { runCpu, type CpuInit } from "../core/cpu.ts";
+import { runCpu, type CpuDown, type CpuInit } from "../core/cpu.ts";
 import { readFd } from "./fd-read.ts";
 
 const port = parentPort;
 if (!port) throw new Error("unkernel: a CPU runs only in a worker thread (cpu.ts)");
 port.once("message", (init: CpuInit) => {
-	void runCpu(init, { post: (msg, transfer) => port.postMessage(msg, transfer) }, {
+	void runCpu(init, { post: (msg, transfer) => port.postMessage(msg, transfer), listen: (h) => port.on("message", (m: CpuDown) => h(m)) }, {
 		openDirectRead: (spec) => (spec.kind === "fd" ? (off, views) => readFd(spec.fd, off, views) : undefined),
 	});
 });

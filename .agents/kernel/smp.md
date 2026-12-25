@@ -501,6 +501,40 @@ that moves starts afresh on the new CPU), so nothing compiled on one CPU is
 reachable from another. The atomics build makes exclusives, LSE and
 barriers atomic (a64/isa.md, Exclusives).
 
+## Programs on their task's stack
+
+kwprog (js.md, Programs on their task's stack; the top of
+`arch/wasm/kernel/kwprog.c`):
+
+- The program's instance and stack are in its CPU's host thread, so the task
+  stays there until it exits: `kw_stay_schedule()` and
+  `kw_exit_to_user_move()` never let it go (`kw_prog_held()`).
+  `sched_setaffinity()` to a mask without its CPU fails with EBUSY; a cpuset's
+  mask is recorded and has no effect on it. An affinity change that comes
+  between the start on a CPU and the hold moves the task first and starts
+  again (`kw_prog_hold()`, under `pi_lock`).
+- While it computes, its CPU takes no interrupt before the next system call or
+  `kw_prog_poll()`, which the host's rewrite of the module makes it call about
+  every 0.15 ms (js.md). `kw_prog_leave()` marks the CPU lazy for TLB flushes
+  (MM) and idle for RCU, so neither waits even for that: a module written to
+  hold the CPU can poll tens of milliseconds late. The marks cost
+  0.01-0.08 µs a system call. A missed flush cannot matter
+  meanwhile: the program reaches the kernel's memory only through the shim,
+  by the window's kernel address, and the window's pages are pinned;
+  `kw_prog_return()` flushes everything before the kernel uses the mm.
+- What needs that CPU itself waits for the poll: `smp_call_function()`,
+  stoppers (a move to or from it), `work_on_cpu()`, `lru_add_drain_all()`
+  (`drop_caches`), its timers, softirqs and other tasks, and on CPU 0 every
+  device and `kw_host_call()`. That cannot deadlock, since a program waits for
+  nothing outside its calls. Beside a program that computes on the other of
+  2 CPUs (median / longest, ms; beside an arm64 process that computes in
+  brackets; 2026-12-25, Ryzen 9 9950X3D, Node 24.22.1, inline and worker
+  mode, load 30-55 from other work): a flush of its address space 0.01-0.04 /
+  1.2 (0.02-0.05 / 5.6), `drop_caches` 0.14-0.26 / 3.3 (0.13-0.20 / 1.5), a
+  task's move onto that CPU 0.06-0.14 / 15 (0.06-1.7 / 18), `/bin/true` there
+  from fork to exit 6.8-7.0 / 15 (6.9-7.1 / 18; the scheduler's slices), an
+  RCU grace period 17-18 / 21, as without either.
+
 ## Costs
 
 2026-11-16, i7-10700K, Node 24, interpreter only (riscv64 guest; the
