@@ -4,6 +4,8 @@
 ;; test/wasm-programs.ts: each function returns a number that comes out the
 ;; same whether or not the module was rewritten (js/core/prog-preempt.ts).
 ;; _start stores them all from address 1024 on and writes them to stdout.
+;; Newer engines (V8 16) refuse a module with old and new exception instructions,
+;; so test/wasm-programs.ts leaves out what is between @legacy and @end.
 (module
   (type $f (func (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
@@ -34,10 +36,12 @@
   (func $thrower (param $n i32) (if (i32.rem_u (local.get $n) (i32.const 3)) (then (throw $e (local.get $n)))))
   (func $legacy (export "legacy") (result i32) (local $i i32) (local $sum i32)
     (loop $l
+      ;;@legacy
       (try
         (do (call $thrower (local.get $i)) (local.set $sum (i32.add (local.get $sum) (i32.const 7))))
         (catch $e (local.set $sum (i32.add (local.get $sum)))
           (try (do (try (do (call $thrower (local.get $i))) (delegate 0))) (catch_all (local.set $sum (i32.mul (local.get $sum) (i32.const 3)))))))
+      ;;@end
       (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 3000))))
     (local.get $sum))
   (func $exnref (export "exnref") (result i32) (local $i i32) (local $sum i32)

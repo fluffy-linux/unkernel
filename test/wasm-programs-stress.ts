@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attacks } from "./wasi/attacks.ts";
+import { browser } from "./wasi/engines.ts";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance, type Pty } from "../js/node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -149,10 +150,12 @@ try {
 		clean("the killed ones", before, await left());
 
 		before = await left();
-		await check("200 at a time, all waiting, then all going on",
-			"mkfifo /tmp/p; exec 5<> /tmp/p; i=0; while [ $i -lt 200 ]; do $W/calls.wasm copy 1 < /tmp/p > /tmp/o.$i & i=$((i+1)); done; sleep 2; pidof calls.wasm | wc -w; head -c 4000 /dev/zero | tr '\\0' x >&5; sleep 0.5; " +
-			"cat /tmp/o.* | wc -c; exec 5>&-; kill -9 $(jobs -p) 2> /dev/null; wait; rm /tmp/p /tmp/o.*", "200\n4000\n");
-		clean("200 at a time", before, await left());
+		// Chromium has address space for 125 memories in a process, the kernel's one of them.
+		const many = browser === "chromium" ? 100 : 200;
+		await check(`${many} at a time, all waiting, then all going on`,
+			`mkfifo /tmp/p; exec 5<> /tmp/p; i=0; while [ $i -lt ${many} ]; do $W/calls.wasm copy 1 < /tmp/p > /tmp/o.$i & i=$((i+1)); done; sleep 2; pidof calls.wasm | wc -w; head -c 4000 /dev/zero | tr '\\0' x >&5; sleep 0.5; ` +
+			"cat /tmp/o.* | wc -c; exec 5>&-; kill -9 $(jobs -p) 2> /dev/null; wait; rm /tmp/p /tmp/o.*", `${many}\n4000\n`);
+		clean(`${many} at a time`, before, await left());
 		// Each of these has up to 4 GiB, of which it writes a byte in every 64 KiB.
 		before = await left();
 		await check("memories of 4 GiB, five at a time", "for i in 1 2 3 4 5; do $W/hostile.wasm max & done; wait", "65536 pages\n".repeat(5));

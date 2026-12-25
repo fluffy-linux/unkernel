@@ -50,6 +50,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createKernel, nodeFs, serveWasiPrograms, type VsockConnection } from "../js/node.ts";
 import { wasiErrno } from "../js/core/wasi-program.ts";
+import { browser, TRAP } from "./wasi/engines.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const worker = process.argv.includes("--worker");
@@ -164,7 +165,7 @@ try {
 	await check("preview 0 (wasi_unstable): fd_seek's whence, filestat, poll_oneoff", "cd / && /root/work/p0.wasm", { stdout: "p0 ok\n", code: 0 });
 	await socketChecks();
 	await threadChecks();
-	await check("trap", "/root/work/trap.wasm", { stdout: "before trap\n", stderr: /wasm trap: unreachable/, code: 134 });
+	await check("trap", "/root/work/trap.wasm", { stdout: "before trap\n", stderr: new RegExp(TRAP.unreachable), code: 134 });
 	await check("not a module", "printf '\\0asm\\1\\0\\0\\0xx' > /tmp/w/bad.wasm && chmod +x /tmp/w/bad.wasm && /tmp/w/bad.wasm",
 		{ stderr: /not a valid WebAssembly module/, code: 126, worker: "later" });
 	// A module with a 64-bit memory of its own and an empty _start.
@@ -430,13 +431,16 @@ async function clockChecks() {
 			"clock 4: time EINVAL, res EINVAL, poll EINVAL\nclock 999: time EINVAL, res EINVAL, poll EINVAL\n",
 		code: 0,
 	});
-	const cpu = await sh("/root/work/clock.wasm cpu");
-	const c = /^start (\d+) (\d+)\ncompute (\d+) (\d+)\nsleep (\d+) (\d+)\n$/.exec(cpu.stdout)?.slice(1).map(Number);
-	if (c && c[0]! < 50 && c[1]! < 50 && c[2]! >= 150 && c[3]! >= 150 && c[4]! < 30 && c[5]! < 30)
-		console.log(`ok   clocks: CPU time (process, thread ms): ${c[0]}, ${c[1]} at the start, ${c[2]}, ${c[3]} over 300 ms computing, ${c[4]}, ${c[5]} over a 300 ms sleep`);
+	if (browser && !direct) skip("clocks: CPU time", "a browser tells no thread its CPU time: it is the time since the start");
 	else {
-		failed++;
-		console.log(`FAIL clocks: CPU time: ${JSON.stringify(cpu.stdout)} ${JSON.stringify(cpu.stderr)}`);
+		const cpu = await sh("/root/work/clock.wasm cpu");
+		const c = /^start (\d+) (\d+)\ncompute (\d+) (\d+)\nsleep (\d+) (\d+)\n$/.exec(cpu.stdout)?.slice(1).map(Number);
+		if (c && c[0]! < 50 && c[1]! < 50 && c[2]! >= 150 && c[3]! >= 150 && c[4]! < 30 && c[5]! < 30)
+			console.log(`ok   clocks: CPU time (process, thread ms): ${c[0]}, ${c[1]} at the start, ${c[2]}, ${c[3]} over 300 ms computing, ${c[4]}, ${c[5]} over a 300 ms sleep`);
+		else {
+			failed++;
+			console.log(`FAIL clocks: CPU time: ${JSON.stringify(cpu.stdout)} ${JSON.stringify(cpu.stderr)}`);
+		}
 	}
 	const abs = await sh("/root/work/clock.wasm abs 100");
 	const a = /^realtime ok (\d+)\nmonotonic ok (\d+)\n$/.exec(abs.stdout)?.slice(1).map(Number);
@@ -505,7 +509,7 @@ async function threadChecks() {
 	await check("threads: one blocked reading stdin while four do file calls", "cd / && (sleep 2; echo late) | /root/work/threads.wasm stdin 4",
 		{ stdout: "4 threads did their file calls; the stdin reader still waited\nstdin: late\n", code: 0, worker: true });
 	await check("threads: proc_exit in a thread ends the program", "/root/work/threads.wasm exit", { stdout: "", code: 7, worker: true });
-	await check("threads: a trap in a thread ends the program", "/root/work/threads.wasm trap", { stderr: /wasm trap: unreachable \(in thread \d+\)/, code: 134, worker: true });
+	await check("threads: a trap in a thread ends the program", "/root/work/threads.wasm trap", { stderr: new RegExp(`${TRAP.unreachable} \\(in thread \\d+\\)`), code: 134, worker: true });
 	await until(quiet, 2000, "no program and no thread");
 	await check("threads: three computing in the background", "/root/work/threads.wasm spin 3 >/dev/null 2>&1 & echo $! > /tmp/w/spin.pid", { code: 0, worker: "later" });
 	await until(() => wasi.stats.threads === 3, 10000, "three threads running");
@@ -534,13 +538,16 @@ async function threadCpuChecks() {
 			console.log(`FAIL ${name}\n  stdout: ${JSON.stringify(r.stdout)}\n  stderr: ${JSON.stringify(r.stderr)}\n  exit: ${r.exitCode}`);
 		}
 	};
-	await judge("threads: waiting threads are not counted", "/root/work/threads.wasm cpuidle",
-		/^process cpu grew (\d+) ms in 400 ms/, ([ms]) => ms! < 40);
-	await judge("threads: the process CPU clock counts every thread's (waiting after computing without calls, then joined)", "/root/work/threads.wasm cpu 3",
-		/^process cpu grew (\d+) ms while they waited, (\d+)% of .*; (\d+) ms after the joins, (\d+)%/,
-		([, mid, , end]) => mid! >= 75 && mid! <= 125 && end! >= 75 && end! <= 125);
-	await judge("threads: the process CPU clock while two threads compute without calls", "/root/work/threads.wasm cpulive 2",
-		/^process cpu grew (\d+) ms in (\d+) ms of wall time, ([\d.]+) x, (\d+) of 10/, ([, , rate, steps]) => rate! >= 1.2 && rate! <= 2.3 && steps! >= 9);
+	if (browser) skip("threads: the process CPU clock (3 checks)", "a browser tells no thread its CPU time: it is the time since the start");
+	else {
+		await judge("threads: waiting threads are not counted", "/root/work/threads.wasm cpuidle",
+			/^process cpu grew (\d+) ms in 400 ms/, ([ms]) => ms! < 40);
+		await judge("threads: the process CPU clock counts every thread's (waiting after computing without calls, then joined)", "/root/work/threads.wasm cpu 3",
+			/^process cpu grew (\d+) ms while they waited, (\d+)% of .*; (\d+) ms after the joins, (\d+)%/,
+			([, mid, , end]) => mid! >= 75 && mid! <= 125 && end! >= 75 && end! <= 125);
+		await judge("threads: the process CPU clock while two threads compute without calls", "/root/work/threads.wasm cpulive 2",
+			/^process cpu grew (\d+) ms in (\d+) ms of wall time, ([\d.]+) x, (\d+) of 10/, ([, , rate, steps]) => rate! >= 1.2 && rate! <= 2.3 && steps! >= 9);
+	}
 	// The workers of programs that ended (idle now, each having computed for 300 ms or more) run the next: its clocks start from its own start.
 	await until(() => wasi.stats.idle >= 2, 2000, "two idle workers");
 	await judge("threads: a program on reused workers starts from 0", "/root/work/threads.wasm cpustart",

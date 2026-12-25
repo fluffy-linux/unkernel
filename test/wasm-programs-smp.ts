@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createKernel, nodeFs, type KernelInstance } from "../js/node.ts";
+import { TRAP } from "./wasi/engines.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
@@ -91,7 +92,7 @@ try {
 	await check("a program on each CPU", `${each} taskset -c $c $P $W/hello.wasm on $c | sed -n 3p; done`, all.map((c) => `argv[2]=${c}\n`).join(""));
 	await check("... stays there", `${each} taskset -c $c $P $W/prog.wasm spin 200 & sleep 0.1; [ $(cpu $!) = $c ] || echo $c: $(cpu $!); wait $!; echo $?; done`, "0\n".repeat(cpus));
 	await check("... traps, and ends alone", `${each} taskset -c $c $P $W/prog.wasm oob; echo $?; taskset -c $c $P $W/prog.wasm deep stat /etc/hostname; echo $?; done`,
-		"kwwasi: /root/w/prog.wasm: wasm trap: memory access out of bounds\n134\nkwwasi: /root/w/prog.wasm: Maximum call stack size exceeded\n134\n".repeat(cpus));
+		`kwwasi: /root/w/prog.wasm: ${TRAP.bounds}\n134\nkwwasi: /root/w/prog.wasm: ${TRAP.stack}\n134\n`.repeat(cpus));
 	await check("... copies more than its window", `head -c 3000000 /dev/urandom > /tmp/big; ${each} taskset -c $c $P $W/calls.wasm copy 4000000 < /tmp/big | cmp - /tmp/big || echo $c; done`, "");
 	await check("on every CPU at once, with system calls and reschedules", `${each} for i in 1 2 3; do taskset -c $c $P $W/calls.wasm stat 200000 /etc/hostname & done; done; wait; echo done`, "done\n");
 	const spread = await check("as many as there are CPUs, placed by the scheduler",

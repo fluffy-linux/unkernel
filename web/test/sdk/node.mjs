@@ -4,19 +4,21 @@
 // (page.ts): what those tests use of it, so that they run there as they are
 // (run.mjs, which puts this in js/node.ts's place). A stat is as of the last
 // answer of the page, at most a few ms old.
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { launch } from "./launch.mjs";
 
 const page = await launch();
 const vms = [], servers = [];
+/** The last close() of a listener or a server. */
+let closing = Promise.resolve();
 const b64 = (b) => Buffer.from(b).toString("base64");
 const unb64 = (s) => new Uint8Array(Buffer.from(s, "base64"));
 
 async function call(name, ...args) {
 	const r = JSON.parse(await page.evaluate(`kwCall(${JSON.stringify(name)}, ${JSON.stringify(args)})`));
 	r.stats.forEach((s, i) => vms[i] && (vms[i].last = s));
-	r.wasi.forEach((s, i) => servers[i] && (servers[i].stats = s));
+	r.wasi.forEach((s, i) => servers[i] && (servers[i].stats = s)); // servers start one after another
 	for (const e of r.events) {
 		const vm = vms[e.vm];
 		if (e.log !== undefined) vm?.log?.(e.log);
@@ -32,7 +34,8 @@ let polling = false;
 setInterval(() => {
 	if (polling || !vms.length) return;
 	polling = true;
-	call("state").catch(() => {}).finally(() => (polling = false));
+	// A file's age counts for the tests (it is as old as its copy in the page), so a change goes there at once.
+	Promise.all(vms.map((vm) => vm.sync())).then(() => call("state")).catch(() => {}).finally(() => (polling = false));
 }, 5).unref();
 
 const stream = (n) => new ReadableStream({ pull: async (c) => { const v = await call("pull", n); if (v === null) c.close(); else c.enqueue(unb64(v)); } });
@@ -52,7 +55,7 @@ class Vm {
 			listen: (port) => {
 				const l = call("listen", i, port);
 				return {
-					close: () => void l.then((n) => call("closeThing", n)),
+					close: () => void (closing = l.then((n) => call("closeThing", n))),
 					accept: async () => {
 						const n = await call("accept", await l);
 						return n === null ? null : {
@@ -68,9 +71,12 @@ class Vm {
 	stats() { return this.last; }
 	onOutput(f) { this.outputs.add(f); return () => this.outputs.delete(f); }
 	/** The mounted directory's files as they are now. */
-	async sync() {
-		if (!this.dir) return;
-		const now = new Map(readdirSync(this.dir).map((f) => [f, statSync(path.join(this.dir, f))]).filter(([, s]) => s.isFile()));
+	sync() {
+		return this.dir ? (this.syncing = (this.syncing ?? Promise.resolve()).catch(() => {}).then(() => this.#sync())) : Promise.resolve();
+	}
+	async #sync() {
+		if (!existsSync(this.dir)) return;
+		const now = new Map(readdirSync(this.dir, { recursive: true }).map((f) => [f, statSync(path.join(this.dir, f))]).filter(([, s]) => s.isFile()));
 		for (const [f, s] of now) {
 			const id = `${s.ino} ${s.mtimeMs} ${s.size}`;
 			if (this.sent.get(f) === id) continue;
@@ -102,9 +108,10 @@ export function serveWasiPrograms({ vm }, { log, ...opts } = {}) {
 	const s = {
 		stats: { started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, workers: 0, idle: 0, channels: 0, busyMs: 0 },
 		shared: page.sharedMemory && opts.sharedMemory !== false,
-		close: () => void n.then((n) => call("unserve", n)),
+		close: () => void (closing = n.then((n) => call("unserve", n))),
 	};
-	const n = call("serve", vm.i, opts);
+	// The port is free once what listened there has closed.
+	const n = closing.catch(() => {}).then(() => call("serve", vm.i, opts));
 	servers.push(s);
 	return s;
 }

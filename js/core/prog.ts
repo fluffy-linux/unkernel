@@ -32,7 +32,7 @@
 import { compilePreemptible, ENTRY_EXPORT, REFUEL_EXPORT } from "./prog-preempt.ts";
 import { progEnterWasm, progFuelWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
 import { type Compiled, ModuleCache } from "./wasi-exec.ts";
-import { WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-program.ts";
+import { endedBy, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-program.ts";
 import { yieldToEventLoop } from "./wasi.ts";
 
 const ENOENT = -2, ENOEXEC = -8, EAGAIN = -11, ENOMEM = -12, EFAULT = -14, ENODEV = -19, EINVAL = -22, EINPROGRESS = -115;
@@ -290,10 +290,9 @@ export class ProgRunner {
 		if (!prog) return false;
 		if (ended) return true;
 		if (prog.inKernel.value || !this.#fault) return false;
-		const why = `${e instanceof WebAssembly.RuntimeError ? "wasm trap: " : ""}${(e as Error)?.message ?? e}`;
 		// Through a copy: encodeInto() refuses a shared memory's view in browsers.
 		const room = new Uint8Array(Math.min(prog.len, MESSAGE_MAX));
-		const { written } = new TextEncoder().encodeInto(`kwwasi: ${prog.name}: ${why}\n`, room);
+		const { written } = new TextEncoder().encodeInto(`kwwasi: ${prog.name}: ${endedBy(e)}\n`, room);
 		new Uint8Array(this.#opts.memory().buffer).set(room.subarray(0, written), prog.pa);
 		this.#fault(written).then(() => onEnd(new Error("kw_prog_fault returned")), onEnd);
 		return true;

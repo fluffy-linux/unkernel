@@ -282,6 +282,13 @@ const LINUX_TO_WASI: Record<number, number> = {
 	103: 13, 104: 15, 105: 42, 106: 30, 107: 53, 110: 73, 111: 14, 112: 23, 113: 23, 114: 7, 115: 26,
 	116: 72, 122: 19, 125: 11, 130: 62, 131: 56,
 };
+/**
+ * @internal What ended a program that did not exit, for its stderr: the
+ * engine's words, without JavaScriptCore's "(evaluating '…')", which is a
+ * line of this SDK's.
+ */
+export const endedBy = (e: unknown): string =>
+	(e instanceof WebAssembly.RuntimeError ? "wasm trap: " : "") + `${(e as Error)?.message ?? e}`.replace(/ \(evaluating '[^]*'\)$/, "");
 /** @internal A Linux errno as WASI's. */
 export const wasiErrno = (linux: number): number => LINUX_TO_WASI[linux] ?? E.IO;
 
@@ -568,8 +575,7 @@ class Program {
 			this.#exit(0);
 		} catch (e) {
 			if (e instanceof ProcExit) return this.#exit(e.code);
-			const msg = e instanceof WebAssembly.RuntimeError ? `wasm trap: ${e.message}` : `${(e as Error)?.message ?? e}`;
-			this.#exit(134, `kwwasi: ${name}: ${msg}${thread ? ` (in thread ${thread.tid})` : ""}`, true);
+			this.#exit(134, `kwwasi: ${name}: ${endedBy(e)}${thread ? ` (in thread ${thread.tid})` : ""}`, true);
 		}
 	}
 
