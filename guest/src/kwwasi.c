@@ -2250,8 +2250,8 @@ static void tcp_listen(void)
 			exit(126);
 		}
 		s = high(s, 600);
-		if (dup2(s, next++) < 0)
-			die("dup2");
+		if (dup3(s, next++, O_CLOEXEC) < 0)
+			die("dup3");
 		close(s);
 	}
 }

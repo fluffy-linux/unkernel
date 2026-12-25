@@ -413,6 +413,18 @@ static int do_unixfull(void)
 	return done("unixfull");
 }
 
+/* KWWASI_TCPLISTEN's listener (4) is this program's alone, as what it opens itself. */
+static int do_tcplisten(void)
+{
+	const char *sh[] = { "sh", "-c", "[ ! -e /proc/self/fd/4 ]", 0 };
+	uint32_t on = 0, len = 4;
+
+	want("SO_ACCEPTCONN", ul_call(NR_getsockopt, ul_imm(4), ul_imm(1), ul_imm(30), ul_out(&on, 4), ul_inout(&len, 4)), 0);
+	want("a listener", on, 1);
+	want("a child without it", run(sh, (struct ul_spawn){ 0 }, -1), 0);
+	return done("tcplisten");
+}
+
 /* Calls on a blocking socket that Linux answers at once. */
 static int do_atonce(void)
 {
@@ -553,6 +565,8 @@ int main(int argc, char **argv)
 		return do_reconnect();
 	if (!strcmp(mode, "unixfull"))
 		return do_unixfull();
+	if (!strcmp(mode, "tcplisten"))
+		return do_tcplisten();
 	if (!strcmp(mode, "atonce"))
 		return do_atonce();
 	if (!strcmp(mode, "sockopts"))

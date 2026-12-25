@@ -677,6 +677,7 @@ async function linuxChecks() {
 		["longsleep", "a sleep of more than 2^32 ms"],
 	]) await check(`linux: ${what}`, `timeout -s KILL 15 ${linux} ${mode}`, { stdout: `${mode} ok\n`, code: 0 });
 	await check("linux: socket options that would reach beyond the call's buffers", `/root/work/sockclient ${linux} filter sockopts`, { stdout: "sockopts ok\n", code: 0 });
+	await check("linux: a child does not get KWWASI_TCPLISTEN's listener", `KWWASI_TCPLISTEN=127.0.0.1:7013 ${linux} tcplisten`, { stdout: "tcplisten ok\n", code: 0 });
 	await check("linux: calls that are not done, arguments that do not fit, kwwasi's own descriptors", `${linux} refused`, { stdout: "refused ok\n", code: 0 });
 	if (!messages) await check("linux: with threads, one waiting for a child, the main one for a signal", "/root/work/linux-threads.wasm", { stdout: "linux threads ok\n", code: 0 });
 	const bench = await sh(`${linux} bench 3000`);
