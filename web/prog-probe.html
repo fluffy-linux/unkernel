@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (C) 2026 Pooya Parsa <pooya@pi0.io> -->
+<!--
+  /prog-probe.html: can this browser run WebAssembly programs on their task's
+  stack in the kernel (js/core/prog.ts)? Each thing that needs, by itself, on
+  the page's thread, in a worker and in a worker of that one, without a
+  kernel (src/prog-probe.ts).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex">
+<title>unkernel: programs probe</title>
+<style>
+	body { margin: 0; padding: 1rem; background: #000; color: #ddd; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+	h1 { font-size: 1.1rem; color: #fff; margin: 0 0 .5rem; }
+	pre { white-space: pre-wrap; background: #111; padding: .6rem; border-radius: 4px; }
+</style>
+</head>
+<body>
+	<h1>unkernel programs probe</h1>
+	<pre id="report">running...</pre>
+	<script type="module" src="/src/prog-probe.ts"></script>
+</body>
+</html>
