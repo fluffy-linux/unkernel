@@ -16,9 +16,9 @@ and qemu-ui-curses 11.0.3 for aarch64).
 WASI programs on their task's stack in the kernel (experimental; js.md,
 Programs on their task's stack): off by default (`wasmPrograms`,
 `KWWASI_RUN`), with all that kwwasi serves to programs of one thread;
-threaded ones go to kwwasi. `node test/wasi-binfmt.ts --direct` passes but
-for what it skips (about workers), and so do
-`pnpm test:wasm-programs` and `test:wasm-programs-stress`. Lua 5.4.6, SQLite
+threaded ones go to kwwasi. Inline and in worker mode, on 1, 2 and 4 CPUs,
+`pnpm test:wasm-programs-matrix` passes but for what `wasi-binfmt.ts --direct`
+skips (about workers). Lua 5.4.6, SQLite
 3.44.2 (as below) and CPython 3.14.11 behave as through kwwasi. Numbers
 (2026-12-25, x86-64, Node 24.22.1, Alpine, inline, one CPU; kwwasi in the
 same runs in brackets): a stat() 0.29-0.33 µs (11-13), a one-byte write
@@ -26,8 +26,48 @@ same runs in brackets): a stat() 0.29-0.33 µs (11-13), a one-byte write
 in 64 KiB calls 18.3 GB/s reading and 15.8 writing (1.4 and 1.3), in 1 MiB
 calls 17.6 and 15.5 (2.1 and 2.0); start to exit of hello.wasm 0.6 ms;
 CPython `-c pass` 0.04-0.05 s (0.09), importing json, re, argparse, unittest,
-email and http.client 0.59 s (1.02). Open: SMP and worker mode, browsers, threads, signal
-handlers, snapshots while one runs. A guest that runs out of memory may
+email and http.client 0.59 s (1.02). By mode (`--bench` of the matrix,
+2026-12-25, Ryzen 9 9950X3D, Node 24.22.1, load average 5-8, so compare
+within the table only; on the task's stack / kwwasi):
+
+| | stat(), µs | pread() of 16 bytes, µs | write() of 1 byte, µs | read, 64 KiB, GB/s | write, 64 KiB, GB/s |
+| --- | --- | --- | --- | --- | --- |
+| inline, 1 CPU | 0.71 / 14.9 | 0.17 / 12.3 | 0.10 / 12.3 | 21.0 / 1.1 | 15.4 / 1.1 |
+| inline, 2 CPUs | 1.38 / 18.1 | 0.25 / 18.3 | 0.12 / 17.7 | 8.5 / 0.8 | 7.6 / 1.0 |
+| inline, 4 CPUs | 1.35 / 18.3 | 0.25 / 17.9 | 0.12 / 18.0 | 12.8 / 0.9 | 10.5 / 1.0 |
+| worker, 1 CPU | 0.62 / 18.0 | 0.15 / 17.2 | 0.09 / 16.3 | 18.0 / 1.3 | 15.2 / 1.1 |
+| worker, 2 CPUs | 1.31 / 24.6 | 0.24 / 24.6 | 0.12 / 23.9 | 12.1 / 0.9 | 10.2 / 0.8 |
+| worker, 4 CPUs | 1.36 / 24.7 | 0.26 / 24.1 | 0.12 / 24.2 | 12.0 / 0.8 | 10.1 / 0.9 |
+
+Whole programs, on the task's stack / through kwwasi, ms (medians of 7,
+alternating, after one run of each; 2026-12-25, Ryzen 9 9950X3D, Node
+24.22.1, 1 GiB, files on the overlay's tmpfs, load average 4-8):
+
+| | inline, 1 CPU | worker, 1 CPU | worker, 2 CPUs |
+| --- | --- | --- | --- |
+| CPython 3.14 `-c pass` | 12 / 14 | 19 / 31 | 13 / 16 |
+| ... importing 13 stdlib modules | 74 / 96 | 95 / 154 | 79 / 122 |
+| ... walking and reading its stdlib | 19 / 101 | 19 / 140 | 23 / 189 |
+| ... six compute loops | 978 / 800 | 1125 / 853 | 983 / 813 |
+| QuickJS, five compute loops | 1942 / 1538 | 2402 / 1787 | 2027 / 1555 |
+| Lua, fib and a sort | 172 / 151 | 177 / 157 | 173 / 160 |
+| SQLite, inserting 300,000 indexed rows | 347 / 5132 | 361 / 8776 | 390 / 10922 |
+| ... scanning and joining them | 73 / 111 | 73 / 142 | 76 / 178 |
+| 1000 small files as a compiler reads and writes them | 40 / 606 | 40 / 971 | 71 / 1515 |
+| 100 x hello.wasm in a shell loop | 58 / 73 | 52 / 68 | 75 / 83 |
+| 64 MiB through `cat.wasm`, twice | 1072 / 1007 | 1083 / 1060 | 1054 / 1119 |
+
+So programs that do file calls are 1.5 to 28 times faster there and starting
+one is not slower, but what an interpreter computes takes 8-35 % longer (the
+fuel). The first start of CPython after boot takes longer too (0.23-0.63 s
+against 0.13-0.19): its module is rewritten and compiled in one go. The
+SQLite shell (`@antonz/sqlite-wasi`) ends with "disk I/O error" on either path
+when it has to sort more than fits its cache (`create index` on 100,000 rows)
+or for `vacuum`: it is built with SQLite's demo VFS, which cannot open a
+temporary file (`SQLITE_IOERR`).
+
+Open: browsers, threads, signal handlers, snapshots while one runs, a program
+that could leave its CPU. A guest that runs out of memory may
 thrash for minutes before its OOM killer acts, whatever runs in it.
 
 A program is preempted however it computes: a 1 ms sleep beside one ends
