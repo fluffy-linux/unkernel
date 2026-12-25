@@ -236,7 +236,10 @@ export const attacks: Attack[] = [
 		...Array.from({ length: 40 }, (): Func => ({ locals: [[1, I32]], code: join([GET, 0, IF, VOID], times(70000, [GET, 0, ...num(3), MUL, SET, 0]), [END]) }))] })),
 	attack("a start function that does not end", () => build({ start: 1, funcs: [{ code: [] }, { code: forever([]) }] })),
 	// Loops without calls have a counter of their own, a loop around each and code that saves locals.
-	simple("40000 loops one after another", () => forever(times(40000, [LOOP, VOID, ...num(0), BR_IF, 0, END]))),
+	simple("16000 loops one after another", () => forever(times(16000, [LOOP, VOID, ...num(0), BR_IF, 0, END]))),
+	attack("40000 loops one after another, too large as rewritten", () => build({ funcs: [{ code: forever(times(40000, [LOOP, VOID, ...num(0), BR_IF, 0, END])) }] }), true),
+	attack("3000 functions of 60 loops never compiled before", () => build({ funcs: [{ locals: [[2, I32]], code: join(fast, ...Array.from({ length: 3000 }, (_, i) => [CALL, ...uleb(i + 1)]), forever([])) },
+		...Array.from({ length: 3000 }, (): Func => ({ code: times(60, [LOOP, VOID, ...num(0), BR_IF, 0, END]) }))] })),
 	simple("4000 loops that take over 40 locals each", () => forever(times(4000, join([LOOP, VOID], ...Array.from({ length: 40 }, (_, i) => [GET, i, DROP]), [...num(0), BR_IF, 0, END]))), {}, [[40, V128]]),
 	simple("500 loops within one another that read locals", () => forever(times(500, [LOOP, VOID]), ...Array.from({ length: 60 }, (_, i) => times(1000, [GET, i, DROP])), times(500, [...num(0), BR_IF, 0, END])), {}, [[60, I32]]),
 	attack("a loop left at once, in one that could call", () => build({ pages: PAGES, funcs: [{ locals: [[2, I32]], code: join(chaseSetup, forever([BLOCK, VOID, LOOP, VOID], misses(20), [...num(1), BR_IF, 1, ...num(0), BR_IF, 0, END, END, ...num(0), IF, VOID, CALL, 1, END])) }, { code: [] }] })),

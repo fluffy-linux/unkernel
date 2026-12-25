@@ -146,6 +146,10 @@ const MAX_UNPAID_CODE = 1500000, COMPILE = 400, LARGE = 2048;
 // Limits. What is beyond them runs in a worker (wasi-exec.ts).
 /** Bytes of one function: V8 compiles it when it is first called, in this thread. */
 const MAX_FUNCTION = 1 << 19;
+/** ... and its body as it becomes, which small loops make several times as large. */
+const MAX_REWRITTEN = 3 << 18;
+/** About what is added for a loop without calls, in bytes. */
+const LOOP_CODE = 48;
 /** The same: V8's baseline compiler copies its whole state (locals and operands) wherever paths part or meet. */
 const MAX_STATE = 1 << 21;
 /** Elements of all tables together, and of all segments: V8 copies or makes them in one go, some within its heap. */
@@ -1099,8 +1103,8 @@ class Rewriter {
 			weight[i] = this.s.weight;
 			loops[i] = this.met > met ? 1 : 0;
 			indirect[i] = this.indirect ? 1 : 0;
-			size[i] = limit - at;
-			if (limit - at <= LARGE) sizes[limit - at]!++;
+			size[i] = limit - at + (this.met - met) * LOOP_CODE;
+			if (size[i]! <= LARGE) sizes[size[i]!]!++;
 			first[i + 1] = this.calleeCount;
 			if (p - pause > 65536) {
 				pause = p;
@@ -1509,6 +1513,7 @@ class Rewriter {
 			else out.put(...constant(v), 0x10, ...uleb(this.spend));
 		}
 		out.copy(b, from, limit);
+		if (out.n - at > MAX_REWRITTEN) refuse("a function that becomes too large", p);
 		out.end(at);
 		return limit;
 	}
