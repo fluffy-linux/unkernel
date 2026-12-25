@@ -18,13 +18,18 @@ export const flag = (n) => args.includes(`--${n}`);
 export const verbose = flag("verbose");
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export function findChrome() {
+/**
+ * `full`: the whole browser rather than the headless shell, whose renderer
+ * (159 to 161, 2026-12-25) crashes at a WebAssembly access beyond the
+ * memory's end instead of trapping.
+ */
+export function findChrome(full = false) {
 	const explicit = opt("chrome", process.env.CHROME);
 	if (explicit) return explicit;
 	const base = path.join(homedir(), ".cache/ms-playwright");
 	if (existsSync(base)) {
 		for (const d of readdirSync(base).sort().reverse()) {
-			for (const rel of ["chrome-headless-shell-linux64/chrome-headless-shell", "chrome-linux64/chrome"]) {
+			for (const rel of full ? ["chrome-linux64/chrome"] : ["chrome-headless-shell-linux64/chrome-headless-shell", "chrome-linux64/chrome"]) {
 				const p = path.join(base, d, rel);
 				if (existsSync(p)) return p;
 			}
@@ -67,10 +72,10 @@ export async function startServer({ port, host, dev = flag("dev"), env = {}, out
  * page.newTab(name) opens another tab in the same browser (same profile);
  * closing the first page ends the browser.
  */
-export async function openPage(name, { shots, profile } = {}) {
+export async function openPage(name, { shots, profile, full } = {}) {
 	const dport = 30000 + Math.floor(Math.random() * 20000);
 	profile ??= path.join(tmpdir(), `kw-chrome-${process.pid}-${name}`);
-	const chrome = spawn(findChrome(), [
+	const chrome = spawn(findChrome(full), [
 		"--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", `--remote-debugging-port=${dport}`,
 		`--user-data-dir=${profile}`, "about:blank",
 	], { stdio: ["ignore", "ignore", "pipe"] });
@@ -110,6 +115,11 @@ async function attachTarget(target, name, { shots } = {}) {
 		const msg = JSON.parse(m.data);
 		for (const l of listeners) l(msg);
 		if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+		if (msg.method === "Inspector.targetCrashed") {
+			exceptions.push("the page crashed");
+			for (const answer of pending.values()) answer({ result: { exceptionDetails: { exception: { description: "the page crashed" } } } });
+			pending.clear();
+		}
 		if (msg.method === "Runtime.consoleAPICalled") {
 			const line = msg.params.args.map((a) => a.value ?? a.description).join(" ");
 			consoleLines.push(line);
@@ -132,6 +142,7 @@ async function attachTarget(target, name, { shots } = {}) {
 	};
 	await send("Runtime.enable");
 	await send("Page.enable");
+	await send("Inspector.enable");
 	let n = 0;
 	const page = {
 		name, ws, send, evaluate, exceptions, consoleLines, on: (fn) => listeners.push(fn),
