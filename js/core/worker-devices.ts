@@ -276,7 +276,9 @@ export class FrameClient {
 			});
 		}
 		return new Promise((resolve) => {
-			this.#waiters.set(this.#want(true), () => resolve(this.#latest && this.mode ? this.frame(out) : null));
+			// What the guest wrote to the console can be here (shared memory) before the message with the frame buffer
+			// of a display it had opened by then; that one comes before the answer.
+			this.#waiters.set(this.#want(true), () => resolve(this.#viaShared && !this.#closed ? this.read(out) : this.#latest && this.mode ? this.frame(out) : null));
 		});
 	}
 
