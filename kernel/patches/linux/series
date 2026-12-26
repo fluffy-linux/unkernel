@@ -64,3 +64,5 @@ wasm-kwbt-a-Bluetooth-HCI-transport-to-the-JavaScrip.patch
 wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
 wasm-add-kw_defconfig.patch
 btrfs-add-park-points-to-the-cleaner-and-transaction.patch
+kernel-mm-proc-hooks-for-programs-whose-memory-is-no.patch
+arch-wasm/execute-WebAssembly-modules.patch

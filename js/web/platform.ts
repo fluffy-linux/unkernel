@@ -16,7 +16,7 @@
 import type { GlModuleSource } from "../core/gl.ts";
 import type { Platform } from "../core/instance.ts";
 import type { VkPlatform } from "../core/vk.ts";
-import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB } from "./memory.ts";
+import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, programMiB } from "./memory.ts";
 import { spawnWebCpu, webCpuBlock } from "./cpu.ts";
 import { webDevices } from "./devices.ts";
 import { loadTailscale } from "../core/tailscale-load.ts";
@@ -31,6 +31,7 @@ export function webPlatform(defaultKernel: URL, gl?: GlModuleSource, vk?: VkPlat
 		vk: vk && (() => vk),
 		defaultMemoryMiB: () => autoMemoryMiB().mib,
 		defaultMemoryFallbackMiB: [...DEFAULT_MEMORY_FALLBACK_MIB],
+		defaultProgramMiB: programMiB,
 		spawnWorker: spawnWebWorker,
 		spawnCpu: spawnWebCpu,
 		whyNoCpus: () => webCpuBlock(),

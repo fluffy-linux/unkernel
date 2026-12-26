@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toushun <toushun@hare.here>
+Date: Sat, 26 Dec 2026 10:31:46 -0500
+Subject: [PATCH] kernel, mm, proc: hooks for programs whose memory is not in
+ pages
+
+An architecture can have programs whose memory is not mapped by their mm:
+arch/wasm's next patch runs WebAssembly modules, whose memory belongs to the
+engine.  Four places in generic code look at a program's pages, or tell it
+about its machine, and get a hook each, which nobody has so far:
+
+- futexes: arch_futex_all_private (mm).  The key of a shared futex is its
+  page.  A program whose memory no other can have needs none: all its
+  futexes are private ones.
+- access_remote_vm (), behind /proc/PID/cmdline, environ and mem and
+  ptrace (): arch_access_remote_vm () may do the copy itself.
+- uname (): override_architecture () was COMPAT's; an architecture may
+  define its own.
+- /proc/PID/stat and statm: proc_user_pages () turns numbers of pages into
+  those that the reader counts in, whose sysconf (_SC_PAGESIZE) need not be
+  this kernel's.
+---
+ fs/proc/array.c      | 20 ++++++++++++++------
+ kernel/futex/core.c  |  2 +-
+ kernel/futex/futex.h |  5 +++++
+ kernel/sys.c         |  2 +-
+ mm/memory.c          |  5 +++++
+ 5 files changed, 26 insertions(+), 8 deletions(-)
+
+diff --git a/fs/proc/array.c b/fs/proc/array.c
+--- a/fs/proc/array.c
++++ b/fs/proc/array.c
+@@ -97,6 +97,14 @@
+ #include <asm/processor.h>
+ #include "internal.h"
+ 
++/*
++ * A number of pages as the reader counts them: it multiplies them by its
++ * sysconf(_SC_PAGESIZE), which need not be this kernel's PAGE_SIZE.
++ */
++#ifndef proc_user_pages
++#define proc_user_pages(n)	(n)
++#endif
++
+ void proc_task_name(struct seq_file *m, struct task_struct *p, bool escape)
+ {
+ 	char tcomm[64];
+@@ -610,7 +618,7 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
+ 	seq_put_decimal_ull(m, " ", 0);
+ 	seq_put_decimal_ull(m, " ", start_time);
+ 	seq_put_decimal_ull(m, " ", vsize);
+-	seq_put_decimal_ull(m, " ", mm ? get_mm_rss(mm) : 0);
++	seq_put_decimal_ull(m, " ", mm ? proc_user_pages(get_mm_rss(mm)) : 0);
+ 	seq_put_decimal_ull(m, " ", rsslim);
+ 	seq_put_decimal_ull(m, " ", mm ? (permitted ? mm->start_code : 1) : 0);
+ 	seq_put_decimal_ull(m, " ", mm ? (permitted ? mm->end_code : 1) : 0);
+@@ -701,12 +709,12 @@ int proc_pid_statm(struct seq_file *m, struct pid_namespace *ns,
+ 		 * seq_printf(m, "%lu %lu %lu %lu 0 %lu 0\n",
+ 		 *               size, resident, shared, text, data);
+ 		 */
+-		seq_put_decimal_ull(m, "", size);
+-		seq_put_decimal_ull(m, " ", resident);
+-		seq_put_decimal_ull(m, " ", shared);
+-		seq_put_decimal_ull(m, " ", text);
++		seq_put_decimal_ull(m, "", proc_user_pages(size));
++		seq_put_decimal_ull(m, " ", proc_user_pages(resident));
++		seq_put_decimal_ull(m, " ", proc_user_pages(shared));
++		seq_put_decimal_ull(m, " ", proc_user_pages(text));
+ 		seq_put_decimal_ull(m, " ", 0);
+-		seq_put_decimal_ull(m, " ", data);
++		seq_put_decimal_ull(m, " ", proc_user_pages(data));
+ 		seq_put_decimal_ull(m, " ", 0);
+ 		seq_putc(m, '\n');
+ 	} else {
+diff --git a/kernel/futex/core.c b/kernel/futex/core.c
+--- a/kernel/futex/core.c
++++ b/kernel/futex/core.c
+@@ -523,7 +523,7 @@ int get_futex_key(u32 __user *uaddr, unsigned int flags, union futex_key *key,
+ 	bool node_updated = false;
+ 	bool fshared;
+ 
+-	fshared = flags & FLAGS_SHARED;
++	fshared = (flags & FLAGS_SHARED) && !arch_futex_all_private(mm);
+ 	size = futex_size(flags);
+ 	if (flags & FLAGS_NUMA)
+ 		size *= 2;
+diff --git a/kernel/futex/futex.h b/kernel/futex/futex.h
+--- a/kernel/futex/futex.h
++++ b/kernel/futex/futex.h
+@@ -15,6 +15,11 @@
+ 
+ #include <asm/futex.h>
+ 
++/* A process whose memory no other one can have, not even by a file: it need not say FUTEX_PRIVATE_FLAG. */
++#ifndef arch_futex_all_private
++#define arch_futex_all_private(mm)	false
++#endif
++
+ /*
+  * Futex flags used to encode options to functions and preserve them across
+  * restarts.
+diff --git a/kernel/sys.c b/kernel/sys.c
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -1315,7 +1315,7 @@ DECLARE_RWSEM(uts_sem);
+ 	(personality(current->personality) == PER_LINUX32 && \
+ 	 copy_to_user(name->machine, COMPAT_UTS_MACHINE, \
+ 		      sizeof(COMPAT_UTS_MACHINE)))
+-#else
++#elif !defined(override_architecture)
+ #define override_architecture(name)	0
+ #endif
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -7373,6 +7373,11 @@ static int __access_remote_vm(struct mm_struct *mm, unsigned long addr,
+ 	void *old_buf = buf;
+ 	int write = gup_flags & FOLL_WRITE;
+ 
++#ifdef arch_access_remote_vm
++	/* Has it its memory elsewhere than in pages? */
++	if (arch_access_remote_vm(mm, addr, buf, &len, write))
++		return len;
++#endif
+ 	if (mmap_read_lock_killable(mm))
+ 		return 0;
+ 

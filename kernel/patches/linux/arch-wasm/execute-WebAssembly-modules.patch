@@ -1,0 +1,2206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toushun <toushun@hare.here>
+Date: Sat, 26 Dec 2026 10:31:49 -0500
+Subject: [PATCH] arch/wasm: execute WebAssembly modules
+
+execve () of a WebAssembly module runs it by the host's engine, on its
+task's own Wasm stack, beside the arm64 programs that kwemu runs.  A program,
+ld.so and each library is a module that begins with an ELF file in a section
+of its own: headers, names, relocations and data, no code.  The kernel reads
+that part, as binfmt_elf.c does, and the host compiles the rest.  So these
+are ordinary Linux programs, linked with glibc: processes, threads, signals,
+job control, fork ().
+
+What is new against arm64's:
+
+- The program calls the kernel (kw_prog_syscall ()); there is no trap.  Its
+  frames lie between the kernel's on the same stack, and are suspended with
+  them.
+- Its memory is the engine's, and the kernel can't address it.  The user
+  copies go through a small module of the host's (the shim) that has both
+  memories.  There are no page tables and no protection within the process;
+  mmap () only gives it more memory, and the C library does the rest.
+- A call can be answered "leave your stack": then the program writes its
+  frames into its memory and returns from all functions, and builds them
+  again later, here or in a copy.  That is how fork () and execve () work.
+- Nothing can interrupt such code from outside.  Each loop looks at a word
+  that the host's clock sets, and calls kw_prog_poll ().
+- A trap is a signal.  The stack is gone by then, so a handler can say what
+  has happened and exit, but not go back.
+
+uname () says wasm64 to these programs, and RLIMIT_STACK how deep their calls
+may go on the engine's stack.  A snapshot is refused while one runs.
+
+For one CPU so far.  kernel/prog.c tells the whole story at its top.
+---
+ arch/wasm/Kconfig                   |  10 +
+ arch/wasm/Makefile                  |   7 +-
+ arch/wasm/include/asm/futex.h       |  66 ++-
+ arch/wasm/include/asm/mmu.h         |   3 +
+ arch/wasm/include/asm/mmu_context.h |  47 +-
+ arch/wasm/include/asm/processor.h   |  12 +
+ arch/wasm/include/asm/prog.h        |  96 ++++
+ arch/wasm/include/asm/progs.h       | 150 ++++++
+ arch/wasm/include/asm/uaccess.h     |  10 +-
+ arch/wasm/kernel/Makefile           |   1 +
+ arch/wasm/kernel/binfmt_wasm.c      | 710 ++++++++++++++++++++++++++++
+ arch/wasm/kernel/entry.S            |  25 +
+ arch/wasm/kernel/park.c             |  24 +
+ arch/wasm/kernel/process.c          |  21 +-
+ arch/wasm/kernel/prog.c             | 510 ++++++++++++++++++++
+ arch/wasm/kernel/traps.c            |  92 +++-
+ arch/wasm/mm/fault.c                |   6 +
+ fs/proc/array.c                     |   3 +
+ 18 files changed, 1765 insertions(+), 28 deletions(-)
+ create mode 100644 arch/wasm/include/asm/prog.h
+ create mode 100644 arch/wasm/include/asm/progs.h
+ create mode 100644 arch/wasm/kernel/binfmt_wasm.c
+ create mode 100644 arch/wasm/kernel/prog.c
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -77,6 +77,16 @@ config SMP
+ config KW_PARK
+ 	def_bool y
+ 
++# Programs in WebAssembly beside those in arm64 code.
++config BINFMT_WASM
++	bool "Programs that are WebAssembly modules"
++	depends on !SMP
++	default y
++	help
++	  execve() of a WebAssembly module: the host's engine runs it, on its
++	  task's own stack and in a memory of its own, and its system calls
++	  are calls of this kernel (arch/wasm/kernel/binfmt_wasm.c).
++
+ config 64BIT
+ 	def_bool y
+ 
+diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
+--- a/arch/wasm/Makefile
++++ b/arch/wasm/Makefile
+@@ -34,7 +34,8 @@ endif
+ # The module exports only what the host reads (unkernel's js/core): the
+ # entry points and the function table, which kwemu's JIT fills, and the
+ # addresses of wasm_host_irqs, linux_banner, _end and kw_prof. The rest
+-# depends on the build: the other CPUs' entry points (SMP), the flag that
++# depends on the build: what WebAssembly programs call (BINFMT_WASM), the
++# other CPUs' entry points (SMP), the flag that
+ # guards the data segments of a shared memory, and the counters of a kwemu
+ # built with stats. kw_abi_version is for the build tools, which read the
+ # number it returns from the module.
+@@ -42,6 +43,10 @@ LDFLAGS_vmlinux += --export-table
+ LDFLAGS_vmlinux += --export=_start --export=ret_from_fork --export=kw_resume
+ LDFLAGS_vmlinux += --export=wasm_host_irqs --export=linux_banner
+ LDFLAGS_vmlinux += --export=_end --export=kw_prof
++LDFLAGS_vmlinux += --export-if-defined=kw_prog_syscall
++LDFLAGS_vmlinux += --export-if-defined=kw_prog_poll
++LDFLAGS_vmlinux += --export-if-defined=kw_prog_fault
++LDFLAGS_vmlinux += --export-if-defined=kw_prog_registers
+ LDFLAGS_vmlinux += --export-if-defined=kw_secondary_entry
+ LDFLAGS_vmlinux += --export-if-defined=kw_secondary_resume
+ LDFLAGS_vmlinux += --export-if-defined=__wasm_init_memory_flag
+diff --git a/arch/wasm/include/asm/futex.h b/arch/wasm/include/asm/futex.h
+--- a/arch/wasm/include/asm/futex.h
++++ b/arch/wasm/include/asm/futex.h
+@@ -3,6 +3,15 @@
+ #ifndef _ASM_WASM_FUTEX_H
+ #define _ASM_WASM_FUTEX_H
+ 
++#include <asm/prog.h>
++/* A WebAssembly program's memory has no pages by which others could find it. */
++#define arch_futex_all_private(mm)	(kw_prog(mm) != 0)
++
++#ifndef CONFIG_SMP
++/* One CPU and no preemption: get_user() and put_user(), which also reach a WebAssembly program's memory. */
++#include <asm-generic/futex.h>
++#else
++
+ #include <linux/futex.h>
+ #include <linux/uaccess.h>
+ #include <asm/errno.h>
+@@ -12,10 +21,56 @@
+  * (kw_user_addr(), valid until the next poll point). On SMP user code on
+  * other CPUs updates the same word with exclusives (LDXR/STXR; kwemu's
+  * atomics are wasm atomics on the same memory), so these are wasm atomics
+- * too, fully ordered as arm64's LDAXR/STLXR loops with a DMB. Without wasm atomics
+- * (UP) the compiler makes them plain loads and stores, which suffices:
+- * one CPU, no preemption, and user code only runs inside kw_run().
++ * too, fully ordered as arm64's LDAXR/STLXR loops with a DMB. A WebAssembly
++ * program's memory has an atomic compare and exchange of its own (asm/prog.h).
+  */
++static inline int kw_prog_futex_cmpxchg(u32 *uval, u32 __user *uaddr, u32 oldval, u32 newval)
++{
++#ifdef CONFIG_BINFMT_WASM
++	s64 was = wasm_prog_swap(kw_prog(current->mm), uaddr, oldval, newval);
++
++	if (was < 0)
++		return -EFAULT;
++	*uval = was;
++#endif
++	return 0;
++}
++
++static inline int kw_prog_futex_op(int op, u32 oparg, int *oval, u32 __user *uaddr)
++{
++	u32 old, new, was;
++
++	if (raw_copy_from_user(&old, uaddr, sizeof(old)))
++		return -EFAULT;
++	for (;; old = was) {
++		switch (op) {
++		case FUTEX_OP_SET:
++			new = oparg;
++			break;
++		case FUTEX_OP_ADD:
++			new = old + oparg;
++			break;
++		case FUTEX_OP_OR:
++			new = old | oparg;
++			break;
++		case FUTEX_OP_ANDN:
++			new = old & ~oparg;
++			break;
++		case FUTEX_OP_XOR:
++			new = old ^ oparg;
++			break;
++		default:
++			return -ENOSYS;
++		}
++		if (kw_prog_futex_cmpxchg(&was, uaddr, old, new))
++			return -EFAULT;
++		if (was == old)
++			break;
++	}
++	*oval = old;
++	return 0;
++}
++
+ static inline int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
+ 						u32 oldval, u32 newval)
+ {
+@@ -23,6 +78,8 @@ static inline int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
+ 
+ 	if (!access_ok(uaddr, sizeof(u32)))
+ 		return -EFAULT;
++	if (kw_prog(current->mm))
++		return kw_prog_futex_cmpxchg(uval, uaddr, oldval, newval);
+ 	p = kw_user_addr(uaddr, sizeof(u32), true);
+ 	if (!p)
+ 		return -EFAULT;
+@@ -40,6 +97,8 @@ static inline int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval,
+ 
+ 	if (!access_ok(uaddr, sizeof(u32)))
+ 		return -EFAULT;
++	if (kw_prog(current->mm))
++		return kw_prog_futex_op(op, oparg, oval, uaddr);
+ 	p = kw_user_addr(uaddr, sizeof(u32), true);
+ 	if (!p)
+ 		return -EFAULT;
+@@ -67,4 +126,5 @@ static inline int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval,
+ 	return 0;
+ }
+ 
++#endif /* CONFIG_SMP */
+ #endif /* _ASM_WASM_FUTEX_H */
+diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
+--- a/arch/wasm/include/asm/mmu.h
++++ b/arch/wasm/include/asm/mmu.h
+@@ -5,6 +5,9 @@
+ 
+ typedef struct {
+ 	unsigned long sigpage;	/* user address of the rt_sigreturn trampoline */
++#ifdef CONFIG_BINFMT_WASM
++	int prog;		/* the WebAssembly program whose memory this is (asm/prog.h) */
++#endif
+ } mm_context_t;
+ 
+ #endif /* _ASM_WASM_MMU_H */
+diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_context.h
+--- a/arch/wasm/include/asm/mmu_context.h
++++ b/arch/wasm/include/asm/mmu_context.h
+@@ -4,7 +4,52 @@
+ #define _ASM_WASM_MMU_CONTEXT_H
+ 
+ #include <linux/mm_types.h>
+-#include <asm-generic/mm_hooks.h>
++#include <asm/prog.h>
++
++/* fork: the child gets a copy of a WebAssembly program's memory with the rest of its parent's, */
++static inline int arch_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm)
++{
++	return kw_prog_dup(oldmm, mm);
++}
++
++/* and until then has none, though its mm began as a copy of its parent's. */
++#define init_new_context init_new_context
++static inline int init_new_context(struct task_struct *tsk, struct mm_struct *mm)
++{
++#ifdef CONFIG_BINFMT_WASM
++	mm->context.prog = 0;
++#endif
++	return 0;
++}
++
++static inline void arch_exit_mmap(struct mm_struct *mm)
++{
++	kw_prog_exit_mm(mm);
++}
++
++/*
++ * Another process's memory (/proc/PID/cmdline, environ and mem; ptrace()): a
++ * WebAssembly program's is the engine's. In its pages is only what exec put
++ * there, its arguments as they were then. @len: how much there was.
++ */
++#ifdef CONFIG_BINFMT_WASM
++#define arch_access_remote_vm arch_access_remote_vm
++static inline bool arch_access_remote_vm(struct mm_struct *mm, unsigned long addr, void *buf, int *len, bool write)
++{
++	int prog = kw_prog(mm);
++
++	if (!prog)
++		return false;
++	*len -= write ? wasm_prog_copy_to(prog, (void __user *)addr, buf, *len) : wasm_prog_copy_from(prog, buf, (void __user *)addr, *len);
++	return true;
++}
++#endif
++
++static inline bool arch_vma_access_permitted(struct vm_area_struct *vma,
++		bool write, bool execute, bool foreign)
++{
++	return true;
++}
+ 
+ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	       struct task_struct *task);
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -47,6 +47,9 @@ void kw_cpu_relax(void);
+ void kw_cond_resched_poll(void);
+ #define arch_cond_resched_poll kw_cond_resched_poll
+ 
++/* So deep can a WebAssembly program's signal handlers lie on top of each other when it leaves its stack. */
++#define KW_PROG_PARTS	16
++
+ struct thread_struct {
+ 	int (*fn)(void *);	/* kernel thread entry (until first run) */
+ 	void *fn_arg;
+@@ -54,6 +57,15 @@ struct thread_struct {
+ 	int (*park_fn)(void *);	/* kernel thread: re-enters its loop */
+ 	void *park_arg;
+ 	int park_state;		/* KW_PARK_* (asm/park.h) */
++#ifdef CONFIG_BINFMT_WASM
++	/* A WebAssembly program at rest (kernel/prog.c): where the frames of its parts are, the innermost one's first. */
++	int prog_parts;
++	u32 prog_part[KW_PROG_PARTS];
++	/* So many parts of it are on the task's Wasm stack, which stays on its CPU while there are any. */
++	int prog_depth;
++	/* The signal of a trap, after which nothing of it is left. */
++	int prog_fault;
++#endif
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+ 	int stack_cpu;
+diff --git a/arch/wasm/include/asm/prog.h b/arch/wasm/include/asm/prog.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/prog.h
+@@ -0,0 +1,96 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * WebAssembly programs (kernel/prog.c, whose top tells the whole story): what
++ * the rest of the architecture's code needs to know of them.
++ */
++
++#ifndef _ASM_WASM_PROG_H
++#define _ASM_WASM_PROG_H
++
++#include <linux/mm_types.h>
++#include <asm/wasm.h>
++
++struct pt_regs;
++struct kernel_clone_args;
++
++/* The host's number of the WebAssembly program that runs in @mm, or 0: arm64 code does. */
++static inline int kw_prog(struct mm_struct *mm)
++{
++#ifdef CONFIG_BINFMT_WASM
++	return mm ? mm->context.prog : 0;
++#else
++	return 0;
++#endif
++}
++
++/*
++ * uname(): the machine is wasm64 for a WebAssembly program, and stays aarch64
++ * for an arm64 one, as a 32-bit program is told a machine of 32 bits elsewhere.
++ * What goes by that name (config.guess, Python, pip) would take arm64's files.
++ */
++#define KW_PROG_UTS_MACHINE	"wasm64"
++#define override_architecture(name) \
++	(kw_prog(current->mm) && \
++	 copy_to_user((name)->machine, KW_PROG_UTS_MACHINE, sizeof(KW_PROG_UTS_MACHINE)))
++
++/*
++ * A program's page (AT_PAGESZ), the unit in which its memory grows. In /proc a
++ * number of pages is one of these for who reads it as such a program
++ * (fs/proc/array.c): it multiplies by sysconf(_SC_PAGESIZE).
++ */
++#define KW_PROG_PAGE		SZ_64K
++#define proc_user_pages(n) \
++	(kw_prog(current->mm) ? DIV_ROUND_UP(n, KW_PROG_PAGE / PAGE_SIZE) : (n))
++
++#ifdef CONFIG_BINFMT_WASM
++/* kernel/prog.c: user mode */
++void kw_prog_run(struct pt_regs *regs);
++int kw_prog_clone(struct task_struct *p, const struct kernel_clone_args *args);
++/* kernel/binfmt_wasm.c: memory and files */
++int kw_prog_dup(struct mm_struct *oldmm, struct mm_struct *mm);
++void kw_prog_exit_mm(struct mm_struct *mm);
++bool kw_prog_syscall_differs(struct pt_regs *regs, long nr);
++/* kernel/traps.c */
++void kw_syscall_enter(struct pt_regs *regs);
++void kw_syscall(struct pt_regs *regs);
++void kw_slice_check(struct pt_regs *regs);
++#else
++static inline void kw_prog_run(struct pt_regs *regs) { }
++static inline int kw_prog_clone(struct task_struct *p, const struct kernel_clone_args *args) { return 0; }
++static inline int kw_prog_dup(struct mm_struct *oldmm, struct mm_struct *mm) { return 0; }
++static inline void kw_prog_exit_mm(struct mm_struct *mm) { }
++static inline bool kw_prog_syscall_differs(struct pt_regs *regs, long nr) { return false; }
++#endif
++void kw_slice_end(struct pt_regs *regs);
++
++/*
++ * Copy from and to the memory of program @prog, or clear a part of it. Each
++ * returns how many bytes at the end it could not do, as raw_copy_from_user():
++ * those beyond the memory. No program has its first 4096 bytes, so that NULL
++ * is a bad address.
++ */
++unsigned long wasm_prog_copy_from(int prog, void *to, const void __user *from, unsigned long n)
++	__unkernel_import(wasm_prog_copy_from);
++unsigned long wasm_prog_copy_to(int prog, void __user *to, const void *from, unsigned long n)
++	__unkernel_import(wasm_prog_copy_to);
++unsigned long wasm_prog_clear(int prog, void __user *to, unsigned long n)
++	__unkernel_import(wasm_prog_clear);
++
++/*
++ * What the host has to say, in words (@size bytes at @why): why the last file
++ * cannot run, or how the program trapped. Returns the signal that says the
++ * same of a trap.
++ */
++int wasm_prog_why(char *why, int size)
++	__unkernel_import(wasm_prog_why);
++
++/* Where its C stack ended when the program trapped, and what it may have below that: a function that calls no other keeps things there. */
++unsigned long wasm_prog_sp(void)
++	__unkernel_import(wasm_prog_sp);
++#define KW_PROG_RED_ZONE	128
++
++/* SMP (asm/futex.h): an atomic compare and exchange of the word at @uaddr: what was there, or -1 if there is no memory. */
++s64 wasm_prog_swap(int prog, u32 __user *uaddr, u32 old, u32 new)
++	__unkernel_import(wasm_prog_swap);
++
++#endif /* _ASM_WASM_PROG_H */
+diff --git a/arch/wasm/include/asm/progs.h b/arch/wasm/include/asm/progs.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/progs.h
+@@ -0,0 +1,150 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * WebAssembly programs: what the files that run them (kernel/prog.c,
++ * binfmt_wasm.c, and on SMP progs.c) and those that switch, interrupt and move
++ * tasks have to tell each other. What the rest of the kernel needs is in
++ * asm/prog.h.
++ */
++
++#ifndef _ASM_WASM_PROGS_H
++#define _ASM_WASM_PROGS_H
++
++#include <linux/fs.h>
++#include <linux/sched.h>
++#include <asm/prog.h>
++
++#ifdef CONFIG_BINFMT_WASM
++/*
++ * What identifies a file to the host: while all this is the same, so is what
++ * is in the file.
++ */
++struct kw_prog_file {
++	u64 mount, dev, ino, size;
++	s64 mtime, ctime;		/* ns */
++};
++
++/*
++ * A kernel for one CPU imports these from its host (js/core/prog.ts), where
++ * none of them suspends. For several CPUs they are functions of this kernel,
++ * which may sleep (kernel/progs.c).
++ */
++#ifdef CONFIG_SMP
++#define __prog_import(name)
++#else
++#define __prog_import(name)	__unkernel_import(name)
++#endif
++
++/*
++ * A number for a file. > 0: the host has its module, from the last time that
++ * it was used. < 0: the module of -number has to be sent, piece by piece.
++ * 0: no memory. (@id is NULL: it cannot be told from others.)
++ */
++#ifdef CONFIG_SMP
++int wasm_prog_file(const struct kw_prog_file *id, struct file *file);
++#else
++int __wasm_prog_file(const struct kw_prog_file *id)
++	__unkernel_import(wasm_prog_file);
++#define wasm_prog_file(id, file)	__wasm_prog_file(id)
++#endif
++void wasm_prog_send(int file, const void *bytes, unsigned long len)
++	__prog_import(wasm_prog_send);
++/* The number is not used any more. */
++void wasm_prog_close(int file)
++	__prog_import(wasm_prog_close);
++
++/*
++ * A new process, with a memory of @pages pages, all zero. Its number, > 0, or
++ * an error. @file will be its first one: the host may still have the memory
++ * and the instances of a process that has ended and began with that file too.
++ * A file's module is compiled when it is used first, here or below: this
++ * kernel stands still for 2 to 3 ms for each MB.
++ */
++int wasm_prog_new(unsigned long pages, int file)
++	__prog_import(wasm_prog_new);
++/*
++ * An instance of the module of @file for @prog, on its memory and its table,
++ * for data at @memory and with @functions functions from place @table of the
++ * table on (< 0: at its end). Returns that place, or an error.
++ */
++long wasm_prog_instance(int prog, int file, unsigned long memory, long table, unsigned long functions)
++	__prog_import(wasm_prog_instance);
++/* A new process with a copy of the memory of @prog, from the address @from on, and the same instances. Its number, or an error. */
++int wasm_prog_fork(int prog, unsigned long from)
++	__prog_import(wasm_prog_fork);
++/* The memory of @prog is to have @pages pages, more than before. 0, or an error. */
++int wasm_prog_grow(int prog, unsigned long pages)
++	__prog_import(wasm_prog_grow);
++/* The host forgets @prog. What is still on its tasks' stacks never runs again. */
++void wasm_prog_free(int prog)
++	__prog_import(wasm_prog_free);
++
++/* kernel/binfmt_wasm.c */
++int kw_prog_send(struct file *file, int number, loff_t pos, loff_t end);
++#endif /* CONFIG_BINFMT_WASM */
++
++/* kernel/process.c: another CPU for a program */
++#if defined(CONFIG_BINFMT_WASM) && defined(CONFIG_SMP)
++bool kw_prog_should_move(void);
++void kw_prog_move(void);
++/* kernel/progs.c: which one, if there is one */
++int kw_prog_other_cpu(struct task_struct *p);
++void kw_prog_count_move(int cpu);
++#else
++static inline void kw_prog_move(void) { }
++static inline int kw_prog_other_cpu(struct task_struct *p) { return -1; }
++#endif
++
++#if defined(CONFIG_BINFMT_WASM) && defined(CONFIG_SMP)
++/* A CPU's part of all this (kernel/progs.c). The host reads and writes it (js/core/progs.ts), so does its shim. */
++struct kw_prog_cpu {
++	u64 sp, tp;		/* the registers that the program goes on with */
++	u32 running;		/* the program whose user mode this CPU is in, or goes back to */
++	u32 user;		/* it is in it; for the clock */
++	u32 sent, got;		/* messages to its host's thread, and those that have arrived */
++	u64 irqs;		/* the address of its word of pending interrupts */
++} __aligned(128);
++extern struct kw_prog_cpu kw_prog_cpus[];
++
++static inline bool kw_prog_mail_due(int cpu)
++{
++	return READ_ONCE(kw_prog_cpus[cpu].sent) != READ_ONCE(kw_prog_cpus[cpu].got);
++}
++
++/* All of @file was sent but its second module, whose bytes begin at @second. 0, or why it is no program. */
++int wasm_prog_sent(int file, loff_t second);
++/* Send that too, from @from, or if it is NULL from the file that was opened. */
++int kw_prog_second(int file, struct file *from);
++bool kw_prog_behind(int prog);
++bool kw_prog_behind_on(int prog, int cpu);
++int kw_prog_thread_cpu(struct task_struct *p);
++int kw_prog_ready(int prog);
++void kw_prog_switch(int prog);
++void kw_prog_kick(int cpu);
++void kw_progs_wait(void);
++void kw_progs_reset(void);
++
++/*
++ * Is current, whose program is on this stack, too deep in its calls to leave it?
++ * Its frames, written into its memory and built again, are those of the second
++ * modules: larger ones, and the engine's stack might be too small for them.
++ */
++bool wasm_prog_deep(void)
++	__unkernel_import(wasm_prog_deep);
++
++/* Set @bits in the word of @prog at which it looks (any context). */
++void wasm_prog_kick(int prog, u32 bits)
++	__unkernel_import(wasm_prog_kick);
++#else
++static inline bool kw_prog_mail_due(int cpu) { return false; }
++static inline int wasm_prog_sent(int file, loff_t second) { return 0; }
++static inline int kw_prog_second(int file, struct file *from) { return 0; }
++static inline bool kw_prog_behind(int prog) { return false; }
++static inline int kw_prog_ready(int prog) { return 0; }
++static inline void kw_prog_switch(int prog) { }
++static inline void kw_prog_kick(int cpu) { }
++static inline void kw_progs_wait(void) { }
++static inline void kw_progs_reset(void) { }
++static inline bool wasm_prog_deep(void) { return false; }
++#endif
++
++#endif /* _ASM_WASM_PROGS_H */
+diff --git a/arch/wasm/include/asm/uaccess.h b/arch/wasm/include/asm/uaccess.h
+--- a/arch/wasm/include/asm/uaccess.h
++++ b/arch/wasm/include/asm/uaccess.h
+@@ -6,13 +6,17 @@
+ /*
+  * User memory is not addressable by the kernel: every access walks the
+  * current task's page tables in software (arch/wasm/mm/uaccess.c), faulting
+- * pages in through handle_mm_fault() like a hardware page fault would.
++ * pages in through handle_mm_fault() like a hardware page fault would. The
++ * memory of a WebAssembly program (asm/prog.h) is not even the kernel's:
++ * raw_copy_*_user() has the host's shim copy.
+  */
+ 
+ #include <linux/compiler.h>
++#include <linux/sched.h>
+ #include <linux/types.h>
+ #include <linux/unaligned.h>
+ #include <asm/errno.h>
++#include <asm/prog.h>
+ 
+ unsigned long raw_copy_from_user(void *to, const void __user *from,
+ 				 unsigned long n);
+@@ -39,7 +43,7 @@ void *kw_user_addr(const void __user *uaddr, size_t len, bool write);
+  */
+ static inline int __get_user_fn(size_t size, const void __user *from, void *to)
+ {
+-	if (likely(!((unsigned long)from & (size - 1)))) {
++	if (likely(!((unsigned long)from & (size - 1))) && !kw_prog(current->mm)) {
+ 		const void *p = kw_user_addr(from, size, false);
+ 
+ 		if (unlikely(!p))
+@@ -65,7 +69,7 @@ static inline int __get_user_fn(size_t size, const void __user *from, void *to)
+ 
+ static inline int __put_user_fn(size_t size, void __user *to, void *from)
+ {
+-	if (likely(!((unsigned long)to & (size - 1)))) {
++	if (likely(!((unsigned long)to & (size - 1))) && !kw_prog(current->mm)) {
+ 		void *p = kw_user_addr(to, size, true);
+ 
+ 		if (unlikely(!p))
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -2,6 +2,7 @@
+ 
+ extra-y += vmlinux.lds
+ 
++obj-$(CONFIG_BINFMT_WASM) += binfmt_wasm.o prog.o
+ obj-y += cpu.o
+ obj-y += entry.o
+ obj-y += head.o
+diff --git a/arch/wasm/kernel/binfmt_wasm.c b/arch/wasm/kernel/binfmt_wasm.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/binfmt_wasm.c
+@@ -0,0 +1,710 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * WebAssembly programs (prog.c tells the whole story): their files, and their
++ * memory.
++ *
++ * A file, whether program, ld.so or library, is a WebAssembly module that
++ * begins with an ELF file, in a section of its own: headers, names,
++ * relocations and data, but no code. This kernel reads the ELF file, as
++ * binfmt_elf.c does; the host reads the rest. In the ELF file an address from
++ * 4 GiB on is a function: 4 GiB + k is number k in the file's part of the
++ * process's function table.
++ *
++ * execve() lays out, from below, the C stack, the program and its interpreter
++ * (ld.so), and enters the interpreter, which gets the auxiliary vector and does
++ * the rest: it reads each library into memory that it takes from its heap, and
++ * asks for the library's instance. Nothing is ever mapped.
++ */
++
++#include <linux/binfmts.h>
++#include <linux/cred.h>
++#include <linux/elf.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/log2.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/oom.h>
++#include <linux/random.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task_stack.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/stat.h>
++#include <linux/swap.h>
++#include <linux/syscalls.h>
++#include <linux/timekeeping.h>
++#include <linux/uaccess.h>
++#include <asm/progs.h>
++#include <asm/wasm.h>
++#include "../../../fs/mount.h"
++
++/* The ELF file begins at this byte: behind the module's header and that of the section it is in. */
++#define KW_PROG_ELF		24
++/* The "address" of a file's first function. */
++#define KW_PROG_FUNCTIONS	SZ_4G
++/* A program's memory grows by pages of this size, WebAssembly's, and no further than this. */
++#define KW_PROG_MAX		SZ_4G
++/*
++ * The C stack, unless the file says how much or the limit less. Half of what
++ * Linux gives elsewhere: there a stack takes the pages that were touched, here
++ * the whole of it, at once, from what the browser gives all programs; and it
++ * needs less, as calls and most variables are on the engine's stack, which a
++ * program that recurses uses up long before.
++ */
++#define KW_PROG_STACK		SZ_4M
++/*
++ * What a program is told as its limit (RLIMIT_STACK). Its calls take room on
++ * the engine's own stack, which it can't see, and which ends first: on the C
++ * stack are only the variables whose address is taken. V8 gives 984 KB to each
++ * stack of JSPI's, on which a task of this kernel runs. Who asks how deep it may
++ * go, as Python does, means that one, and can only guess how much of it a call
++ * takes: hence a fifth less.
++ */
++#define KW_PROG_STACK_LIMIT	(768 * SZ_1K)
++
++/*
++ * What tells @file. A mount is in it because the files of an image may have
++ * the same times in every version of a package, and device numbers are used
++ * again; its unique number is not. Not the mount that @file was opened by: a
++ * sandbox (bwrap) has mounts of its own of the same images, and would get
++ * every module anew. The oldest one of the filesystem's that is left: another
++ * filesystem never has that. False if the file changed just now: it may
++ * do so again within a tick of its ctime. (While the module is sent, writers
++ * don't matter: this is from before, and will never be true again.)
++ */
++static bool kw_prog_identify(struct file *file, struct kw_prog_file *id)
++{
++	struct timespec64 now;
++	struct kstat st;
++
++	if (vfs_getattr(&file->f_path, &st, STATX_BASIC_STATS, AT_STATX_SYNC_AS_STAT))
++		return false;
++	id->mount = U64_MAX;
++	scoped_guard(mount_locked_reader)
++		for (struct mount *m = file->f_path.mnt->mnt_sb->s_mounts; m; m = m->mnt_next_for_sb)
++			id->mount = min(id->mount, m->mnt_id_unique);
++	id->dev = new_encode_dev(st.dev);
++	id->ino = st.ino;
++	id->size = st.size;
++	id->mtime = timespec64_to_ns(&st.mtime);
++	id->ctime = timespec64_to_ns(&st.ctime);
++	ktime_get_real_ts64(&now);
++	return timespec64_to_ns(&now) - id->ctime >= 2 * NSEC_PER_SEC;
++}
++
++/* What @file has from @pos to @end (or to where it ends before that) to the host. */
++int kw_prog_send(struct file *file, int number, loff_t pos, loff_t end)
++{
++	/* The most that the allocator always finds in one piece: a program must not fail to start because the memory is in many. */
++	const size_t size = PAGE_SIZE << PAGE_ALLOC_COSTLY_ORDER;
++	void *buf = kmalloc(size, GFP_KERNEL);
++	ssize_t n = -ENOMEM;
++
++	while (buf && (n = kernel_read(file, buf, min_t(loff_t, size, end - pos), &pos)) > 0) {
++		wasm_prog_send(number, buf, n);
++		cond_resched();
++	}
++	kfree(buf);
++	return n;
++}
++
++/* A number as WebAssembly writes it, at *@at; its end becomes *@at. */
++static u32 kw_prog_leb(const u8 **at, const u8 *end)
++{
++	u32 n = 0;
++	int shift = 0;
++
++	while (*at < end && shift < 32) {
++		u8 b = *(*at)++;
++
++		n |= (u32)(b & 127) << shift;
++		shift += 7;
++		if (!(b & 128))
++			break;
++	}
++	return n;
++}
++
++/*
++ * A file's last section, "resume", is a second module, half of all its bytes:
++ * the code that builds a program's stack again from its frames (prog.c). It is
++ * needed only where a process has such frames, and most have none. Returns
++ * where that section begins, and in *@second its content; in *@first where the
++ * file's first section ends, which is "linux.elf": the engine has no use for
++ * that, and would keep it.
++ */
++static loff_t kw_prog_second_at(struct file *file, loff_t *first, loff_t *second)
++{
++	loff_t size = i_size_read(file_inode(file)), at = 8;
++	u8 b[24];
++
++	while (at < size) {
++		loff_t pos = at;
++		ssize_t n = kernel_read(file, b, sizeof(b), &pos);
++		const u8 *p = b + 1, *end = b + n, *name;
++		loff_t next;
++
++		if (n <= 0)
++			return n ?: -ENOEXEC;
++		next = kw_prog_leb(&p, end);
++		next += at + (p - b);
++		if (at == 8)
++			*first = next;
++		if (!b[0] && next == size) {
++			name = p;
++			if (kw_prog_leb(&name, end) == 6 && end - name >= 6 && !memcmp(name, "resume", 6)) {
++				*second = at + (name - b) + 6;
++				return at;
++			}
++		}
++		at = next;
++	}
++	pr_info_ratelimited("%pD cannot run: it has no section \"resume\" at its end: it cannot leave its stack\n", file);
++	return -ENOEXEC;
++}
++
++/* The host's answer; if that is an error, its reason goes to the log: the system call returns but a number. */
++static long kw_prog_told(struct file *file, long ret)
++{
++	if (ret < 0) {
++		char why[160];
++
++		wasm_prog_why(why, sizeof(why));
++		pr_info_ratelimited("%pD cannot run: %s\n", file, why);
++	}
++	return ret;
++}
++
++/* What is in the ELF file of a file, and where that lies in a process. */
++struct kw_prog_image {
++	struct file *file;
++	int number;			/* the host's */
++	struct elf_phdr *headers;
++	unsigned int count;
++	unsigned long phoff, entry;	/* entry: which one of its functions (a library has none) */
++	unsigned long size, align;	/* its data's in the memory */
++	unsigned long functions;
++	unsigned long stack;		/* what it asks for, or 0 */
++	const struct elf_phdr *interpreter;
++	unsigned long base;		/* where its data begin in the memory, */
++	long table;			/* and its functions in the table */
++};
++
++static int kw_prog_read(struct file *file, void *buf, size_t len, unsigned long offset)
++{
++	loff_t pos = KW_PROG_ELF + offset;
++	ssize_t n = kernel_read(file, buf, len, &pos);
++
++	return n == len ? 0 : n < 0 ? n : -ENOEXEC;
++}
++
++/* The host has the module of @file, from before or from now on: its number for the file. wasm_prog_close() has to follow, also after an error, if there is a number. */
++static int kw_prog_module(struct file *file, int *number)
++{
++	struct kw_prog_file id;
++	loff_t at, first, second, pos = 0;
++	u8 magic[4];
++	int err;
++
++	*number = wasm_prog_file(kw_prog_identify(file, &id) ? &id : NULL, file);
++	if (*number > 0)
++		return 0;
++	if (!*number)
++		return -ENOMEM;
++	*number = -*number;
++	if (kernel_read(file, magic, sizeof(magic), &pos) != sizeof(magic) || memcmp(magic, "\0asm", sizeof(magic)))
++		return -ENOEXEC;
++	if (!IS_ENABLED(CONFIG_SMP))
++		return kw_prog_send(file, *number, 0, MAX_LFS_FILESIZE);
++
++	at = kw_prog_second_at(file, &first, &second);
++	if (at < 0)
++		return at;
++	err = kw_prog_send(file, *number, 0, 8) ?: kw_prog_send(file, *number, first, at) ?:
++	      kw_prog_told(file, wasm_prog_sent(*number, second));
++	/* (What can be written to could be something else later.) */
++	if (!err && !sb_rdonly(file_inode(file)->i_sb))
++		err = kw_prog_second(*number, file);
++	return err;
++}
++
++/* kw_prog_close() has to follow, also after an error. */
++static int kw_prog_open(struct file *file, struct kw_prog_image *im)
++{
++	struct elfhdr e;
++	unsigned int i;
++	int err;
++
++	memset(im, 0, sizeof(*im));
++	im->file = file;
++	err = kw_prog_read(file, &e, sizeof(e), 0);
++	if (err)
++		return err;
++	if (memcmp(e.e_ident, ELFMAG, SELFMAG) || !elf_check_arch(&e) || e.e_type != ET_DYN ||
++	    e.e_phentsize != sizeof(*im->headers) || !e.e_phnum || e.e_phnum > 64)
++		return -ENOEXEC;
++	im->headers = kmalloc_array(e.e_phnum, sizeof(*im->headers), GFP_KERNEL);
++	if (!im->headers)
++		return -ENOMEM;
++	im->count = e.e_phnum;
++	im->phoff = e.e_phoff;
++	im->entry = e.e_entry - KW_PROG_FUNCTIONS;
++	im->align = 16;
++	err = kw_prog_read(file, im->headers, im->count * sizeof(*im->headers), im->phoff);
++	if (err)
++		return err;
++
++	for (i = 0; i < im->count; i++) {
++		const struct elf_phdr *ph = &im->headers[i];
++
++		switch (ph->p_type) {
++		case PT_LOAD:
++			if (ph->p_vaddr >= KW_PROG_FUNCTIONS) {
++				im->functions = ph->p_memsz;
++				break;
++			}
++			if (ph->p_memsz > KW_PROG_MAX || ph->p_filesz > ph->p_memsz ||
++			    ph->p_align > KW_PROG_MAX || (ph->p_align && !is_power_of_2(ph->p_align)))
++				return -ENOEXEC;
++			im->size = max(im->size, ph->p_vaddr + ph->p_memsz);
++			im->align = max(im->align, ph->p_align);
++			break;
++		case PT_INTERP:
++			im->interpreter = ph;
++			break;
++		case PT_GNU_STACK:
++			im->stack = ph->p_memsz;
++			break;
++		}
++	}
++	if (im->stack > KW_PROG_MAX)
++		return -ENOEXEC;
++
++	return kw_prog_module(file, &im->number);
++}
++
++static void kw_prog_close(struct kw_prog_image *im)
++{
++	if (im->number)
++		wasm_prog_close(im->number);
++	kfree(im->headers);
++}
++
++/* The program's interpreter, as open_exec() gives it, or NULL if it names none. */
++static struct file *kw_prog_interpreter(const struct kw_prog_image *im)
++{
++	const struct elf_phdr *ph = im->interpreter;
++	struct file *interpreter;
++	char *name;
++	int err;
++
++	if (!ph)
++		return NULL;
++	if (ph->p_filesz < 2 || ph->p_filesz > PATH_MAX)
++		return ERR_PTR(-ENOEXEC);
++	name = kmalloc(ph->p_filesz, GFP_KERNEL);
++	if (!name)
++		return ERR_PTR(-ENOMEM);
++	err = kw_prog_read(im->file, name, ph->p_filesz, ph->p_offset);
++	if (!err && name[ph->p_filesz - 1])
++		err = -ENOEXEC;
++	interpreter = err ? ERR_PTR(err) : open_exec(name);
++	kfree(name);
++	return interpreter;
++}
++
++/*
++ * instance (fd, memory, table): ld.so has read a file's data to @memory, and
++ * wants its functions. The one system call that Linux has not. With @memory -1
++ * it only makes the file's module ready, for the programs that will want it
++ * (kwprogs, of the guest's tools): nothing is read if the host has it, and
++ * ENOEXEC says that the file is no module.
++ */
++#define KW_NR_INSTANCE	1000
++static long kw_prog_instance_fd(int fd, unsigned long memory, long table)
++{
++	CLASS(fd, f)(fd);
++	struct kw_prog_image im;
++	long ret;
++
++	if (fd_empty(f) || !(fd_file(f)->f_mode & FMODE_READ))
++		return -EBADF;
++	if (path_noexec(&fd_file(f)->f_path))
++		return -EPERM;
++	if (memory == -1UL) {
++		int number;
++
++		ret = kw_prog_module(fd_file(f), &number);
++		if (number)
++			wasm_prog_close(number);
++		return ret;
++	}
++	ret = kw_prog_open(fd_file(f), &im);
++	if (!ret)
++		ret = kw_prog_told(im.file, wasm_prog_instance(kw_prog(current->mm), im.number, memory, table, im.functions));
++	kw_prog_close(&im);
++	return ret;
++}
++
++/*
++ * The books. A program's memory is not this kernel's, but it is the process's:
++ * mm->brk is its end, and all of it counts as resident, as nobody can say what
++ * was touched. So ps, the limits and the OOM killer see it.
++ */
++static void kw_prog_count(struct mm_struct *mm, long bytes)
++{
++	add_mm_counter(mm, MM_ANONPAGES, bytes / (long)PAGE_SIZE);
++}
++
++static void kw_prog_extend(struct mm_struct *mm, unsigned long bytes)
++{
++	mm->brk += bytes;
++	mm->total_vm += bytes >> PAGE_SHIFT;
++	mm->data_vm += bytes >> PAGE_SHIFT;
++	kw_prog_count(mm, bytes);
++}
++
++/*
++ * The host has no more memory for programs, and somebody asks for @bytes. As
++ * when this kernel's own is used up, the largest process has to go
++ * (mm/oom_kill.c). But if with them that is the one that asks, it is told so,
++ * ENOMEM, and nobody dies. True if there may be some now.
++ */
++static bool kw_prog_make_room(unsigned long bytes)
++{
++	struct oom_control oc = { .gfp_mask = GFP_KERNEL };
++	unsigned long total = totalram_pages() + total_swap_pages;
++	struct task_struct *p;
++	bool larger = false;
++
++	if (fatal_signal_pending(current))
++		return false;
++	scoped_guard(rcu) {
++		long mine = oom_badness(current, total) + (bytes >> PAGE_SHIFT);
++
++		for_each_process(p)
++			larger |= oom_badness(p, total) > mine;
++	}
++	if (!larger)
++		return false;
++	mutex_lock(&oom_lock);
++	larger = out_of_memory(&oc);
++	mutex_unlock(&oom_lock);
++	/* It ends when it runs. */
++	schedule_timeout_killable(1);
++	return larger;
++}
++/* The host can also say -EBUSY: some is being freed, ask again in a moment. */
++#define kw_prog_ask(bytes, call) ({				\
++	long __ret;						\
++								\
++	do							\
++		__ret = (call);					\
++	while ((__ret == -EBUSY && !schedule_timeout_killable(1) && !fatal_signal_pending(current)) || \
++	       (__ret == -ENOMEM && kw_prog_make_room(bytes))); \
++	__ret;							\
++})
++
++static bool kw_prog_may_have(struct mm_struct *mm, unsigned long bytes)
++{
++	return bytes <= KW_PROG_MAX - mm->brk &&
++	       bytes <= rlimit(RLIMIT_AS) - min(rlimit(RLIMIT_AS), mm->total_vm << PAGE_SHIFT) &&
++	       bytes <= rlimit(RLIMIT_DATA) - min(rlimit(RLIMIT_DATA), mm->data_vm << PAGE_SHIFT);
++}
++
++/*
++ * mmap() has one use here: a program gets more memory, zeroed, at its memory's
++ * end. All else that mmap() does is made of that and read() in the C library,
++ * which also keeps what munmap() gives back: Wasm's memories never shrink.
++ */
++static long kw_prog_mmap(unsigned long len, unsigned long flags)
++{
++	struct mm_struct *mm = current->mm;
++	long ret;
++
++	if ((flags & (MAP_TYPE | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE)) != (MAP_PRIVATE | MAP_ANONYMOUS))
++		return -ENOSYS;
++	if (!len || len > KW_PROG_MAX)
++		return len ? -ENOMEM : -EINVAL;
++	len = ALIGN(len, KW_PROG_PAGE);
++	if (mmap_write_lock_killable(mm))
++		return -EINTR;
++	ret = -ENOMEM;
++	if (kw_prog_may_have(mm, len))
++		ret = kw_prog_ask(len, wasm_prog_grow(kw_prog(mm), (mm->brk + len) / KW_PROG_PAGE));
++	if (!ret) {
++		ret = mm->brk;
++		kw_prog_extend(mm, len);
++	}
++	mmap_write_unlock(mm);
++	return ret;
++}
++
++/*
++ * fork(): the parent is at rest. Below its stack pointer there is nothing that
++ * the child needs. (Unless that is not in the first stack: for a thread's all
++ * counts, as a pointer into the first stack may be left.)
++ */
++int kw_prog_dup(struct mm_struct *oldmm, struct mm_struct *mm)
++{
++	unsigned long sp = current_pt_regs()->user.sp;
++	int prog;
++
++	if (!kw_prog(oldmm))
++		return 0;
++	prog = kw_prog_ask(mm->brk, wasm_prog_fork(kw_prog(oldmm), sp < oldmm->start_stack ? sp : 0));
++	if (prog < 0)
++		return prog;
++	mm->context.prog = prog;
++	kw_prog_count(mm, mm->brk);
++	return 0;
++}
++
++void kw_prog_exit_mm(struct mm_struct *mm)
++{
++	if (!kw_prog(mm))
++		return;
++	wasm_prog_free(kw_prog(mm));
++	mm->context.prog = 0;
++	kw_prog_count(mm, -mm->brk);
++}
++
++/*
++ * System calls that mean something else for a program, or can't work: what the
++ * refused ones return is an address in the process's mm, where the program has
++ * nothing; and clone3() starts a child behind the end of its stack, where no
++ * function's address can be (kw_prog_clone()). True if the answer is in x0.
++ */
++bool kw_prog_syscall_differs(struct pt_regs *regs, long nr)
++{
++	u64 *x = regs->user.x;
++
++	switch (nr) {
++	case __NR_mmap:
++		x[0] = kw_prog_mmap(x[1], x[3]);
++		return true;
++	case KW_NR_INSTANCE:
++		x[0] = kw_prog_instance_fd(x[0], x[1], x[2]);
++		return true;
++	case __NR_brk:
++	case __NR_mremap:
++	case __NR_shmat:
++	case __NR_io_setup:
++	case __NR_clone3:
++		x[0] = -ENOSYS;
++		return true;
++	}
++	return false;
++}
++
++/* What is on the first stack besides pointers to strings and the strings. */
++#define KW_PROG_AUXV	(2 * 16)
++#define KW_PROG_SEED	16
++
++/* The addresses of @n strings and a NULL to *@sp. The first string is at *@at, which becomes their end. */
++static int kw_prog_pointers(unsigned long __user **sp, int n, unsigned long *at)
++{
++	for (; n; n--) {
++		unsigned long len = strnlen_user((char __user *)*at, MAX_ARG_STRLEN);
++
++		if (!len || put_user(*at, (*sp)++))
++			return -EFAULT;
++		*at += len;
++	}
++	return put_user(0UL, (*sp)++);
++}
++
++/*
++ * The program's first stack, as every Linux program finds it: argc, argv, the
++ * environment, the auxiliary vector, and above them the strings. Those are in
++ * the mm's pages, from bprm->p to @top, and the program gets a copy at the same
++ * addresses. bprm->p becomes the stack pointer.
++ */
++static int kw_prog_stack(struct linux_binprm *bprm, unsigned long top, const struct kw_prog_image *program, unsigned long base)
++{
++	struct mm_struct *mm = current->mm;
++	const struct cred *cred = current_cred();
++	unsigned long at, len, random;
++	unsigned long __user *sp;
++	u8 seed[KW_PROG_SEED];
++
++	for (at = bprm->p; at < top; at += len) {
++		void *page;
++
++		len = min(top - at, PAGE_SIZE - offset_in_page(at));
++		page = kw_user_addr((void __user *)at, len, false);
++		if (!page || copy_to_user((void __user *)at, page, len))
++			return -EFAULT;
++	}
++	get_random_bytes(seed, sizeof(seed));
++	random = bprm->p - sizeof(seed);
++	if (copy_to_user((void __user *)random, seed, sizeof(seed)))
++		return -EFAULT;
++
++	/* Also /proc/PID/auxv; the addresses are the program's. */
++	const unsigned long auxv[KW_PROG_AUXV] = {
++		AT_PAGESZ, KW_PROG_PAGE,
++		AT_CLKTCK, CLOCKS_PER_SEC,
++		AT_PHDR, program->base + program->phoff,
++		AT_PHENT, sizeof(struct elf_phdr),
++		AT_PHNUM, program->count,
++		AT_BASE, base,
++		AT_ENTRY, program->table + program->entry,
++		AT_UID, from_kuid_munged(cred->user_ns, cred->uid),
++		AT_EUID, from_kuid_munged(cred->user_ns, cred->euid),
++		AT_GID, from_kgid_munged(cred->user_ns, cred->gid),
++		AT_EGID, from_kgid_munged(cred->user_ns, cred->egid),
++		AT_SECURE, bprm->secureexec,
++		AT_RANDOM, random,
++		AT_EXECFN, bprm->exec,
++		AT_MINSIGSTKSZ, signal_minsigstksz,
++		AT_NULL, 0,
++	};
++	BUILD_BUG_ON(sizeof(auxv) > sizeof(mm->saved_auxv));
++	memset(mm->saved_auxv, 0, sizeof(mm->saved_auxv));
++	memcpy(mm->saved_auxv, auxv, sizeof(auxv));
++
++	sp = (unsigned long __user *)round_down(random - sizeof(auxv) -
++			(1 + bprm->argc + 1 + bprm->envc + 1) * sizeof(*sp), 16);
++	bprm->p = (unsigned long)sp;
++	if (put_user((unsigned long)bprm->argc, sp++))
++		return -EFAULT;
++	mm->arg_end = mm->arg_start;
++	if (kw_prog_pointers(&sp, bprm->argc, &mm->arg_end))
++		return -EFAULT;
++	mm->env_end = mm->env_start = mm->arg_end;
++	if (kw_prog_pointers(&sp, bprm->envc, &mm->env_end))
++		return -EFAULT;
++	return copy_to_user(sp, auxv, sizeof(auxv)) ? -EFAULT : 0;
++}
++
++/* Copy the file's data to their place in the process that runs. (What the file has no bytes for is zero already.) */
++static int kw_prog_load(const struct kw_prog_image *im)
++{
++	unsigned int i;
++
++	for (i = 0; i < im->count; i++) {
++		const struct elf_phdr *ph = &im->headers[i];
++		loff_t pos = KW_PROG_ELF + ph->p_offset, end = pos + ph->p_filesz;
++
++		if (ph->p_type != PT_LOAD || ph->p_vaddr >= KW_PROG_FUNCTIONS)
++			continue;
++		while (pos < end) {
++			ssize_t n = vfs_read(im->file, (char __user *)(im->base + ph->p_vaddr + ph->p_filesz - (end - pos)), end - pos, &pos);
++
++			if (n <= 0)
++				return n ?: -ENOEXEC;
++		}
++	}
++	return 0;
++}
++
++static struct linux_binfmt wasm_format;
++
++static int load_wasm_binary(struct linux_binprm *bprm)
++{
++	struct kw_prog_image program, ld = { };	/* (ld stays so if there is none) */
++	struct file *interpreter;
++	unsigned long stack, room, size;
++	int prog, err;
++
++	if (memcmp(bprm->buf, "\0asm\1\0\0\0", 8))
++		return -ENOEXEC;
++
++	/* First all that may fail, so that the caller of execve() hears of it. */
++	err = kw_prog_open(bprm->file, &program);
++	if (err)
++		goto out_program;
++	interpreter = kw_prog_interpreter(&program);
++	err = PTR_ERR_OR_ZERO(interpreter);
++	if (err)
++		goto out_program;
++	if (interpreter) {
++		/* If it is not readable, the process is not either. */
++		would_dump(bprm, interpreter);
++		err = kw_prog_open(interpreter, &ld);
++		if (err)
++			goto out;
++	}
++	err = -ENOEXEC;
++	if (program.entry >= program.functions || (interpreter && ld.entry >= ld.functions))
++		goto out;
++
++	/* From below: the stack, which then can't grow into anything, the program, the interpreter. */
++	stack = max(bprm->rlim_stack.rlim_cur, KW_PROG_PAGE);
++	if (stack >= KW_PROG_STACK_LIMIT) { /* that says nothing about the C stack */
++		stack = KW_PROG_STACK;
++		bprm->rlim_stack.rlim_cur = KW_PROG_STACK_LIMIT;
++	}
++	stack = ALIGN(program.stack ?: stack, KW_PROG_PAGE);
++	program.base = ALIGN(stack, program.align);
++	ld.base = ALIGN(program.base + program.size, max(ld.align, 1UL));
++	size = ALIGN(ld.base + ld.size, KW_PROG_PAGE);
++	err = -E2BIG;
++	/* Linux's rule: arguments get a quarter of the stack, at most. */
++	room = STACK_TOP - bprm->p + KW_PROG_SEED + (KW_PROG_AUXV + 1 + bprm->argc + 1 + bprm->envc + 1) * sizeof(long) + 16;
++	if (room > stack / 4)
++		goto out;
++	err = -ENOMEM;
++	if (!kw_prog_may_have(bprm->mm, size))
++		goto out;
++	err = prog = kw_prog_told(program.file, kw_prog_ask(size, wasm_prog_new(size / KW_PROG_PAGE, program.number)));
++	if (err < 0)
++		goto out;
++	/* From here on it goes with the mm, whatever happens. */
++	bprm->mm->context.prog = prog;
++	kw_prog_extend(bprm->mm, size);
++
++	/* Places in the table: none has number 0, which is NULL. */
++	program.table = 1;
++	ld.table = program.table + program.functions;
++	err = kw_prog_told(program.file, wasm_prog_instance(prog, program.number, program.base, program.table, program.functions));
++	if (err >= 0 && interpreter)
++		err = kw_prog_told(ld.file, wasm_prog_instance(prog, ld.number, ld.base, ld.table, ld.functions));
++	if (err < 0)
++		goto out;
++
++	err = begin_new_exec(bprm);
++	if (err)
++		goto out;
++
++	/* User memory is the program's now. */
++	setup_new_exec(bprm);
++	set_binfmt(&wasm_format);
++	err = setup_arg_pages(bprm, stack, EXSTACK_DISABLE_X);
++	if (!err)
++		err = kw_prog_load(&program);
++	if (!err && interpreter)
++		err = kw_prog_load(&ld);
++	if (!err)
++		err = kw_prog_stack(bprm, stack, &program, interpreter ? ld.base : 0);
++	if (err)
++		goto out;
++	current->mm->start_stack = bprm->p;
++	current->mm->start_brk = size;
++	finalize_exec(bprm);
++	start_thread(current_pt_regs(), interpreter ? ld.table + ld.entry : program.table + program.entry, bprm->p);
++out:
++	if (interpreter) {
++		kw_prog_close(&ld);
++		exe_file_allow_write_access(interpreter);
++		fput(interpreter);
++	}
++out_program:
++	kw_prog_close(&program);
++	return err;
++}
++
++static struct linux_binfmt wasm_format = {
++	.module		= THIS_MODULE,
++	.load_binary	= load_wasm_binary,
++};
++
++static int __init init_wasm_binfmt(void)
++{
++	register_binfmt(&wasm_format);
++	return 0;
++}
++core_initcall(init_wasm_binfmt);
+diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
+--- a/arch/wasm/kernel/entry.S
++++ b/arch/wasm/kernel/entry.S
+@@ -93,6 +93,31 @@ kw_resume:
+ 	end_function
+ #endif
+ 
++#ifdef CONFIG_BINFMT_WASM
++/*
++ * kw_prog_fault(): the WebAssembly program of the running task trapped,
++ * which took the task's Wasm stack with it. Called by the host on a fresh
++ * one (JSPI "promising" export); no other task ran since, so `current` is
++ * still the task. Never returns (traps.c).
++ */
++.functype __kw_prog_fault() -> ()
++.globl kw_prog_fault
++kw_prog_fault:
++	.functype kw_prog_fault() -> ()
++
++	global.get current
++	iLONG.const zeroptr+TASK_STRUCT_STACK
++	iLONG.add
++	iLONG.load 0
++	iLONG.const zeroptr+THREAD_STACK_START
++	iLONG.add
++	global.set __stack_pointer
++
++	call __kw_prog_fault
++	unreachable
++	end_function
++#endif
++
+ #ifdef CONFIG_SMP
+ /*
+  * kw_secondary_entry(idle): entry point of a secondary CPU, called by the
+diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
+--- a/arch/wasm/kernel/park.c
++++ b/arch/wasm/kernel/park.c
+@@ -132,6 +132,7 @@
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
+ #include <asm/park.h>
++#include <asm/progs.h>
+ #include <asm/smp.h>
+ #include <asm/wasi.h>
+ #include <asm/wasm.h>
+@@ -642,6 +643,25 @@ static void kw_park_settle_work(unsigned long deadline)
+ 	/* This never fails the cycle: the phase that follows names a blocker. */
+ }
+ 
++/*
++ * A WebAssembly program is on its task's Wasm stack and in the host for as
++ * long as it runs, so no wait would help: refuse the cycle at once, naming
++ * the task. (One that starts during a cycle fails it at the deadline.)
++ */
++static bool kw_park_refused(void)
++{
++	struct task_struct *g, *t;
++
++	guard(rcu)();
++	for_each_process_thread(g, t) {
++		if (kw_prog(t->mm)) {
++			kw_park_record(t);
++			return true;
++		}
++	}
++	return false;
++}
++
+ static void kw_park_cycle(void)
+ {
+ 	unsigned long deadline;
+@@ -649,6 +669,9 @@ static void kw_park_cycle(void)
+ 	/* A CPU that comes up later would find no state to resume in the snapshot. */
+ 	kw_smp_bringup_sync();
+ 	kw_park_drop_us = 0;
++	kw_park_t0 = ktime_get_ns();
++	if (kw_park_refused())
++		goto abort;
+ 	if (kw_park_drop) {
+ 		/* While everything runs, as sync(2): dirty pages cannot be dropped. */
+ 		kw_park_t0 = ktime_get_ns();
+@@ -1118,6 +1141,7 @@ asmlinkage void __noreturn __kw_resume(void)
+ 
+ 	kw_host_reset(wasm_kw_cpu);
+ 	kw_irq_words_reset();
++	kw_progs_reset();
+ 	kw_stack_drops_reset();
+ 	memset(kw_park_slots, 0, sizeof(kw_park_slots));
+ 	cpumask_clear(&kw_park_back);
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -27,6 +27,7 @@
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
+ #include <asm/park.h>
++#include <asm/progs.h>
+ #include <asm/wasm.h>
+ 
+ #ifdef CONFIG_SMP
+@@ -427,17 +428,30 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ 		current->thread.fn = NULL;
+ 	}
+ 
++#ifdef CONFIG_BINFMT_WASM
++	/* fork's child in WebAssembly is at rest, and ends its system call when it is on its stack again (prog.c). */
++	if (current->thread.prog_parts) {
++		local_irq_disable();
++		user_mode_loop(regs);
++	}
++#endif
+ 	syscall_exit_to_user_mode(regs);
+ 	user_mode_loop(regs);
+ }
+ 
+ void flush_thread(void)
+ {
++#ifdef CONFIG_BINFMT_WASM
++	current->thread.prog_parts = 0;
++	current->thread.prog_depth = 0;
++	current->thread.prog_fault = 0;
++#endif
+ }
+ 
+ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ {
+ 	struct pt_regs *childregs = task_pt_regs(p);
++	int err = 0;
+ 
+ 	task_thread_info(p)->flags |= _TIF_NEVER_RUN;
+ 
+@@ -456,9 +470,14 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 			childregs->user.tpidr_el0 = args->tls;
+ 		p->thread.fn = NULL;
+ 		p->thread.fn_arg = NULL;
++		if (kw_prog(current->mm))
++			err = kw_prog_clone(p, args);
+ 	}
+ 	childregs->kernel = 0;
+ 	childregs->cause = PT_CAUSE_NONE;
++#ifdef CONFIG_BINFMT_WASM
++	p->thread.prog_depth = 0;
++#endif
+ 	p->thread.park_fn = NULL;
+ 	p->thread.park_arg = NULL;
+ 	p->thread.park_state = KW_PARK_NONE;
+@@ -476,7 +495,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	p->cpus_ptr = &p->cpus_mask;
+ #endif
+ 
+-	return 0;
++	return err;
+ }
+ 
+ /*
+diff --git a/arch/wasm/kernel/prog.c b/arch/wasm/kernel/prog.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/prog.c
+@@ -0,0 +1,510 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Programs that are WebAssembly modules, beside arm64's ELF files. kwemu runs
++ * those; these are run by the engine that runs this kernel, on their task's
++ * own Wasm stack. binfmt_wasm.c has their files and their memory, this file is
++ * their user mode:
++ *
++ *   user_mode_loop -> kw_prog_run -> shim -> the program's functions -> shim
++ *     -> kw_prog_syscall -> the system call -> perhaps wasm_switch_to
++ *
++ * So the program's frames lie between the kernel's, and are suspended with
++ * them when a call sleeps. No JavaScript may be among them (JSPI could not
++ * suspend it): the host (js/core/prog.ts in unkernel) compiles and
++ * instantiates, and all that is called afterwards is Wasm.
++ *
++ * Its memory is its own, not the kernel's, and there are no page tables for
++ * it. It belongs to the process's mm, which only says whose it is
++ * (mm->context.prog). The user copies reach it through the shim, a small
++ * module of the host's for each process, the only one that has that memory and
++ * this kernel's (asm/prog.h): so every system call works that copies, whatever
++ * it is. What takes user pages by their page tables (get_user_pages():
++ * O_DIRECT, vmsplice(), process_vm_readv(), MSG_ZEROCOPY, futexes shared
++ * between processes) finds none at the program's addresses and fails with
++ * EFAULT. What the mm does have pages for is the first stack, where exec put
++ * the arguments and the environment: /proc goes on reading them there, and the
++ * program gets a copy.
++ *
++ * Its registers. A program has two that the kernel must know, the C stack
++ * pointer and the thread pointer: globals of the process, which all its tasks
++ * share. The shim gives them with each call and sets them again at its end,
++ * from kw_prog_registers. The rest of a program's state is on the engine's
++ * stack, which nobody can read or copy. In pt_regs x0 to x8 are used as arm64
++ * does. pc is 0 while the program is where it made its system call; else it is
++ * the number of a function in the program's table that is to be entered (the
++ * program's first one, a thread's, a signal's handler), or -4, "the same
++ * system call once more" (signal.c).
++ *
++ * At rest. The kernel can answer a system call or a poll with KW_PROG_SAVE.
++ * Then the program writes its frames into its own memory, below its C stack
++ * pointer, and returns from all its functions: it is at rest, all of it is in
++ * its memory and in pt_regs, as an arm64 program always is, and nothing is
++ * left of it on the stack. Now its memory can be copied, or thrown away. What
++ * can be done only then is done then: fork() and execve(). Afterwards the
++ * program builds its stack again from the frames, here or in a copy, and asks
++ * for the result with restart_syscall. (Compilers know nothing of this; the
++ * linker prepares each file for it.)
++ *
++ * Parts. A signal's handler runs on top of what it interrupts, so a program
++ * can be on the stack in several parts, with functions of the kernel between
++ * them. If the handler has to rest, all below it have to: the innermost part
++ * leaves first, and puts its frames highest. thread.prog_part[] says where
++ * they are. They are built again in the opposite order: each part asks for its
++ * result, and the kernel, instead of answering, builds the next one on top.
++ *
++ * Its time. Nothing can interrupt Wasm code from outside. So each loop of a
++ * program looks at a word of its memory, which another thread of the host's
++ * sets again and again, and calls kw_prog_poll() if it is set. Interrupts are
++ * taken, and the program is preempted, there and after its system calls.
++ *
++ * Several CPUs (progs.c). Each has a thread of the host's, and that its own
++ * instances, table and shim for a process, on the one memory; "the process"
++ * above is then the process on one CPU. While a program is on its task's stack
++ * the task stays on its CPU (thread.prog_depth); at rest it can go on on any.
++ *
++ * Its end. exit_group() finds the program at rest. A fatal signal runs
++ * do_exit() on top of its frames, and the task's last switch lets the host drop
++ * the stack. A trap in the program takes the stack with it: the host then calls
++ * kw_prog_fault() on a fresh one, in the name of the same task.
++ */
++
++#include <linux/entry-common.h>
++#include <linux/moduleparam.h>
++#include <linux/ptrace.h>
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/sched/task_stack.h>
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
++#include <asm/entry.h>
++#include <asm/progs.h>
++#include <asm/syscall.h>
++#include <asm/tlbflush.h>
++
++/* What the shim does with other answers than a system call's result. */
++#define KW_PROG_SAVE	LONG_MIN	/* the program is to leave its stack */
++#define KW_PROG_THROW	(LONG_MIN + 1)	/* the exception goes on that left a handler */
++
++/* The program's stack pointer and thread pointer, for the shim, which finds them by this name. */
++#ifdef CONFIG_SMP
++#define kw_prog_registers	kw_prog_cpus[raw_smp_processor_id()]
++#else
++struct {
++	u64 sp, tp;
++} kw_prog_registers;
++#endif
++
++/*
++ * For tests: every so many-th system call or poll is answered with
++ * KW_PROG_SAVE, though nothing needs it (/sys/module/prog/parameters/).
++ */
++static unsigned int save;
++module_param(save, uint, 0644);
++static unsigned int save_poll;
++module_param(save_poll, uint, 0644);
++
++/*
++ * Host imports, Wasm: from module to module, with no JavaScript between. Enter
++ * @prog on this stack: function number @pc of its table with these arguments,
++ * or, if that is 0, the frames at @sp. Returns how the program gave the stack
++ * back, and in the lower half an address:
++ */
++#define KW_PROG_RETURNED	0	/* that function returned; the stack pointer */
++#define KW_PROG_LEFT		1	/* after KW_PROG_SAVE; the lowest frame */
++#define KW_PROG_THREW		2	/* an exception left that function */
++u64 wasm_prog_run(int prog, unsigned long pc, unsigned long sp, unsigned long tp, long a, long b, long c)
++	__unkernel_import(wasm_prog_run);
++/* The same on top of another part. (An exception that leaves wasm_prog_run() is the program's end, as a trap is.) */
++u64 wasm_prog_call(int prog, unsigned long pc, unsigned long sp, unsigned long tp, long a, long b, long c)
++	__unkernel_import(wasm_prog_call);
++/*
++ * Host import: makes ready what the frames at @sp need to be entered. 1: it is.
++ * 0: these are no frames. < 0: it needs the second module of file number -it,
++ * which has not been sent, or is on its way.
++ */
++int wasm_prog_resume(int prog, unsigned long sp)
++	__unkernel_import(wasm_prog_resume);
++
++/* The program ends by @signo, with interrupts disabled as when user mode is left. */
++static void __noreturn kw_prog_end(struct pt_regs *regs, int signo)
++{
++	irqentry_enter_from_user_mode(regs);
++	local_irq_enable();
++	do_group_exit(signo);
++}
++
++/* SMP: the process's instances on this CPU, if it has not all of them (progs.c). Interrupts are disabled before and after. */
++static void kw_prog_instances(struct pt_regs *regs)
++{
++	int prog = kw_prog(current->mm), err;
++
++	while (unlikely(kw_prog_behind(prog))) {
++		char why[160];
++
++		local_irq_enable();
++		err = kw_prog_ready(prog);
++		local_irq_disable();
++		if (!err)
++			continue;
++		/* Its files are good (exec, or the program itself, looked at them before): there is no memory. */
++		wasm_prog_why(why, sizeof(why));
++		pr_info_ratelimited("%s[%d]: CPU %d: %s (%d)\n", current->comm, task_pid_nr(current), raw_smp_processor_id(), why, err);
++		kw_prog_end(regs, SIGKILL);
++	}
++}
++
++/* What the frames at @sp need. Interrupts are disabled before and after. */
++static void kw_prog_frames(struct pt_regs *regs, unsigned long sp)
++{
++	int prog = kw_prog(current->mm), ready, err = 0;
++
++	while ((ready = wasm_prog_resume(prog, sp)) < 0 && !err) {
++		local_irq_enable();
++		err = kw_prog_second(-ready, NULL);
++		if (!err && wasm_prog_resume(prog, sp) < 0)
++			kw_yield_to_host();	/* another CPU has sent it */
++		local_irq_disable();
++	}
++	if (err && !fatal_signal_pending(current))
++		pr_info_ratelimited("%s[%d]: a file cannot be read: %d\n", current->comm, task_pid_nr(current), err);
++	if (err || !ready)
++		kw_prog_end(regs, SIGSEGV);
++}
++
++/*
++ * To user mode with interrupts enabled. On SMP what is pending by now is not
++ * taken here, but by the program's next poll, which the shim sees to: there a
++ * reschedule is honoured, on the way back to user mode.
++ */
++static void kw_prog_irq_enable(void)
++{
++#ifdef CONFIG_SMP
++	kw_irq_flags_set(ARCH_IRQ_ENABLED);
++#else
++	local_irq_enable();
++#endif
++}
++
++/*
++ * Enter the program: the function that pc says, or, if that is 0, its
++ * outermost part at rest. Returns how it left. Interrupts are disabled before
++ * and after.
++ */
++static int kw_prog_enter(struct pt_regs *regs, bool bottom)
++{
++	struct thread_struct *t = &current->thread;
++	int prog = kw_prog(current->mm);
++	unsigned long pc = regs->user.pc, sp = regs->user.sp;
++	long a;
++	u64 how;
++
++	/* Handlers on top of handlers use up this stack too. */
++	if (__builtin_frame_address(0) < task_stack_page(current) + THREAD_SIZE / 2)
++		kw_prog_end(regs, SIGSEGV);
++	kw_prog_instances(regs);
++	if (!pc) {
++		/* (Nothing is at rest: it trapped, and the handler has returned; or that pc came from a signal's frame that no signal wrote.) */
++		if (!t->prog_parts)
++			kw_prog_end(regs, t->prog_fault ?: SIGSEGV);
++		sp = t->prog_part[t->prog_parts - 1];
++		kw_prog_frames(regs, sp);
++		/* (That may have slept.) */
++		kw_prog_instances(regs);
++	}
++	/* The first function of a program or a thread gets its stack; x0 is 0 then, as on arm64, and never so for a handler. */
++	a = regs->user.x[0] ?: sp;
++
++	regs->user.pc = 0;
++	t->prog_depth++;
++	kw_prog_irq_enable();
++	if (bottom)
++		how = wasm_prog_run(prog, pc, sp, regs->user.tpidr_el0, a, regs->user.x[1], regs->user.x[2]);
++	else
++		how = wasm_prog_call(prog, pc, sp, regs->user.tpidr_el0, a, regs->user.x[1], regs->user.x[2]);
++	local_irq_disable();
++	t->prog_depth--;
++	regs->user.sp = (u32)how;
++	if (how >> 32 == KW_PROG_LEFT) {
++		if (t->prog_parts == KW_PROG_PARTS)
++			kw_prog_end(regs, SIGSEGV);
++		t->prog_part[t->prog_parts++] = (u32)how;
++	}
++	return how >> 32;
++}
++
++/* A handler has returned: that is the system call that ends it. The stack pointer is where it was when it began, at the signal's frame. */
++static void kw_prog_sigreturn(struct pt_regs *regs)
++{
++	regs->user.x[8] = __NR_rt_sigreturn;
++	kw_syscall(regs);
++}
++
++/* user_mode_loop()'s turn for a program: until it has left this stack, and then what it left it for. */
++void kw_prog_run(struct pt_regs *regs)
++{
++	if (kw_prog_enter(regs, true) != KW_PROG_LEFT) {
++		/* This handler ran before the program's first function. (That one itself never returns; if it does, there is no signal's frame, which is SIGSEGV.) */
++		kw_prog_sigreturn(regs);
++		return;
++	}
++	if (regs->cause != PT_CAUSE_SYSCALL) {
++		kw_prog_move();
++		return;
++	}
++	kw_syscall_enter(regs);
++	if (current->thread.prog_parts) {
++		/* The rest of the call, signals above all, when it is on its stack again. */
++		local_irq_disable();
++	} else {
++		/* execve(): that was another program. */
++		syscall_exit_to_user_mode(regs);
++		regs->cause = PT_CAUSE_NONE;
++	}
++}
++
++/* Is there a reason to make this call while the program is at rest? */
++static bool kw_prog_rests(struct pt_regs *regs)
++{
++	static unsigned int calls;
++
++	switch ((int)regs->user.x[8]) {
++	case __NR_clone:
++		/* fork: the child goes on where its parent is. */
++		if (!(regs->user.x[0] & CLONE_VM) && !regs->user.x[1])
++			return true;
++		break;
++	case __NR_execve:
++	case __NR_execveat:
++		/* The old program's frames have to go. */
++		return true;
++	case __NR_exit:
++	case __NR_exit_group:
++		/* They need not: but the engine takes ten times as long to drop them. */
++		return true;
++	}
++	return save && ++calls % save == 0;
++}
++
++/* Back to the shim. */
++static long kw_prog_answer(struct pt_regs *regs, long answer)
++{
++	kw_prog_registers.sp = regs->user.sp;
++	kw_prog_registers.tp = regs->user.tpidr_el0;
++	kw_prog_irq_enable();
++	return answer;
++}
++
++static long kw_prog_leave(struct pt_regs *regs, unsigned long cause)
++{
++	regs->cause = cause;
++	return kw_prog_answer(regs, KW_PROG_SAVE);
++}
++
++/*
++ * SMP: is the program to leave its stack, so that its task can go on on another
++ * CPU? The answer of the call that it made stays in regs, and it asks for it
++ * when it is back on a stack.
++ */
++static bool kw_prog_leaves(struct pt_regs *regs)
++{
++#ifdef CONFIG_SMP
++	struct thread_struct *t = &current->thread;
++
++	if (likely(!t->prog_move))
++		return false;
++	t->prog_move = kw_prog_should_move() ? 2 : 0;
++	return t->prog_move;
++#else
++	return false;
++#endif
++}
++
++/* It had left its stack for that. */
++static bool kw_prog_moved(void)
++{
++#ifdef CONFIG_SMP
++	struct thread_struct *t = &current->thread;
++
++	if (t->prog_move == 2) {
++		t->prog_move = 0;
++		return true;
++	}
++#endif
++	return false;
++}
++
++/*
++ * What Linux has left to do in regs before the part of the program below us
++ * goes on, whose stack pointer is @sp: a signal's handler, the interrupted
++ * system call once more. With @inner there is another part to be built on top
++ * of this one first.
++ */
++static long kw_prog_exit(struct pt_regs *regs, unsigned long sp, bool inner)
++{
++	for (;;) {
++		if (!inner) {
++			kw_slice_check(regs);
++			/* (Another thread may have got the process a library meanwhile.) */
++			kw_prog_instances(regs);
++			if (!regs->user.pc) {
++				if (kw_prog_leaves(regs))
++					return kw_prog_leave(regs, PT_CAUSE_NONE);
++				return kw_prog_answer(regs, regs->user.x[0]);
++			}
++			if (regs->user.pc == -4ULL) {
++				regs->user.pc = 0;
++				if (kw_prog_rests(regs))
++					return kw_prog_leave(regs, PT_CAUSE_SYSCALL);
++				kw_syscall(regs);
++				continue;
++			}
++		}
++		inner = false;
++		switch (kw_prog_enter(regs, false)) {
++		case KW_PROG_LEFT:
++			/*
++			 * regs have what that part left for. This one leaves as
++			 * well, with its frames below that part's: but not on a
++			 * signal stack, where there may be no room for them.
++			 */
++			if (on_sig_stack(regs->user.sp) && !on_sig_stack(sp))
++				regs->user.sp = sp;
++			return kw_prog_answer(regs, KW_PROG_SAVE);
++		case KW_PROG_THREW:
++			return kw_prog_answer(regs, KW_PROG_THROW);
++		}
++		kw_prog_sigreturn(regs);
++	}
++}
++
++/*
++ * A part of the program is on the stack again, and asks what became of the
++ * call or the poll in which it left it. True if it is the innermost one.
++ */
++static bool kw_prog_is_back(struct pt_regs *regs, unsigned long sp)
++{
++	regs->user.sp = sp;
++	return !--current->thread.prog_parts;
++}
++
++/*
++ * Exported: the program's linux.syscall(), which the shim forwards on the
++ * program's stack. As for an SVC, the call is in pt_regs, so tracing, seccomp
++ * and restarts work as they do for arm64 code.
++ */
++long kw_prog_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5, unsigned long sp, unsigned long tp);
++long kw_prog_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5, unsigned long sp, unsigned long tp)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++	if (current->thread.prog_parts) {
++		/* restart_syscall: the call was made while the program was at rest, or before. */
++		if (kw_prog_is_back(regs, sp)) {
++			if (kw_prog_moved()) {
++				/* That one had ended before the program left; a signal may have come since. */
++				local_irq_disable();
++				kw_slice_end(regs);
++			} else {
++				syscall_exit_to_user_mode(regs);
++			}
++			regs->cause = PT_CAUSE_NONE;
++			return kw_prog_exit(regs, sp, false);
++		}
++		local_irq_disable();
++		return kw_prog_exit(regs, sp, true);
++	}
++	local_irq_disable();
++	regs->user.sp = sp;
++	regs->user.tpidr_el0 = tp;
++	regs->user.x[8] = nr;
++	regs->user.x[0] = a0;
++	regs->user.x[1] = a1;
++	regs->user.x[2] = a2;
++	regs->user.x[3] = a3;
++	regs->user.x[4] = a4;
++	regs->user.x[5] = a5;
++	if (kw_prog_rests(regs))
++		return kw_prog_leave(regs, PT_CAUSE_SYSCALL);
++	kw_syscall(regs);
++	return kw_prog_exit(regs, sp, false);
++}
++
++/*
++ * Exported: a program that computes calls this when the clock's word is set,
++ * and that is its slice's end: nothing else could interrupt it. @sp is the
++ * lowest address that may be in use: below the function's red zone, which is
++ * the shim's business.
++ */
++long kw_prog_poll(unsigned long sp, unsigned long tp);
++long kw_prog_poll(unsigned long sp, unsigned long tp)
++{
++	static unsigned int polls;
++	struct pt_regs *regs = current_pt_regs();
++
++	local_irq_disable();
++	if (current->thread.prog_parts) {
++		if (!kw_prog_is_back(regs, sp))
++			return kw_prog_exit(regs, sp, true);
++		/* It rested here because of save_poll, or to move: what the poll is for is still to do. */
++		kw_prog_moved();
++	} else {
++		regs->user.sp = sp;
++		regs->user.tpidr_el0 = tp;
++		regs->user.x[0] = 0;
++		if (save_poll && ++polls % save_poll == 0)
++			return kw_prog_leave(regs, PT_CAUSE_NONE);
++	}
++	kw_slice_end(regs);
++	return kw_prog_exit(regs, sp, false);
++}
++
++/*
++ * The registers of a new task of the program that runs (copy_thread()). With a
++ * stack of its own it begins at the function whose address is the first word
++ * there. Without one it is fork's child, which goes on where its parent is, at
++ * rest; two tasks cannot use one stack.
++ */
++int kw_prog_clone(struct task_struct *p, const struct kernel_clone_args *args)
++{
++	if (!args->stack)
++		return args->flags & CLONE_VM ? -EINVAL : 0;
++	p->thread.prog_parts = 0;
++	return get_user(task_pt_regs(p)->user.pc, (u64 __user *)args->stack);
++}
++
++/*
++ * kw_prog_fault (entry.S): the program trapped, and what was on the task's
++ * stack is gone. That is a signal, as on any machine. A handler of it runs on
++ * the C stack below all that the program had there: so it can say what has
++ * happened, and exit. If it returns, or jumps out (longjmp()), nothing is there
++ * that could go on: that is the program's end, by the same signal
++ * (kw_prog_enter()).
++ */
++asmlinkage void __noreturn __kw_prog_fault(void);
++asmlinkage void __noreturn __kw_prog_fault(void)
++{
++	struct pt_regs *regs = current_pt_regs();
++	struct thread_struct *t = &current->thread;
++	char why[160];
++	int signo = wasm_prog_why(why, sizeof(why));
++
++	if (show_unhandled_signals && unhandled_signal(current, signo))
++		pr_info_ratelimited("%s[%d]: %s\n", current->comm, task_pid_nr(current), why);
++	local_irq_disable();
++	t->prog_depth = 0;
++	t->prog_parts = 0;
++	if (signo == SIGABRT && t->prog_fault) /* longjmp() out of the handler, which nobody takes */
++		kw_prog_end(regs, t->prog_fault);
++	t->prog_fault = signo;
++	regs->user.pc = 0;
++	regs->user.sp = wasm_prog_sp() - KW_PROG_RED_ZONE;
++	regs->cause = PT_CAUSE_NONE;
++	irqentry_enter_from_user_mode(regs);
++	local_irq_enable();
++	force_sig_fault(signo, signo == SIGSEGV ? SEGV_MAPERR : signo == SIGFPE ? FPE_INTDIV : signo == SIGBUS ? BUS_ADRALN : ILL_ILLOPC, NULL);
++	local_irq_disable();
++	irqentry_exit_to_user_mode(regs);
++	user_mode_loop(regs);
++}
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -3,6 +3,7 @@
+  * User mode: the "return to user" path of every user task is a loop around
+  * kw_run(), which executes arm64 user code until it traps back into the
+  * kernel (syscall, page fault, illegal instruction, budget/interrupt).
++ * A WebAssembly program (prog.c) calls the kernel itself instead.
+  */
+ 
+ #include <linux/entry-common.h>
+@@ -21,6 +22,7 @@
+ #include <asm/kwcpu.h>
+ #include <asm/kwprof.h>
+ #include <asm/park.h>
++#include <asm/progs.h>
+ #include <asm/syscall.h>
+ #include <asm/time.h>
+ #include <asm/tlbflush.h>
+@@ -151,7 +153,8 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
+ 	return sys_ni_syscall();
+ }
+ 
+-static void do_syscall(struct pt_regs *regs)
++/* The system call in regs, without what follows it on the way back to user mode. @prog: a WebAssembly program's. */
++static __always_inline void do_syscall_enter(struct pt_regs *regs, bool prog)
+ {
+ 	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
+ 	long nr = (int)regs->user.x[8];
+@@ -171,7 +174,7 @@ static void do_syscall(struct pt_regs *regs)
+ 
+ 	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
+ 	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
+-	    nr != NO_SYSCALL) {
++	    nr != NO_SYSCALL && !(prog && kw_prog_syscall_differs(regs, nr))) {
+ 		if (nr >= 0 && nr < NR_syscalls) {
+ 			nr = array_index_nospec(nr, NR_syscalls);
+ 			regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
+@@ -179,7 +182,11 @@ static void do_syscall(struct pt_regs *regs)
+ 			regs->user.x[0] = -ENOSYS;
+ 		}
+ 	}
++}
+ 
++static void do_syscall(struct pt_regs *regs)
++{
++	do_syscall_enter(regs, false);
+ 	syscall_exit_to_user_mode(regs);
+ }
+ 
+@@ -237,11 +244,67 @@ static u64 do_user_interrupt(struct pt_regs *regs)
+ 	kw_prof_user_tick();
+ 	irqentry_exit_to_user_mode(regs);
+ 
+-	if (yield && IS_ENABLED(CONFIG_SMP))
++	if (IS_ENABLED(CONFIG_SMP) && (yield || kw_prog_mail_due(raw_smp_processor_id())))
+ 		kw_yield_now();
+ 	return took ? 0 : now;
+ }
+ 
++/* A budget of 0 ends the next kw_run() at once (KW_EV_BUDGET). */
++static void kw_charge_entry(struct kw_cpu *cpu)
++{
++	cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
++}
++
++/* The slice ended: interrupts, the host's turn, a reschedule, signals; then the next slice. */
++void kw_slice_end(struct pt_regs *regs)
++{
++	struct kw_cpu *cpu = wasm_kw_cpu;
++	unsigned long switches = current->nvcsw + current->nivcsw;
++	u64 now = do_user_interrupt(regs);
++
++	/* Another task's slice may have run meanwhile: not measured across the refill. */
++	this_cpu_ptr(&kw_slice)->measuring = false;
++	cpu->budget = KW_SLICE;
++	/*
++	 * Its clock reading, unless it took an interrupt or this task was
++	 * switched out meanwhile (kw_slice_cut() also reads anew after a
++	 * recut was asked for).
++	 */
++	kw_slice_cut(cpu, current->nvcsw + current->nivcsw == switches ? now : 0);
++}
++
++#ifdef CONFIG_BINFMT_WASM
++/* What a WebAssembly program (prog.c) uses of all this: its system calls are charged to the slice too, */
++void kw_syscall_enter(struct pt_regs *regs)
++{
++	kw_charge_entry(wasm_kw_cpu);
++	do_syscall_enter(regs, true);
++}
++
++void kw_syscall(struct pt_regs *regs)
++{
++	kw_syscall_enter(regs);
++	syscall_exit_to_user_mode(regs);
++	regs->cause = PT_CAUSE_NONE;
++}
++
++static bool kw_irq_word_set(void)
++{
++#ifdef CONFIG_SMP
++	return kw_irq_pending();
++#else
++	return READ_ONCE(wasm_host_irqs);
++#endif
++}
++
++/* and end it, as kw_run() would at once. */
++void kw_slice_check(struct pt_regs *regs)
++{
++	if (!wasm_kw_cpu->budget || kw_irq_word_set())
++		kw_slice_end(regs);
++}
++#endif
++
+ void __noreturn user_mode_loop(struct pt_regs *regs)
+ {
+ 	struct kw_cpu *cpu = wasm_kw_cpu;
+@@ -251,6 +314,10 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		u64 prof_rest, step_rest = 0;
+ 		bool prof, step;
+ 
++		if (kw_prog(current->mm)) {
++			kw_prog_run(regs);
++			continue;
++		}
+ 		regs->cause = PT_CAUSE_NONE;
+ 
+ 		/*
+@@ -332,9 +399,8 @@ resume:
+ 			}
+ 		}
+ 
+-		/* A budget of 0 ends the next kw_run() at once (KW_EV_BUDGET). */
+ 		if (ev == KW_EV_SYSCALL || ev == KW_EV_FAULT)
+-			cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
++			kw_charge_entry(cpu);
+ 
+ 		switch (ev) {
+ 		case KW_EV_SYSCALL:
+@@ -353,21 +419,9 @@ resume:
+ 			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
+ 			break;
+ 		case KW_EV_BUDGET:
+-		case KW_EV_INTERRUPT: {
+-			unsigned long switches = current->nvcsw + current->nivcsw;
+-			u64 now = do_user_interrupt(regs);
+-
+-			/* Another task's slice may have run meanwhile: not measured across the refill. */
+-			this_cpu_ptr(&kw_slice)->measuring = false;
+-			cpu->budget = KW_SLICE;
+-			/*
+-			 * Its clock reading, unless it took an interrupt or this
+-			 * task was switched out meanwhile (kw_slice_cut() also
+-			 * reads anew after a recut was asked for).
+-			 */
+-			kw_slice_cut(cpu, current->nvcsw + current->nivcsw == switches ? now : 0);
++		case KW_EV_INTERRUPT:
++			kw_slice_end(regs);
+ 			break;
+-		}
+ 		default:
+ 			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);
+ 			break;
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -313,6 +313,8 @@ unsigned long raw_copy_from_user(void *to, const void __user *from,
+ {
+ 	unsigned long addr = (unsigned long)from;
+ 
++	if (kw_prog(current->mm))
++		return wasm_prog_copy_from(kw_prog(current->mm), to, from, n);
+ 	while (n) {
+ 		unsigned long len = chunk_len(addr, n);
+ 		void *p = kw_user_addr((void __user *)addr, len, false);
+@@ -333,6 +335,8 @@ unsigned long raw_copy_to_user(void __user *to, const void *from,
+ {
+ 	unsigned long addr = (unsigned long)to;
+ 
++	if (kw_prog(current->mm))
++		return wasm_prog_copy_to(kw_prog(current->mm), to, from, n);
+ 	while (n) {
+ 		unsigned long len = chunk_len(addr, n);
+ 		void *p = kw_user_addr((void __user *)addr, len, true);
+@@ -352,6 +356,8 @@ unsigned long __clear_user(void __user *to, unsigned long n)
+ {
+ 	unsigned long addr = (unsigned long)to;
+ 
++	if (kw_prog(current->mm))
++		return wasm_prog_clear(kw_prog(current->mm), to, n);
+ 	while (n) {
+ 		unsigned long len = chunk_len(addr, n);
+ 		void *p = kw_user_addr((void __user *)addr, len, true);
+diff --git a/fs/proc/array.c b/fs/proc/array.c
+--- a/fs/proc/array.c
++++ b/fs/proc/array.c
+@@ -95,6 +95,9 @@
+ #include <linux/mmu_context.h>
+ 
+ #include <asm/processor.h>
++#ifdef CONFIG_WASM
++#include <asm/prog.h>
++#endif
+ #include "internal.h"
+ 
+ /*

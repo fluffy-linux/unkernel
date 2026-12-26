@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// The host's part of guest programs that are WebAssembly modules (the kernel's:
+// arch/wasm/kernel/prog.c, whose top describes the whole, and binfmt_wasm.c).
+//
+// A process is a memory, a function table, two registers, and an instance of
+// each of its files: the program, ld.so, libraries. The kernel asks for them
+// one by one, and sends a file's module unless it is here from before. Between
+// the process and the kernel stands the shim (prog-shim.wat), a small instance
+// for each process: kernel and program call each other through it, and through
+// prog-enter.wat. No function of this file is ever between them: JSPI cannot
+// suspend a stack with a JavaScript frame on it.
+//
+// An instance has no state of its own. So a fork is a copy of the memory and
+// the same instances once more, and all threads of a process use the same ones.
+// And so the shell of a process that has ended, its memory, table and
+// instances, serves the next one: to clear the memory takes a fifth of the time
+// that new memory takes, and if the next one has the same files in the same
+// places, as each start of a program has, its instances are there already.
+//
+// A file has two modules. The second is its last section, "resume": code that
+// builds a stack again from the frames that the program left in its memory
+// (prog.c, "At rest"). The engine sees it only when a process needs it.
+//
+// A trap in the program unwinds the task's stack down to the kernel's entry
+// (ret_from_fork, a promising export), whose promise then rejects:
+// trapped() tells the program's end from a trap in the kernel.
+
+import { Clock, collectNow } from "./prog-clock.ts";
+import { progEnterWasm, progPagesWasm, progShimWasm } from "./prog-shim.ts";
+
+const ENOEXEC = -8, EAGAIN = -11, ENOMEM = -12, EBUSY = -16;
+export const SIGILL = 4, SIGABRT = 6, SIGBUS = 7, SIGFPE = 8, SIGSEGV = 11;
+const PAGE = 65536;
+/** sizeof(struct kw_prog_file), binfmt_wasm.c. */
+const FILE = 48;
+/** The modules of so many files are kept. */
+const FILES = 1024;
+/** What prog-enter.wat's table has for each process: these of its shim's functions. */
+const ENTRIES = ["run", "call", "copy_from", "copy_to", "clear"];
+/** So many shells wait for a new process, */
+const SPARE = 32;
+/** whose memories have so many bytes together, */
+const SPARE_BYTES = 2 ** 30;
+/** and none is larger than that. */
+const LARGE = SPARE_BYTES / 4;
+/** A memory grows by a quarter at least, and by so many pages: V8 tells every instance of the process each time. */
+const STEP = 64;
+
+/** The signal for a trap, by the engines' words for it: Linux's for the same mistake on other machines. Else SIGILL: `unreachable`. */
+export const SIGNALS: [RegExp, number][] = [
+	[/call stack|recursion/i, SIGSEGV],
+	[/null function|indirect call|call_indirect/i, SIGSEGV], // a call through NULL
+	[/zero|overflow|unrepresentable|conversion|trunc/i, SIGFPE],
+	[/out of bounds/i, SIGSEGV],
+	[/unaligned/i, SIGBUS],
+];
+
+/** A file's modules, compiled once for all processes. */
+interface File {
+	module: WebAssembly.Module;
+	/** What the second module is made of, and that when it was needed first. */
+	second: Uint8Array;
+	resume?: WebAssembly.Module;
+}
+
+/** One of a process's files. */
+interface Part {
+	file: File;
+	/** Where its data are in the memory, and its functions in the table. */
+	memory: bigint;
+	table: number;
+	functions: number;
+	/** Its places in the table of the second modules, by which a frame says whose it is. */
+	base: number;
+	places: number;
+	imports: Record<string, unknown>;
+	exports: WebAssembly.Exports;
+	/** The second module's instance is made. */
+	ready?: boolean;
+}
+
+interface Pages {
+	wipe(from: number, to: number): void;
+	copy(from: number, to: number): void;
+}
+
+interface Shell {
+	memory: WebAssembly.Memory;
+	table: WebAssembly.Table;
+	/** The second modules'. */
+	resumes: WebAssembly.Table;
+	/** What all its files import. */
+	common: Record<string, unknown>;
+	shim: WebAssembly.Exports;
+	/** What clears the memory, and copies it from that of the parent that it was made for (prog-pages.wat). */
+	cleaner: Pages;
+	parent?: WebAssembly.Memory;
+	parts: Part[];
+	/** The first so many parts are the process's that has it now. The others are from the last one, for the case that this one wants the same. */
+	used: number;
+	/** The memory's size as the kernel knows it. What is behind that nobody has touched, and is zero. */
+	pages: number;
+}
+
+export interface ProgHostOptions {
+	/** The kernel's module: does it know such programs? */
+	module: WebAssembly.Module;
+	memory: () => WebAssembly.Memory;
+	/** KernelConfig.programsMiB and programMiB. */
+	programsMiB?: number;
+	programMiB?: number;
+	log: (s: string) => void;
+}
+
+export const own = (base64: string): WebAssembly.Module => new WebAssembly.Module(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
+export const words = (e: unknown): string => String((e as Error)?.message ?? e);
+export const constant = (value: "i32" | "i64", v: number | bigint) => new WebAssembly.Global({ value }, v as never);
+export const variable = (value: "i32" | "i64") => new WebAssembly.Global({ value, mutable: true }, (value === "i64" ? 0n : 0) as never);
+
+/** The two modules in `pieces`. */
+function load(pieces: Uint8Array[]): File {
+	const bytes = new Uint8Array(pieces.reduce((n, piece) => n + piece.length, 0));
+	let at = 0;
+	for (const piece of pieces) {
+		bytes.set(piece, at);
+		at += piece.length;
+	}
+	// The sections: a number and a length each; the last one's name.
+	const number = () => {
+		let n = 0;
+		for (let shift = 0, b = 128; b & 128; shift += 7) {
+			b = bytes[at++]!;
+			n += (b & 127) * 2 ** shift;
+		}
+		return n;
+	};
+	for (at = 8; at < bytes.length; ) {
+		const from = at, custom = bytes[at++] === 0, size = number(), end = at + size;
+		if (custom && end === bytes.length) {
+			const length = number(), name = new TextDecoder().decode(bytes.subarray(at, at + length));
+			if (name === "resume") return { module: new WebAssembly.Module(bytes.subarray(0, from)), second: bytes.slice(at + length) };
+		}
+		at = end;
+	}
+	throw new Error("it has no section \"resume\" at its end: it cannot leave its stack");
+}
+
+export class ProgHost {
+	#opts: ProgHostOptions;
+	#kernel: Record<string, unknown> = {};
+	#fault: (() => Promise<unknown>) | undefined;
+	/** By the kernel's number for each. */
+	#shells = new Map<number, Shell>();
+	/** Those that wait for a process, the last used at the end. */
+	#spare = new Set<number>();
+	/** Files that the kernel has in hand: what tells each, if anything does, and its module or what there is of it. */
+	#files = new Map<number, { key: string; file?: File; pieces: Uint8Array[] }>();
+	/** By what tells the file, the last used at the end. The engine keeps the machine code that it made of a module as long as that. */
+	#modules = new Map<string, File>();
+	/** What all shells' memories have, in bytes, */
+	#taken = 0;
+	/**
+	 * and what was given up since the last collect(): the engine has it still,
+	 * for all we know. A browser's tab may have so much memory, touched or not
+	 * (Chrome: RLIMIT_DATA, 8 GiB on a PC with 16), and when the engine itself
+	 * gets none any more, for code or a stack, that is the tab's end. So both
+	 * count (programsMiB). But collect() has to stay rare: it stops everything
+	 * for 100 ms and more, and V8 then also throws away the code of its first
+	 * compiler, so that every function is compiled once more.
+	 */
+	#garbage = 0;
+	/** So many shells were given up. */
+	#dropped = 0;
+	/** So often it is worth to ask again for memory: some was given up, and other threads have not let go of it yet. */
+	#hope = 0;
+	/** The last trap, or why a file cannot run: in words, and the signal that says so. */
+	#why = "";
+	/** Where the C stack ended then. */
+	#sp = 0n;
+	#signal = SIGILL;
+	#clock: Clock | undefined;
+	#shim = own(progShimWasm);
+	#pages = own(progPagesWasm);
+	#enter = new WebAssembly.Instance(own(progEnterWasm)).exports;
+	/** Whose code runs (prog-shim.wat). */
+	#running = variable("i32");
+	/** An exception crosses files only if they have the same tag for it; it never leaves its process. */
+	#tags = {
+		__cpp_exception: new WebAssembly.Tag({ parameters: ["i64"] }),
+		__c_longjmp: new WebAssembly.Tag({ parameters: ["i64"] }),
+	};
+
+	constructor(opts: ProgHostOptions) {
+		this.#opts = opts;
+		// Not a kernel for several processors.
+		if (WebAssembly.Module.exports(opts.module).some((e) => e.name === "kw_prog_fault")) this.#clock = new Clock(opts.log);
+	}
+
+	/** Bind to the kernel's instance, before it starts. */
+	async attach(exports: WebAssembly.Exports): Promise<void> {
+		if (!this.#clock) return;
+		await this.#clock.ready;
+		const { kw_prog_syscall, kw_prog_poll, kw_prog_registers } = exports;
+		this.#kernel = { kw_prog_syscall, kw_prog_poll, registers: constant("i32", Number((kw_prog_registers as WebAssembly.Global).value)), running: this.#running };
+		this.#fault = WebAssembly.promising(exports.kw_prog_fault as () => unknown) as () => Promise<unknown>;
+	}
+
+	/** The kernel has nothing to do, or has again: for the clock. */
+	idle(): void {
+		this.#clock?.idle();
+	}
+	awake(): void {
+		this.#clock?.awake();
+	}
+	stop(): void {
+		this.#clock?.stop();
+	}
+
+	imports(): Record<string, unknown> {
+		const { table, ...enter } = this.#enter;
+		/** `f`'s answer to the kernel, or the error's number. */
+		const answer = <T extends number | bigint>(f: () => T, number: (n: number) => T): T => {
+			try {
+				return f();
+			} catch (e) {
+				this.#why = words(e);
+				return number(e instanceof Refused ? e.errno : e instanceof RangeError ? ENOMEM : ENOEXEC); // a RangeError: no memory to be had
+			}
+		};
+		return {
+			...enter,
+			wasm_prog_file: (at: bigint): number => {
+				const key = at ? this.#bytes(at, FILE).join() : "", file = this.#modules.get(key), n = free(this.#files);
+				this.#files.set(n, { key, file, pieces: [] });
+				return file ? n : -n;
+			},
+			wasm_prog_send: (n: number, at: bigint, len: bigint): void => {
+				this.#files.get(n)!.pieces.push(this.#bytes(at, Number(len)).slice());
+			},
+			wasm_prog_close: (n: number): void => {
+				this.#files.delete(n);
+			},
+			wasm_prog_new: (pages: bigint, n: number): number => answer(() => this.#new(Number(pages), this.#file(n)), Number),
+			wasm_prog_instance: (id: number, n: number, memory: bigint, table: bigint, functions: bigint): bigint =>
+				answer(() => BigInt(this.#instance(this.#shells.get(id)!, this.#file(n), memory, Number(table), Number(functions))), BigInt),
+			wasm_prog_fork: (id: number, from: bigint): number => answer(() => this.#fork(this.#shells.get(id)!, Number(from)), Number),
+			wasm_prog_grow: (id: number, pages: bigint): number => answer(() => this.#grow(this.#shells.get(id)!, Number(pages)), Number),
+			wasm_prog_resume: (id: number, sp: bigint): number => answer(() => this.#resume(this.#shells.get(id)!, Number(sp)), () => 0),
+			wasm_prog_free: (id: number): void => {
+				if (this.#size(id) * PAGE > LARGE) return this.#drop(id);
+				this.#spare.add(id);
+				while (this.#spare.size > SPARE || [...this.#spare].reduce((n, id) => n + this.#size(id), 0) * PAGE > SPARE_BYTES) this.#drop(this.#spare.values().next().value!);
+			},
+			wasm_prog_why: (at: bigint, size: number): number => {
+				const room = this.#bytes(at, size);
+				room[new TextEncoder().encodeInto(this.#why, room.subarray(0, size - 1)).written] = 0;
+				return this.#signal;
+			},
+			wasm_prog_sp: (): bigint => this.#sp,
+		};
+	}
+
+	#bytes(at: bigint, len: number): Uint8Array {
+		return new Uint8Array(this.#opts.memory().buffer, Number(at), len);
+	}
+
+	#entry(id: number, i: number, value: unknown): void {
+		const table = this.#enter.table as WebAssembly.Table, at = id * ENTRIES.length + i;
+		if (at >= table.length) table.grow(at + 1 - table.length);
+		table.set(at, value);
+	}
+
+	/** The file that the kernel has in hand as `n`, compiled if it was sent just now. */
+	#file(n: number): File {
+		const f = this.#files.get(n)!;
+		f.file ??= load(f.pieces);
+		f.pieces = [];
+		if (f.key) {
+			this.#modules.delete(f.key);
+			this.#modules.set(f.key, f.file);
+			if (this.#modules.size > FILES) this.#modules.delete(this.#modules.keys().next().value!);
+		}
+		return f.file;
+	}
+
+	/** So large is a shell's memory, whoever has it. */
+	#size(id: number): number {
+		return this.#shells.get(id)!.memory.buffer.byteLength / PAGE;
+	}
+
+	/**
+	 * The number of a shell for a new process: of the spare ones the last that
+	 * `fits`, whose instances the process can have; or the smallest whose
+	 * memory is large enough, but not much too large; or a new one. `begin`
+	 * puts the process into it; if that fails, it is a spare one again.
+	 */
+	#shell(pages: number, fits: (s: Shell) => boolean, begin: (s: Shell) => void): number {
+		const spare = [...this.#spare].reverse(), large = (id: number) => this.#size(id) >= pages && this.#size(id) <= 4 * pages;
+		const id = spare.find((id) => fits(this.#shells.get(id)!)) ?? spare.filter(large).sort((a, b) => this.#size(a) - this.#size(b))[0] ?? this.#make(pages), s = this.#shells.get(id)!;
+		this.#spare.delete(id);
+		s.used = 0;
+		try {
+			begin(s);
+		} catch (e) {
+			this.#spare.add(id);
+			throw e;
+		}
+		return id;
+	}
+
+	/** `get` takes so many bytes more; or an error. Before anybody has to do without, what was given up is collected, and then spare shells go; that takes a moment. */
+	#take<T>(bytes: number, get: () => T): T {
+		const limit = (this.#opts.programsMiB ?? 4096) * 2 ** 20;
+		const once = () => {
+			if (this.#taken + this.#garbage + bytes > limit) throw new RangeError("the programs' memory is used up");
+			const got = get();
+			this.#taken += bytes;
+			this.#hope = 0;
+			return got;
+		};
+		try {
+			return once();
+		} catch (e) {
+			// (The oldest first, until there is enough.)
+			if (!this.#garbage) for (const id of this.#spare) if (this.#garbage < bytes) this.#drop(id);
+			if (this.#garbage) {
+				this.#collect();
+				this.#hope = 10;
+			} else if (!this.#hope--) {
+				this.#hope = 0;
+				throw e;
+			}
+			throw new Refused("some memory is being freed", EBUSY);
+		}
+	}
+
+	#make(pages: number): number {
+		const memory = this.#take(pages * PAGE, () => {
+			try {
+				return new WebAssembly.Memory({ initial: pages, maximum: (this.#opts.programMiB ?? 4096) * 16, shared: true });
+			} catch (e) {
+				// The engine has no addresses for another memory, however small: in Chrome there can be some 120. Nobody has to die for that.
+				throw new Refused(words(e), EAGAIN);
+			}
+		});
+		const id = free(this.#shells);
+		const table = new WebAssembly.Table({ element: "anyfunc", initial: 1 }), resumes = new WebAssembly.Table({ element: "anyfunc", initial: 0 });
+		const sp = variable("i64"), tp = variable("i64"), leaving = variable("i32"), frame = variable("i32");
+		const shim = new WebAssembly.Instance(this.#shim, {
+			kernel: { memory: this.#opts.memory(), ...this.#kernel },
+			program: { memory, functions: table, resumes, sp, tp, leaving, frame, self: constant("i32", id) },
+		} as WebAssembly.Imports).exports;
+		const common = { memory, __indirect_function_table: table, __stack_pointer: sp, __thread_pointer: tp, __leaving: leaving, __frame: frame, __resume_table: resumes, ...this.#tags };
+		this.#shells.set(id, { memory, table, resumes, common, shim, cleaner: this.#cleaner(memory, memory), parts: [], used: 0, pages: 0 });
+		ENTRIES.forEach((name, i) => this.#entry(id, i, shim[name]));
+		this.#clock!.set(id, memory);
+		return id;
+	}
+
+	#cleaner(to: WebAssembly.Memory, from: WebAssembly.Memory): Pages {
+		return new WebAssembly.Instance(this.#pages, { to: { memory: to }, from: { memory: from } }).exports as unknown as Pages;
+	}
+
+	#drop(id: number): void {
+		const { memory } = this.#shells.get(id)!, bytes = memory.buffer.byteLength;
+		this.#taken -= bytes;
+		this.#garbage += bytes;
+		for (const s of this.#shells.values()) {
+			if (s.parent !== memory) continue;
+			s.parent = undefined;
+			s.cleaner = this.#cleaner(s.memory, s.memory);
+		}
+		ENTRIES.forEach((_, i) => this.#entry(id, i, null));
+		this.#clock!.set(id);
+		this.#spare.delete(id);
+		this.#shells.delete(id);
+		if (++this.#dropped % 16 === 0) this.#clock!.forget(); // (that costs this thread nothing)
+	}
+
+	#collect(): void {
+		this.#garbage = 0;
+		collectNow();
+		this.#clock!.forget();
+	}
+
+	/** A new process with a memory of zeros, whose first file will be `file`; returns its number. */
+	#new(pages: number, file: File): number {
+		return this.#shell(pages, (s) => s.parts[0]?.file === file, (s) => {
+			s.cleaner.wipe(0, s.pages * PAGE);
+			this.#grow(s, pages);
+		});
+	}
+
+	#grow(s: Shell, pages: number): number {
+		const has = s.memory.buffer.byteLength / PAGE, needs = pages - has;
+		if (needs > 0) {
+			const more = Math.min(Math.max(needs, has >> 2, STEP), (this.#opts.programMiB ?? 4096) * 16 - has), grow = (n: number) => this.#take(n * PAGE, () => s.memory.grow(n));
+			try {
+				grow(more);
+			} catch (e) {
+				if (more === needs) throw e;
+				grow(needs);
+			}
+		}
+		s.pages = pages;
+		(s.shim.end as WebAssembly.Global).value = BigInt(pages) * BigInt(PAGE);
+		return 0;
+	}
+
+	/** An instance of `file` for the process in `s`. All that this changes is its part of the table; returns where that begins. */
+	#instance(s: Shell, file: File, memory: bigint, table: number, functions: number): number {
+		const last = s.parts[s.used - 1], old = s.parts[s.used];
+		if (table < 0) table = last ? last.table + last.functions : 1;
+		if (old?.file === file && old.memory === memory && old.table === table && old.functions === functions) {
+			s.used++;
+			return table;
+		}
+		if (old) {
+			// What the last process had from here on goes.
+			const { table: at, functions: n } = s.parts.at(-1)!;
+			s.parts.length = s.used;
+			for (let i = table; i < at + n; i++) s.table.set(i, null);
+		}
+		const more = table + functions - s.table.length, base = last ? last.base + last.places : 0;
+		if (more > 0) s.table.grow(Math.max(more, s.table.length)); // twice as large at least: V8 makes a copy for every instance each time
+		const imports = { ...s.common, __memory_base: constant("i64", memory), __table_base: constant("i64", BigInt(table)), __table_base32: constant("i32", table), __resume_base: constant("i32", base) };
+		const exports = new WebAssembly.Instance(file.module, { env: imports, linux: { syscall: s.shim.syscall } } as WebAssembly.Imports).exports;
+		(exports["kw_prog:refuel"] as WebAssembly.Table).set(0, s.shim.poll);
+		s.used = s.parts.push({ file, memory, table, functions, base, places: (exports["resume.places"] as WebAssembly.Global).value as number, imports, exports });
+		return table;
+	}
+
+	/** A new process: a copy of the memory of the one in `s` from the address `from` on, and the same instances in the same places. */
+	#fork(s: Shell, from: number): number {
+		const parts = s.parts.slice(0, s.used), end = s.pages * PAGE;
+		const same = (a: Part, b: Part) => a.file === b.file && a.memory === b.memory && a.table === b.table;
+		return this.#shell(s.pages, (c) => c.parts.length === parts.length && parts.every((p, i) => same(p, c.parts[i]!)), (c) => {
+			const had = c.pages * PAGE;
+			from -= from % 4096;
+			c.cleaner.wipe(0, Math.min(from, had));
+			if (had > end) c.cleaner.wipe(end, had);
+			this.#grow(c, s.pages);
+			if (c.parent !== s.memory) {
+				c.parent = s.memory;
+				c.cleaner = this.#cleaner(c.memory, s.memory);
+			}
+			c.cleaner.copy(from, end);
+			for (const { file, memory, table, functions } of parts) this.#instance(c, file, memory, table, functions);
+		});
+	}
+
+	/**
+	 * Makes ready what the frames at `sp` need: the second module's instance
+	 * for each file that has one there. A frame begins with a number, whose
+	 * upper half is a place in the second modules' table, and its size. The
+	 * innermost is the last one: it has the first number of its file's first
+	 * place (it is in a system call) or of the second (in a poll). What is no
+	 * frame at all traps later, in the program.
+	 */
+	#resume(s: Shell, sp: number): number {
+		const { base, places } = s.parts[s.used - 1]!;
+		if (s.resumes.length < base + places) s.resumes.grow(base + places - s.resumes.length);
+		const view = new DataView(s.memory.buffer);
+		for (let at = sp; at + 8 <= view.byteLength; ) {
+			const number = view.getUint32(at, true), size = view.getUint32(at + 4, true), place = number >>> 16;
+			const part = s.parts.find((f) => place >= f.base && place < f.base + f.places);
+			if (!part) break;
+			if (!part.ready) {
+				part.ready = true;
+				part.file.resume ??= new WebAssembly.Module(part.file.second);
+				new WebAssembly.Instance(part.file.resume, { env: part.imports, program: part.exports } as WebAssembly.Imports);
+			}
+			if ((number & 65535) === 0 && place < part.base + 2) break;
+			if (size < 8) break;
+			at += size;
+		}
+		return 1;
+	}
+
+	/**
+	 * A task's stack ended with `e`. True if a program did that: the task
+	 * goes on in the kernel on a fresh stack, where it logs why and exits.
+	 * False: a trap in the kernel.
+	 */
+	trapped(e: unknown, onEnd: (e: unknown) => void): boolean {
+		if (!this.#running.value) return false;
+		// It may have been leaving its stack, without room for its frames; and the next process gets this shell.
+		const shell = this.#shells.get(this.#running.value as number);
+		if (shell) {
+			(shell.common.__leaving as WebAssembly.Global).value = 0;
+			this.#sp = BigInt((shell.common.__stack_pointer as WebAssembly.Global).value);
+		}
+		this.#running.value = 0;
+		this.#why = words(e);
+		this.#signal = e instanceof WebAssembly.Exception ? SIGABRT : (SIGNALS.find(([about]) => about.test(this.#why))?.[1] ?? SIGILL);
+		const where = /at (\S+) \(wasm:/.exec(String((e as Error)?.stack)); // the first function that has a name
+		if (where) this.#why += ` in ${where[1]}`;
+		this.#fault!().then(() => onEnd(new Error("kw_prog_fault returned")), onEnd);
+		return true;
+	}
+}
+
+/** An answer to the kernel. */
+class Refused extends Error {
+	errno: number;
+	constructor(why: string, errno: number) {
+		super(why);
+		this.errno = errno;
+	}
+}
+
+/** The first number from 1 on that `map` doesn't have. */
+function free(map: Map<number, unknown>): number {
+	let n = 1;
+	while (map.has(n)) n++;
+	return n;
+}

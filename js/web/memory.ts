@@ -17,6 +17,14 @@ export function isMobile(): boolean {
 }
 
 /**
+ * What one WebAssembly program may have at most. Its memory says so when it is
+ * made, and an engine without guard regions keeps as many addresses for it:
+ * Chrome on Android has 128 GiB of them for a whole tab, so with 4 GiB each
+ * that would be all after some 25 programs.
+ */
+export const programMiB = (): number => (isMobile() ? 512 : 4096);
+
+/**
  * A memory size for this device: from navigator.deviceMemory (secure
  * contexts only) when known, else 512 MiB on phones and 2 GiB otherwise
  * (at most 512 MiB on a phone whatever it reports). Memory the guest never

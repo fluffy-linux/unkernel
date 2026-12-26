@@ -500,6 +500,7 @@ export class WasiHost {
 					return ERRNO.SUCCESS;
 				}
 				k.stats.idles++;
+				k.prog.idle();
 				let wait = Infinity;
 				for (const s of subs)
 					if (s.tag === EVENTTYPE_CLOCK) wait = Math.min(wait, Number(s.deadline! - w.clockNs(s.clock!)) / 1e6);
@@ -512,6 +513,7 @@ export class WasiHost {
 						if (timer !== null) clearTimeout(timer);
 						k.idleWake = null;
 						k.poller?.awake();
+						k.prog.awake();
 						if (k.result) return reject(STACK_DROPPED); // stopped while idle: unwind, never run again
 						w.writeEvents(out, nevents, w.ready(subs));
 						resolve(ERRNO.SUCCESS);

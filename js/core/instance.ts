@@ -108,6 +108,10 @@ export interface CreateKernelOptions {
 	memoryMiB?: number;
 	/** Smaller sizes to try in order if memoryMiB cannot be allocated. Default none on Node; DEFAULT_MEMORY_FALLBACK_MIB on the web. */
 	memoryFallbackMiB?: number[];
+	/** KernelConfig.programsMiB: what all WebAssembly programs together may have; default 4096. */
+	programsMiB?: number;
+	/** KernelConfig.programMiB: what one of them may have; default 4096, and 512 on a phone. */
+	programMiB?: number;
 	/**
 	 * Swap on zram, a compressed RAM disk (/dev/zram0, lz4), which the base
 	 * initramfs sets up at boot: true = a swap of half the memory, a number
@@ -536,6 +540,8 @@ export interface Platform {
 	readFile?: (src: URL | string) => Promise<Uint8Array> | undefined;
 	defaultMemoryMiB?: () => number;
 	defaultMemoryFallbackMiB?: number[];
+	/** KernelConfig.programMiB. */
+	defaultProgramMiB?: () => number;
 	/** Start a worker running serveKernel() (worker-serve.ts); without it there is no worker mode. */
 	spawnWorker?: () => WorkerEndpoint;
 	/** Start a thread running a secondary CPU of an SMP kernel (cpu.ts, runCpu()); without it the kernel gets one CPU. */
@@ -1396,6 +1402,8 @@ export async function bootLocalKernel(
 			module, initrd, cmdline, disks, net,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
+			programsMiB: opts.programsMiB,
+			programMiB: opts.programMiB ?? platform.defaultProgramMiB?.(),
 			memory64: opts.memory64,
 			jit: opts.jit,
 			cpus: opts.cpus,

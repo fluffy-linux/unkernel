@@ -41,6 +41,7 @@ import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type Sam
 import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJitStats, type JitStats, type KwemuStats } from "./jit.ts";
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
+import { ProgHost } from "./prog.ts";
 import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
@@ -152,6 +153,18 @@ export interface KernelConfig {
 	initrd?: Uint8Array | null;
 	/** Smaller sizes to try, in order, if allocating memoryMiB fails (e.g. a phone without the address space). */
 	memoryFallbackMiB?: number[];
+	/**
+	 * The memories of all WebAssembly programs together (prog.ts). When they
+	 * are used up, mmap, fork and execve fail, or the largest program ends, as
+	 * on any full machine; without a limit the browser would end the tab.
+	 * Default 4096.
+	 */
+	programsMiB?: number;
+	/**
+	 * What one of them may have; default 4096. An engine that has no guard
+	 * regions keeps as many addresses for each program, however small it is.
+	 */
+	programMiB?: number;
 	/** Console output. */
 	write: (bytes: Uint8Array) => void;
 	/** Host diagnostics; default console.error. */
@@ -400,6 +413,8 @@ export class Kernel {
 	idleWake: (() => void) | null;
 	/** task -> resolve(lastTask) */
 	resumers: Map<bigint, Resolver>;
+	/** task -> its wasm stack, for each task started through ret_from_fork. */
+	stacks = new Map<bigint, { dropped?: boolean }>();
 	onStage: (stage: BootStage, detail?: MemoryStage | ExitResult) => void;
 	/** Settles with the first exit (halt, panic, trap, fatal, stop). */
 	exited: Promise<ExitResult>;
@@ -426,6 +441,8 @@ export class Kernel {
 	vsock: VsockDevice;
 	/** kwshm's host side (shm.ts): requests, page lists and copies; the API is ShmClient's. */
 	shm: ShmDevice;
+	/** Programs that are WebAssembly modules (prog.ts). */
+	prog: ProgHost;
 	/** kwvirtio's host side (virtio.ts): the transport and its queues. */
 	virtio: VirtioHost;
 	/** The virtio-gpu device model (gpu option), else undefined. */
@@ -537,6 +554,7 @@ export class Kernel {
 			// A camera still streaming, or a capture still open: the source lets its device go (a page's
 			// camera or microphone light).
 			this.camera?.close();
+			this.prog.stop();
 			this.sound?.closeCapture();
 			try { this.onStage("exit", res); } catch {}
 			r(res);
@@ -586,6 +604,7 @@ export class Kernel {
 			enabled: opts.shm, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SHM),
 			driver: WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_driver_shm_init"),
 		});
+		this.prog = new ProgHost({ module: opts.module, memory: () => this.memory, programsMiB: opts.programsMiB, programMiB: opts.programMiB, log: this.log });
 		this.virtio = new VirtioHost({ memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VIRTIO), log: this.log });
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });
 		this.bluetooth = new BluetoothDevice({ enabled: opts.bluetooth, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_BT), send: opts.onBluetooth });
@@ -1349,6 +1368,11 @@ export class Kernel {
 			wasm_switch_to: new WebAssembly.Suspending((prev: bigint, next: bigint, isNew: unknown, prevDead: unknown) => {
 				if (k.result) return stackDropped(); // exited or stopped: unwind, never run again
 				k.stats.switches++;
+				if (prevDead) {
+					const stack = k.stacks.get(prev);
+					if (stack) stack.dropped = true;
+					k.stacks.delete(prev);
+				}
 				const parked = prevDead
 					? stackDropped()
 					: new Promise<bigint>((r) => k.resumers.set(prev, r));
@@ -1356,10 +1380,12 @@ export class Kernel {
 					// A parked task resumes on a fresh stack too (park.c): drop
 					// its old one, which never runs again.
 					dropStack(k.resumers, next);
+					const stack: { dropped?: boolean } = {};
+					k.stacks.set(next, stack);
 					queueMicrotask(() => {
 						k.retFromFork(prev, next).then(
 							() => k.fatal("task returned from ret_from_fork"),
-							(e) => k.onTrap(e));
+							(e) => k.onTrap(e, stack));
 					});
 				} else {
 					const resume = k.resumers.get(next);
@@ -1382,6 +1408,7 @@ export class Kernel {
 		Object.assign(unkernel, this.camera.imports());
 		Object.assign(unkernel, this.vsock.imports());
 		Object.assign(unkernel, this.shm.imports());
+		Object.assign(unkernel, this.prog.imports());
 		Object.assign(unkernel, this.virtio.imports());
 		Object.assign(unkernel, this.serial.imports());
 		Object.assign(unkernel, this.bluetooth.imports());
@@ -1411,8 +1438,10 @@ export class Kernel {
 		return imports as WebAssembly.Imports;
 	}
 
-	onTrap(e: unknown): void {
-		if (e === STACK_DROPPED) return; // a dropped stack unwound (wasi.ts, stackDropped)
+	onTrap(e: unknown, stack?: { dropped?: boolean }): void {
+		// A dropped stack unwound (wasi.ts, stackDropped). With a WebAssembly program on it that comes as a trap (prog-shim.wat).
+		if (e === STACK_DROPPED || stack?.dropped || this.result) return;
+		if (this.prog.trapped(e, (e) => this.onTrap(e, stack))) return;
 		this.log(`[host] wasm trap: ${errorText(e)}`);
 		this.exit({ code: 254, reason: String(e), kind: "trap", error: e });
 	}
@@ -1548,6 +1577,7 @@ export class Kernel {
 		// kwemu asks for the JIT in kw_cpu_init, early in _start (and in
 		// kw_host_reset after a restore).
 		this.jit.attach(ex);
+		await this.prog.attach(ex);
 
 		// The kernel copies the initrd into memory it allocates (top-down);
 		// refuse to boot early if that cannot leave the kernel 32 MiB beside

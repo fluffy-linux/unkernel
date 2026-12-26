@@ -454,6 +454,8 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				cmdline: spec.cmdline,
 				memoryMiB: spec.memoryMiB,
 				memoryFallbackMiB: spec.memoryFallbackMiB,
+				programsMiB: spec.programsMiB,
+				programMiB: spec.programMiB,
 				memory64: spec.memory64,
 				zram: spec.zram,
 				zswap: spec.zswap,
