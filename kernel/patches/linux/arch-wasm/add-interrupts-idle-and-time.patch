@@ -22,6 +22,10 @@ words are 128 bytes apart: JavaScriptCore runs a wasm atomic load as a
 read-modify-write, and two CPUs on one 128-byte line of Apple's cores took
 it from each other at every block.
 
+Timekeeping has the host's clock from its first moment on. With jiffies, the
+default, time stands still until the first tick, and the wall clock would be
+some 60 ms late for ever.
+
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
@@ -32,8 +36,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/irq.c           | 396 +++++++++++++++++++++++++++++++
  arch/wasm/kernel/irqflags.c      |  10 +
  arch/wasm/kernel/sync.c          |  75 ++++++
- arch/wasm/kernel/time.c          | 127 ++++++++++
- 8 files changed, 808 insertions(+)
+ arch/wasm/kernel/time.c          | 138 +++++++++++
+ 8 files changed, 819 insertions(+)
  create mode 100644 arch/wasm/include/asm/irq.h
  create mode 100644 arch/wasm/include/asm/irq_work.h
  create mode 100644 arch/wasm/include/asm/irqflags.h
@@ -763,7 +767,7 @@ diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/time.c
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,138 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/clocksource.h>
@@ -799,7 +803,18 @@ new file mode 100644
 +	.rating	= 300,
 +	.read	= wasm_clocksource_read,
 +	.mask	= CLOCKSOURCE_MASK(64),
++	.mult	= 1 << 22,		/* it counts nanoseconds */
++	.shift	= 22,
 +};
++
++/*
++ * Timekeeping has it from its first moment on. With jiffies, the default, the
++ * time stands still until the first tick: the wall clock was 60 ms late.
++ */
++struct clocksource * __init clocksource_default_clock(void)
++{
++	return &wasm_clocksource;
++}
 +
 +static int wasm_clockevent_set_next_event(unsigned long delta,
 +					  struct clock_event_device *dev)
@@ -864,7 +879,7 @@ new file mode 100644
 +void __init time_init(void)
 +{
 +	sched_clock_register(wasm_sched_clock_read, 64, NSEC_PER_SEC);
-+	if (clocksource_register_khz(&wasm_clocksource, 1000000))
++	if (__clocksource_register(&wasm_clocksource))
 +		panic("wasm: cannot register clocksource");
 +
 +	if (request_percpu_irq(WASM_IRQ_TIMER, wasm_timer_interrupt,
@@ -878,7 +893,7 @@ new file mode 100644
 +void __init time_init(void)
 +{
 +	sched_clock_register(wasm_sched_clock_read, 64, NSEC_PER_SEC);
-+	if (clocksource_register_khz(&wasm_clocksource, 1000000))
++	if (__clocksource_register(&wasm_clocksource))
 +		panic("wasm: cannot register clocksource");
 +
 +	if (request_irq(WASM_IRQ_TIMER, wasm_timer_interrupt, IRQF_TIMER,
