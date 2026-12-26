@@ -49,6 +49,8 @@ export interface WorkerBootSpec {
 	memoryFallbackMiB?: number[];
 	programsMiB?: number;
 	programMiB?: number;
+	/** CreateKernelOptions.programsStore. */
+	programsStore?: string;
 	memory64?: boolean;
 	/** CreateKernelOptions.zram and zswap. */
 	zram?: boolean | number;

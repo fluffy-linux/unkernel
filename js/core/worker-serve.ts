@@ -62,6 +62,8 @@ export interface ServeKernelOptions {
 	whyNoCpus?: Platform["whyNoCpus"];
 	/** Opens a WebUSB device of this worker's navigator.usb by its ids (js/web/usb.ts), for kwusb. */
 	openUsb?: (key: UsbDeviceKey) => Promise<UsbBackend | undefined>;
+	/** Opens the store of compiled programs (Platform.openPrograms), for this worker's kernel. */
+	openPrograms?: Platform["openPrograms"];
 	/** Starts the profiler's time sampler thread (Platform.spawnSampler), from this worker. */
 	spawnSampler?: Platform["spawnSampler"];
 }
@@ -438,6 +440,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				devices: options.devices,
 				spawnCpu: options.spawnCpu,
 				whyNoCpus: options.whyNoCpus,
+				openPrograms: options.openPrograms,
 				spawnSampler: options.spawnSampler,
 			}, {
 				disks: spec.disks,
@@ -456,6 +459,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				memoryFallbackMiB: spec.memoryFallbackMiB,
 				programsMiB: spec.programsMiB,
 				programMiB: spec.programMiB,
+				programsStore: spec.programsStore,
 				memory64: spec.memory64,
 				zram: spec.zram,
 				zswap: spec.zswap,

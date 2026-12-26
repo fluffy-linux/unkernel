@@ -13,6 +13,7 @@ import { serveKernel } from "../core/worker-serve.ts";
 import type { ToWorker } from "../core/worker-protocol.ts";
 import { spawnWebCpu, webCpuBlock } from "./cpu.ts";
 import { webDevices } from "./devices.ts";
+import { ProgStore } from "./prog-store.ts";
 import { openWebUsbByKey } from "./usb.ts";
 
 /** The dedicated worker's global (the page's tsconfig has no webworker lib). */
@@ -23,4 +24,4 @@ const scope = globalThis as unknown as {
 serveKernel({
 	post: (msg, transfer) => scope.postMessage(msg, transfer ?? []),
 	listen: (handler) => scope.addEventListener("message", (e) => handler(e.data)),
-}, { devices: webDevices, spawnCpu: spawnWebCpu, whyNoCpus: () => webCpuBlock(), openUsb: openWebUsbByKey });
+}, { devices: webDevices, spawnCpu: spawnWebCpu, whyNoCpus: () => webCpuBlock(), openUsb: openWebUsbByKey, openPrograms: (base, ready, log) => ProgStore.open({ base, ready, log }) });

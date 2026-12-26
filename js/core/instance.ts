@@ -31,6 +31,7 @@ import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
 import { openDisks, type DistroInfo, type DistroSource } from "./distro.ts";
 import { ConsoleOutput } from "./output.ts";
+import type { ProgsHostOptions } from "./progs.ts";
 import { snapshotCpuMismatch, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import type { WorkerEndpoint } from "./worker-protocol.ts";
 import type { KernelTransport } from "./worker-shared.ts";
@@ -112,6 +113,14 @@ export interface CreateKernelOptions {
 	programsMiB?: number;
 	/** KernelConfig.programMiB: what one of them may have; default 4096, and 512 on a phone. */
 	programMiB?: number;
+	/**
+	 * In a browser with `worker`: the address below which the page's service
+	 * worker answers for the store of compiled programs (web/prog-store.ts),
+	 * with a "/" at its end. Then the modules of the programs that this
+	 * machine runs, and what machine code the browser has made of them, stay
+	 * there for the next visit.
+	 */
+	programsStore?: string;
 	/**
 	 * Swap on zram, a compressed RAM disk (/dev/zram0, lz4), which the base
 	 * initramfs sets up at boot: true = a swap of half the memory, a number
@@ -548,6 +557,8 @@ export interface Platform {
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
 	/** Why spawnCpu cannot work on the kernel's thread (browsers: no cross-origin isolation, a main thread), or undefined. */
 	whyNoCpus?: () => CpuBlocker | undefined;
+	/** Opens the store of compiled programs that the page's service worker answers for below `base` (web/prog-store.ts). */
+	openPrograms?: (base: string, ready: Parameters<NonNullable<ProgsHostOptions["store"]>>[0], log: (msg: string) => void) => ReturnType<NonNullable<ProgsHostOptions["store"]>>;
 	/** A relative kernel or initrd location as an absolute URL, for the worker (Node: a path -> file: URL). */
 	absoluteUrl?: (src: string) => string | undefined;
 	/** The device kinds this platform builds from specs (devices.ts). */
@@ -1409,6 +1420,7 @@ export async function bootLocalKernel(
 			cpus: opts.cpus,
 			spawnCpu: platform.spawnCpu,
 			whyNoCpus: platform.whyNoCpus,
+			programsStore: opts.programsStore && platform.openPrograms ? (ready) => platform.openPrograms!(opts.programsStore!, ready, log) : undefined,
 			consoleRing: opts.consoleRing,
 			flushOutput: opts.flushOutput,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
