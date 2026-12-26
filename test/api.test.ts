@@ -656,6 +656,8 @@ console.log(stdout.trim());
 		let at = s.text.length;
 		vm.write("glimmer --test 2\n");
 		await waitFor(/glimmer: test ready/, at);
+		// Through shared memory the text can be here before the message with the mode.
+		for (let i = 0; i < 100 && !modes.length; i++) await new Promise((r) => setTimeout(r, 10));
 		assert.deepEqual(modes, [{ width: 320, height: 240, stride: 1280 }]);
 		assert.deepEqual(vm.display?.mode && { w: vm.display.mode.width, h: vm.display.mode.height }, { w: 320, h: 240 });
 		const f = await vm.readFrame();
