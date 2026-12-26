@@ -711,7 +711,7 @@ test("opfsDir: with its path, files are flushed by a worker of their own; one th
 	class FakeWorker {
 		onmessage?: (e: { data: unknown }) => void;
 		onerror?: () => void;
-		constructor(url: URL) { said.push(url.pathname.split("/").at(-1)); if (broken) setTimeout(() => this.onerror?.(), 0); }
+		constructor(url: URL) { said.push(url.pathname.split("/").at(-1)!.replace(/\.[jt]s$/, "")); if (broken) setTimeout(() => this.onerror?.(), 0); }
 		postMessage(m: { id?: number }) { said.push(m); if (m.id && !broken) setTimeout(() => this.onmessage?.({ data: { id: m.id } }), 0); }
 		terminate() { ended++; }
 	}
@@ -729,7 +729,7 @@ test("opfsDir: with its path, files are flushed by a worker of their own; one th
 		await dir.flushAside!(["e1"]);
 		await dir.remove("e1");
 		await dir.end!();
-		assert.deepEqual(said, ["opfs-flush-entry.ts", { dir: ["kwdisk", "a"] }, { id: 1, flush: ["e1"] }, { id: 2, close: ["e1"] }, { id: 3, end: true }]);
+		assert.deepEqual(said, ["opfs-flush-entry", { dir: ["kwdisk", "a"] }, { id: 1, flush: ["e1"] }, { id: 2, close: ["e1"] }, { id: 3, end: true }]);
 		assert.equal(ended, 1);
 		broken = true;
 		(await dir.open("e2", true, true)).close();
