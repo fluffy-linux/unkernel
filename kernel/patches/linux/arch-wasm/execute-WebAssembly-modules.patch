@@ -19,7 +19,8 @@ What is new against arm64's:
 - Its memory is the engine's, and the kernel can't address it.  The user
   copies go through a small module of the host's (the shim) that has both
   memories.  There are no page tables and no protection within the process;
-  mmap () only gives it more memory, and the C library does the rest.
+  mmap () only gives it more memory, and the C library does the rest.  Who
+  wants the memory's pages (get_user_pages ()) gets EFAULT.
 - A call can be answered "leave your stack": then the program writes its
   frames into its memory and returns from all functions, and builds them
   again later, here or in a copy.  That is how fork () and execve () work.
@@ -51,7 +52,8 @@ For one CPU so far.  kernel/prog.c tells the whole story at its top.
  arch/wasm/kernel/traps.c            |  92 +++-
  arch/wasm/mm/fault.c                |   6 +
  fs/proc/array.c                     |   3 +
- 18 files changed, 1765 insertions(+), 28 deletions(-)
+ mm/gup.c                            |  13 +
+ 19 files changed, 1778 insertions(+), 28 deletions(-)
  create mode 100644 arch/wasm/include/asm/prog.h
  create mode 100644 arch/wasm/include/asm/progs.h
  create mode 100644 arch/wasm/kernel/binfmt_wasm.c
@@ -2204,3 +2206,33 @@ diff --git a/fs/proc/array.c b/fs/proc/array.c
  #include "internal.h"
  
  /*
+diff --git a/mm/gup.c b/mm/gup.c
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -24,6 +24,9 @@
+ 
+ #include <asm/mmu_context.h>
+ #include <asm/tlbflush.h>
++#ifdef CONFIG_WASM
++#include <asm/prog.h>
++#endif
+ 
+ #include "internal.h"
+ #include "swap.h"
+@@ -1377,6 +1380,16 @@ static long __get_user_pages(struct mm_struct *mm,
+ 	if (!nr_pages)
+ 		return 0;
+ 
++#ifdef CONFIG_WASM
++	/*
++	 * A WebAssembly program's memory is no pages of its mm. What that has
++	 * pages for is the first stack as exec made it: whoever wants the memory
++	 * at an address there must not get those.
++	 */
++	if (kw_prog(mm))
++		return -EFAULT;
++#endif
++
+ 	start = untagged_addr_remote(mm, start);
+ 
+ 	VM_WARN_ON_ONCE(!!pages != !!(gup_flags & (FOLL_GET | FOLL_PIN)));
