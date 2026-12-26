@@ -40,25 +40,25 @@ within the table only; on the task's stack / kwwasi):
 | worker, 4 CPUs | 1.36 / 24.7 | 0.26 / 24.1 | 0.12 / 24.2 | 12.0 / 0.8 | 10.1 / 0.9 |
 
 Whole programs, on the task's stack / through kwwasi, ms (medians of 7,
-alternating, after one run of each; 2026-12-25, Ryzen 9 9950X3D, Node
-24.22.1, 1 GiB, files on the overlay's tmpfs, load average 4-8):
+alternating, after one run of each; 2026-12-26, Ryzen 9 9950X3D, Node
+24.22.1, 1 GiB, files on the overlay's tmpfs, load average 6-16):
 
 | | inline, 1 CPU | worker, 1 CPU | worker, 2 CPUs |
 | --- | --- | --- | --- |
-| CPython 3.14 `-c pass` | 12 / 14 | 19 / 31 | 13 / 16 |
-| ... importing 13 stdlib modules | 74 / 96 | 95 / 154 | 79 / 122 |
-| ... walking and reading its stdlib | 19 / 101 | 19 / 140 | 23 / 189 |
-| ... six compute loops | 978 / 800 | 1125 / 853 | 983 / 813 |
-| QuickJS, five compute loops | 1942 / 1538 | 2402 / 1787 | 2027 / 1555 |
-| Lua, fib and a sort | 172 / 151 | 177 / 157 | 173 / 160 |
-| SQLite, inserting 300,000 indexed rows | 347 / 5132 | 361 / 8776 | 390 / 10922 |
-| ... scanning and joining them | 73 / 111 | 73 / 142 | 76 / 178 |
-| 1000 small files as a compiler reads and writes them | 40 / 606 | 40 / 971 | 71 / 1515 |
-| 100 x hello.wasm in a shell loop | 58 / 73 | 52 / 68 | 75 / 83 |
-| 64 MiB through `cat.wasm`, twice | 1072 / 1007 | 1083 / 1060 | 1054 / 1119 |
+| CPython 3.14 `-c pass` | 13 / 17 | 12 / 16 | 14 / 17 |
+| ... importing 13 stdlib modules | 88 / 134 | 90 / 148 | 85 / 148 |
+| ... walking and reading its stdlib | 23 / 145 | 23 / 226 | 24 / 192 |
+| ... six compute loops | 1013 / 861 | 1059 / 918 | 1061 / 894 |
+| QuickJS, five compute loops | 2055 / 1644 | 2043 / 1586 | 2078 / 1606 |
+| Lua, fib and a sort | 186 / 168 | 176 / 155 | 173 / 151 |
+| SQLite, inserting 300,000 indexed rows | 385 / 7114 | 374 / 8937 | 391 / 10104 |
+| ... scanning and joining them | 72 / 121 | 73 / 161 | 71 / 150 |
+| 1000 small files as a compiler reads and writes them | 44 / 686 | 44 / 1194 | 69 / 1124 |
+| 100 x hello.wasm in a shell loop | 64 / 91 | 92 / 175 | 71 / 81 |
+| 64 MiB through `cat.wasm`, twice | 1120 / 1094 | 1179 / 1791 | 1056 / 1033 |
 
-So programs that do file calls are 1.5 to 28 times faster there and starting
-one is not slower, but what an interpreter computes takes 8-35 % longer (the
+So programs that do file calls are 1.5 to 27 times faster there and starting
+one is not slower, but what an interpreter computes takes 11-29 % longer (the
 fuel). The first start of CPython after boot takes longer too (0.23-0.63 s
 against 0.13-0.19): its module is rewritten and compiled in one go. The
 SQLite shell (`@antonz/sqlite-wasi`) ends with "disk I/O error" on either path
@@ -77,14 +77,15 @@ but for what is said below. In Chromium's page (`web/test/programs.mjs --bench`,
 | worker, 2 CPUs | 1.87 / 41.8 | 0.44 / 48.4 | 0.25 / 38.1 | 16.7 / 0.6 | 12.5 / 0.6 |
 | inline, 1 CPU | 1.04 / 19.6 | 0.29 / 19.8 | 0.17 / 19.7 | 25.8 / 0.8 | 20.1 / 0.9 |
 
-The rewriter costs numeric loops 0-7 % there, others 14-27 %. Without
-its branch hints a matrix product takes 2.4 times as long as unrewritten: so in WebKit
-(2.2) and Firefox (3.0, and 1.6 for mandel), which do not use them. A module of
-9.9 MB takes 0.13-0.3 s to rewrite, in steps. A module written to stall
-the guest delays another process by at most 59 ms in Chromium, 73 in Firefox,
-and in WebKit 393 (it compiles a large function when that is first called).
+What the rewriter costs there is in the table below. A module of
+9.9 MB takes 0.13-0.3 s to rewrite, in steps. A module written to
+stall the guest (`wasm-programs-stress.ts`, 2026-12-26) stays within the test's 60 ms
+in Firefox and, but for 63-104 ms on a loaded machine, in Chromium; in WebKit it
+delays another process by 65-240 ms, as JavaScriptCore compiles a function (of at most
+512 KiB) in one go when it is first called.
 Open there: Safari itself and phones; WebKit without a JIT (as Safari on plain
-http) runs programs, a stat() taking 33 µs, but the tests time out.
+http) runs programs and preempts them, but slowly (a stat() 29 µs): three
+checks of `wasm-programs.ts` fail, on its limit for a stat() and on 60 s without an answer.
 
 Open: threads, signal handlers, snapshots while one runs, a program
 that could leave its CPU. A guest that runs out of memory may
@@ -96,11 +97,20 @@ code), and 1 to 20 of them share the CPU with 1 to 10 arm64 processes within
 6 % of equal parts. Modules written to stall the guest, run by nobody
 (`test/wasi/attacks.ts`): another process wakes at most 20-40 ms late beside
 those that make V8 compile, 10 ms beside most. What it costs, against the same
-module not rewritten (2026-12-25, plain Node 24.22.1, Ryzen 9 9950X3D, best of
-6, machine shared, load 6-8; in brackets without V8's branch hints): numeric
-loops 0-6 % (0-10), loops over bytes and matrices 7-21 % (17-36), recursion
-14 % (40), QuickJS 20-30 % (25-46), CPython 23-29 % (30-38), sha256 in CPython
-none. The module grows by 3 % (CPython, 71 ms to rewrite) to 14 % (QuickJS).
+module not rewritten (2026-12-26, Ryzen 9 9950X3D, best of 6, geometric means,
+machine shared, load 4-9; `test/wasi/compute.c` / QuickJS / CPython):
+
+| | numeric | QuickJS | CPython |
+| --- | --- | --- | --- |
+| Node 24.22.1, with V8's branch hints | 6 % | 23 % | 21 % |
+| ... without them | 7 % | 31 % | 27 % |
+| Chromium 161 (reads the hints) | 7 % | 29 % | |
+| Firefox 162 | 6 % | 13 % | |
+| WebKit 27.2 (Playwright's) | 6 % | 24 % | |
+
+The worst are recursion (13-24 %, 30 without hints), a loop of
+short calls over words (10-21 %) and, in Chromium, a loop in QuickJS (43 %). The module
+grows by 4 % (CPython, 88 ms to rewrite) to 14 % (QuickJS).
 Open there: the cost for interpreters.
 
 WASI programs on the host's engine (prototype; js.md, WASI programs):
