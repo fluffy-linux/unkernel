@@ -1356,6 +1356,34 @@ test("HttpBase read-ahead: a sequential reader gets growing windows ahead of it,
 	}
 });
 
+test("HttpBase keep: what was used longest ago goes, and is read again when it is wanted", async () => {
+	const MiB = 1024 * KiB, s = await rangeServer(4 * MiB);
+	try {
+		const b = await HttpBase.open(s.url, { prefetch: false, readAhead: false, chunkSize: 64 * KiB, maxRequest: 256 * KiB, keep: MiB });
+		const read = async (at: number, len: number) => assert.deepEqual(await b.read(at, len), s.img.subarray(at, at + len));
+		for (let at = 0; at < 4 * MiB; at += 128 * KiB) {
+			await read(0, 4096); // in use all the time
+			await read(at, 128 * KiB);
+		}
+		assert.equal(b.chunks.size, 16);
+		assert.ok(b.chunks.has(0) && b.chunks.has(63) && !b.chunks.has(1));
+		const before = b.stats.requests;
+		await read(0, 4096);
+		assert.equal(b.stats.requests, before);
+		await read(64 * KiB, 4096);
+		assert.equal(b.stats.requests, before + 1);
+		// More at once than is kept: each read has all its bytes nevertheless.
+		await Promise.all(Array.from({ length: 16 }, (_, i) => read(i * 256 * KiB, 256 * KiB)));
+		assert.equal(b.chunks.size, 16);
+		// What a prefetch brings stays.
+		const p = await HttpBase.open(s.url, { prefetch: 2 * MiB, readAhead: false, chunkSize: 64 * KiB, maxRequest: 256 * KiB, keep: MiB });
+		await settled(p);
+		assert.equal(p.chunks.size, 32);
+	} finally {
+		await s.close();
+	}
+});
+
 test("HttpBase read-ahead: scattered reads fetch only their own chunks; readAhead: false turns it off", async () => {
 	const s = await rangeServer(16 * 1024 * KiB);
 	try {
