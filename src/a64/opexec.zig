@@ -35,7 +35,7 @@ pub const Next = enum(u8) {
     /// This (generic) op trapped (Hart.trap says why); pc is on it.
     trap,
     /// This op retired and the block must stop after it (a store hit
-    /// decoded code, IC IVAU).
+    /// decoded code, IC IVAU, a `mov_sp` misaligned SP).
     stop,
     /// This (generic) op is MRS CNTVCT_EL0; `run` supplies the count
     /// (branch.finishCounter) and resumes after it.
@@ -331,6 +331,11 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
         .add_i => {
             slot(x, w, 1).* = (slot(x, w, 2).* +% imm) & (ones >> sh(w, 4));
             return .cont;
+        },
+        .mov_sp => {
+            const v = (slot(x, w, 2).* +% imm) & (ones >> sh(w, 4));
+            x[ops.sp] = v;
+            return if (v & 15 == 0) .cont else .stop;
         },
         .adds_i => {
             const cw = sh(w, 4);

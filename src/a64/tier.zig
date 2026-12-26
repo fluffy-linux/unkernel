@@ -16,14 +16,16 @@
 //! block end.
 //!
 //! SP alignment (common.zig `checkSp`) is checked once per block, not per
-//! access: `decode` ends a block after an instruction that may leave SP
-//! misaligned (`ops.spUse`), so SP is a multiple of 16 at every access of a
-//! block that starts with an aligned SP. A block with such an access
-//! (Block.sp_mask) that starts with a misaligned one is single-stepped
-//! through the reference interpreter, which raises the fault. Compiled code
-//! runs only while SP is aligned: `run` does not enter it otherwise, and it
-//! tests SP after such an instruction, at the block's `goto` (Op.a = 1), and
-//! hands that back.
+//! access. An instruction that may leave SP misaligned (`ops.spUse`) either
+//! is a `mov_sp` op, which stops the block if it does (ADD and SUB
+//! immediate: the MOV SP, X29 of an epilogue), or ends its block (`decode`),
+//! so SP is a multiple of 16 at every access of a block that starts with an
+//! aligned SP. A block with such an access (Block.sp_mask) that starts with a
+//! misaligned one is single-stepped through the reference interpreter, which
+//! raises the fault. Compiled code runs only while SP is aligned: `run` does
+//! not enter it otherwise, a `mov_sp` that would misalign it is handed back,
+//! and after another such instruction the block's `goto` (Op.a = 1) tests SP
+//! and is handed back.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -83,15 +85,18 @@ pub const Blocks = struct {
         var end = false;
         var mask: u64 = 0;
         var sp_mask: u8 = 0;
-        var breaks = false; // the last instruction may leave SP misaligned
+        var breaks = false; // the block ends as its last instruction may leave SP misaligned
         while (n < max_block) {
             const inst = Cpu.hostRead(u32, page + (cur & page_mask));
+            var d = ops.decode(inst, cur);
             const su = ops.spUse(inst);
+            const sp_ends = su.breaks and d.h() != .mov_sp;
             // Not right before the block's own start (reached through a
             // followed branch): the block would be a self-loop, whose next
-            // pass checks nothing.
-            if (su.breaks and cur +% 4 == pc) break;
-            var d = ops.decode(inst, cur);
+            // pass checks nothing. Nor as the last of `max_block`: the
+            // `goto` would be op 64, which compiled code cannot hand back
+            // (jc.code_done).
+            if (sp_ends and (cur +% 4 == pc or n == max_block - 1)) break;
             raw[n] = inst;
             mask |= @as(u64, 1) << @intCast((cur & page_mask) >> 6);
             const next = cur +% 4;
@@ -124,7 +129,7 @@ pub const Blocks = struct {
             slot.* = .{ d.lo, d.imm };
             n += 1;
             if (su.base) sp_mask = 15;
-            breaks = su.breaks;
+            breaks = sp_ends;
             if (end or breaks or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
         }
         const ninsn = n;

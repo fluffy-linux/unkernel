@@ -60,6 +60,10 @@ pub const H = enum(u8) {
     mov,
     /// a = (b + imm) & (~0 >> d) (ADD/SUB immediate, SP forms; SUB negates imm)
     add_i,
+    /// add_i with a = SP, and a value that may be no multiple of 16 though
+    /// SP was one (`spUse`; MOV SP, Xn): if it is not, the block stops after
+    /// the op (tier.zig, SP alignment)
+    mov_sp,
     /// flags of (b << d) + imm + e; a = (result >> d) & -f (ADDS/SUBS
     /// immediate, CMP, CMN: imm = (imm12 << d), inverted for SUB, e = 1)
     adds_i,
@@ -442,7 +446,7 @@ fn dpImm(inst: u32, pc: u64) Decoded {
             const sub = bit(inst, 30);
             var imm: u64 = bits(inst, 21, 10);
             if (bit(inst, 22)) imm <<= 12;
-            if (!bit(inst, 29)) return mk(.add_i, xs(rd), xs(rn), 0, w32(sf), 0, 0, 0, if (sub) 0 -% imm else imm);
+            if (!bit(inst, 29)) return mk(if (spUse(inst).breaks) .mov_sp else .add_i, xs(rd), xs(rn), 0, w32(sf), 0, 0, 0, if (sub) 0 -% imm else imm);
             const B = imm << @intCast(w32(sf));
             return mk(.adds_i, xz(rd), xs(rn), 0, w32(sf), @intFromBool(sub), @intFromBool(rd != 31), 0, if (sub) ~B else B);
         },

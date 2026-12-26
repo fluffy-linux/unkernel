@@ -717,7 +717,7 @@ fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
             }
             return;
         },
-        .add_i => {
+        .add_i, .mov_sp => {
             if (o.a < 32) {
                 if (o.d == 0 and o.b < 32) {
                     const sv = syms[o.b];
@@ -1204,7 +1204,7 @@ fn ivStep(vals: *[32]Aff, o: Op) void {
         .nop, .b_f => return,
         .movi => result = affConst(o.imm),
         .mov => result = if (o.imm == all_ones) affOf(vals, o.b) else Aff{},
-        .add_i => result = if (o.d == 0) affAdd(affOf(vals, o.b), affConst(o.imm)) else Aff{},
+        .add_i, .mov_sp => result = if (o.d == 0) affAdd(affOf(vals, o.b), affConst(o.imm)) else Aff{},
         .add_rr => result = if (o.g == 0) affAdd(affOf(vals, o.b), affOf(vals, o.c)) else Aff{},
         .addsub_r => result = if (o.g == 0 and o.e & 63 == 0 and o.imm == all_ones) affAdd(affOf(vals, o.b), affShl(affOf(vals, o.c), o.d & 63)) else Aff{},
         else => {},

@@ -1918,6 +1918,9 @@ pub fn Jit(comptime I: type) type {
             /// Leave the function: hand op k (at pc) back to the interpreter,
             /// or the earlier op that the ISA goes back to (`handBackStart`:
             /// it has put the registers back, and `missedOp` tells k).
+            /// Op `code_done` is the `goto` of a full block, handed back when
+            /// the module has no room for it: the code then reads as done,
+            /// which is what a `goto` to pc is.
             pub fn handBack(e: *Emit, k: usize, pc: u64) void {
                 if (@hasDecl(I, "handBackStart")) if (I.handBackStart(e)) |s| {
                     if (s.k != k) {

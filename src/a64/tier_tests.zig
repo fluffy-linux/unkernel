@@ -1179,7 +1179,7 @@ const sp_loops = [_][]const u32{
         0xa940_13e2, // ldp x2, x4, [sp]
         A.ret,
     },
-    // A block that would end with the MOV right before its own start.
+    // A block that would end with the MOV (or ADD) right before its own start.
     &.{
         0x9100_003f, // mov sp, x1
         A.b(3),
@@ -1201,25 +1201,61 @@ const sp_loops = [_][]const u32{
         0x9a81_00a1, // csel x1, x5, x1, eq
         A.b(-7),
     },
+    // The MOV (or ADD) as the last of `max_block` instructions.
+    &([_]u32{A.addi(8, 8, 1)} ** (tier.max_block - 1) ++ [_]u32{
+        0x9100_003f, // mov sp, x1
+        0xf940_03e2, // ldr x2, [sp]
+        A.subsi(3, 3, 1),
+        0x9a81_00a1, // csel x1, x5, x1, eq
+        A.b(-(tier.max_block + 3)),
+    }),
+    // A writeback whose store hits decoded code of another page in the pass
+    // that leaves SP misaligned: the block ends early (SMC).
+    &.{
+        0x9100_003f, // mov sp, x1
+        0x0c87_7fe1, // st1 {v1.1d}, [sp], x7
+        0xf940_03e2, // ldr x2, [sp]
+        A.subsi(3, 3, 1),
+        0x9a81_0161, // csel x1, x11, x1, eq
+        0x9a87_0127, // csel x7, x9, x7, eq
+        A.bl(1024 - 6), // to the second page: nop, nop, nop, ret
+        A.b(-7),
+    },
 };
 
 test "a64 jit: SP alignment: a loop whose SP becomes misaligned faults at the access in compiled regions" {
-    for (sp_loops, 0..) |words, li| for ([_]u64{ 1, 7, 100, 5000 }) |slice| for (0..4) |mode| {
+    for (sp_loops, 0..) |loop, li| for ([_]u64{ 1, 7, 100, 5000 }) |slice| for (0..16) |mode| {
         errdefer std.debug.print("loop {d}, slices of {d}, mode {d}\n", .{ li, slice, mode });
         var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
         defer for (&ms) |*m| m.deinit();
         for (&ms) |*m| {
             m.mapData(0x40000, 1);
-            m.code(0x10000, words);
+            m.code(0x10000, loop);
+            // The MOVs as they are (`mov_sp`), or as ADD SP, X1, XZR, which
+            // ends its block.
+            if (mode & 8 != 0) for (loop, 0..) |w, i| {
+                if (w == 0x9100_003f) std.mem.writeInt(u32, m.at(0x10000 + 4 * i)[0..4], 0x8b3f_603f, .little);
+            };
             m.regs.x[1] = 0x40800;
             m.regs.x[3] = 300;
             m.regs.x[5] = 0x40808;
             m.regs.x[6] = 5;
+            const p2 = m.frame();
+            m.map(0x11000, p2, R | W | X);
+            for ([_]u32{ A.nop, A.nop, A.nop, A.ret }, 0..) |w, i| std.mem.writeInt(u32, m.bytes(p2)[4 * i ..][0..4], w, .little);
+            m.regs.x[7] = 16;
+            m.regs.x[9] = 8;
+            m.regs.x[11] = 0x11000;
+            m.regs.v[1] = 0xd503_201f_d503_201f; // nop, nop
         }
         if (jc.enabled) {
             const st = &ms[0].cpu.priv.jit;
             st.grow_threshold = 1;
             st.chain = mode & 1 != 0 and st.chain;
+            if (mode & 4 != 0) { // every block a module of its own
+                st.region_max = 1;
+                st.grow_threshold = std.math.maxInt(u32);
+            }
             if (mode & 2 != 0) st.caps |= jc.cap_v2 else st.caps &= ~jc.cap_v2;
         }
         while (true) {
@@ -1237,6 +1273,140 @@ test "a64 jit: SP alignment: a loop whose SP becomes misaligned faults at the ac
         try t.expectEqualSlices(u8, ms[1].at(0x40000), ms[0].at(0x40000));
         if (jc.enabled and slice >= 100) try t.expect(ms[0].cpu.priv.jit.entries > 0);
     };
+}
+
+/// One word of `spFuzz`: accesses through SP and changes of SP that mostly
+/// keep it aligned, so that the code around them stays compiled. x12 and
+/// x15 are the values that may be misaligned, x13 and x14 never are.
+fn spWord(r: std.Random, i: usize, n: usize) u32 {
+    const S = struct {
+        fn off(rr: std.Random, at: usize, len: usize) i32 { // to a word of the program
+            const lo: i32 = @max(-@as(i32, @intCast(at)), -90);
+            const hi: i32 = @min(@as(i32, @intCast(len - at)) - 1, 90);
+            return rr.intRangeAtMost(i32, lo, hi);
+        }
+    };
+    return switch (r.uintLessThan(u32, 32)) {
+        0...8 => while (true) {
+            const w = sp_forms[r.uintLessThan(usize, sp_forms.len)].word;
+            if (w != 0xa940_7be2) break w; // (x30 is a return address)
+        },
+        9 => sp_no_access[r.uintLessThan(usize, 5)].word,
+        10 => 0x9100_019f, // mov sp, x12
+        11 => 0x8b3f_619f, // add sp, x12, xzr
+        12 => 0x9100_01bf, // mov sp, x13
+        13 => 0x9100_01df, // mov sp, x14
+        14 => 0x8b2f_63ff, // add sp, sp, x15
+        15 => 0xcb2f_63ff, // sub sp, sp, x15
+        16 => 0x927c_ed9f, // and sp, x12, #~15
+        17 => 0xd100_83ff, // sub sp, sp, #32
+        18 => 0x9100_83ff, // add sp, sp, #32
+        19 => switch (r.uintLessThan(u32, 12)) {
+            0 => 0x9100_23ff, // add sp, sp, #8
+            1 => 0x0c9f_7fe1, // st1 {v1.1d}, [sp], #8
+            2 => 0x6dbe_8be1, // stp d1, d2, [sp, #-24]!
+            else => A.nop,
+        },
+        20, 21 => A.b(S.off(r, i, n)),
+        22 => A.bl(S.off(r, i, n)),
+        23 => A.ret,
+        24, 25 => 0x3600_0000 | (r.uintLessThan(u32, 2) << 24) | (r.uintLessThan(u32, 6) << 19) | ((@as(u32, @bitCast(S.off(r, i, n))) & 0x3fff) << 5) | 10, // tbz/tbnz w10
+        26, 27 => A.addi(10, 10, 1 + 2 * r.uintLessThan(u32, 8)),
+        28 => 0x8b22_63e9, // add x9, sp, x2
+        else => A.addi(8, 8, 1),
+    };
+}
+
+/// Random programs of `spWord` in lockstep with the reference, with every
+/// kind of region and transfer; between slices the "kernel" changes SP and
+/// x12, as a signal, sigreturn or ptrace may.
+fn spFuzz(gpa: std.mem.Allocator, seed: u64, slices: usize) !void {
+    var prng = Rng.init(seed);
+    const r = prng.random();
+    var prog: [600]u32 = undefined;
+    const n = 20 + r.uintLessThan(usize, prog.len - 20);
+    var i: usize = 0;
+    while (i < n) {
+        if (r.uintLessThan(u32, 40) == 0) { // a run that fills a block
+            const end = @min(n, i + 50 + r.uintLessThan(usize, 20));
+            while (i < end) : (i += 1) prog[i] = A.addi(8, 8, 1);
+        } else {
+            prog[i] = spWord(r, i, n);
+            i += 1;
+        }
+    }
+    prog[n - 1] = A.b(-@as(i32, @intCast(n - 1)));
+    const code: u64 = 0x10000;
+    const mid: u64 = 0x42000;
+    var ms: [2]Machine = .{ try Machine.init(gpa), try Machine.init(gpa) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        const pa = m.frame();
+        @memcpy(m.bytes(pa)[0 .. 4 * n], std.mem.sliceAsBytes(prog[0..n]));
+        m.map(code, pa, R | W | X);
+        m.mapData(0x40000, 4);
+        m.regs.pc = code;
+        m.regs.sp = mid;
+        m.regs.x[7] = 16;
+        m.regs.x[12] = mid;
+        m.regs.x[13] = mid + 0x100;
+        m.regs.x[14] = mid - 0x340;
+        m.regs.x[15] = 16;
+        m.regs.x[30] = code;
+    }
+    if (jc.enabled) {
+        const st = &ms[0].cpu.priv.jit;
+        st.threshold = if (r.boolean()) 1 else 1 + r.uintLessThan(u32, 200);
+        st.region_max = if (r.boolean()) 1 else 1 + r.uintLessThan(u32, jc.max_members);
+        st.grow_threshold = if (r.boolean()) 1 else std.math.maxInt(u32);
+        st.chain = r.uintLessThan(u32, 4) != 0 and st.chain;
+        if (r.boolean()) st.caps |= jc.cap_v2 else st.caps &= ~jc.cap_v2;
+    }
+    for (0..slices) |k| {
+        errdefer std.debug.print("a64 sp fuzz seed {d}: slice {d}, pc 0x{x} (reference 0x{x}), sp 0x{x} (0x{x})\n", .{ seed, k, ms[0].regs.pc, ms[1].regs.pc, ms[0].regs.sp, ms[1].regs.sp });
+        const slice = 1 + r.uintLessThan(u64, if (r.boolean()) 100 else 1000);
+        const kt = ms[0].run(slice);
+        const kr = ms[1].runRef(slice);
+        try t.expectEqual(kr, kt);
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        if (kt != mach.EV_BUDGET) try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].cpu.ev), std.mem.asBytes(&ms[1].cpu.ev)));
+        if (k % 8 == 0) try t.expect(std.mem.eql(u8, ms[0].mem[0..@intCast(ms[0].next)], ms[1].mem[0..@intCast(ms[1].next)]));
+        const what = r.uintLessThan(u32, 24);
+        const odd = 1 + r.uintLessThan(u64, 15);
+        const into_code = code + 16 * r.uintLessThan(u64, 256);
+        for (&ms) |*m| {
+            switch (kt) {
+                mach.EV_BUDGET => {},
+                mach.EV_MISALIGNED => {
+                    if (m.regs.pc & 3 != 0) m.regs.pc = code;
+                    if (what % 4 == 0) m.regs.pc += 4 else m.regs.sp &= ~@as(u64, 15);
+                },
+                mach.EV_FAULT => {
+                    m.regs.sp = mid;
+                    if (m.regs.pc < code or m.regs.pc >= code + 4 * n) m.regs.pc = code else m.regs.pc += 4;
+                },
+                else => m.regs.pc = code,
+            }
+            switch (what) {
+                0 => m.regs.sp = mid + odd,
+                1 => m.regs.sp = mid,
+                2 => m.regs.x[12] = mid + odd,
+                3...5 => m.regs.x[12] = mid,
+                6 => m.regs.x[15] = 8,
+                7, 8 => m.regs.x[15] = 16,
+                9 => m.regs.sp = into_code, // stores change the program
+                10 => m.regs.pc = code,
+                else => {},
+            }
+        }
+    }
+}
+
+test "a64 tier fuzz: SP alignment: random programs around SP, tier (wasm64 unit tests: the JIT) vs reference" {
+    // A program runs far longer than one of the block fuzz.
+    const n: u64 = @max(options.a64_fuzz / 10, 300);
+    for (0..n) |k| try spFuzz(t.allocator, options.a64_fuzz_seed + k, 100);
 }
 
 test "a64 tier: arena resets keep running the right code" {
