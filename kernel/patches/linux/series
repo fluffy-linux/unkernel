@@ -69,3 +69,6 @@ arch-wasm/execute-WebAssembly-modules.patch
 sched-let-an-arch-choose-the-CPU-of-a-new-task.patch
 arch-wasm/run-WebAssembly-programs-on-several-CPUs.patch
 arch-wasm/look-for-work-for-a-moment-before-an-idle-.patch
+fs-9p-times-to-the-nanosecond.patch
+fs-9p-reads-and-writes-without-the-page-cache-are-co.patch
+9p-remotefifo-the-server-reads-and-writes-FIFOs.patch

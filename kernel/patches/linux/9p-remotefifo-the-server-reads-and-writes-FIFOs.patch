@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toushun <toushun@hare.here>
+Date: Sat, 26 Dec 2026 10:44:20 -0500
+Subject: [PATCH] 9p: remotefifo, the server reads and writes FIFOs
+
+As it does other files, each time a program does, and only as much as that
+asks for: what a program leaves in its standard input is there for the next
+one, on this machine or on the server's. Else a FIFO connects programs of
+this machine alone, as it did.
+
+Such a read or write waits for other programs, so a signal ends the wait.
+---
+ fs/9p/v9fs.c        |  8 +++++++-
+ fs/9p/v9fs.h        |  3 +++
+ fs/9p/v9fs_vfs.h    |  1 +
+ fs/9p/vfs_file.c    | 41 +++++++++++++++++++++++++++++++++++++++++
+ fs/9p/vfs_inode.c   |  6 ++++++
+ include/net/9p/9p.h |  2 ++
+ net/9p/client.c     | 22 ++++++++++++++--------
+ 7 files changed, 74 insertions(+), 9 deletions(-)
+
+diff --git a/fs/9p/v9fs.c b/fs/9p/v9fs.c
+--- a/fs/9p/v9fs.c
++++ b/fs/9p/v9fs.c
+@@ -47,7 +47,7 @@ enum {
+ 	/* String options */
+ 	Opt_uname, Opt_remotename, Opt_cache, Opt_cachetag,
+ 	/* Options that take no arguments */
+-	Opt_nodevmap, Opt_noxattr, Opt_directio, Opt_ignoreqv,
++	Opt_nodevmap, Opt_noxattr, Opt_directio, Opt_ignoreqv, Opt_remotefifo,
+ 	/* Access options */
+ 	Opt_access, Opt_posixacl,
+ 	/* Lock timeout option */
+@@ -92,6 +92,7 @@ const struct fs_parameter_spec v9fs_param_spec[] = {
+ 	fsparam_flag	("noxattr",	Opt_noxattr),
+ 	fsparam_flag	("directio",	Opt_directio),
+ 	fsparam_flag	("ignoreqv",	Opt_ignoreqv),
++	fsparam_flag	("remotefifo",	Opt_remotefifo),
+ 	fsparam_string	("cache",	Opt_cache),
+ 	fsparam_string	("cachetag",	Opt_cachetag),
+ 	fsparam_string	("access",	Opt_access),
+@@ -201,6 +202,8 @@ int v9fs_show_options(struct seq_file *m, struct dentry *root)
+ 
+ 	if (v9ses->flags & V9FS_IGNORE_QV)
+ 		seq_puts(m, ",ignoreqv");
++	if (v9ses->flags & V9FS_REMOTE_FIFO)
++		seq_puts(m, ",remotefifo");
+ 	if (v9ses->flags & V9FS_DIRECT_IO)
+ 		seq_puts(m, ",directio");
+ 	if (v9ses->flags & V9FS_POSIX_ACL)
+@@ -290,6 +293,9 @@ int v9fs_parse_param(struct fs_context *fc, struct fs_parameter *param)
+ 	case Opt_ignoreqv:
+ 		session_opts->flags |= V9FS_IGNORE_QV;
+ 		break;
++	case Opt_remotefifo:
++		session_opts->flags |= V9FS_REMOTE_FIFO;
++		break;
+ 	case Opt_cachetag:
+ #ifdef CONFIG_9P_FSCACHE
+ 		kfree(session_opts->cachetag);
+diff --git a/fs/9p/v9fs.h b/fs/9p/v9fs.h
+--- a/fs/9p/v9fs.h
++++ b/fs/9p/v9fs.h
+@@ -28,6 +28,8 @@
+  * @V9FS_SYNC: disable data write cache
+  * @V9FS_NDENTRY_TIMEOUT_SET: Has negative dentry timeout retention time been
+  *                            overridden by negtimeout mount option
++ * @V9FS_REMOTE_FIFO: the server reads and writes FIFOs, as it does other files;
++ *                    else a FIFO connects programs of this machine alone
+  *
+  * Session flags reflect options selected by users at mount time
+  */
+@@ -43,6 +45,7 @@ enum p9_session_flags {
+ 	V9FS_DIRECT_IO           = 0x100,
+ 	V9FS_SYNC                = 0x200,
+ 	V9FS_NDENTRY_TIMEOUT_SET = 0x400,
++	V9FS_REMOTE_FIFO         = 0x800,
+ };
+ 
+ /**
+diff --git a/fs/9p/v9fs_vfs.h b/fs/9p/v9fs_vfs.h
+--- a/fs/9p/v9fs_vfs.h
++++ b/fs/9p/v9fs_vfs.h
+@@ -45,6 +45,7 @@ extern struct file_system_type v9fs_fs_type;
+ extern const struct address_space_operations v9fs_addr_operations;
+ extern const struct file_operations v9fs_file_operations;
+ extern const struct file_operations v9fs_file_operations_dotl;
++extern const struct file_operations v9fs_fifo_operations_dotl;
+ extern const struct file_operations v9fs_dir_operations;
+ extern const struct file_operations v9fs_dir_operations_dotl;
+ extern const struct dentry_operations v9fs_dentry_operations;
+diff --git a/fs/9p/vfs_file.c b/fs/9p/vfs_file.c
+--- a/fs/9p/vfs_file.c
++++ b/fs/9p/vfs_file.c
+@@ -11,6 +11,7 @@
+ #include <linux/fs.h>
+ #include <linux/filelock.h>
+ #include <linux/sched.h>
++#include <linux/sched/signal.h>
+ #include <linux/file.h>
+ #include <linux/stat.h>
+ #include <linux/string.h>
+@@ -573,3 +574,43 @@ const struct file_operations v9fs_file_operations_dotl = {
+ 	.splice_write = iter_file_splice_write,
+ 	.fsync = v9fs_file_fsync_dotl,
+ };
++
++/*
++ * A FIFO with the option remotefifo.  The server reads and writes it, each time
++ * a program does and only as much as that asks for: what it leaves is there for
++ * the next one, on this machine or on the server's.
++ */
++static int v9fs_fifo_open(struct inode *inode, struct file *file)
++{
++	int err = v9fs_file_open(inode, file);
++
++	if (err)
++		return err;
++	((struct p9_fid *)file->private_data)->mode |= P9L_FIFO;
++	return stream_open(inode, file);
++}
++
++static ssize_t v9fs_fifo_read_iter(struct kiocb *iocb, struct iov_iter *to)
++{
++	int err, n = p9_client_read_once(iocb->ki_filp->private_data, 0, to, &err);
++
++	return err ?: n;
++}
++
++static ssize_t v9fs_fifo_write_iter(struct kiocb *iocb, struct iov_iter *from)
++{
++	int err, n = p9_client_write(iocb->ki_filp->private_data, 0, from, &err);
++
++	if (err == -EPIPE)
++		send_sig(SIGPIPE, current, 0);
++	return n ?: err;
++}
++
++const struct file_operations v9fs_fifo_operations_dotl = {
++	.open = v9fs_fifo_open,
++	.release = v9fs_dir_release,
++	.read_iter = v9fs_fifo_read_iter,
++	.write_iter = v9fs_fifo_write_iter,
++	.splice_read = copy_splice_read,
++	.splice_write = iter_file_splice_write,
++};
+diff --git a/fs/9p/vfs_inode.c b/fs/9p/vfs_inode.c
+--- a/fs/9p/vfs_inode.c
++++ b/fs/9p/vfs_inode.c
+@@ -270,6 +270,12 @@ int v9fs_init_inode(struct v9fs_session_info *v9ses,
+ 
+ 	switch (mode & S_IFMT) {
+ 	case S_IFIFO:
++		if (v9fs_proto_dotl(v9ses) && (v9ses->flags & V9FS_REMOTE_FIFO)) {
++			inode->i_op = &v9fs_file_inode_operations_dotl;
++			inode->i_fop = &v9fs_fifo_operations_dotl;
++			break;
++		}
++		fallthrough;
+ 	case S_IFBLK:
+ 	case S_IFCHR:
+ 	case S_IFSOCK:
+diff --git a/include/net/9p/9p.h b/include/net/9p/9p.h
+--- a/include/net/9p/9p.h
++++ b/include/net/9p/9p.h
+@@ -226,6 +226,7 @@ enum p9_msg_t {
+  * @P9L_DIRECT: disable client-side caching for this file
+  * @P9L_NOWRITECACHE: disable write caching for this file
+  * @P9L_LOOSE: enable loose cache consistency
++ * @P9L_FIFO: reads and writes wait for other programs, and a signal ends that
+  *
+  * 9P open modes differ slightly from Posix standard modes.
+  * In particular, there are extra modes which specify different
+@@ -251,6 +252,7 @@ enum p9_open_mode_t {
+ 	P9L_DIRECT = 0x2000, /* cache disabled */
+ 	P9L_NOWRITECACHE = 0x4000, /* no write caching  */
+ 	P9L_LOOSE = 0x8000, /* loose cache */
++	P9L_FIFO = 0x10000, /* interruptible */
+ };
+ 
+ /**
+diff --git a/net/9p/client.c b/net/9p/client.c
+--- a/net/9p/client.c
++++ b/net/9p/client.c
+@@ -462,7 +462,8 @@ out_err:
+ }
+ 
+ static struct p9_req_t *
+-p9_client_rpc(struct p9_client *c, int8_t type, const char *fmt, ...);
++p9_client_rpc_intr(struct p9_client *c, int8_t type, bool intr, const char *fmt, ...);
++#define p9_client_rpc(c, type, ...) p9_client_rpc_intr(c, type, false, __VA_ARGS__)
+ 
+ /**
+  * p9_client_flush - flush (cancel) a request
+@@ -544,16 +545,17 @@ reterr:
+ }
+ 
+ /**
+- * p9_client_rpc - issue a request and wait for a response
++ * p9_client_rpc_intr - issue a request and wait for a response
+  * @c: client session
+  * @type: type of request
++ * @intr: any signal ends the wait, not only a fatal one
+  * @fmt: protocol format string (see protocol.c)
+  *
+  * Returns request structure (which client must free using p9_req_put)
+  */
+ 
+ static struct p9_req_t *
+-p9_client_rpc(struct p9_client *c, int8_t type, const char *fmt, ...)
++p9_client_rpc_intr(struct p9_client *c, int8_t type, bool intr, const char *fmt, ...)
+ {
+ 	va_list ap;
+ 	int sigpending, err;
+@@ -595,7 +597,11 @@ p9_client_rpc(struct p9_client *c, int8_t type, const char *fmt, ...)
+ 	}
+ again:
+ 	/* Wait for the response */
+-	err = io_wait_event_killable(req->wq,
++	if (intr)
++		err = wait_event_interruptible(req->wq,
++				     READ_ONCE(req->status) >= REQ_STATUS_RCVD);
++	else
++		err = io_wait_event_killable(req->wq,
+ 				     READ_ONCE(req->status) >= REQ_STATUS_RCVD);
+ 
+ 	/* Make sure our req is coherent with regard to updates in other
+@@ -1497,8 +1503,8 @@ p9_client_read_once(struct p9_fid *fid, u64 offset, struct iov_iter *to,
+ 				       offset, rsize);
+ 	} else {
+ 		non_zc = true;
+-		req = p9_client_rpc(clnt, P9_TREAD, "dqd", fid->fid, offset,
+-				    rsize);
++		req = p9_client_rpc_intr(clnt, P9_TREAD, fid->mode & P9L_FIFO,
++					 "dqd", fid->fid, offset, rsize);
+ 	}
+ 	if (IS_ERR(req)) {
+ 		*err = PTR_ERR(req);
+@@ -1569,8 +1575,8 @@ p9_client_write(struct p9_fid *fid, u64 offset, struct iov_iter *from, int *err)
+ 					       rsize, P9_ZC_HDR_SZ, "dqd",
+ 					       fid->fid, offset, rsize);
+ 		} else {
+-			req = p9_client_rpc(clnt, P9_TWRITE, "dqV", fid->fid,
+-					    offset, rsize, from);
++			req = p9_client_rpc_intr(clnt, P9_TWRITE, fid->mode & P9L_FIFO,
++						 "dqV", fid->fid, offset, rsize, from);
+ 		}
+ 		if (IS_ERR(req)) {
+ 			iov_iter_revert(from, count - iov_iter_count(from));
