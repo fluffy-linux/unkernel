@@ -13,10 +13,10 @@ app now): qemu's TCG keeps writing new code, which kwemu interprets or
 recompiles. Not yet run on the aarch64 guest (Alpine has qemu-system-i386
 and qemu-ui-curses 11.0.3 for aarch64).
 
-WASI programs on their task's stack in the kernel (experimental; js.md,
-Programs on their task's stack): off by default (`wasmPrograms`,
-`KWWASI_RUN`), with all that kwwasi serves to programs of one thread;
-threaded ones go to kwwasi. Inline and in worker mode, on 1, 2 and 4 CPUs,
+WASI programs on their task's stack in the kernel (js.md,
+Programs on their task's stack): on by default (`wasmPrograms: false` turns
+them off, `KWWASI_RUN=worker` for one program), with all that kwwasi serves
+to programs of one thread; threaded ones go to kwwasi. Inline and in worker mode, on 1, 2 and 4 CPUs,
 `pnpm test:wasm-programs-matrix` passes but for what `wasi-binfmt.ts --direct`
 skips (about workers). Lua 5.4.6, SQLite
 3.44.2 (as below) and CPython 3.14.11 behave as through kwwasi. Numbers
@@ -66,7 +66,7 @@ when it has to sort more than fits its cache (`create index` on 100,000 rows)
 or for `vacuum`: it is built with SQLite's demo VFS, which cannot open a
 temporary file (`SQLITE_IOERR`).
 
-In browsers (`?wasmprog=1`; web.md, Browser tests and Engines) the SDK's
+In browsers (web.md, Browser tests and Engines) the SDK's
 tests pass in Chromium 161.0.8219.4 and Firefox 162.0.1, and Playwright's WebKit 27.2
 but for what is said below. In Chromium's page (`web/test/programs.mjs --bench`,
 2026-12-25, Ryzen 9 9950X3D, load average 18; on the task's stack / kwwasi):

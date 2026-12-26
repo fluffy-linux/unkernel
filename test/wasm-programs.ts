@@ -138,7 +138,8 @@ try {
 	console.log(`     stat(): ${direct.toFixed(0)} ns on the task's stack, ${kwwasi.toFixed(0)} ns through kwwasi`);
 	if (direct < 2000) pass("a stat() takes less than 2 us");
 	else fail("a stat() takes less than 2 us", `${direct.toFixed(0)} ns`);
-	const own = await sh("for b in 'stat 1000000 /etc/hostname' 'clock 1000000' 'poll 1000000'; do echo $b $($P $W/prog.wasm bench $b 2>&1); done; echo write 1000000 $($P $W/prog.wasm bench write 1000000 2>&1 >/dev/null)");
+	const n = direct < 10000 ? 1000000 : 10000; // an engine without its JIT
+	const own = await sh(`for b in 'stat ${n} /etc/hostname' 'clock ${n}' 'poll ${n}'; do echo $b $($P $W/prog.wasm bench $b 2>&1); done; echo write ${n} $($P $W/prog.wasm bench write ${n} 2>&1 >/dev/null)`);
 	console.log(own.stdout.replace(/^/gm, "     as the program times it: ").trimEnd().replace(/\n {5}as.*$/, ""));
 
 	// 2. A program that waits lets others run: the loop ends before the program's input comes.
