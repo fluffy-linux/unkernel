@@ -218,7 +218,10 @@ pub const Block = extern struct {
     end_pc: u64,
     op: u32,
     /// Ops (incl. a trailing `goto` when the block does not end in a jump).
-    n: u16,
+    n: u8,
+    /// 15 if the block may only run while SP is a multiple of 16 (it uses SP
+    /// as the base of an access; tier.zig), else 0.
+    sp_mask: u8,
     /// Guest instructions.
     ninsn: u16,
     /// 64-byte chunks of the page the block's instructions occupy.

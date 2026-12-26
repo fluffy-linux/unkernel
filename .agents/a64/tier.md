@@ -22,9 +22,14 @@ CBZ/CBNZ and TBZ/TBNZ are side exits; B and BL to the same page are
 followed (`b_f`, `bl_f`: the op stays, so the instruction count stays
 exact, and BL's link is in the op). A block ends at BR/BLR/RET, a branch
 to another page or to its own start, SVC, BRK, HVC/SMC/HLT, UDF and the
-unallocated space, ISB, or the page end; a block that does not end in a
-branch gets a `goto`. In the arena a block's ops are followed by its raw
-words, four per 16-byte slot, which `validate` compares.
+unallocated space, ISB, after an instruction that may leave SP misaligned
+(MOV SP, Xn; `ops.spUse`), or at the page end; a block that does not end in
+a branch gets a `goto`. So SP stays a multiple of 16 through a block that
+starts with it so, and a block with SP-based accesses (`Block.sp_mask`) that
+starts with a misaligned SP is single-stepped through the reference, which
+raises the SP alignment fault: no op checks SP. In the arena a block's
+ops are followed by its raw words, four per 16-byte slot, which
+`validate` compares.
 
 ## Ops
 

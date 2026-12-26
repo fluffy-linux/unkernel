@@ -455,7 +455,7 @@ MTE, PAC, BTI, GCS or POE.
   sp, pc, pstate = NZCV and EL0t, and fault_address as arm64's
   `thread.fault_address`: the address of the last page fault or data
   alignment fault that raised a signal, set to 0 by an undefined
-  instruction or a misaligned pc, and left as it is by handled page
+  instruction or a misaligned pc or SP, and left as it is by handled page
   faults, BRK, single-step and signals that no fault raised)
   with an fpsimd_context record (FPSR, FPCR, V0..V31) and the null
   terminator in `__reserved`, and a frame record {x29, x30} above it that

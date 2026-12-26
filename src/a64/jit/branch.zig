@@ -207,6 +207,22 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.k64(at.b.end_pc);
                 cm.set(e, 30);
             }
+            if (o.h == .goto and o.a != 0) {
+                // The instruction before it may have left SP misaligned:
+                // no compiled code runs then (tier.zig, SP alignment).
+                const u = e.use.?.*;
+                if ((u.read | u.write) >> ops.sp & 1 != 0) cm.get(e, ops.sp) else {
+                    e.get(jc.l_x);
+                    e.addr();
+                    e.mem(W.i64_load, 3, cm.off(ops.sp));
+                }
+                e.op(W.i32_wrap);
+                e.k32(15);
+                e.op(W.i32_and);
+                e.open(W.@"if", W.void_t);
+                e.handBack(at.k, at.pc);
+                e.close();
+            }
             if (at.self_loop) {
                 e.backEdge(at.b);
             } else if (e.rg) |rg| {

@@ -380,6 +380,54 @@ pub fn decode(inst: u32, pc: u64) Decoded {
     };
 }
 
+/// What a word does with SP as far as its alignment goes (tier.zig, SP
+/// alignment). Judged by the fields alone, so a reserved encoding or a PRFM
+/// may count as well: that only sends its block to the reference
+/// interpreter while SP is misaligned.
+pub const SpUse = struct {
+    /// Loads or stores with SP as the base register.
+    base: bool = false,
+    /// Writes SP a value that may not be a multiple of 16 though the old
+    /// one was.
+    breaks: bool = false,
+};
+pub fn spUse(inst: u32) SpUse {
+    switch (bits(inst, 28, 25)) {
+        0b0100, 0b0110, 0b1100, 0b1110 => {
+            if (c.rn(inst) != 31 or inst & 0x3b00_0000 == 0x1800_0000) return .{}; // literal: no base
+            if (inst & 0xbe00_0000 == 0x0c00_0000) return .{ .base = true, .breaks = bit(inst, 23) }; // structures, + bytes or Xm
+            if (inst & 0x3800_0000 == 0x2800_0000) { // pairs, post- and pre-index: imm7 << scale
+                const opc = bits(inst, 31, 30);
+                const scale: u5 = if (bit(inst, 26)) @intCast(2 + opc) else if (opc == 2) 3 else 2;
+                return .{ .base = true, .breaks = bit(inst, 23) and (bits(inst, 21, 15) << scale) & 15 != 0 };
+            }
+            const wb = inst & 0x3b20_0400 == 0x3800_0400; // single register, post- and pre-index: imm9
+            return .{ .base = true, .breaks = wb and bits(inst, 15, 12) != 0 };
+        },
+        0b1000, 0b1001 => {
+            if (c.rd(inst) != 31) return .{};
+            const from_sp = c.rn(inst) == 31;
+            switch (bits(inst, 25, 23)) {
+                0b010 => { // ADD, SUB (immediate)
+                    if (bit(inst, 29)) return .{}; // ADDS, SUBS: XZR
+                    return .{ .breaks = !(from_sp and bit(inst, 31) and (bit(inst, 22) or bits(inst, 21, 10) & 15 == 0)) };
+                },
+                0b100 => { // AND, ORR, EOR (immediate)
+                    const opc = bits(inst, 30, 29);
+                    if (opc == 3) return .{}; // ANDS: XZR
+                    const m = c.decodeBitMasks(@intFromBool(bit(inst, 22)), @intCast(bits(inst, 15, 10)), @intCast(bits(inst, 21, 16)), true, 64) orelse return .{};
+                    return .{ .breaks = !((opc == 0 or from_sp) and m.wmask & 15 == 0) }; // Rn = 31 is XZR
+                },
+                else => return .{},
+            }
+        },
+        0b0101, 0b1101 => { // ADD, SUB (extended register)
+            return .{ .breaks = inst & 0x3f20_0000 == 0x0b20_0000 and c.rd(inst) == 31 };
+        },
+        else => return .{},
+    }
+}
+
 fn dpImm(inst: u32, pc: u64) Decoded {
     const sf = bit(inst, 31);
     const rd = c.rd(inst);

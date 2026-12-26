@@ -255,7 +255,8 @@ fn generic(e: *Emit, o: Op, at: At) void {
     e.handBack(at.k, at.pc); // sync reloads on the way out
     e.close();
     e.forgetChecks();
-    if (e.rg) |rg| e.regionSide(rg, at.pc +% 4, at.k, at.b) else {
+    // (one that may leave SP misaligned: the block's `goto` tests it)
+    if (O.spUse(o.aux()).breaks) e.handBack(at.k + 1, at.pc +% 4) else if (e.rg) |rg| e.regionSide(rg, at.pc +% 4, at.k, at.b) else {
         e.exit(at.pc +% 4, jc.code_side + at.k);
         e.brExit();
     }

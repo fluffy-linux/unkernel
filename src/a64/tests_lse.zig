@@ -145,9 +145,9 @@ test "a64 lse: register aliasing: Rs == Rt, Rn == SP, XZR as Rs and Rt (ST<op>),
     defer m.deinit();
     m.mapData(0x20000, 1);
     put64(&m, 0x20000, 10);
-    put64(&m, 0x20008, 0x8000_0000_0000_0005);
+    put64(&m, 0x20020, 0x8000_0000_0000_0005);
     put64(&m, 0x20010, 0xffff_ffff_0000_0003);
-    m.regs.sp = 0x20008;
+    m.regs.sp = 0x20020;
     m.regs.x[0] = 0x20000;
     m.regs.x[5] = 7;
     m.regs.x[6] = 0x20010;
@@ -167,13 +167,13 @@ test "a64 lse: register aliasing: Rs == Rt, Rn == SP, XZR as Rs and Rt (ST<op>),
     try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(20));
     try t.expectEqual(@as(u64, 10), m.regs.x[5]);
     try t.expectEqual(@as(u64, 0x8000_0000_0000_0005), m.regs.x[7]);
-    try t.expectEqual(@as(u64, 0x8000_0000_0002_0005), get64(&m, 0x20008));
+    try t.expectEqual(@as(u64, 0x8000_0000_0002_0005), get64(&m, 0x20020));
     try t.expectEqual(@as(u64, 17), m.regs.x[8]);
     try t.expectEqual(@as(u64, 3), m.regs.x[6]); // the old low word, zero-extended
     try t.expectEqual(@as(u64, 0xffff_ffff_0002_0010), get64(&m, 0x20010));
     try t.expectEqual(@as(u64, 27), m.regs.x[9]);
     try t.expectEqual(@as(u64, 0x9abc_def0), get64(&m, 0x20000)); // W store into a zero word
-    try t.expectEqual(@as(u64, 0x20008), m.regs.sp);
+    try t.expectEqual(@as(u64, 0x20020), m.regs.sp);
 }
 
 test "a64 lse: CAS of every size writes Rs zero-extended, passes on the low bits only" {

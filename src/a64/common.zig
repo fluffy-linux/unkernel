@@ -440,6 +440,20 @@ pub inline fn checkAlign(s: St, va: u64, size: u64) bool {
     _ = misaligned(s, va);
     return false;
 }
+/// CheckSPAlignment for an access whose base is register `n`: SP (31) must
+/// be a multiple of 16 (Linux sets SCTLR_EL1.SA0), whatever the offset; if
+/// not, records an alignment fault with SP as the address (the caller
+/// returns .trap). It comes before every other fault of the access. PRFM
+/// does not check.
+pub inline fn checkSp(s: St, n: u32) bool {
+    if (n == 31 and s.r.sp & 15 != 0) {
+        @branchHint(.cold);
+        s.h.trap = .sp_misaligned;
+        s.h.trap_val = s.r.sp;
+        return false;
+    }
+    return true;
+}
 /// A full barrier when CPUs share the memory (DMB, DSB, acquire/release);
 /// nothing for one CPU.
 pub inline fn barrier(s: St) void {

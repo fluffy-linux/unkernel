@@ -48,8 +48,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/thread_info.h  |  54 +++
  arch/wasm/kernel/entry.S             | 174 +++++++++
  arch/wasm/kernel/process.c           | 549 +++++++++++++++++++++++++++
- arch/wasm/kernel/traps.c             | 384 +++++++++++++++++++
- 9 files changed, 1363 insertions(+)
+ arch/wasm/kernel/traps.c             | 385 +++++++++++++++++++
+ 9 files changed, 1364 insertions(+)
  create mode 100644 arch/wasm/include/asm/current.h
  create mode 100644 arch/wasm/include/asm/entry-common.h
  create mode 100644 arch/wasm/include/asm/entry.h
@@ -1083,7 +1083,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/traps.c
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,385 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * User mode: the "return to user" path of every user task is a loop around
@@ -1431,8 +1431,9 @@ new file mode 100644
 +		/*
 +		 * regs->badaddr, the signal frame's fault_address, as arm64
 +		 * sets it: the address of a data alignment fault, 0 for an
-+		 * undefined instruction or a misaligned pc, and unchanged by
-+		 * BRK and single-step. Page faults: do_user_page_fault().
++		 * undefined instruction or a misaligned pc or SP, and
++		 * unchanged by BRK and single-step. Page faults:
++		 * do_user_page_fault().
 +		 */
 +		case KW_EV_ILLEGAL:
 +			regs->badaddr = 0;
@@ -1442,7 +1443,7 @@ new file mode 100644
 +			do_user_trap(regs, SIGTRAP, TRAP_BRKPT, regs->user.pc);
 +			break;
 +		case KW_EV_MISALIGNED:
-+			regs->badaddr = (regs->user.pc & 3) ? 0 : cpu->ev.addr;
++			regs->badaddr = ((regs->user.pc & 3) || cpu->ev.access) ? 0 : cpu->ev.addr;
 +			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
 +			break;
 +		case KW_EV_BUDGET:

@@ -300,7 +300,7 @@ static int run_code(const uint32_t *w, int n, long a0, long a1, long *ret)
  * uc_mcontext.fault_address of the signal @what raises, after a page fault
  * that raises none; fa_sig and fa_addr are its number and si_addr.
  */
-enum fa_what { FA_SEGV, FA_UDF, FA_LDXR, FA_PC, FA_KILL };
+enum fa_what { FA_SEGV, FA_UDF, FA_LDXR, FA_SP, FA_PC, FA_KILL };
 static volatile int fa_sig;
 static volatile unsigned long fa_addr, fa_fault;
 
@@ -315,8 +315,11 @@ static void on_fault_address(int sig, siginfo_t *si, void *ucv)
 static unsigned long fault_address(enum fa_what what, char *fresh, unsigned long addr)
 {
 	static const int sigs[] = { SIGSEGV, SIGILL, SIGBUS, SIGUSR1 };
-	struct sigaction sa = { .sa_sigaction = on_fault_address, .sa_flags = SA_SIGINFO }, old[4];
+	struct sigaction sa = { .sa_sigaction = on_fault_address, .sa_flags = SA_SIGINFO | SA_ONSTACK }, old[4];
+	static char alt[32768];
+	stack_t ss = { .ss_sp = alt, .ss_size = sizeof(alt) }, old_ss;
 
+	sigaltstack(&ss, &old_ss); /* FA_SP leaves no stack to use */
 	for (int i = 0; i < 4; i++)
 		sigaction(sigs[i], &sa, &old[i]);
 	fa_sig = 0;
@@ -334,6 +337,10 @@ static unsigned long fault_address(enum fa_what what, char *fresh, unsigned long
 		case FA_LDXR:
 			__asm__ volatile("ldxr x9, [%0]" : : "r"(addr) : "x9", "memory");
 			break;
+		case FA_SP:
+			__asm__ volatile("mov x9, sp\n\tmov sp, %0\n\tldr xzr, [sp, #7]!\n\tmov sp, x9"
+					 : : "r"(addr) : "x9", "memory");
+			break;
 		case FA_PC:
 			__asm__ volatile("blr %0" : : "r"(addr) : "x30", "memory");
 			break;
@@ -344,6 +351,7 @@ static unsigned long fault_address(enum fa_what what, char *fresh, unsigned long
 	}
 	for (int i = 0; i < 4; i++)
 		sigaction(sigs[i], &old[i], NULL);
+	sigaltstack(&old_ss, NULL);
 	return fa_fault;
 }
 
@@ -629,6 +637,9 @@ static void isa_checks(void)
 		f = fault_address(FA_LDXR, fa, mis_addr);
 		CHECK(fa_sig == SIGBUS && fa_addr == mis_addr && f == fa_addr,
 		      "fault_address: misaligned LDXR: signal %d, %#lx, si_addr %#lx", fa_sig, f, fa_addr);
+		f = fault_address(FA_SP, fa, mis_addr);
+		CHECK(fa_sig == SIGBUS && fa_addr == mis_addr && f == 0,
+		      "fault_address: load through a misaligned SP: signal %d, %#lx, si_addr %#lx", fa_sig, f, fa_addr);
 		f = fault_address(FA_PC, fa, mis_addr);
 		CHECK(fa_sig == SIGBUS && fa_addr == mis_addr && f == 0,
 		      "fault_address: misaligned pc: signal %d, %#lx, si_addr %#lx", fa_sig, f, fa_addr);

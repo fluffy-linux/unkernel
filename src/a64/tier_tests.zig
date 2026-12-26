@@ -830,8 +830,8 @@ test "a64 tier: a fault in the middle of a block is precise" {
     try t.expectEqual(@as(u64, 0x70000), m.cpu.ev.addr);
     // A store pair whose second half is on an unmapped page: nothing written.
     m.mapData(0x40000, 1);
-    m.code(0x11000, &.{ 0xa900_0fe2 | 0, A.svc }); // stp x2, x3, [sp]
-    m.regs.sp = 0x40ff8;
+    m.code(0x11000, &.{ 0xa900_0ca2, A.svc }); // stp x2, x3, [x5]
+    m.regs.x[5] = 0x40ff8;
     m.regs.x[2] = 0x1111;
     m.regs.x[3] = 0x2222;
     m.regs.pc = 0x11000;
@@ -1007,6 +1007,236 @@ test "a64 tier: an interrupt stop inside a compiled region names the member that
     }
     bell.* = 0;
     m.cpu.irq_pending = null;
+}
+
+const SpForm = struct { word: u32, name: []const u8 };
+/// Loads and stores with SP as the base, one or more per group file and
+/// index mode.
+const sp_forms = [_]SpForm{
+    .{ .word = 0xf940_03e2, .name = "ldr x2, [sp]" },
+    .{ .word = 0xf940_07e2, .name = "ldr x2, [sp, #8]" },
+    .{ .word = 0xf840_83e2, .name = "ldur x2, [sp, #8]" },
+    .{ .word = 0x3940_03e2, .name = "ldrb w2, [sp]" },
+    .{ .word = 0x7980_03e2, .name = "ldrsh x2, [sp]" },
+    .{ .word = 0xf940_03ff, .name = "ldr xzr, [sp]" },
+    .{ .word = 0xf867_6be2, .name = "ldr x2, [sp, x7]" },
+    .{ .word = 0xf841_07e2, .name = "ldr x2, [sp], #16" },
+    .{ .word = 0xf840_8fe2, .name = "ldr x2, [sp, #8]!" },
+    .{ .word = 0xf900_03e3, .name = "str x3, [sp]" },
+    .{ .word = 0x3900_0fe3, .name = "strb w3, [sp, #3]" },
+    .{ .word = 0xf827_6be3, .name = "str x3, [sp, x7]" },
+    .{ .word = 0xf81f_0fe3, .name = "str x3, [sp, #-16]!" },
+    .{ .word = 0xf800_87e3, .name = "str x3, [sp], #8" },
+    .{ .word = 0xa940_13e2, .name = "ldp x2, x4, [sp]" },
+    .{ .word = 0xa940_7be2, .name = "ldp x2, x30, [sp]" },
+    .{ .word = 0xa8c1_13e2, .name = "ldp x2, x4, [sp], #16" },
+    .{ .word = 0x2940_13e2, .name = "ldp w2, w4, [sp]" },
+    .{ .word = 0xa9bf_13e3, .name = "stp x3, x4, [sp, #-16]!" },
+    .{ .word = 0xa800_93e3, .name = "stnp x3, x4, [sp, #8]" },
+    .{ .word = 0x6d40_0be1, .name = "ldp d1, d2, [sp]" },
+    .{ .word = 0xad00_0be1, .name = "stp q1, q2, [sp]" },
+    .{ .word = 0xfd40_03e1, .name = "ldr d1, [sp]" },
+    .{ .word = 0x3dc0_03e1, .name = "ldr q1, [sp]" },
+    .{ .word = 0x3c9f_0fe1, .name = "str q1, [sp, #-16]!" },
+    .{ .word = 0x4c40_7fe1, .name = "ld1 {v1.2d}, [sp]" },
+    .{ .word = 0x0cdf_7fe1, .name = "ld1 {v1.1d}, [sp], #8" },
+    .{ .word = 0x4c87_7fe1, .name = "st1 {v1.2d}, [sp], x7" },
+    .{ .word = 0x0d00_83e1, .name = "st1 {v1.s}[0], [sp]" },
+    .{ .word = 0x4d40_cfe1, .name = "ld1r {v1.2d}, [sp]" },
+    .{ .word = 0xc85f_7fe2, .name = "ldxr x2, [sp]" },
+    .{ .word = 0x085f_7fe2, .name = "ldxrb w2, [sp]" },
+    .{ .word = 0xc85f_ffe2, .name = "ldaxr x2, [sp]" },
+    .{ .word = 0xc802_7fe3, .name = "stxr w2, x3, [sp]" },
+    .{ .word = 0xc87f_13e2, .name = "ldxp x2, x4, [sp]" },
+    .{ .word = 0xc822_13e3, .name = "stxp w2, x3, x4, [sp]" },
+    .{ .word = 0xc8df_ffe2, .name = "ldar x2, [sp]" },
+    .{ .word = 0xc89f_ffe3, .name = "stlr x3, [sp]" },
+    .{ .word = 0xf8bf_c3e2, .name = "ldapr x2, [sp]" },
+    .{ .word = 0xd940_83e2, .name = "ldapur x2, [sp, #8]" },
+    .{ .word = 0xd900_83e3, .name = "stlur x3, [sp, #8]" },
+    .{ .word = 0xf823_03e2, .name = "ldadd x3, x2, [sp]" },
+    .{ .word = 0xf823_83e2, .name = "swp x3, x2, [sp]" },
+    .{ .word = 0xc8a2_7fe3, .name = "cas x2, x3, [sp]" },
+    .{ .word = 0x4822_7fe4, .name = "casp x2, x3, x4, x5, [sp]" },
+};
+/// Words that only look like it, or use SP otherwise.
+const sp_no_access = [_]SpForm{
+    .{ .word = 0xf980_03e0, .name = "prfm pldl1keep, [sp]" },
+    .{ .word = 0xf880_03e0, .name = "prfum pldl1keep, [sp]" },
+    .{ .word = 0xf8a7_6be0, .name = "prfm pldl1keep, [sp, x7]" },
+    .{ .word = 0x9100_23e2, .name = "add x2, sp, #8" },
+    .{ .word = 0x9100_03e2, .name = "mov x2, sp" },
+    .{ .word = 0xd100_23ff, .name = "sub sp, sp, #8" },
+    .{ .word = 0x9100_003f, .name = "mov sp, x1" },
+    .{ .word = 0xf940_0022, .name = "ldr x2, [x1]" },
+    .{ .word = 0xf900_003f, .name = "str xzr, [x1]" },
+    .{ .word = 0x5800_0042, .name = "ldr x2, . + 8" },
+};
+
+fn spMachine(sp: u64, word: u32) !Machine {
+    var m = try Machine.init(t.allocator);
+    m.mapData(0x40000, 1);
+    for (m.at(0x40000), 0..) |*b, i| b.* = @truncate(i *% 7 +% 3);
+    m.code(0x10000, &.{ A.movz(9, 9, 0), word, A.nop, A.svc, A.nop, A.nop });
+    for (0..9) |i| m.regs.x[i] = 0x1111 * (i + 1);
+    m.regs.x[1] = 0x40108;
+    m.regs.x[7] = 16;
+    for (&m.regs.v, 0..) |*v, i| v.* = @as(u128, 0x0123_4567_89ab_cdef) * (i + 1);
+    m.regs.sp = sp;
+    return m;
+}
+
+test "a64 tier: SP alignment: an access with a misaligned SP as its base faults with SP as the address and no effect" {
+    for (sp_forms) |f| for ([_]u64{ 0x40808, 0x40801, 0x4080f, 0x90008 }) |sp| for ([_]bool{ false, true }) |ref| {
+        errdefer std.debug.print("{s}, sp 0x{x}, {s}\n", .{ f.name, sp, if (ref) "reference" else "kw_run" });
+        var m = try spMachine(0x40800, f.word);
+        defer m.deinit();
+        // Aligned: no fault. This also decodes (and compiles) the block and
+        // fills the TLBs, so that the next run is the fast path.
+        for (0..2) |_| {
+            m.regs.sp = 0x40800;
+            m.regs.pc = 0x10000;
+            try expectEv(&m, mach.EV_SYSCALL, if (ref) m.runRef(100) else m.run(100));
+        }
+        var fresh = try spMachine(sp, f.word);
+        defer fresh.deinit();
+        m.regs = fresh.regs;
+        const mem = try t.allocator.dupe(u8, m.at(0x40000));
+        defer t.allocator.free(mem);
+        const n = m.cpu.icount;
+        try expectEv(&m, mach.EV_MISALIGNED, if (ref) m.runRef(100) else m.run(100));
+        try t.expectEqual(sp, m.cpu.ev.addr);
+        try t.expectEqual(@as(u32, 1), m.cpu.ev.access);
+        try t.expectEqual(n + 1, m.cpu.icount);
+        fresh.regs.x[9] = 9;
+        fresh.regs.pc = 0x10004;
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&fresh.regs), std.mem.asBytes(&m.regs)));
+        try t.expectEqualSlices(u8, mem, m.at(0x40000));
+    };
+}
+
+test "a64 tier: SP alignment: aligned accesses match the reference, and a misaligned SP without an access does not fault" {
+    for (sp_forms) |f| {
+        errdefer std.debug.print("{s}\n", .{f.name});
+        try spSame(0x40800, f.word);
+    }
+    for (sp_no_access) |f| for ([_]u64{ 0x40800, 0x40808 }) |sp| {
+        errdefer std.debug.print("{s}, sp 0x{x}\n", .{ f.name, sp });
+        try spSame(sp, f.word);
+    };
+}
+
+test "a64 tier: SP alignment: a data alignment fault at the address in a misaligned SP is not one of SP" {
+    // ldxr x2, [x5] with x5 = sp; ldapur x2, [sp, #1] with an aligned SP
+    for ([_]u32{ 0xc85f_7ca2, 0xd940_13e2 }, [_]u64{ 0x40801, 0x40800 }) |w, sp| for ([_]bool{ false, true }) |ref| {
+        var m = try spMachine(sp, w);
+        defer m.deinit();
+        m.regs.x[5] = sp;
+        try expectEv(&m, mach.EV_MISALIGNED, if (ref) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 0x40801), m.cpu.ev.addr);
+        try t.expectEqual(@as(u32, 0), m.cpu.ev.access);
+    };
+}
+
+fn spSame(sp: u64, word: u32) !void {
+    var a = try spMachine(sp, word);
+    defer a.deinit();
+    var r = try spMachine(sp, word);
+    defer r.deinit();
+    try expectEv(&r, mach.EV_SYSCALL, r.runRef(100));
+    try expectEv(&a, mach.EV_SYSCALL, a.run(100));
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&a.regs), std.mem.asBytes(&r.regs)));
+    try t.expectEqualSlices(u8, r.at(0x40000), a.at(0x40000));
+}
+
+/// SP is x1 in every pass, misaligned after x3 passes.
+const sp_loops = [_][]const u32{
+    // One loop: the block after the MOV runs the access.
+    &.{
+        0x9100_003f, // mov sp, x1
+        0xf940_03e2, // ldr x2, [sp]
+        A.subsi(3, 3, 1),
+        0x9a81_00a1, // csel x1, x5, x1, eq
+        A.b(-4),
+    },
+    // SP decremented past a multiple of 16 by a store's writeback.
+    &.{
+        0x9100_003f, // mov sp, x1
+        0xf81f_0fe2, // str x2, [sp, #-16]!
+        A.subsi(3, 3, 1),
+        A.bcond(1, 2), // b.ne . + 8
+        0xf800_87e2, // str x2, [sp], #8
+        0xa940_13e2, // ldp x2, x4, [sp]
+        A.b(-6),
+    },
+    // Through a call and a return.
+    &.{
+        A.bl(2),
+        A.b(-1),
+        A.subsi(3, 3, 1),
+        0x9a81_00a1, // csel x1, x5, x1, eq
+        0x9100_003f, // mov sp, x1
+        0xa940_13e2, // ldp x2, x4, [sp]
+        A.ret,
+    },
+    // A block that would end with the MOV right before its own start.
+    &.{
+        0x9100_003f, // mov sp, x1
+        A.b(3),
+        A.nop,
+        0x9100_003f, // mov sp, x1
+        0xf940_03e2, // ldr x2, [sp]
+        A.subsi(3, 3, 1),
+        0x9a81_00a1, // csel x1, x5, x1, eq
+        A.b(-5),
+    },
+    // A self-loop that keeps SP as it is.
+    &.{
+        0x9100_003f, // mov sp, x1
+        0xf940_03e2, // ldr x2, [sp]
+        A.subsi(6, 6, 1),
+        A.bcond(1, -2), // b.ne . - 8
+        A.movz(6, 5, 0),
+        A.subsi(3, 3, 1),
+        0x9a81_00a1, // csel x1, x5, x1, eq
+        A.b(-7),
+    },
+};
+
+test "a64 jit: SP alignment: a loop whose SP becomes misaligned faults at the access in compiled regions" {
+    for (sp_loops, 0..) |words, li| for ([_]u64{ 1, 7, 100, 5000 }) |slice| for (0..4) |mode| {
+        errdefer std.debug.print("loop {d}, slices of {d}, mode {d}\n", .{ li, slice, mode });
+        var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, 1);
+            m.code(0x10000, words);
+            m.regs.x[1] = 0x40800;
+            m.regs.x[3] = 300;
+            m.regs.x[5] = 0x40808;
+            m.regs.x[6] = 5;
+        }
+        if (jc.enabled) {
+            const st = &ms[0].cpu.priv.jit;
+            st.grow_threshold = 1;
+            st.chain = mode & 1 != 0 and st.chain;
+            if (mode & 2 != 0) st.caps |= jc.cap_v2 else st.caps &= ~jc.cap_v2;
+        }
+        while (true) {
+            const kt = ms[0].run(slice);
+            const kr = ms[1].runRef(slice);
+            try t.expectEqual(kr, kt);
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (kt == mach.EV_BUDGET) continue;
+            try expectEv(&ms[0], mach.EV_MISALIGNED, kt);
+            try t.expectEqual(ms[1].cpu.ev.addr, ms[0].cpu.ev.addr);
+            break;
+        }
+        try t.expectEqual(@as(u64, 8), ms[0].regs.sp & 15);
+        try t.expectEqualSlices(u8, ms[1].at(0x40000), ms[0].at(0x40000));
+        if (jc.enabled and slice >= 100) try t.expect(ms[0].cpu.priv.jit.entries > 0);
+    };
 }
 
 test "a64 tier: arena resets keep running the right code" {
@@ -1367,6 +1597,9 @@ fn fuzzOne(gpa: std.mem.Allocator, seed: u64, max_insns: u64) !void {
                 }
             },
             mach.EV_MISALIGNED => for (&f.m) |*m| {
+                // SP misaligned: go on with it now and then (the next access
+                // through it faults again), else align it.
+                if (ev.addr == m.regs.sp and f.events % 4 != 0) m.regs.sp &= ~@as(u64, 15);
                 if (m.regs.pc & 3 != 0) m.regs.pc = code_va else m.regs.pc += 4;
             },
             else => for (&f.m) |*m| {
@@ -1408,6 +1641,9 @@ fn fuzzOne(gpa: std.mem.Allocator, seed: u64, max_insns: u64) !void {
 }
 
 test "a64 tier fuzz: random instruction soups, tier (wasm64 unit tests: the JIT) vs reference in lockstep (budgets, faults, irq, SMC, flushes, COW)" {
+    // SP misaligned in a block that would lead back to its own start, and
+    // with an op handed back in a v2 region.
+    for ([_]u64{ 1223, 10967 }) |seed| try fuzzOne(t.allocator, seed, 30_000);
     const n: u64 = if (options.a64_fuzz != 0) options.a64_fuzz else 300;
     for (0..n) |k| {
         // A long run names its programs: a panic does not say the seed.
