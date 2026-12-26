@@ -609,6 +609,153 @@ test("detach: the requests in flight finish, then every request fails and the fi
 	again.close();
 });
 
+/** A FakeDir whose files another worker flushes too (OpfsDiskDir.flushAside): each flush is held until the test lets it go on or fail. */
+class AsideDir extends FakeDir {
+	asked: Array<{ names: string[]; done: () => void; fail: () => void }> = [];
+	ends = 0;
+	flushAside(names: string[]): Promise<void> {
+		return new Promise((ok, no) => this.asked.push({
+			names,
+			done: () => { for (const n of names) { const f = this.files.get(n)!; f.durable = f.data.slice(); } ok(); },
+			fail: () => no(named("NoModificationAllowedError", "open elsewhere")),
+		}));
+	}
+	async end(): Promise<void> { await tick(); this.ends++; }
+}
+
+async function freshAside() {
+	const dir = new AsideDir(), logs: string[] = [];
+	const d = await OpfsDisk.open(dir, { name: "kwdisk:test", log: (m) => logs.push(m) });
+	await d.format({ identity: `test size=${64 * MiB}`, size: 64 * MiB });
+	return { dir, d, logs };
+}
+
+test("flushes by another worker: requests go on meanwhile, a flush ends after those before it, and no written file is closed under it", async () => {
+	const { dir, d } = await freshAside();
+	const ended: number[] = [];
+	await d.write(0, [fill(1)]);
+	const mark = d.flushSeq;
+	const one = Promise.resolve(d.flush()).then(() => ended.push(1));
+	d.write(0, [fill(2)]); // the handle is open: done at once
+	await d.write(E, [fill(3)]);
+	const two = Promise.resolve(d.flush()).then(() => ended.push(2));
+	assert.deepEqual(dir.asked.map((a) => a.names), [["e0"], ["e0", "e1"]]);
+	assert.equal(dir.files.get("e0")!.flushes, 0, "nothing was flushed here");
+	let flushed = false;
+	void d.whenFlushed(mark).then(() => { flushed = true; });
+	dir.asked[1]!.done();
+	await tick();
+	assert.deepEqual(ended, []);
+	assert.equal(flushed, false);
+	dir.asked[0]!.done();
+	await Promise.all([one, two]);
+	assert.deepEqual(ended, [1, 2]);
+	await tick();
+	assert.equal(flushed, true);
+	const none = d.flush();
+	dir.asked[2]?.done();
+	await none;
+	assert.equal(dir.asked.length, 2, "with nothing written, nothing is asked for");
+	d.close();
+	assert.equal(dir.ends, 0);
+	await tick();
+	assert.equal(dir.ends, 1);
+});
+
+test("a seal, and closing, don't trust a flush that another worker is still at work on", async () => {
+	for (const how of ["seal", "detach"]) {
+		const { dir, d } = await freshAside();
+		await d.write(0, [fill(1)]);
+		const f = d.flush();
+		assert.equal(dir.files.get("e0")!.durable.length, 0);
+		if (how === "seal") d.snapshotSeal();
+		else await d.detach();
+		assert.deepEqual(dir.files.get("e0")!.durable, fill(1), how);
+		if (how === "detach") assert.equal(dir.ends, 1, "detach() waits until the other worker has let go of the files");
+		dir.asked[0]!.done();
+		await f;
+	}
+});
+
+test("where another worker can't flush, this one does, from the first time on", async () => {
+	const { dir, d, logs } = await freshAside();
+	await d.write(0, [fill(1)]);
+	const f = d.flush();
+	dir.asked[0]!.fail();
+	await f;
+	assert.deepEqual(dir.files.get("e0")!.durable, fill(1));
+	assert.ok(logs.some((m) => /flushes are done in the kernel's worker/.test(m)), logs.join("\n"));
+	await d.write(0, [fill(2)]);
+	assert.equal(d.flush(), undefined, "done at once");
+	assert.deepEqual(dir.files.get("e0")!.durable, fill(2));
+	assert.equal(dir.asked.length, 1);
+});
+
+test("opfsDir: with its path, files are flushed by a worker of their own; one that doesn't start is no hindrance", async () => {
+	const files = new FakeDir(), modes: string[] = [];
+	const h: Parameters<typeof opfsDir>[0] = {
+		kind: "directory",
+		async *keys() { yield* await files.list(); },
+		async getDirectoryHandle() { return h; },
+		async getFileHandle(name) {
+			return {
+				kind: "file",
+				async getFile() { throw new Error("not used here"); },
+				createSyncAccessHandle: (o?: { mode: string }) => { modes.push(`${name} ${o?.mode ?? "alone"}`); return files.open(name, true); },
+			};
+		},
+		async removeEntry(name) { await files.remove(name); },
+	};
+	const said: unknown[] = [];
+	let broken = false, ended = 0;
+	class FakeWorker {
+		onmessage?: (e: { data: unknown }) => void;
+		onerror?: () => void;
+		constructor(url: URL) { said.push(url.pathname.split("/").at(-1)); if (broken) setTimeout(() => this.onerror?.(), 0); }
+		postMessage(m: { id?: number }) { said.push(m); if (m.id && !broken) setTimeout(() => this.onmessage?.({ data: { id: m.id } }), 0); }
+		terminate() { ended++; }
+	}
+	const scope = globalThis as { Worker?: unknown }, before = scope.Worker;
+	scope.Worker = FakeWorker;
+	try {
+		assert.equal(opfsDir(h).flushAside, undefined, "without its path");
+		const dir = opfsDir(h, ["kwdisk", "a"]);
+		(await dir.open("meta", true)).close();
+		(await dir.open("e0", true, true)).close();
+		assert.deepEqual(modes, ["meta alone", "e0 readwrite-unsafe"]);
+		await dir.remove("e0");
+		assert.deepEqual(said, [], "no worker until there is something to flush");
+		(await dir.open("e1", true, true)).close();
+		await dir.flushAside!(["e1"]);
+		await dir.remove("e1");
+		await dir.end!();
+		assert.deepEqual(said, ["opfs-flush-entry.ts", { dir: ["kwdisk", "a"] }, { id: 1, flush: ["e1"] }, { id: 2, close: ["e1"] }, { id: 3, end: true }]);
+		assert.equal(ended, 1);
+		broken = true;
+		(await dir.open("e2", true, true)).close();
+		await assert.rejects(dir.flushAside!(["e2"]), /worker failed/);
+		await assert.rejects(dir.flushAside!(["e2"]), /worker failed/);
+		await dir.remove("e2");
+		assert.deepEqual(await files.list(), ["meta"]);
+		await dir.end!();
+		assert.equal(ended, 2);
+	} finally {
+		scope.Worker = before;
+	}
+});
+
+test("a flush that fails everywhere throws, and the next one tries again", async () => {
+	const { dir, d } = await freshAside();
+	await d.write(0, [fill(1)]);
+	dir.failFlush = true;
+	const f = d.flush();
+	dir.asked[0]!.fail();
+	await assert.rejects(Promise.resolve(f), /disk gone/);
+	dir.failFlush = false;
+	await d.flush();
+	assert.deepEqual(dir.files.get("e0")!.durable, fill(1));
+});
+
 test("a failed write or flush throws (EIO in the guest) and reports to onError; QuotaExceededError included", async () => {
 	const errors: unknown[] = [];
 	const { dir, d } = await fresh(64 * MiB, { onError: (e) => errors.push(e) });

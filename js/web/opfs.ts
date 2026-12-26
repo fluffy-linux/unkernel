@@ -18,7 +18,7 @@ export class OpfsUnavailableError extends Error {
 interface FileHandle {
 	kind: "file";
 	getFile(): Promise<File>;
-	createSyncAccessHandle?(): Promise<OpfsSyncFile>;
+	createSyncAccessHandle?(o?: { mode: string }): Promise<OpfsSyncFile>;
 }
 interface DirHandle {
 	kind: "directory";
@@ -81,8 +81,51 @@ async function diskHandle(id: string, create: boolean): Promise<DirHandle | null
 	}
 }
 
-/** An OpfsDiskDir over a directory handle (files opened with createSyncAccessHandle()). */
-export function opfsDir(h: DirHandle): OpfsDiskDir {
+/** The worker that flushes files, so that the kernel's needn't wait for the device (opfs-flush-entry.ts). */
+class Flusher {
+	#worker: Worker;
+	#asked = new Map<number, { ok: () => void; no: (e: Error) => void }>();
+	#last = 0;
+	#failed?: Error;
+
+	constructor(path: string[]) {
+		// (The worker's file by its URL, as worker.ts has it.)
+		this.#worker = new Worker(new URL("./opfs-flush-entry.ts", import.meta.url), { type: "module", name: "unkernel-flush" });
+		this.#worker.onmessage = ({ data: { id, error } }) => {
+			const a = this.#asked.get(id);
+			this.#asked.delete(id);
+			if (error) a?.no(new Error(error));
+			else a?.ok();
+		};
+		this.#worker.onerror = () => {
+			this.#failed = new Error("the flusher's worker failed");
+			for (const a of this.#asked.values()) a.no(this.#failed);
+			this.#asked.clear();
+		};
+		this.#worker.postMessage({ dir: path });
+	}
+
+	ask(m: { flush?: string[]; close?: string[]; end?: boolean }): Promise<void> {
+		return new Promise((ok, no) => {
+			if (this.#failed) return no(this.#failed);
+			const id = ++this.#last;
+			this.#asked.set(id, { ok, no });
+			this.#worker.postMessage({ id, ...m });
+		});
+	}
+
+	/** Its handles closed (terminate() alone does that at some time later). */
+	end(): Promise<void> {
+		return this.ask({ end: true }).catch(() => {}).then(() => this.#worker.terminate());
+	}
+}
+
+/**
+ * An OpfsDiskDir over a directory handle (files opened with
+ * createSyncAccessHandle()). With its path below OPFS's root, files can be
+ * flushed by another worker.
+ */
+export function opfsDir(h: DirHandle, path?: string[]): OpfsDiskDir {
 	// File handles are only names, not open access handles or locks. The size
 	// scan normally finds them first; retain them so the first I/O skips a lookup.
 	const files = new Map<string, FileHandle>();
@@ -93,24 +136,33 @@ export function opfsDir(h: DirHandle): OpfsDiskDir {
 		files.set(name, f);
 		return f;
 	}
-	async function open(f: FileHandle): Promise<OpfsSyncFile> {
+	// "shared": the flusher may have a handle as well. Where a browser knows
+	// no such mode, this one is the only one, and the flusher can't open its own.
+	async function open(f: FileHandle, shared: boolean): Promise<OpfsSyncFile> {
 		if (typeof f.createSyncAccessHandle !== "function") throw new OpfsUnavailableError("no FileSystemSyncAccessHandle here (it exists only in dedicated workers)");
-		return f.createSyncAccessHandle();
+		return shared ? f.createSyncAccessHandle({ mode: "readwrite-unsafe" }) : f.createSyncAccessHandle();
 	}
+	let flusher: Flusher | undefined;
 	return {
+		flushAside: path && ((names) => (flusher ??= new Flusher(path)).ask({ flush: names })),
+		async end() {
+			const f = flusher;
+			flusher = undefined;
+			await f?.end();
+		},
 		async list() {
 			const out: string[] = [];
 			for await (const n of h.keys()) out.push(n);
 			return out;
 		},
-		async open(name, create) {
+		async open(name, create, shared = false) {
 			const known = files.get(name);
 			try {
 				if (known) {
-					try { return await open(known); }
+					try { return await open(known, shared); }
 					catch (e) { if (!isNotFound(e)) throw e; files.delete(name); }
 				}
-				return await open(await file(name, create));
+				return await open(await file(name, create), shared);
 			} catch (e) {
 				if (inUse(e)) throw new DiskInUseError(`${name}: open elsewhere`, { cause: e });
 				throw e;
@@ -118,6 +170,7 @@ export function opfsDir(h: DirHandle): OpfsDiskDir {
 		},
 		async remove(name) {
 			files.delete(name);
+			await flusher?.ask({ close: [name] }).catch(() => {});
 			try {
 				await h.removeEntry(name);
 			} catch (e) {
@@ -136,7 +189,7 @@ export function opfsDir(h: DirHandle): OpfsDiskDir {
 export async function opfsDiskDir(id: string): Promise<OpfsDiskDir> {
 	const why = opfsDiskBlocker();
 	if (why) throw new OpfsUnavailableError(why);
-	return opfsDir((await diskHandle(id, true))!);
+	return opfsDir((await diskHandle(id, true))!, [ROOT, id]);
 }
 
 /**

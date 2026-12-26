@@ -82,13 +82,18 @@ export interface OpfsDiskDir {
 	/**
 	 * Open file `name` for synchronous I/O, creating it with `create`. Rejects
 	 * with an error named "NotFoundError" if it is missing (and not created),
-	 * and with a DiskInUseError if another handle has it open.
+	 * and with a DiskInUseError if another handle has it open; with
+	 * `shared`, flushAside() may open it as well.
 	 */
-	open(name: string, create: boolean): Promise<OpfsSyncFile>;
+	open(name: string, create: boolean, shared?: boolean): Promise<OpfsSyncFile>;
 	/** Remove file `name` (a missing one is not an error). */
 	remove(name: string): Promise<void>;
 	/** The length of file `name` without opening it for I/O, if this directory can tell (stats only). */
 	size?(name: string): Promise<number>;
+	/** What was written to files opened with `shared` is made durable, without this worker waiting for it. Rejects where that can't be done (or failed). */
+	flushAside?(names: string[]): Promise<void>;
+	/** The disk is closed: resolves when flushAside() has no file open any more. */
+	end?(): Promise<void>;
 }
 
 /** The disk (its meta file) is open elsewhere: another tab or worker holds it. */
@@ -460,7 +465,7 @@ export class OpfsDisk implements BlockDevice {
 		const had = this.#present.has(x);
 		let f: OpfsSyncFile;
 		try {
-			f = await this.dir.open(extentName(x), create);
+			f = await this.dir.open(extentName(x), create, true);
 		} catch (e) {
 			if (!create && (e as Error)?.name === "NotFoundError") {
 				this.#present.delete(x);
@@ -488,7 +493,7 @@ export class OpfsDisk implements BlockDevice {
 		if (this.#open.size < this.maxOpen) return;
 		for (const [x, f] of this.#open) {
 			if (this.#open.size < this.maxOpen) break;
-			if (this.#tails.has(x)) continue;
+			if (this.#tails.has(x) || this.#going.has(x)) continue;
 			if (this.#dirty.has(x)) {
 				f.flush();
 				this.stats.extentFlushes++;
@@ -557,7 +562,9 @@ export class OpfsDisk implements BlockDevice {
 		while (this.#tails.size) await Promise.all(this.#tails.values());
 	}
 
+	/** Every written extent durable when this returns: those that another worker is still at work on, too. */
 	#flushDirty(): void {
+		for (const x of this.#going.keys()) if (this.#open.has(x)) this.#dirty.add(x);
 		for (const x of [...this.#dirty]) {
 			const start = performance.now();
 			this.#open.get(x)?.flush();
@@ -565,6 +572,41 @@ export class OpfsDisk implements BlockDevice {
 			this.stats.extentFlushes++;
 			this.#dirty.delete(x);
 		}
+	}
+
+	/** The last flushAside(), and whether it can be done here: it was not tried yet (undefined), or how it went. */
+	#aside: Promise<void> = Promise.resolve();
+	#canAside?: boolean;
+	/** The extents that it is at work on, and how often: their handles stay open, so that #flushDirty() can do them here. */
+	#going = new Map<number, number>();
+
+	/**
+	 * #flushDirty() by another worker: the guest goes on while the device
+	 * works. A flush is over when those before it are, too. If it can't be
+	 * done there, it is done here.
+	 */
+	#flushDirtyAside(): MaybePromise<void> {
+		if (!this.dir.flushAside || this.#canAside === false) return this.#flushDirty();
+		const files = [...this.#dirty], start = performance.now(), before = this.#aside;
+		this.#dirty.clear();
+		for (const x of files) this.#going.set(x, (this.#going.get(x) ?? 0) + 1);
+		const gone = () => {
+			for (const x of files) {
+				const n = this.#going.get(x)! - 1;
+				if (n) this.#going.set(x, n);
+				else this.#going.delete(x);
+			}
+		};
+		return this.#aside = Promise.all([before, files.length ? this.dir.flushAside(files.map(extentName)) : undefined]).then(() => {
+			this.#canAside = true;
+			gone();
+			this.stats.flushMs += performance.now() - start;
+			this.stats.extentFlushes += files.length;
+		}, (e) => {
+			if (!this.#canAside) this.log(`[host] ${this.name}: flushes are done in the kernel's worker (${(e as Error)?.message ?? e})`);
+			this.#canAside = false;
+			try { this.#flushDirty(); } finally { gone(); }
+		});
 	}
 
 	#closeExtents(): void {
@@ -768,13 +810,18 @@ export class OpfsDisk implements BlockDevice {
 		this.#check();
 		const seq = this.flushes.begin();
 		this.stats.flushes++;
-		const run = () => {
+		const failed = (e: unknown): never => {
+			this.#fail(e);
+			throw e;
+		};
+		const run = (): MaybePromise<void> => {
+			let r: MaybePromise<void>;
 			try {
-				this.#flushDirty();
+				r = this.#flushDirtyAside();
 			} catch (e) {
-				this.#fail(e);
-				throw e;
+				return failed(e);
 			}
+			if (r instanceof Promise) return r.then(() => this.flushes.done(seq), failed);
 			this.flushes.done(seq);
 		};
 		if (!this.#tails.size) return run();
@@ -927,6 +974,7 @@ export class OpfsDisk implements BlockDevice {
 		this.detached = true;
 		await this.#idle();
 		this.close();
+		await this.#ended;
 	}
 
 	/** Flush what was written and close every handle (the lock is released). */
@@ -941,5 +989,7 @@ export class OpfsDisk implements BlockDevice {
 		const meta = this.#meta;
 		this.#meta = null;
 		try { meta?.close(); } catch {}
+		this.#ended = this.dir.end?.();
 	}
+	#ended?: Promise<void>;
 }

@@ -559,6 +559,9 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			for (const id of [...snapshots.keys()])
 				answer({ t: "snapshot-result", id, ok: false, error: "snapshot: the kernel ended before its disks became durable" });
 			await Promise.race([vm.settled(), awakeDelay(EXIT_SAVE_WAIT_MS)]);
+			// The files let go here: when the worker is ended, its handles, and those of the flusher's
+			// worker, close at some time later, and whoever waits for "exit" may want to delete the disk.
+			await Promise.race([Promise.all([...byIndex.values()].map((d) => d instanceof OpfsDisk && d.detach())), awakeDelay(EXIT_SAVE_WAIT_MS)]);
 			for (const id of pendingSyncs) post({ t: "synced", id, ok: false });
 			pendingSyncs.clear();
 			const result = cloneableExit(res);
