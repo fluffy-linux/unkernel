@@ -66,3 +66,6 @@ wasm-add-kw_defconfig.patch
 btrfs-add-park-points-to-the-cleaner-and-transaction.patch
 kernel-mm-proc-hooks-for-programs-whose-memory-is-no.patch
 arch-wasm/execute-WebAssembly-modules.patch
+sched-let-an-arch-choose-the-CPU-of-a-new-task.patch
+arch-wasm/run-WebAssembly-programs-on-several-CPUs.patch
+arch-wasm/look-for-work-for-a-moment-before-an-idle-.patch

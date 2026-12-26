@@ -42,6 +42,7 @@ import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJit
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
 import { ProgHost } from "./prog.ts";
+import { ProgsHost, type ProgsHostOptions } from "./progs.ts";
 import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
@@ -165,6 +166,8 @@ export interface KernelConfig {
 	 * regions keeps as many addresses for each program, however small it is.
 	 */
 	programMiB?: number;
+	/** What keeps WebAssembly programs' modules from visit to visit (ProgsHostOptions.store). */
+	programsStore?: ProgsHostOptions["store"];
 	/** Console output. */
 	write: (bytes: Uint8Array) => void;
 	/** Host diagnostics; default console.error. */
@@ -441,8 +444,8 @@ export class Kernel {
 	vsock: VsockDevice;
 	/** kwshm's host side (shm.ts): requests, page lists and copies; the API is ShmClient's. */
 	shm: ShmDevice;
-	/** Programs that are WebAssembly modules (prog.ts). */
-	prog: ProgHost;
+	/** Programs that are WebAssembly modules: prog.ts, or for an SMP kernel progs.ts. */
+	prog: ProgHost | ProgsHost;
 	/** kwvirtio's host side (virtio.ts): the transport and its queues. */
 	virtio: VirtioHost;
 	/** The virtio-gpu device model (gpu option), else undefined. */
@@ -604,7 +607,9 @@ export class Kernel {
 			enabled: opts.shm, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SHM),
 			driver: WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_driver_shm_init"),
 		});
-		this.prog = new ProgHost({ module: opts.module, memory: () => this.memory, programsMiB: opts.programsMiB, programMiB: opts.programMiB, log: this.log });
+		this.prog = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_prog_ready")
+			? new ProgsHost({ cpu: 0, cpus: this.cpus, memory: () => this.memory, programsMiB: opts.programsMiB, programMiB: opts.programMiB, store: opts.programsStore, log: this.log })
+			: new ProgHost({ module: opts.module, memory: () => this.memory, programsMiB: opts.programsMiB, programMiB: opts.programMiB, log: this.log });
 		this.virtio = new VirtioHost({ memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VIRTIO), log: this.log });
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });
 		this.bluetooth = new BluetoothDevice({ enabled: opts.bluetooth, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_BT), send: opts.onBluetooth });
@@ -775,6 +780,7 @@ export class Kernel {
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
 				blocks: this.block.directDisks(), blockCounters,
+				progs: this.prog instanceof ProgsHost ? this.prog.join(cpu) : undefined,
 			});
 		} catch (e) {
 			if (log) this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);
@@ -1355,6 +1361,9 @@ export class Kernel {
 			// The task started on a fresh stack on another CPU: its old one
 			// here never runs again (kernel process.c, kw_stack_drain()).
 			wasm_stack_drop(task: bigint): void {
+				const stack = k.stacks.get(task);
+				if (stack) stack.dropped = true;
+				k.stacks.delete(task);
 				dropStack(k.resumers, task);
 			},
 			// IRQ_SYNC's work item, on CPU 0, around its ksys_sync() (kernel sync.c).

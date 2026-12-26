@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Assembles prog-enter.wat, prog-pages.wat and prog-shim.wat with Binaryen's
-// wasm-as and embeds them in prog-shim.ts, so that the SDK runs from source:
+// wasm-as and embeds them in prog-shim.ts, and progs-*.wat in progs-shim.ts,
+// so that the SDK runs from source:
 //
 //   node js/core/prog-shim.build.mjs [--check] [WASM_AS]
 //
@@ -64,6 +65,16 @@ export const progPagesWasm =${assemble("prog-pages.wat")};
 
 /** @internal The module between a process and the kernel (prog-shim.wat), base64. */
 export const progShimWasm =${assemble("prog-shim.wat")};
+`,
+	"progs-shim.ts": `${head("progs-enter.wat, progs-memory.wat and progs-shim.wat")}
+/** @internal What the kernel calls (progs-enter.wat), base64. */
+export const progsEnterWasm =${assemble("progs-enter.wat")};
+
+/** @internal What the kernel does to a process's memory (progs-memory.wat), base64. */
+export const progsMemoryWasm =${assemble("progs-memory.wat")};
+
+/** @internal The module between a process and the kernel on one CPU (progs-shim.wat), base64. */
+export const progsShimWasm =${assemble("progs-shim.wat")};
 `,
 };
 rmSync(dir, { recursive: true });

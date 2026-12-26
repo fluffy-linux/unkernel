@@ -13,14 +13,14 @@
 // CPUs in worker mode.
 
 import { Worker } from "node:worker_threads";
-import type { CpuEndpoint, CpuInit, CpuMessage } from "../core/cpu.ts";
+import { type CpuEndpoint, type CpuInit, type CpuMessage, cpuTransfer } from "../core/cpu.ts";
 import { workerExecArgv } from "./exec-argv.ts";
 
 export function spawnNodeCpu(init: CpuInit): CpuEndpoint {
 	const w = new Worker(new URL("./cpu-entry.ts", import.meta.url), workerExecArgv());
 	// The CPU never keeps the process alive: CPU 0's exit ends the session.
 	w.unref();
-	w.postMessage(init);
+	w.postMessage(init, cpuTransfer(init) as never);
 	return {
 		listen(h) {
 			w.on("message", (m: CpuMessage) => h.message(m));

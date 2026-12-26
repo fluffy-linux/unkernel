@@ -26,6 +26,7 @@ import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring
 import { JitHost } from "./jit.ts";
 import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
+import { ProgsHost, type ProgsInit } from "./progs.ts";
 
 /**
  * The most CPUs the SMP kernel runs on (NR_CPUS of
@@ -122,6 +123,13 @@ export interface CpuInit {
 	blocks?: DirectDisk[];
 	/** Where this CPU counts those reads (DIRECT_COUNTER_WORDS on a SharedArrayBuffer), for CPU 0's stats. */
 	blockCounters?: Float64Array;
+	/** For WebAssembly programs (progs.ts), if the kernel runs them. */
+	progs?: ProgsInit;
+}
+
+/** What of it has to be transferred, not copied. */
+export function cpuTransfer(init: CpuInit): MessagePort[] {
+	return init.progs?.peers.map(([, port]) => port) ?? [];
 }
 
 /** What the platform's CPU entry adds (Node: cpu-entry.ts). */
@@ -254,13 +262,20 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	const u8 = () => u8View;
 	const dv = () => dvView;
 	const resumers = new Map<bigint, (task: bigint) => void>();
+	/** task -> its wasm stack, for each task started through ret_from_fork. */
+	const stacks = new Map<bigint, { dropped?: boolean }>();
+	// Before anything else here: its peers' messages count from now on.
+	const progs = init.progs && new ProgsHost({ cpu, memory: () => memory, programsMiB: init.progs.programsMiB, programMiB: init.progs.programMiB, log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }) });
+	progs?.begin(init.progs!);
 	const ring = new ConsoleRing(init.console);
 	// "post": a batch out of the full ring, for CPU 0's host (transferred).
 	const postBatch = (b: ConsoleBatch) => port.post({ t: "out", seq: b.seq, bytes: b.bytes }, [b.bytes.buffer as ArrayBuffer]);
 	let exited = false;
 	let retFromFork!: (prev: bigint, next: bigint) => Promise<unknown>;
-	const trap = (e: unknown) => {
-		if (exited || e === STACK_DROPPED) return;
+	const trap = (e: unknown, stack?: { dropped?: boolean }) => {
+		// (A dropped stack with a WebAssembly program on it ends as a trap: progs-shim.wat.)
+		if (exited || e === STACK_DROPPED || stack?.dropped) return;
+		if (progs?.trapped(e, (e) => trap(e, stack))) return;
 		exited = true;
 		port.post({ t: "trap", error: `CPU ${cpu}: ${errorText(e)}` });
 		stopCpu0();
@@ -337,11 +352,15 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		wasm_cpu_count: (): number => init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs
 		...jit.imports(),
+		...progs?.imports(),
 		// kwblk on this CPU: reads of F_ANY_CPU disks, served here; anything
 		// else goes back to the kernel, which hands it to CPU 0.
 		wasm_driver_block_submit: (req: bigint): number => blocks.submit(dv(), u8(), req, (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` })),
 		// A task started on a fresh stack on another CPU: its old one here never runs again.
 		wasm_stack_drop(task: bigint): void {
+			const stack = stacks.get(task);
+			if (stack) stack.dropped = true;
+			stacks.delete(task);
 			dropStack(resumers, task);
 		},
 		wasm_dump_stacktrace(buf: bigint, max: bigint): void {
@@ -353,11 +372,18 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		// (JSPI) Park prev, run next, as on CPU 0 (kernel.ts), with this thread's stacks.
 		wasm_switch_to: new WebAssembly.Suspending((prev: bigint, next: bigint, isNew: unknown, prevDead: unknown) => {
 			if (exited) return never();
+			if (prevDead) {
+				const stack = stacks.get(prev);
+				if (stack) stack.dropped = true;
+				stacks.delete(prev);
+			}
 			const parked = prevDead ? stackDropped() : new Promise<bigint>((r) => resumers.set(prev, r));
 			if (isNew) {
 				dropStack(resumers, next);
+				const stack: { dropped?: boolean } = {};
+				stacks.set(next, stack);
 				queueMicrotask(() => {
-					retFromFork(prev, next).then(() => trap(new Error("task returned from ret_from_fork")), trap);
+					retFromFork(prev, next).then(() => trap(new Error("task returned from ret_from_fork")), (e) => trap(e, stack));
 				});
 			} else {
 				const resume = resumers.get(next);
@@ -396,6 +422,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		return;
 	}
 	jit.attach(ex);
+	await progs?.attach(ex);
 	retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as typeof retFromFork;
 	const entry = WebAssembly.promising(ex[entryName] as (idle: bigint) => unknown);
 	let idle = init.idle;

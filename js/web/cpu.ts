@@ -17,7 +17,7 @@
 // URL, revoked once the worker has started, in the web entry and inside
 // the inlined kernel worker, which starts the CPUs in worker mode.
 
-import type { CpuBlocker, CpuEndpoint, CpuInit, CpuMessage } from "../core/cpu.ts";
+import { type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuMessage, cpuTransfer } from "../core/cpu.ts";
 
 let blobUrl: string | undefined;
 
@@ -64,7 +64,7 @@ export function spawnWebCpu(init: CpuInit): CpuEndpoint {
 	};
 	w.addEventListener("message", revoke, { once: true });
 	w.addEventListener("error", revoke, { once: true });
-	w.postMessage(init);
+	w.postMessage(init, cpuTransfer(init));
 	return {
 		listen(h) {
 			w.addEventListener("message", (e: MessageEvent<CpuMessage>) => h.message(e.data));
