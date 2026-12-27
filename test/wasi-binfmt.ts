@@ -42,7 +42,7 @@
 // module cached) and as aarch64 in the guest, how fast a small program
 // starts with and without idle workers, a 16 MiB copy through kwwasi and
 // what one small request costs.
-// With one CPU it also saves a snapshot with programs running (one
+// Without --direct it also saves a snapshot with programs running (one
 // computing, one waiting for its stdin, one blocked writing to a full pipe,
 // and on the shared path one with two threads computing),
 // stops, resumes it and checks that kwwasi tells them they are gone. A host
@@ -74,7 +74,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "linux", "linux-io", "extra", "names"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "linux", "linux-io", "extra", "names", "mistyped"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
 // Two modules of the same size that print different things.
 for (const v of ["A", "B"]) cc("wasm32-wasi", path.join(root, "test/wasi/ver.c"), `ver${v}.wasm`, [`-DVARIANT="${v}"`]);
@@ -101,7 +101,8 @@ writeFileSync(path.join(dir, "partial.mjs"), "export default () => ({ add: (a, b
 
 const mounts = () => ({ "/mnt/kw": { fs: nodeFs(dir), readOnly: true } });
 const hostLog = (m: string) => process.stderr.write(`${m}\n`);
-const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: mounts(), wasmPrograms: direct });
+const kernelLog: string[] = [];
+const vm = await createKernel({ kernel, distro, worker, cpus, log: (m: string) => kernelLog.push(m), mounts: mounts(), wasmPrograms: direct });
 const serve = (v: typeof vm, opts: { idleWorkers?: number; imports?: Record<string, URL> } = {}) => serveWasiPrograms(v.vsock!, { log: hostLog, sharedMemory: !messages, ...opts });
 let wasi = serve(vm);
 assert.equal(wasi.shared, !messages);
@@ -121,6 +122,8 @@ async function until(cond: () => boolean, ms: number, what: string): Promise<num
 /** No program or thread running, no worker but the idle ones, no shared channel served. */
 const quiet = () => wasi.stats.running === 0 && wasi.stats.threads === 0 && wasi.stats.workers === wasi.stats.idle && wasi.stats.channels === 0;
 let failed = 0;
+/** Kill the process whose pid is in `file`; it is gone then, or a zombie: busybox's init, its parent now, reaps once a second. */
+const killed = (file: string) => `kill -9 $(cat ${file}) && sleep 0.1 && ! grep -q '^State:.[^Z]' /proc/$(cat ${file})/status 2>/dev/null`;
 const skip = (what: string, why: string) => console.log(`skip ${what}: ${why}`);
 /** `worker`: with --direct, its programs cannot run so and go to a worker ("later": after the check, or to be refused there). */
 async function check(name: string, cmd: string, want: { stdout?: string | RegExp; stderr?: RegExp; code: number; worker?: boolean | "later" }, input?: string) {
@@ -143,9 +146,8 @@ const workerCheck: typeof check = (name, cmd, want, input) => check(name, cmd, {
 
 try {
 	const setup = await sh(`set -e
-		rm -f /usr/lib/kw/kwwasi /usr/lib/kw/kwprog
+		rm -f /usr/lib/kw/kwwasi
 		install -m 755 /mnt/kw/kwwasi /usr/lib/kw/kwwasi
-		install -m 755 /mnt/kw/kwwasi /usr/lib/kw/kwprog
 		d=/proc/sys/fs/binfmt_misc
 		[ -e $d/wasi ] || printf '%s\\n' ':wasi:M::\\x00asm\\x01\\x00\\x00\\x00::/usr/lib/kw/kwwasi:P' > $d/register || :
 		mkdir -p /root/work/sub /tmp/w /root/bin
@@ -259,8 +261,7 @@ try {
 	console.log(`ok   no worker left (stats ${JSON.stringify(wasi.stats)})`);
 
 	if (direct) skip("snapshot with programs running", "refused (test/wasm-programs.ts checks that)");
-	else if (!cpus || cpus === 1) await snapshotCheck();
-	else console.log("skip snapshot (an SMP kernel has none: KW_PARK needs !SMP)");
+	else await snapshotCheck();
 } finally {
 	await vm.stop();
 	rmSync(dir, { recursive: true, force: true });
@@ -289,8 +290,7 @@ async function computeChecks(secs: (cmd: string) => Promise<number>) {
 		failed++;
 		console.log("FAIL the guest or its console stalled while a program computed");
 	}
-	// Gone, or a zombie: busybox's init, its parent now, reaps once a second.
-	const dead = "kill -9 $(cat /tmp/w/bg.pid) && sleep 0.1 && ! grep -q '^State:.[^Z]' /proc/$(cat /tmp/w/bg.pid)/status 2>/dev/null";
+	const dead = killed("/tmp/w/bg.pid");
 	if (direct) await check("kill -9 of a computing program", dead, { code: 0 });
 	else await busyChecks(dead);
 
@@ -539,7 +539,7 @@ async function threadChecks() {
 	await check("threads: three computing in the background", "/root/work/threads.wasm spin 3 >/dev/null 2>&1 & echo $! > /tmp/w/spin.pid", { code: 0, worker: "later" });
 	await until(() => wasi.stats.threads === 3, 10000, "three threads running");
 	await check("... kwwasi has a pthread for each", "ls /proc/$(cat /tmp/w/spin.pid)/task | wc -l", { stdout: "4\n", code: 0 });
-	await check("kill -9 while threads run", "kill -9 $(cat /tmp/w/spin.pid) && sleep 0.1 && ! kill -0 $(cat /tmp/w/spin.pid) 2>/dev/null", { code: 0 });
+	await check("kill -9 while threads run", killed("/tmp/w/spin.pid"), { code: 0 });
 	console.log(`ok   its four workers gone ${(await until(quiet, 2000, "the killed program's workers to end")).toFixed(0)} ms after the guest saw it die`);
 	await check("SIGINT while threads run", "timeout -s INT 1 /root/work/threads.wasm spin 2 >/dev/null; exit $?", { code: 130, worker: true });
 	console.log(`ok   its three workers gone ${(await until(quiet, 2000, "the killed program's workers to end")).toFixed(0)} ms after the guest saw it exit`);
@@ -902,18 +902,20 @@ async function moduleChecks() {
 		const received = async () => direct ? (await progStats()).received : wasi.stats.received;
 		const r0 = await received(), started = wasi.stats.started;
 		const r = await sh(cmd);
-		const got = await received() - r0 + (direct ? wasi.stats.started - started : 0);
-		if (r.stdout === stdout && r.exitCode === 0 && got === sent) console.log(`ok   ${name}`);
+		const got = await received() - r0, workers = direct ? wasi.stats.started - started : 0;
+		if (r.stdout === stdout && r.exitCode === 0 && got === sent && !workers) console.log(`ok   ${name}`);
 		else {
 			failed++;
-			console.log(`FAIL ${name}: ${JSON.stringify(r.stdout)} ${JSON.stringify(r.stderr)} exit ${r.exitCode}, ${got} modules sent, want ${JSON.stringify(stdout)} and ${sent}`);
+			console.log(`FAIL ${name}: ${JSON.stringify(r.stdout)} ${JSON.stringify(r.stderr)} exit ${r.exitCode}, ${got} modules sent, want ${JSON.stringify(stdout)} and ${sent}${workers ? `; ${workers} of the programs ran in a worker` : ""}`);
 		}
 	};
+	/** Until the guest's clock (it may lag this one) is 2 s past the file's ctime, in whole seconds. */
+	const settled = (file: string) => sh(`while [ $(date +%s) -lt $(($(stat -c %Z ${file}) + 3)) ]; do sleep 0.1; done`);
 	const A = "variant A\n", B = "variant B\n";
 	const v = "/tmp/w/v.wasm";
 	await sh(`cp /root/work/verA.wasm ${v} && chmod +x ${v}`);
 	await runs("a module changed just now is sent each time", `${v} && ${v}`, A + A, 2);
-	await sleep(2100);
+	await settled(v);
 	await runs("one that has not changed for 2 s is sent once", `${v} && ${v} && ${v}`, A + A + A, 1);
 	await runs("rewritten in place three times in a row, same size: sent each time",
 		`cat /root/work/verB.wasm > ${v} && ${v} && cat /root/work/verA.wasm > ${v} && ${v} && cat /root/work/verB.wasm > ${v} && ${v}`, B + A + B, 3);
@@ -937,18 +939,48 @@ async function moduleChecks() {
 			console.log(`FAIL a refused module: exit ${r.exitCode}, received ${again} more`);
 		}
 	}
+	if (direct) await refusedAtRun();
 	// A host file system: the host's edits show once the mount's attribute cache (1 s) expires.
 	const hv = path.join(dir, "v9.wasm"), g = "/mnt/kw/v9.wasm";
 	copyFileSync(path.join(dir, "verA.wasm"), hv);
-	await sleep(2100);
+	await settled(g);
 	await runs("on a 9p mount: sent once", `${g} && ${g}`, A + A, 1);
 	writeFileSync(hv, readFileSync(path.join(dir, "verB.wasm")));
-	await sleep(1100);
+	await sleep(2000);
 	await runs("rewritten in place by the host", g, B, 1);
 	copyFileSync(path.join(dir, "verA.wasm"), path.join(dir, "n9.wasm"));
 	renameSync(path.join(dir, "n9.wasm"), hv);
-	await sleep(1100);
+	await sleep(2000);
 	await runs("replaced by a rename on the host", g, A, 1);
+}
+
+/**
+ * A module that the device takes and compiles, and that cannot be
+ * instantiated (mistyped.c): kwwasi goes on as if it had never asked, with
+ * descriptor 3 and KWWASI_TCPLISTEN's close-on-exec again, no window and no
+ * descriptor of the device.
+ */
+async function refusedAtRun() {
+	const refusals = () => kernelLog.filter((m) => m.includes("cannot instantiate the program")).length;
+	const state = async (run: string) => {
+		const r = await sh(`cd /; rm -f /tmp/w/m.out /tmp/w/m.in; mkfifo /tmp/w/m.in; exec 6<> /tmp/w/m.in
+			KWWASI_RUN=${run} KWWASI_TCPLISTEN=127.0.0.1:7014,:7015 /root/work/mistyped.wasm < /tmp/w/m.in > /tmp/w/m.out 6>&- & p=$!
+			for i in $(seq 200); do grep -q ready /tmp/w/m.out && break; sleep 0.05; done
+			ls /proc/$p/fd | tr '\\n' ' '; echo; for f in 3 4 5; do grep flags /proc/$p/fdinfo/$f; done; grep -c kwprog /proc/$p/maps
+			exec 6>&-; wait $p; echo "exit $?"; cat /tmp/w/m.out`);
+		return r.stdout + r.stderr;
+	};
+	const n = refusals(), started = wasi.stats.started;
+	const after = await state("direct"), refused = refusals() - n, never = await state("worker");
+	const cloexec = after.match(/^flags:\s+0?2\d{6}$/gm)?.length;
+	if (after === never && refused === 1 && cloexec === 3 && /^0\nexit 0\nready\n$/m.test(after) && wasi.stats.started === started + 2)
+		console.log("ok   a module refused only when it is instantiated runs in a worker, with kwwasi as if it had not tried");
+	else {
+		failed++;
+		console.log(`FAIL a module refused only when it is instantiated: ${refused} refusals, ${wasi.stats.started - started} in a worker\n  after it: ${JSON.stringify(after)}\n  with KWWASI_RUN=worker: ${JSON.stringify(never)}`);
+	}
+	await check("... and with KWWASI_RUN=direct-only: 126", "KWWASI_RUN=direct-only /root/work/mistyped.wasm </dev/null",
+		{ stdout: "", stderr: /^kwwasi: \/root\/work\/mistyped\.wasm: Exec format error\n$/, code: 126 });
 }
 
 /**
@@ -984,7 +1016,7 @@ async function snapshotCheck() {
 	console.log(`ok   snapshot with ${n} programs running, in ${((performance.now() - t) / 1000).toFixed(2)} s`);
 	await until(() => old.stats.running === 0 && old.stats.workers === 0 && old.stats.channels === 0, 2000, "the stopped machine's program workers to end");
 	console.log(`ok   the stopped machine's program workers ended (stats ${JSON.stringify(old.stats)})`);
-	const vm2 = await createKernel({ kernel, distro, worker, log: () => {}, ...(worker ? {} : { mounts: mounts() }), restore: snap });
+	const vm2 = await createKernel({ kernel, distro, worker, cpus, log: () => {}, ...(worker ? {} : { mounts: mounts() }), restore: snap });
 	try {
 		wasi = serve(vm2);
 		for (let i = 0; ; i++) {
