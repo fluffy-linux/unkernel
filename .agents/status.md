@@ -17,17 +17,9 @@ WASI programs on their task's stack in the kernel (js.md,
 Programs on their task's stack): on by default (`wasmPrograms: false` turns
 them off, `KWWASI_RUN=worker` for one program), with all of WASI that kwwasi
 serves to programs of one thread; threaded ones, and those that import the
-Linux module or an embedder's, go to a worker. Inline and in worker mode, on 1, 2 and 4 CPUs,
-`pnpm test:wasm-programs-matrix` passes but for what `wasi-binfmt.ts --direct`
-skips (about workers). Lua 5.4.6, SQLite
-3.44.2 (as below) and CPython 3.14.11 behave as through kwwasi. Numbers
-(2026-12-25, x86-64, Node 24.22.1, Alpine, inline, one CPU; kwwasi in the
-same runs in brackets): a stat() 0.29-0.33 µs (11-13), a one-byte write
-0.09, clock_gettime 0.13-0.15, `kw_prog.poll` 0.06; 32 MiB of a tmpfs file
-in 64 KiB calls 18.3 GB/s reading and 15.8 writing (1.4 and 1.3), in 1 MiB
-calls 17.6 and 15.5 (2.1 and 2.0); start to exit of hello.wasm 0.6 ms;
-CPython `-c pass` 0.04-0.05 s (0.09), importing json, re, argparse, unittest,
-email and http.client 0.59 s (1.02). By mode (`--bench` of the matrix,
+Linux module or an embedder's, go to a worker. Inline and in worker mode,
+on any number of CPUs. Lua 5.4.6, SQLite 3.44.2 (as below) and CPython
+3.14.11 behave as through kwwasi. By mode (`--bench` of the matrix,
 2026-12-25, Ryzen 9 9950X3D, Node 24.22.1, load average 5-8, so compare
 within the table only; on the task's stack / kwwasi):
 
