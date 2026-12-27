@@ -13,100 +13,39 @@ app now): qemu's TCG keeps writing new code, which kwemu interprets or
 recompiles. Not yet run on the aarch64 guest (Alpine has qemu-system-i386
 and qemu-ui-curses 11.0.3 for aarch64).
 
-WASI programs on their task's stack in the kernel (js.md,
-Programs on their task's stack): on by default (`wasmPrograms: false` turns
-them off, `KWWASI_RUN=worker` for one program), with all of WASI that kwwasi
-serves to programs of one thread; threaded ones, and those that import the
-Linux module or an embedder's, go to a worker. Inline and in worker mode,
-on any number of CPUs. Lua 5.4.6, SQLite 3.44.2 (as below) and CPython
-3.14.11 behave as through kwwasi. By mode (`--bench` of the matrix,
-2026-12-25, Ryzen 9 9950X3D, Node 24.22.1, load average 5-8, so compare
-within the table only; on the task's stack / kwwasi):
+WASI programs through `/dev/kwprog` (js.md, Programs through /dev/kwprog):
+on by default (`wasmPrograms: false` turns them off, `KWWASI_RUN=vsock` for
+one program), with all of WASI that kwwasi serves to programs of one thread;
+threaded ones, and those that import the Linux module or an embedder's, take
+kwwasi's connection. Inline and in worker mode, on any number of CPUs; snapshots
+are taken while programs run, and those end in the restored machine. By mode
+(`pnpm test:wasm-programs-matrix --bench`, 2026-12-27, Ryzen 9 9950X3D, Node
+24.22.1, load average 6-15, so compare within the table only; through the
+device / over the connection):
 
-| | stat(), µs | pread() of 16 bytes, µs | write() of 1 byte, µs | read, 64 KiB, GB/s | write, 64 KiB, GB/s |
-| --- | --- | --- | --- | --- | --- |
-| inline, 1 CPU | 0.71 / 14.9 | 0.17 / 12.3 | 0.10 / 12.3 | 21.0 / 1.1 | 15.4 / 1.1 |
-| inline, 2 CPUs | 1.38 / 18.1 | 0.25 / 18.3 | 0.12 / 17.7 | 8.5 / 0.8 | 7.6 / 1.0 |
-| inline, 4 CPUs | 1.35 / 18.3 | 0.25 / 17.9 | 0.12 / 18.0 | 12.8 / 0.9 | 10.5 / 1.0 |
-| worker, 1 CPU | 0.62 / 18.0 | 0.15 / 17.2 | 0.09 / 16.3 | 18.0 / 1.3 | 15.2 / 1.1 |
-| worker, 2 CPUs | 1.31 / 24.6 | 0.24 / 24.6 | 0.12 / 23.9 | 12.1 / 0.9 | 10.2 / 0.8 |
-| worker, 4 CPUs | 1.36 / 24.7 | 0.26 / 24.1 | 0.12 / 24.2 | 12.0 / 0.8 | 10.1 / 0.9 |
+| | stat(), µs | pread() of 16 bytes, µs | write() of 1 byte, µs | read, 64 KiB, GB/s | write, 64 KiB, GB/s | hello.wasm, ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| inline, 1 CPU | 7.7 / 11.0 | 2.5 / 10.9 | 2.4 / 10.5 | 5.6 / 1.3 | 5.5 / 1.5 | 0.7 / 0.8 |
+| inline, 2 CPUs | 7.0 / 15.8 | 2.5 / 15.9 | 2.5 / 15.2 | 7.2 / 1.1 | 6.3 / 1.2 | 0.7 / 0.9 |
+| inline, 4 CPUs | 6.6 / 16.1 | 2.6 / 15.9 | 2.1 / 15.6 | 7.8 / 0.8 | 7.2 / 1.1 | 0.7 / 0.7 |
+| worker, 1 CPU | 7.6 / 18.2 | 2.5 / 17.3 | 2.5 / 16.4 | 5.8 / 1.1 | 5.3 / 1.1 | 0.7 / 0.8 |
+| worker, 2 CPUs | 6.2 / 23.6 | 2.5 / 23.0 | 2.4 / 26.3 | 7.4 / 0.8 | 6.5 / 0.8 | 0.8 / 0.8 |
+| worker, 4 CPUs | 6.9 / 40.0 | 3.5 / 43.0 | 3.0 / 42.6 | 5.1 / 0.6 | 4.0 / 0.6 | 1.6 / 1.3 |
 
-Whole programs, on the task's stack / through kwwasi, ms (medians of 7,
-alternating, after one run of each; 2026-12-26, Ryzen 9 9950X3D, Node
-24.22.1, 1 GiB, files on the overlay's tmpfs, load average 6-16):
+Where a call's time goes: two wake-ups of threads (the kernel's and the
+program's). A stat() is up to three calls, since the shim looks for the path
+first (`KWWASI_CWD=auto`). Beside a process that computes on the same CPU a
+call waits for the end of that one's slice: 10-20 µs beside a tight loop, about 200
+beside a shell's (2026-12-27).
 
-| | inline, 1 CPU | worker, 1 CPU | worker, 2 CPUs |
-| --- | --- | --- | --- |
-| CPython 3.14 `-c pass` | 13 / 17 | 12 / 16 | 14 / 17 |
-| ... importing 13 stdlib modules | 88 / 134 | 90 / 148 | 85 / 148 |
-| ... walking and reading its stdlib | 23 / 145 | 23 / 226 | 24 / 192 |
-| ... six compute loops | 1013 / 861 | 1059 / 918 | 1061 / 894 |
-| QuickJS, five compute loops | 2055 / 1644 | 2043 / 1586 | 2078 / 1606 |
-| Lua, fib and a sort | 186 / 168 | 176 / 155 | 173 / 151 |
-| SQLite, inserting 300,000 indexed rows | 385 / 7114 | 374 / 8937 | 391 / 10104 |
-| ... scanning and joining them | 72 / 121 | 73 / 161 | 71 / 150 |
-| 1000 small files as a compiler reads and writes them | 44 / 686 | 44 / 1194 | 69 / 1124 |
-| 100 x hello.wasm in a shell loop | 64 / 91 | 92 / 175 | 71 / 81 |
-| 64 MiB through `cat.wasm`, twice | 1120 / 1094 | 1179 / 1791 | 1056 / 1033 |
-
-So programs that do file calls are 1.5 to 27 times faster there and starting
-one is not slower, but what an interpreter computes takes 11-29 % longer (the
-fuel). The first start of CPython after boot takes longer too (0.23-0.63 s
-against 0.13-0.19): its module is rewritten and compiled in one go. The
-SQLite shell (`@antonz/sqlite-wasi`) ends with "disk I/O error" on either path
-when it has to sort more than fits its cache (`create index` on 100,000 rows)
-or for `vacuum`: it is built with SQLite's demo VFS, which cannot open a
-temporary file (`SQLITE_IOERR`).
-
-In browsers (web.md, Browser tests and Engines) the SDK's
-tests pass in Chromium 161.0.8219.4 and Firefox 162.0.1, and Playwright's WebKit 27.2
-but for what is said below. In Chromium's page (`web/test/programs.mjs --bench`,
-2026-12-25, Ryzen 9 9950X3D, load average 18; on the task's stack / kwwasi):
-
-| | stat(), µs | pread() of 16 bytes, µs | write() of 1 byte, µs | read, 64 KiB, GB/s | write, 64 KiB, GB/s |
-| --- | --- | --- | --- | --- | --- |
-| worker, 1 CPU | 1.27 / 57.2 | 0.38 / 45.5 | 0.24 / 41.6 | 23.5 / 0.5 | 19.3 / 0.6 |
-| worker, 2 CPUs | 1.87 / 41.8 | 0.44 / 48.4 | 0.25 / 38.1 | 16.7 / 0.6 | 12.5 / 0.6 |
-| inline, 1 CPU | 1.04 / 19.6 | 0.29 / 19.8 | 0.17 / 19.7 | 25.8 / 0.8 | 20.1 / 0.9 |
-
-What the rewriter costs there is in the table below. A module of
-9.9 MB takes 0.13-0.3 s to rewrite, in steps. A module written to
-stall the guest (`wasm-programs-stress.ts`, 2026-12-26) stays within the test's 60 ms
-in Firefox and, but for 63-104 ms on a loaded machine, in Chromium; in WebKit it
-delays another process by 65-240 ms, as JavaScriptCore compiles a function (of at most
-512 KiB) in one go when it is first called.
-Open there: Safari itself and phones; WebKit without a JIT (as Safari on plain
-http) runs programs and preempts them, but slowly (a stat() 29 µs): three
-checks of `wasm-programs.ts` fail, on its limit for a stat() and on 60 s without an answer.
-
-Open: threads, the Linux module (system calls, processes, caught signals,
-epoll, timers, locks, messages) and an embedder's imports, which only the
-worker has; snapshots while one runs, a program
-that could leave its CPU. A guest that runs out of memory may
-thrash for minutes before its OOM killer acts, whatever runs in it.
-
-A program is preempted however it computes: a 1 ms sleep beside one ends
-0.05-0.16 ms late (median; p99 0.06-0.33 ms, at most 10 ms, as beside arm64
-code), and 1 to 20 of them share the CPU with 1 to 10 arm64 processes within
-6 % of equal parts. Modules written to stall the guest, run by nobody
-(`test/wasi/attacks.ts`): another process wakes at most 20-40 ms late beside
-those that make V8 compile, 10 ms beside most. What it costs, against the same
-module not rewritten (2026-12-26, Ryzen 9 9950X3D, best of 6, geometric means,
-machine shared, load 4-9; `test/wasi/compute.c` / QuickJS / CPython):
-
-| | numeric | QuickJS | CPython |
-| --- | --- | --- | --- |
-| Node 24.22.1, with V8's branch hints | 6 % | 23 % | 21 % |
-| ... without them | 7 % | 31 % | 27 % |
-| Chromium 161 (reads the hints) | 7 % | 29 % | |
-| Firefox 162 | 6 % | 13 % | |
-| WebKit 27.2 (Playwright's) | 6 % | 24 % | |
-
-The worst are recursion (13-24 %, 30 without hints), a loop of
-short calls over words (10-21 %) and, in Chromium, a loop in QuickJS (43 %). The module
-grows by 4 % (CPython, 88 ms to rewrite) to 14 % (QuickJS).
-Open there: the cost for interpreters.
+Open: threads, the Linux module and an embedder's imports, which only the
+connection has; browsers (the tests of web.md, Browser tests, have not been
+run since programs moved to workers, on any engine); whole programs (CPython,
+SQLite, QuickJS), not measured so yet; spinning before a sleep and clocks read
+in the worker (both would save wake-ups); a kill of a program in a loop of
+`memory.grow` or `array.new`, whose thread V8 does not stop (js.md). A guest that runs out
+of memory may thrash for minutes before its OOM killer acts, whatever runs in
+it.
 
 WASI programs on the host's engine (prototype; js.md, WASI programs):
 `guest/src/kwwasi.c` is a binfmt_misc

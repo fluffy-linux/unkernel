@@ -25,14 +25,10 @@ kernel (SMP, below).
   itself and sets `kw_park_final`. A task that has not parked after 2 s
   (stopped or traced, in a D-state sleep, a kernel thread without a park
   point, created but never woken) ends the cycle: every parked task is
-  resumed and the result is -EBUSY naming that task. While a task has a
-  kwprog program, from KWPROG_IOC_RUN on (an instance of the host's, then
-  also a state on its wasm stack), the cycle ends so at once, before it
-  disturbs anything (`kw_park_refused()`), and so does one in which a
-  program starts while user tasks park. One in a worker of the host
-  (KWPROG_IOC_SERVE) is no reason: its task parks between two calls, or
-  leaves one that sleeps and does it again after the resume. The worker goes
-  on until its next call, which waits for that; one that posts a call or
+  resumed and the result is -EBUSY naming that task. A task
+  with a kwprog program parks between two of its calls, or leaves one that
+  sleeps and does it again after the resume. The program's worker goes on
+  until its next call, which waits for that; one that posts a call or
   copies to the window meanwhile is why a snapshot may have either half
   written, which a restore does not read.
 - **User tasks**: kwparkd sets `TIF_NOTIFY_SIGNAL` (repeated every tick
@@ -218,7 +214,7 @@ kernel (SMP, below).
   kwbt makes its hci_dev stale and leaves it to its work item to
   unregister and to register what the new machine attached (a detach and
   an attach: connected sockets fail).
-  kwprog marks the programs in workers lost: such a program's process goes
+  kwprog marks its programs lost: such a program's process goes
   on in kwwasi, which says so and exits with 126, or starts it again if none
   of its calls was done yet.
   kwusb gives every URB back with -ESHUTDOWN and disconnects every port
