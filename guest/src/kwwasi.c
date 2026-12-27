@@ -39,9 +39,9 @@
  * that is not WASI's, no device, no memory) runs in a worker
  * after all, without a word. KWWASI_RUN in the environment: "direct" (as
  * unset), "direct-only" makes that an error (126), "worker" is the worker
- * always. "serve" (for tests, until it replaces the first two) runs the
- * program in a worker whose calls the kernel does in this process's name,
- * without a connection, or fails (126).
+ * always. "serve" and "serve-only" (for tests, until they replace the first
+ * two) are as those, but the program runs in a worker whose calls the kernel
+ * does in this process's name, without a connection.
  *
  * Sockets are this process's too: one the program inherited (a listening
  * one, or a connection, as `nc -l -e` gives its program on 0 and 1) works
@@ -2971,13 +2971,10 @@ int main(int argc, char **argv)
 	preopen();
 	if (!strchr(argv[2], '/'))
 		argv[2] = argv[1];
-	if (!strncmp(run, "direct", 6)) {
-		direct(argv + 2, environ, 0);
-		if (!strcmp(run, "direct-only"))
+	if (!strncmp(run, "direct", 6) || !strncmp(run, "serve", 5)) {
+		direct(argv + 2, environ, *run == 's');
+		if (strstr(run, "-only"))
 			die(argv[1]);
-	} else if (!strcmp(run, "serve")) {
-		direct(argv + 2, environ, 1);
-		die(argv[1]);
 	}
 	sock = connect_host();
 	if (sock < 0)
