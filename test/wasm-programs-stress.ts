@@ -30,6 +30,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attacks } from "./wasi/attacks.ts";
 import { browser, v8 } from "./wasi/engines.ts";
+import { STARTED } from "./wasi/guest.ts";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance, type Pty } from "../js/node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -77,7 +78,7 @@ async function sh(cmd: string, seconds = 120) {
 	let timer: NodeJS.Timeout | undefined;
 	try {
 		return await Promise.race([
-			vm.exec("sh", ["-c", `W=/root/w; cd /tmp; ${cmd}`], { user: "root" }),
+			vm.exec("sh", ["-c", `${STARTED} W=/root/w; cd /tmp; ${cmd}`], { user: "root" }),
 			vm.exited.then((r) => { throw new Error(`the kernel ended: ${r.reason}`); }),
 			new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer in ${seconds} s`)), seconds * 1000))),
 		]);
@@ -156,7 +157,7 @@ try {
 		// Chromium has address space for 125 memories in a process, the kernel's one of them.
 		const many = browser === "chromium" ? 100 : 200;
 		await check(`${many} at a time, all waiting, then all going on`,
-			`mkfifo /tmp/p; exec 5<> /tmp/p; i=0; while [ $i -lt ${many} ]; do $W/calls.wasm copy 1 < /tmp/p > /tmp/o.$i & i=$((i+1)); done; sleep 2; pidof calls.wasm | wc -w; head -c 4000 /dev/zero | tr '\\0' x >&5; sleep 0.5; ` +
+			`mkfifo /tmp/p; exec 5<> /tmp/p; w=; i=0; while [ $i -lt ${many} ]; do $W/calls.wasm copy 1 < /tmp/p > /tmp/o.$i & w="$w $!"; i=$((i+1)); done; waits $w; pidof calls.wasm | wc -w; head -c 4000 /dev/zero | tr '\\0' x >&5; sleep 0.5; ` +
 			"cat /tmp/o.* | wc -c; exec 5>&-; kill -9 $(jobs -p) 2> /dev/null; wait; rm /tmp/p /tmp/o.*", `${many}\n4000\n`);
 		clean(`${many} at a time`, before, await left());
 		// Each of these has up to 4 GiB, of which it writes a byte in every 64 KiB.
@@ -168,7 +169,7 @@ try {
 
 	// The guest out of memory: the OOM killer called by sysrq, since a guest that really runs out may first thrash for
 	// minutes, whatever runs in it.
-	const oom = (adj: number, other: number) => `mkfifo /tmp/p; exec 5<> /tmp/p; $W/cat.wasm < /tmp/p & p=$!; sleep 100 & q=$!; sleep 0.2; echo ${adj} > /proc/$p/oom_score_adj; echo ${other} > /proc/$q/oom_score_adj; echo f > /proc/sysrq-trigger; sleep 0.3;`;
+	const oom = (adj: number, other: number) => `mkfifo /tmp/p; exec 5<> /tmp/p; $W/cat.wasm < /tmp/p & p=$!; sleep 100 & q=$!; waits $p; echo ${adj} > /proc/$p/oom_score_adj; echo ${other} > /proc/$q/oom_score_adj; echo f > /proc/sysrq-trigger; sleep 0.3;`;
 	await check("the OOM killer takes a program that waits", `${oom(1000, 0)} wait $p; echo $?; kill $q; rm /tmp/p`, "137\n");
 	await check("... or another process, and the program goes on", `${oom(-1000, 1000)} wait $q; echo $?; echo data >&5; sleep 0.1; kill $p; wait $p; echo $?; rm /tmp/p`, "137\ndata\n143\n");
 	await check("a program fills a file system: an error",
@@ -182,7 +183,7 @@ try {
 			return `$W/loop.wasm 1000000000000 & p=$!; sleep 0.0${String(Math.floor(Math.random() * 60)).padStart(2, "0")}; kill -${signal[0]} $p; wait $p; s=$?; [ $s = ${signal[1]} ] || echo ${i}: $s`;
 		}).join("\n");
 		await check("200 that compute without a call, killed at random moments", kills, "");
-		await check("30 at a time, killed in any order", "i=0; while [ $i -lt 30 ]; do $W/loop.wasm 1000000000000 & i=$((i+1)); done; sleep 1; pidof loop.wasm | wc -w; for p in $(pidof loop.wasm | tr ' ' '\\n' | shuf); do kill -9 $p; sleep 0.01; done; wait; pidof loop.wasm | wc -w", "30\n0\n");
+		await check("30 at a time, killed in any order", `w=; i=0; while [ $i -lt 30 ]; do $W/loop.wasm 1000000000000 & w="$w $!"; i=$((i+1)); done; started $w; pidof loop.wasm | wc -w; for p in $(pidof loop.wasm | tr ' ' '\\n' | shuf); do kill -9 $p; sleep 0.01; done; wait; pidof loop.wasm | wc -w`, "30\n0\n");
 		clean("those", before, await left());
 	}
 	for (const [wasm, a64] of [[1, 1], [4, 4], [10, 10], [20, 2]] as const) {
@@ -190,7 +191,7 @@ try {
 		const ticks = (n: number) => `for p in $w; do awk '{ print "w", $14 + $15 }' /proc/$p/stat; done; for p in $a; do awk '{ print "a", $14 + $15 }' /proc/$p/stat; done; echo end${n}`;
 		try {
 			const { stdout } = await sh(`${oneCpu} w=; a=; i=0; while [ $i -lt ${wasm} ]; do $W/loop.wasm 1000000000000 & w="$w $!"; i=$((i+1)); done; i=0; while [ $i -lt ${a64} ]; do $W/loop.a64 1000000000000 & a="$a $!"; i=$((i+1)); done; ` +
-				`sleep 2; ${ticks(1)}; sleep 10; ${ticks(2)}; kill -9 $w $a; wait`);
+				`started $w; sleep 2; ${ticks(1)}; sleep 10; ${ticks(2)}; kill -9 $w $a; wait`);
 			const [first, second] = stdout.split(/end\d\n/).map((t) => t.trim().split("\n").map((l) => Number(l.slice(2))));
 			const used = second!.map((t, i) => t - first![i]!), sum = used.reduce((a, b) => a + b, 0), fair = 1 / (wasm + a64);
 			const shares = used.map((t) => t / sum / fair), of = (a: number[]) => `${Math.min(...a).toFixed(2)} to ${Math.max(...a).toFixed(2)}`;
@@ -200,7 +201,7 @@ try {
 			report(name, e);
 		}
 	}
-	const spinning = (adj: number, other: number) => `$W/loop.wasm 1000000000000 & p=$!; sleep 100 & q=$!; sleep 0.3; echo ${adj} > /proc/$p/oom_score_adj; echo ${other} > /proc/$q/oom_score_adj; echo f > /proc/sysrq-trigger; sleep 0.3;`;
+	const spinning = (adj: number, other: number) => `$W/loop.wasm 1000000000000 & p=$!; sleep 100 & q=$!; started $p; echo ${adj} > /proc/$p/oom_score_adj; echo ${other} > /proc/$q/oom_score_adj; echo f > /proc/sysrq-trigger; sleep 0.3;`;
 	await check("the OOM killer takes one that computes without a call", `${spinning(1000, 0)} wait $p; echo $?; kill $q`, "137\n");
 	await check("... or another process, and it goes on", `${spinning(-1000, 1000)} wait $q; echo $?; a=$(awk '{ print $14 }' /proc/$p/stat); sleep 0.3; [ $a -lt $(awk '{ print $14 }' /proc/$p/stat) ] && echo on; kill -9 $p; wait $p; echo $?`, "137\non\n137\n");
 	{
@@ -241,11 +242,11 @@ try {
 	await check("SIGPIPE on a closed pipe: its default action", "{ $W/cat.wasm /dev/zero; echo $? >&2; } | head -c 10 | wc -c", /^(141\n10|10\n141)\n$/);
 	await check("... ignored by the caller: EPIPE", "trap '' PIPE; { $W/cat.wasm /dev/zero; echo $? >&2; } | true", /cat.wasm: .*Broken pipe\n1\n$/);
 	for (const [sig, code] of [["HUP", 129], ["USR1", 138], ["ALRM", 142], ["SEGV", 139]] as const)
-		await check(`SIG${sig}: its default action`, `$W/prog.wasm spin 100000 & p=$!; sleep 0.1; kill -${sig} $p; wait $p; echo $?`, new RegExp(`(^|\\n)${code}\\n$`));
-	await check("SIGCHLD, SIGWINCH and an ignored signal change nothing", "trap '' USR1; $W/prog.wasm spin 300 & p=$!; sleep 0.1; kill -CHLD $p; kill -WINCH $p; kill -USR1 $p; wait $p; echo $?", "0\n");
+		await check(`SIG${sig}: its default action`, `$W/prog.wasm spin 100000 & p=$!; started $p; kill -${sig} $p; wait $p; echo $?`, new RegExp(`(^|\\n)${code}\\n$`));
+	await check("SIGCHLD, SIGWINCH and an ignored signal change nothing", "trap '' USR1; $W/prog.wasm spin 600 & p=$!; started $p; kill -CHLD $p; kill -WINCH $p; kill -USR1 $p; wait $p; echo $?", "0\n");
 	await check("SIGSTOP and SIGCONT while it computes and polls",
-		"$W/prog.wasm spin 600 & p=$!; sleep 0.1; kill -STOP $p; sleep 0.1; grep -o 'T (stopped)' /proc/$p/status; a=$(awk '{ print $14 }' /proc/$p/stat); sleep 0.3; [ $a = $(awk '{ print $14 }' /proc/$p/stat) ] && echo still; kill -CONT $p; wait $p; echo $?", "T (stopped)\nstill\n0\n");
-	await check("a killed parent, an orphan that goes on", "mkfifo /tmp/p; sh -c '$0/cat.wasm < /tmp/p > /tmp/o & echo $! > /tmp/pid; exec sleep 100' $W & p=$!; exec 5<> /tmp/p; sleep 0.2; kill -9 $p; wait $p 2>/dev/null; echo orphan >&5; sleep 0.1; cat /tmp/o; kill -9 $(cat /tmp/pid); rm /tmp/p /tmp/o", /orphan\n$/);
+		"$W/prog.wasm spin 600 & p=$!; started $p; kill -STOP $p; sleep 0.1; grep -o 'T (stopped)' /proc/$p/status; a=$(awk '{ print $14 }' /proc/$p/stat); sleep 0.3; [ $a = $(awk '{ print $14 }' /proc/$p/stat) ] && echo still; kill -CONT $p; wait $p; echo $?", "T (stopped)\nstill\n0\n");
+	await check("a killed parent, an orphan that goes on", "rm -f /tmp/pid; mkfifo /tmp/p; sh -c '$0/cat.wasm < /tmp/p > /tmp/o & echo $! > /tmp/pid; exec sleep 100' $W & p=$!; exec 5<> /tmp/p; until [ -s /tmp/pid ]; do sleep 0.01; done; waits $(cat /tmp/pid); kill -9 $p; wait $p 2>/dev/null; echo orphan >&5; sleep 0.1; cat /tmp/o; kill -9 $(cat /tmp/pid); rm /tmp/p /tmp/o", /orphan\n$/);
 
 	// A terminal, and a shell's job control on it.
 	const pty: Pty = await vm.spawn("sh", ["-i"], { user: "root", cwd: "/tmp" });
@@ -264,8 +265,9 @@ try {
 	await type("... input", "line\n", /line\r\nline\r\n/);
 	await type("... Ctrl-C ends it (130)", "\x03", /\^C/);
 	await type("... its status", "echo status=$?\n", /status=130\r\n/);
+	const runs = (name: string) => sh(`until pidof ${name} > /dev/null; do sleep 0.01; done; started $(pidof ${name})`);
 	await type("Ctrl-Z stops one that computes", "/root/w/prog.wasm spin 1500; echo end=$?\n", /end=\$\?\r\n/);
-	await sleep(200);
+	await runs("prog.wasm");
 	await type("... the shell has the terminal", "\x1a", /Stopped/);
 	await type("... jobs", "jobs\n", /Stopped.*prog\.wasm/);
 	await type("... bg", "bg\n", /prog\.wasm spin/);
@@ -279,7 +281,7 @@ try {
 	await type("... to its end", "\x04", /# /);
 	await type("... with status 0", "echo eof=$?\n", /eof=0\r\n/);
 	await type("Ctrl-\\ ends one (131)", "/root/w/cat.wasm\n", /cat\.wasm\r\n/);
-	await sleep(200);
+	await runs("cat.wasm");
 	await type("... the shell goes on", "\x1c", /# /);
 	await type("... its status", "echo status=$?\n", /status=131\r\n/);
 	await pty.close();
@@ -287,10 +289,10 @@ try {
 	// ptrace.
 	await check("ptrace from the start: its system calls", "$W/tracer run $W/cat.wasm /etc/hostname | tail -4", /^openat\(\/etc\/hostname\)\n\S+\nexit_group\(0\)\nexit 0\n$/);
 	await check("... of a trap", "$W/tracer run $W/prog.wasm trap 2> /dev/null | tail -2", "exit_group(134)\nexit 134\n");
-	const waiting = "mkfifo /tmp/p; exec 5<> /tmp/p; $W/cat.wasm < /tmp/p & p=$!; sleep 0.2;";
+	const waiting = "mkfifo /tmp/p; exec 5<> /tmp/p; $W/cat.wasm < /tmp/p & p=$!; waits $p;";
 	await check("attached while it waits in read(): it goes on after", `${waiting} $W/tracer attach $p; echo data >&5; sleep 0.1; kill $p; wait $p; echo $?; rm /tmp/p`,
 		"attached: stopped\nin system call 63\ndetached\ndata\n143\n");
-	await check("attached while it computes and polls", "$W/prog.wasm spin 400 & p=$!; sleep 0.1; $W/tracer attach $p | head -1; wait $p; echo $?", "attached: stopped\n0\n");
+	await check("attached while it computes and polls", "$W/prog.wasm spin 1000 & p=$!; started $p; $W/tracer attach $p | head -1; wait $p; echo $?", "attached: stopped\n0\n");
 	// execve, rt_sigreturn: the program cannot go on, or gets an error; the kernel does. 1000: no such call.
 	for (const nr of [221, 139, 134, 215, 1000])
 		await check(`a tracer makes one of its calls number ${nr}: only that process may end`, `${waiting} $W/tracer inject $p ${nr} | tail -1; echo x >&5; sleep 0.2; kill -9 $p 2> /dev/null; wait $p; rm /tmp/p; $W/hello.wasm | head -1`, /argv\[0\]=\/root\/w\/hello\.wasm\n$/);
@@ -305,7 +307,7 @@ try {
 	await check("KWWASI_RUN=worker", "KWWASI_RUN=worker $W/loop.wasm 10 > /dev/null; echo $?", "0\n", 1);
 	await check("arguments that leave the window no room for them: as a worker's", "a=$(head -c 130000 /dev/zero | tr '\\0' a); $W/hello.wasm $a $a $a $a $a $a $a $a $a $a $a $a | wc -c", /^15601\d\d\n$/);
 	await check("any user", "cp $W/cat.wasm /tmp/c.wasm; su nobody -s /bin/sh -c 'id -un; /tmp/c.wasm /etc/hostname > /dev/null; echo $?; /tmp/c.wasm /etc/shadow; echo $?'", /^nobody\n0\n.*Permission denied\n1\n$/);
-	await check("descriptors: the caller's stay, but close-on-exec ones", "mkfifo /tmp/p; exec 5<> /tmp/p; $W/cat.wasm < /tmp/p 7< /etc/hostname & p=$!; sleep 0.2; ls /proc/$p/fd | tr '\\n' ' '; kill $p; rm /tmp/p", "0 1 2 3 5 7 ");
+	await check("descriptors: the caller's stay, but close-on-exec ones", "mkfifo /tmp/p; exec 5<> /tmp/p; $W/cat.wasm < /tmp/p 7< /etc/hostname & p=$!; waits $p; ls /proc/$p/fd | tr '\\n' ' '; kill $p; rm /tmp/p", "0 1 2 3 5 7 ");
 	vm.stop();
 	await vm.exited;
 

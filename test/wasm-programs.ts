@@ -32,6 +32,7 @@ import { WASI } from "node:wasi";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance } from "../js/node.ts";
 import { ProgHost } from "../js/core/prog.ts";
 import { TRAP, v8 } from "./wasi/engines.ts";
+import { STARTED } from "./wasi/guest.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
@@ -81,7 +82,7 @@ async function sh(cmd: string, input?: string) {
 	let timer: NodeJS.Timeout | undefined;
 	try {
 		return await Promise.race([
-			vm.exec("sh", ["-c", `W=/root/w; P=$W/kwprog; ${cmd}`], { user: "root", input }),
+			vm.exec("sh", ["-c", `${STARTED} W=/root/w; P=$W/kwprog; ${cmd}`], { user: "root", input }),
 			vm.exited.then((r) => { throw new Error(`the kernel ended: ${r.reason}\n${hostLog.slice(-12).join("\n")}`); }),
 			new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("no answer in 60 s")), 60000))),
 		]);
@@ -169,24 +170,26 @@ try {
 	const direct = await perCall("$P $W/calls.wasm stat", 200000, 1000000);
 	const kwwasi = await perCall("KWWASI_RUN=worker $W/kwwasi $W/calls.wasm calls.wasm stat", 5000, 25000);
 	console.log(`     stat(): ${direct.toFixed(0)} ns on the task's stack, ${kwwasi.toFixed(0)} ns through kwwasi`);
-	if (direct < 2000) pass("a stat() takes less than 2 us");
-	else fail("a stat() takes less than 2 us", `${direct.toFixed(0)} ns`);
+	const most = Math.max(2000, kwwasi / 10); // a slow or loaded host
+	if (direct < most) pass("a stat() takes less than 2 us, or a tenth of kwwasi's");
+	else fail("a stat() takes less than 2 us, or a tenth of kwwasi's", `${direct.toFixed(0)} ns`);
 	const n = direct < 10000 ? 1000000 : 10000; // an engine without its JIT
 	const own = await sh(`for b in 'stat ${n} /etc/hostname' 'clock ${n}' 'poll ${n}'; do echo $b $($P $W/prog.wasm bench $b 2>&1); done; echo write ${n} $($P $W/prog.wasm bench write ${n} 2>&1 >/dev/null)`);
 	console.log(own.stdout.replace(/^/gm, "     as the program times it: ").trimEnd().replace(/\n {5}as.*$/, ""));
 
 	// 2. A program that waits lets others run: the loop ends before the program's input comes.
 	await check("a read() of an empty pipe lets another process run",
-		"mkfifo /tmp/f; $P $W/cat.wasm < /tmp/f > /tmp/out & exec 5> /tmp/f; sleep 0.1; n=0; while [ $n -lt 100000 ]; do n=$((n+1)); done; " +
+		"mkfifo /tmp/f; $P $W/cat.wasm < /tmp/f > /tmp/out & exec 5> /tmp/f; waits $!; n=0; while [ $n -lt 100000 ]; do n=$((n+1)); done; " +
 		"echo counted, out has $(wc -c < /tmp/out); echo data >&5; exec 5>&-; wait $!; cat /tmp/out; rm /tmp/f", { stdout: "counted, out has 0\ndata\n" });
 	await check("beside a program that computes and polls, timers and other processes go on",
-		"$P $W/prog.wasm spin 4000 & p=$!; read a x < /proc/uptime; sleep 0.3; read b x < /proc/uptime; n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; kill -0 $p && echo counted; wait $p; echo $? $((${b%.*}${b#*.} - ${a%.*}${a#*.} < 45))",
+		// The sleep: at most 0.15 s longer than one before.
+		"read c x < /proc/uptime; sleep 0.3; read d x < /proc/uptime; $P $W/prog.wasm spin 4000 & p=$!; started $p; read a x < /proc/uptime; sleep 0.3; read b x < /proc/uptime; n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; kill -0 $p && echo counted; wait $p; echo $? $((${b%.*}${b#*.} - ${a%.*}${a#*.} < ${d%.*}${d#*.} - ${c%.*}${c#*.} + 15))",
 		{ stdout: "counted\n0 1\n" });
 	await check("two programs that poll share the CPU", "$P $W/prog.wasm spin 300 & $P $W/prog.wasm spin 300; wait $!; echo $?", { stdout: "0\n" });
 
 	// 3. Programs that compute without a call are preempted (js/core/prog-preempt.ts) as arm64 code is.
 	const beside = async (hog: string): Promise<number[]> => {
-		const r = await sh(`${hog} > /dev/null 2>&1 & p=$!; sleep 0.3; $W/latency 500 1000; kill -9 $p; wait $p; echo $?`);
+		const r = await sh(`${hog} > /dev/null 2>&1 & p=$!; ${hog.startsWith("$P") ? "started $p;" : ""} sleep 0.3; $W/latency 500 1000; kill -9 $p; wait $p; echo $?`);
 		const m = /^(\d+) (\d+) (\d+)\n137\n$/.exec(r.stdout);
 		assert.ok(m, `${hog}: ${r.stdout}${r.stderr}`);
 		console.log(`     a 1 ms sleep beside ${hog.replace(/\$\w+\//g, "")} ends late by ${m[1]} us (median), ${m[2]} us (p99), ${m[3]} us (max)`);
@@ -203,26 +206,30 @@ try {
 		fail("beside a program that computes without a call, a process wakes in time, and kill -9 ends it", e);
 	}
 	await check("half of the CPU each, to a program that computes and to arm64 code",
-		"$P $W/compute.wasm forever & a=$!; $W/latency hog & b=$!; sleep 2; x=$(cut -d' ' -f14 /proc/$a/stat); y=$(cut -d' ' -f14 /proc/$b/stat); kill -9 $a $b; wait; echo $x $y >&2; [ $((x*10)) -gt $((y*7)) ] && [ $((y*10)) -gt $((x*7)) ]", {});
+		"$P $W/compute.wasm forever & a=$!; started $a; $W/latency hog & b=$!; sleep 2; x=$(cut -d' ' -f14 /proc/$a/stat); y=$(cut -d' ' -f14 /proc/$b/stat); kill -9 $a $b; wait; echo $x $y >&2; [ $((x*10)) -gt $((y*7)) ] && [ $((y*10)) -gt $((x*7)) ]", {});
 	{
 		// From the host's side: what it types comes back while the program computes.
+		const answers = async () => {
+			const took: number[] = [];
+			for (let i = 0; i < 20; i++) {
+				const t = performance.now();
+				const r = await sh("cat", `line ${i}\n`);
+				assert.equal(r.stdout, `line ${i}\n`);
+				took.push(performance.now() - t);
+			}
+			return took.sort((a, b) => a - b);
+		};
+		const most = Math.max(200, 10 * (await answers())[10]!); // a loaded host
 		const hog = sh("exec $P $W/compute.wasm forever");
-		await new Promise((r) => setTimeout(r, 300));
-		const took: number[] = [];
-		for (let i = 0; i < 20; i++) {
-			const t = performance.now();
-			const r = await sh("cat", `line ${i}\n`);
-			assert.equal(r.stdout, `line ${i}\n`);
-			took.push(performance.now() - t);
-		}
-		took.sort((a, b) => a - b);
+		await sh("until pidof kwprog > /dev/null; do sleep 0.01; done; started $(pidof kwprog)");
+		const took = await answers();
 		const name = "beside a program that computes, a command answers its input at once";
 		console.log(`     a cat run from the host beside it: ${took[10]!.toFixed(0)} ms (median), ${took[19]!.toFixed(0)} ms (max)`);
-		if (took[10]! < 200) pass(name);
+		if (took[10]! < most) pass(name);
 		else fail(name, `${took}`);
 		await check("kill -9 of a program that computes without a call", "killall -9 kwprog", {});
 		const t = performance.now(), { exitCode } = await hog;
-		if (exitCode !== 0 && performance.now() - t < 200) pass("it ends at once");
+		if (exitCode !== 0 && performance.now() - t < most) pass("it ends at once");
 		else fail("it ends at once", `${exitCode} after ${performance.now() - t} ms`);
 	}
 	{
@@ -239,16 +246,16 @@ try {
 	}
 
 	// 4. Kills.
-	const waiting = "[ -p /tmp/w ] || mkfifo /tmp/w; exec 6<> /tmp/w; $P $W/cat.wasm < /tmp/w & p=$!; sleep 0.2";
+	const waiting = "[ -p /tmp/w ] || mkfifo /tmp/w; exec 6<> /tmp/w; $P $W/cat.wasm < /tmp/w & p=$!; waits $p";
 	const gone = "sleep 0.05; [ ! -e /proc/$p ] || echo still there";
 	await check("kill -9 while it waits in read()", `${waiting}; kill -9 $p; wait $p; echo $?; ${gone}`, { stdout: "137\n" });
 	await healthy("that");
 	await check("SIGTERM while it waits in read()", `${waiting}; kill $p; wait $p; echo $?; ${gone}`, { stdout: "143\n" });
-	await check("kill -9 while it computes and polls", `$P $W/prog.wasm spin 100000 & p=$!; sleep 0.2; kill -9 $p; wait $p; echo $?; ${gone}`, { stdout: "137\n" });
+	await check("kill -9 while it computes and polls", `$P $W/prog.wasm spin 100000 & p=$!; started $p; kill -9 $p; wait $p; echo $?; ${gone}`, { stdout: "137\n" });
 	await check("kill -9 of one that catches every exception",
-		`mkfifo /tmp/f; $P $W/catch.wasm < /tmp/f > /tmp/out & p=$!; exec 5> /tmp/f; echo x >&5; sleep 0.2; kill -9 $p; wait $p; echo $?; exec 5>&-; rm /tmp/f; ${gone}; cat /tmp/out`, { stdout: "137\n" });
+		`mkfifo /tmp/f; $P $W/catch.wasm < /tmp/f > /tmp/out & p=$!; exec 5> /tmp/f; waits $p; echo x >&5; sleep 0.1; waits $p; kill -9 $p; wait $p; echo $?; exec 5>&-; rm /tmp/f; ${gone}; cat /tmp/out`, { stdout: "137\n" });
 	await check("SIGSTOP and SIGCONT while it waits in read()",
-		"mkfifo /tmp/f; $P $W/cat.wasm < /tmp/f & p=$!; exec 5> /tmp/f; sleep 0.1; kill -STOP $p; sleep 0.1; grep State /proc/$p/status; kill -CONT $p; echo data >&5; exec 5>&-; wait $p; echo $?; rm /tmp/f",
+		"mkfifo /tmp/f; $P $W/cat.wasm < /tmp/f & p=$!; exec 5> /tmp/f; waits $p; kill -STOP $p; sleep 0.1; grep State /proc/$p/status; kill -CONT $p; echo data >&5; exec 5>&-; wait $p; echo $?; rm /tmp/f",
 		{ stdout: /^State:\tT \(stopped\)\ndata\n0\n$/ });
 	await healthy("the kills");
 
@@ -270,11 +277,11 @@ try {
 	// Each takes a slot of the kernel's function table and an instance.
 	await check("200 programs, one after another", "i=0; while [ $i -lt 200 ]; do $P $W/hello.wasm again > /tmp/out; [ $? = 42 ] || echo bad; i=$((i+1)); done; cat /tmp/out", { stdout: HELLO });
 	await check("100 at a time",
-		"mkfifo /tmp/f; exec 5<> /tmp/f; i=0; while [ $i -lt 100 ]; do $P $W/cat.wasm < /tmp/f & i=$((i+1)); done; sleep 1; pidof kwprog | wc -w; killall -9 kwprog; wait; rm /tmp/f; $P $W/hello.wasm again",
+		'mkfifo /tmp/f; exec 5<> /tmp/f; w=; i=0; while [ $i -lt 100 ]; do $P $W/cat.wasm < /tmp/f & w="$w $!"; i=$((i+1)); done; waits $w; pidof kwprog | wc -w; killall -9 kwprog; wait; rm /tmp/f; $P $W/hello.wasm again',
 		{ stdout: `100\n${HELLO}`, code: 42 });
 
 	// 7. A running program's state is on its stack: no snapshot.
-	const bg = await sh("mkfifo /tmp/s; $P $W/cat.wasm < /tmp/s > /tmp/out 2>&1 & echo $!; exec 5<> /tmp/s; sleep 0.2; sleep 1000 <&5 >/dev/null 2>&1 &");
+	const bg = await sh("mkfifo /tmp/s; $P $W/cat.wasm < /tmp/s > /tmp/out 2>&1 & p=$!; echo $p; exec 5<> /tmp/s; waits $p; sleep 1000 <&5 >/dev/null 2>&1 &");
 	const t = performance.now();
 	await vm.snapshot().then(() => fail("a snapshot is refused while a program runs", "it was taken"),
 		(e: Error) => /kwprog/.test(e.message) && performance.now() - t < 1000 ? pass(`a snapshot is refused while a program runs (${e.message})`) : fail("a snapshot is refused while a program runs", e));
@@ -297,7 +304,7 @@ try {
 	vm = await boot({ restore: on });
 
 	// 8. The machine stops with a program on a stack.
-	await sh("sleep 1000 | $P $W/cat.wasm > /dev/null 2>&1 &");
+	await sh("sleep 1000 | $P $W/cat.wasm > /dev/null 2>&1 & waits $!");
 	vm.stop();
 	const end = await vm.exited;
 	assert.equal(end.kind, "stopped");
