@@ -26,11 +26,15 @@
  *   for what this host cannot do. Those that a program of an older header does
  *   not have count as 0, which in a field that is added means what was done
  *   before it was there. A size below that of the struct in this first version
- *   is EINVAL. Fill the whole struct, as `= { ... }` does: no struct has
- *   padding without a name, and a field called `zero` stays that for ever.
+ *   is EINVAL.
+ * - No struct has padding without a name. A field called `zero` is 0, also in a
+ *   struct that the program fills in (else EINVAL), and stays that for ever: what
+ *   is added later goes elsewhere. So fill the whole of a struct, as
+ *   `= { ... }` does.
  * - Errors are looked for in this order. First the pointers, each of them:
- *   one that is NULL, or to something that is not all in the memory, is
- *   EFAULT. Then flags, bits and values that are not defined here: EINVAL.
+ *   one that is NULL where that is not said to mean something, or to something
+ *   that is not all in the memory, is EFAULT (a buffer of length 0 may be NULL).
+ *   Then flags, bits and values that are not defined here: EINVAL.
  *   Nothing was done yet. Then the call's own.
  * - Descriptors are WASI's: the same numbers, in one set. One that is not
  *   open is EBADF, one that is no terminal ENOTTY.
@@ -74,7 +78,7 @@
  *   There is "open.setctty" (a terminal that is opened, by any call and without
  *   posix_fs_v0's PF_NOCTTY, becomes the controlling one of a program that leads
  *   its session and has none; so does one that pp_spawn()'s PP_OPEN opens with
- *   PP_SPAWN_SETSID). unkernel has it.
+ *   PP_SPAWN_SETSID and without PP_NOCTTY). unkernel has it.
  * 0 also for a name that the host has never heard of. 1 is not a promise that
  * a call succeeds, or that every terminal has the flag. The answers do not
  * change while the program runs.
@@ -180,7 +184,9 @@ PT_IMPORT("setwinsize") int32_t pt_setwinsize(int32_t fd, const struct pt_winsiz
  * program's controlling terminal, 0 if there is none; ENOTTY for another
  * terminal. EPERM for a group that is not in the program's session or does
  * not exist, EINVAL for a negative one. Take the terminal back from a child's
- * group with SIGTTOU ignored: the program is in the background then.
+ * group with SIGTTOU ignored: the program is in the background then. To give it to
+ * a child that is started, before its program runs, there is posix_proc_v0's
+ * PP_SPAWN_FOREGROUND.
  */
 PT_IMPORT("getpgrp") int32_t pt_getpgrp(int32_t fd, int32_t *pgrp);
 PT_IMPORT("setpgrp") int32_t pt_setpgrp(int32_t fd, int32_t pgrp);
@@ -225,8 +231,8 @@ PT_IMPORT("sendbreak") int32_t pt_sendbreak(int32_t fd, uint32_t duration);
 /*
  * As ttyname(): an absolute path of the terminal, such as "/dev/pts/0".
  * `size` gets its length with the NUL, also with ERANGE: more than `len`, and
- * `buf` was not written. With `len` 0, to ask for the size, `buf` is not
- * looked at. ENODEV if the terminal has no name that the program could open
+ * `buf` was not written. With `len` 0, to ask for the size, `buf` may
+ * be NULL. ENODEV if the terminal has no name that the program could open
  * (it was removed, say).
  */
 PT_IMPORT("ttyname") int32_t pt_ttyname(int32_t fd, char *buf, uint32_t len, uint32_t *size);
@@ -251,9 +257,9 @@ PT_IMPORT("ttyname") int32_t pt_ttyname(int32_t fd, char *buf, uint32_t len, uin
  * opens it, it waits). With the master's end the terminal hangs up.
  *
  * To run a program on it, start that in a session of its own (pp_spawn() with
- * PP_SPAWN_SETSID) with the terminal at 0, 1 and 2. Where the host has "open.setctty"
- * (pt_has()), as unkernel, opening it there by its path with PP_OPEN makes it the
- * controlling terminal.
+ * PP_SPAWN_SETSID) with the terminal at 0, 1 and 2: PP_OPEN of its path and
+ * PP_DUP2. PP_SPAWN_SETCTTY makes it the controlling terminal, on any host that
+ * has that; where the host has "open.setctty" (pt_has()), the PP_OPEN alone does.
  */
 PT_IMPORT("openpt") int32_t pt_openpt(uint32_t flags, int32_t *master);
 PT_IMPORT("ptsname") int32_t pt_ptsname(int32_t master, char *buf, uint32_t len, uint32_t *size);

@@ -1239,10 +1239,11 @@ parts that are easy to get wrong.
     and the properties the header names ("exec.isolated") that hold here. Add
     each new function and constant there; `test/wasi-binfmt.ts` compares both
     with the headers before it boots.
-  - Growth, one rule for all three (posix-proc.h's top): a result struct is
+  - Growth, one rule for all three (their tops say it alike): a result struct is
     passed with its size, and `known` gets the host's; fields only go at the
-    end (`#posixCalls()`'s `struct()`, the others' `#grown()`). `pp_spawn` has no size: a field comes
-    with a flag.
+    end (`#grown()`). `pp_spawn` has no size: a field comes with a flag, and is
+    not looked at without it. No struct has unnamed padding, and a field called
+    `zero` is never reused.
   - `posix_proc_v0` (`test/wasi/posix-proc.h` is its specification, `Program`'s
     `#posixCalls()` this side): `has`, `limit` (the host's: `LIMITS`),
     `start_info` (pid, ppid, uid, euid, gid, egid, the signals blocked and
@@ -1251,7 +1252,8 @@ parts that are easy to get wrong.
     (kwwasi's cwd, which is AT_FDCWD and PF_CWD), `getids`, `setuid`, `setgid`,
     `setresuid`, `setresgid`, `getgroups`, `setgroups`, `uname`, `setsid`,
     `setpgid`, `getpgid`, `getsid`, `spawn` (argv, environment, cwd, file
-    actions, session, process group, uid, gid, groups, umask, signal mask,
+    actions, session, process group, controlling terminal or a terminal's
+    foreground, uid, gid, groups, umask, signal mask,
     $PATH or the new environment's) and `exec` (below), which take the same
     struct (`#launch()`), `wait`, `kill`, `sigqueue`, `getrusage` (the worker's
     CPU time as user, kwwasi's as system), `getrlimit`, `setrlimit` (R_RLIMIT:
@@ -1274,7 +1276,7 @@ parts that are easy to get wrong.
   - A struct of the file and terminal modules that the program fills in has a
     size too, and what is beyond the known bytes must be 0 (`#given()`). When
     adding a field to one, keep the first version's size as the least that
-    `#given()` takes, never reuse `zero`, and leave no unnamed padding.
+    `#given()` takes.
   - `posix_fs_v0` (`test/wasi/posix-fs.h` is its specification,
     `#posixFsCalls()`): `has`, `stat` and `fstat` (mode, owner, birth time), `chmod`,
     `chown`, `access`, `umask`, `utimens`, `truncate`, `statvfs`, `pathconf`,
@@ -1291,7 +1293,8 @@ parts that are easy to get wrong.
     `truncate`, by the path in /proc/self/fd. Its `type` is a
     name for f_type (`FS_TYPES`: add one with a file system in the kernel's
     config). `open` is R_SYSCALL's openat, so with arm64's flags, not
-    R_OPENAT's.
+    R_OPENAT's; its flags are those of `spawn`'s PP_OPEN (`openFlags()`): a new one
+    goes into both headers.
   - `posix_tty_v0` (`test/wasi/posix-tty.h`, `#posixTtyCalls()`), by the same
     rule: `has`, `getattr` and `setattr` (termios), `getwinsize`, `setwinsize`,
     `getpgrp`, `setpgrp`, `getsid`, `setctty`, `drain`, `flush`, `flow`,
@@ -1340,7 +1343,7 @@ parts that are easy to get wrong.
     reports a free lock), and F_SETLKW reports no deadlock.
   - A spawned process is a vfork()-like child of kwwasi's (`do_spawn_proc()`)
     that turns itself into the new program (`become()`: umask, cwd, file
-    actions, ids, signal mask, the $PATH search and the exec). It shares
+    actions, terminal, ids, signal mask, the $PATH search and the exec). It shares
     kwwasi's memory until then, so it makes system calls where libc's function
     would act on all threads or take a lock.
   - `exec` (R_EXEC, `do_exec()`) is kwwasi's own execve(), by the same

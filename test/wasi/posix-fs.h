@@ -26,11 +26,15 @@
  *   for what this host cannot do. Those that a program of an older header does
  *   not have count as 0, which in a field that is added means what was done
  *   before it was there. A size below that of the struct in this first version
- *   is EINVAL. Fill the whole struct, as `= { ... }` does: no struct has
- *   padding without a name, and a field called `zero` stays that for ever.
+ *   is EINVAL.
+ * - No struct has padding without a name. A field called `zero` is 0, also in a
+ *   struct that the program fills in (else EINVAL), and stays that for ever: what
+ *   is added later goes elsewhere. So fill the whole of a struct, as
+ *   `= { ... }` does.
  * - Errors are looked for in this order. First the pointers, each of them:
- *   one that is NULL, or to something that is not all in the memory, is
- *   EFAULT; a path's is when the memory ends before its NUL and before
+ *   one that is NULL where that is not said to mean something, or to something
+ *   that is not all in the memory, is EFAULT (a buffer of length 0 may be NULL);
+ *   a path's is when the memory ends before its NUL and before
  *   PF_PATH_MAX (pf_pathconf()) bytes of it. Then flags, mode bits, commands and other values that are
  *   not defined here: EINVAL. Nothing was done yet. Then the call's own, in
  *   no order: a descriptor that is not open, a path that is too long, no
@@ -141,8 +145,8 @@ PF_IMPORT("has") int32_t pf_has(const char *name, uint32_t *has);
 
 /*
  * Flags. Each function says which it takes. They are one set, not wasi-libc's
- * O_* and AT_*, whose numbers overlap; the first six are those of
- * posix_proc_v0's PP_OPEN.
+ * O_* and AT_*, whose numbers overlap; those that pf_open() takes are
+ * posix_proc_v0's PP_OPEN's too, by the names PP_READ to PP_NOCTTY.
  */
 enum {
 	PF_READ = 1,

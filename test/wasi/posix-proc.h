@@ -24,19 +24,26 @@
  *   its end and comes with a new flag, without which the host does not look at
  *   it; to a host that does not know them the flag is EINVAL. An element of an
  *   array (struct pp_action) never changes its size: a new op uses the fields
- *   there are.
+ *   there are. Any other struct that the program fills in would have a size, by
+ *   posix_fs_v0's rule for those.
+ * - No struct has padding without a name. A field called `zero` is 0, also in a
+ *   struct that the program fills in (else EINVAL), and stays that for ever: what
+ *   is added later goes elsewhere. So fill the whole of a struct, as
+ *   `= { ... }` does.
  * - Errors have one order. First, a bad pointer is EFAULT: NULL where it is
  *   not said to mean something, or an object, string or array that is not
- *   all in the memory. A buffer with a length is bad if any of that length is
- *   outside; with length 0 it may be NULL. Then a flag or value that is not
- *   defined here is EINVAL. Then come the call's own errors. Nothing was done
- *   in the first two cases.
+ *   all in the memory (of a path, the first PP_LIMIT_PATH bytes). A buffer with
+ *   a length is bad if any of that length is outside; with length 0 it may be
+ *   NULL. Then a flag or value that is not defined here is EINVAL. Then come the
+ *   call's own errors. Nothing was done in the first two cases.
  * - Descriptors are WASI's: the same numbers, in one set.
  * - Signal numbers are those of wasi-libc's <signal.h> (SIGCHLD is 17), not
  *   of preview 1's `signal` type (16). In a mask, bit n-1 is signal n.
  * - What the program may do to other processes is what its host lets it: EPERM.
- * - Paths here are the host's, as the new process itself would name them, not
- *   relative to a preopened directory. A program that imports this module and
+ * - Paths here are the host's, as the process that looks them up would name them
+ *   (pp_spawn(): the new one), not relative to a preopened directory. A host that
+ *   confines the program refuses one that leads outside with ENOTCAPABLE, as
+ *   posix_fs_v0 says. A program that imports this module and
  *   has "/" preopened finds WASI's paths there from "/", whatever its working
  *   directory: it applies that itself (pp_start_cwd(), then wasi-libc's
  *   chdir()).
@@ -89,7 +96,7 @@
  *   are "exec.isolated" (no thread sees anything of an exec before it is done,
  *   pp_exec()), "setrlimit.self" (every limit acts on this program too,
  *   pp_setrlimit()) and "sigaction.fault" (the signals of a fault, as SIGSEGV, can
- *   be caught or ignored, pp_sigaction()).
+ *   be caught or ignored, pp_sigaction()). unkernel has the first only.
  * 0 also for a name that the host has never heard of, so it may be one of a
  * later header. 1 is not a promise that a call succeeds. The answers do not
  * change while the program runs. Fields of result structs are not asked for
@@ -99,8 +106,10 @@
  * the base set: the functions start_info, start_cwd, start_exe, getids, setuid,
  * setgid, setresuid, setresgid, getgroups, setgroups, uname, setsid, setpgid,
  * getpgid, getsid, spawn, exec, wait, kill, sigaction, sigmask, sigtake, sigfd,
- * pipe, dup and dup2, with the constants that this header lists for them, but
- * no property. Everything else, now and later, is outside of it.
+ * pipe, dup and dup2, with the constants that this header lists for them, except
+ * PP_SPAWN_SETCTTY, PP_SPAWN_FOREGROUND and, of PP_OPEN's flags, PP_DIRECTORY to
+ * PP_NOCTTY (PP_NONBLOCK is of the set for pp_pipe()), but no property.
+ * Everything else, now and later, is outside of it.
  */
 PP_IMPORT("has") int32_t pp_has(const char *name, uint32_t *has);
 /*
@@ -134,7 +143,7 @@ struct pp_start_info {
 	int32_t preopen;
 	uint32_t zero;
 };
-_Static_assert(sizeof(struct pp_start_info) == 48 && __builtin_offsetof(struct pp_start_info, sigmask) == 24, "layout");
+_Static_assert(sizeof(struct pp_start_info) == 48 && __builtin_offsetof(struct pp_start_info, sigmask) == 24 && __builtin_offsetof(struct pp_start_info, zero) == 44, "layout");
 PP_IMPORT("start_info") int32_t pp_start_info(struct pp_start_info *, uint32_t size, uint32_t *known);
 /*
  * Its working directory then, and the file that it was started from (the
@@ -213,10 +222,10 @@ PP_IMPORT("getsid") int32_t pp_getsid(int32_t pid, int32_t *sid);
  * EACCES), and then there is no process.
  *
  * In this order, it gets its session or process group and its signals, sets
- * its umask, changes to `cwd`, does the actions, takes its groups, gid and uid,
- * and runs `path`. So a relative `cwd` is from this program's working
- * directory, and a relative `path` or action's path from the new process's
- * `cwd`. Its limits and nice value are this program's (pp_setrlimit(),
+ * its umask, changes to `cwd`, does the actions, takes its terminal, then its
+ * groups, gid and uid, and runs `path`. So a relative `cwd` is from this
+ * program's working directory, and a relative `path` or action's path from the
+ * new process's `cwd`. Its limits and nice value are this program's (pp_setrlimit(),
  * pp_setpriority()).
  *
  * It has this program's descriptors 0, 1 and 2, those that this program
@@ -242,6 +251,21 @@ enum {
 	 */
 	PP_SPAWN_SEARCH_ENV = 64,
 	PP_SPAWN_SETUMASK = 128, /* `umask` */
+	/*
+	 * The terminal `tty` becomes the controlling one of the new session, and the
+	 * new process's group its foreground one. EINVAL without PP_SPAWN_SETSID;
+	 * ENOTTY for no terminal, EPERM for one that is another session's, or if an
+	 * action's PP_OPEN gave the session another (PP_NOCTTY).
+	 */
+	PP_SPAWN_SETCTTY = 256,
+	/*
+	 * The new process's group becomes the foreground one of `tty`, its
+	 * controlling terminal (ENOTTY for another), before the program runs, as a
+	 * shell's job needs it: with PP_SPAWN_SETPGROUP. This program may be in the
+	 * background: no signal comes of it. If the spawn fails, the group that was
+	 * there is back.
+	 */
+	PP_SPAWN_FOREGROUND = 512,
 };
 /*
  * The two that search, where there is no $PATH, look in the host's default path
@@ -262,10 +286,35 @@ enum {
 	PP_BLOCKING = 4,
 };
 /*
- * PP_OPEN's flags: PP_READ, PP_WRITE or both, and any of the others. EINVAL for
- * what POSIX leaves open: PP_EXCL without PP_CREATE, PP_TRUNC without PP_WRITE.
+ * PP_OPEN's flags: PP_READ, PP_WRITE or both, and any of the others. They are
+ * posix_fs_v0's pf_open()'s, with the same numbers and meaning (512 is none for
+ * either). EINVAL for what POSIX leaves open: PP_EXCL without PP_CREATE, PP_TRUNC
+ * without PP_WRITE, PP_CREATE with PP_DIRECTORY.
  */
-enum { PP_READ = 1, PP_WRITE = 2, PP_CREATE = 4, PP_EXCL = 8, PP_TRUNC = 16, PP_APPEND = 32 };
+enum {
+	PP_READ = 1,
+	PP_WRITE = 2,
+	PP_CREATE = 4,     /* make the file if there is none */
+	PP_EXCL = 8,       /* with PP_CREATE: EEXIST if there is one, or a symbolic link */
+	PP_TRUNC = 16,     /* with PP_WRITE: empty it */
+	PP_APPEND = 32,    /* each write goes to its end */
+	PP_DIRECTORY = 64, /* ENOTDIR if it is no directory */
+	PP_NOFOLLOW = 128, /* ELOOP if the path ends in a symbolic link (with PP_DIRECTORY perhaps ENOTDIR) */
+	/*
+	 * Neither the opening nor reads and writes wait: a FIFO opens without its
+	 * other end, but ENXIO to write one that nobody reads. PP_BLOCKING after it
+	 * leaves only the opening so.
+	 */
+	PP_NONBLOCK = 256,
+	PP_DSYNC = 1024, /* a write returns once its data is stored, and what is needed to read it again (O_DSYNC) */
+	PP_SYNC = 2048,  /* ... and all else of the file, such as its times (O_SYNC); PP_DSYNC beside it adds nothing */
+	/*
+	 * A terminal does not become the controlling one. Without this it is the
+	 * host's whether one does in a new session (PP_SPAWN_SETSID) that has none
+	 * yet: posix_tty_v0's "open.setctty".
+	 */
+	PP_NOCTTY = 4096,
+};
 struct pp_action {
 	uint32_t op, fd, arg, mode; /* those that the op does not name are not looked at, `path` too */
 	const char *path;
@@ -290,10 +339,15 @@ struct pp_spawn {
 	const uint32_t *groups; /* with n_groups 0: no supplementary groups */
 	uint32_t n_groups;
 	uint32_t umask; /* permission bits (0777) */
-	uint32_t zero;  /* not looked at: room for a later flag's field */
+	/*
+	 * PP_SPAWN_SETCTTY, PP_SPAWN_FOREGROUND: a descriptor as the actions left it,
+	 * in the new process, whether the program that runs there gets it or not;
+	 * EBADF if it is not open.
+	 */
+	uint32_t tty;
 };
-_Static_assert(sizeof(struct pp_action) == 20 && sizeof(struct pp_spawn) == 72, "layout");
-_Static_assert(__builtin_offsetof(struct pp_spawn, sigmask) == 32 && __builtin_offsetof(struct pp_spawn, uid) == 48 && __builtin_offsetof(struct pp_spawn, umask) == 64 && __builtin_offsetof(struct pp_spawn, zero) == 68, "layout");
+_Static_assert(__builtin_offsetof(struct pp_action, path) == 16 && sizeof(struct pp_action) == 20 && sizeof(struct pp_spawn) == 72, "layout");
+_Static_assert(__builtin_offsetof(struct pp_spawn, sigmask) == 32 && __builtin_offsetof(struct pp_spawn, uid) == 48 && __builtin_offsetof(struct pp_spawn, umask) == 64 && __builtin_offsetof(struct pp_spawn, tty) == 68, "layout");
 PP_IMPORT("spawn") int32_t pp_spawn(const struct pp_spawn *, int32_t *pid);
 
 /*
@@ -301,8 +355,9 @@ PP_IMPORT("spawn") int32_t pp_spawn(const struct pp_spawn *, int32_t *pid);
  * pp_spawn(): what the new process gets there, this one gets here, in the same
  * order. It returns only when that failed, with why (ENOENT, EACCES, E2BIG
  * ...), and then nothing of this process has changed; what PP_OPEN did to a
- * file stays. So PP_SPAWN_SETSID and PP_SPAWN_SETPGROUP, which cannot be
- * undone, are EINVAL: call pp_setsid() or pp_setpgid() first.
+ * file stays. So PP_SPAWN_SETSID, PP_SPAWN_SETPGROUP, PP_SPAWN_SETCTTY and
+ * PP_SPAWN_FOREGROUND, which others see at once, are EINVAL: call pp_setsid() or
+ * pp_setpgid(), and posix_tty_v0's pt_setctty() or pt_setpgrp(), first.
  *
  * The new program is the same process: its pid, parent, children, process
  * group, session, user and groups (but those set with the flags), and its exit
@@ -481,11 +536,10 @@ PP_IMPORT("sigwait") int32_t pp_sigwait(uint64_t mask, uint64_t timeout, struct 
 PP_IMPORT("alarm") int32_t pp_alarm(uint64_t ns, uint64_t interval, uint64_t old[2]);
 
 /*
- * A pipe: fds[0] is its reading end, fds[1] its writing end; with PP_NONBLOCK
- * both are non-blocking. There is no flag for what children get: neither end
- * is passed on (pp_spawn()).
+ * A pipe: fds[0] is its reading end, fds[1] its writing end. `flags` is 0, or
+ * PP_NONBLOCK (one of PP_OPEN's flags): both are non-blocking. There is no flag
+ * for what children get: neither end is passed on (pp_spawn()).
  */
-enum { PP_NONBLOCK = 1 };
 PP_IMPORT("pipe") int32_t pp_pipe(int32_t fds[2], uint32_t flags);
 /*
  * The same open file at the lowest free descriptor from `min` on (EINVAL for a

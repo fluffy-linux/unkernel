@@ -317,6 +317,91 @@ static int do_emulate(void)
 	return done("emulate");
 }
 
+/* The exit code of sh -c CMD as `sp` has it, or minus the errno. */
+static int64_t spawned(const char *cmd, struct pp_spawn sp)
+{
+	const char *argv[] = { "sh", "-c", cmd, 0 };
+	struct pp_status st = { 0 };
+	int32_t pid = -1;
+	int e;
+
+	if (!sp.path)
+		sp.path = "/bin/sh";
+	sp.argv = argv;
+	fflush(stdout);
+	if ((e = pp_spawn(&sp, &pid)))
+		return -e;
+	want("wait", pp_wait(pid, 0, &st, sizeof(st), &known), 0);
+	return st.state == PP_EXITED ? st.value : 1000 + st.value;
+}
+
+/* A child's controlling terminal, by PP_SPAWN_SETCTTY alone: this program has it open already, so that no opening gives it. */
+static int do_spawnctty(void)
+{
+	// 3: none; else it leads the session, is in the foreground, and writes an x there.
+	static const char cmd[] = "(: > /dev/tty) 2> /dev/null || exit 3; set -- $(cat /proc/$$/stat); [ $1 = $6 ] && [ $1 = $8 ] && printf x > /dev/tty";
+	char name[64], c = 0;
+	int32_t m = openpt(name), tty = open(name, O_RDWR | O_NOCTTY), own = foreground(), p[2];
+	const uint32_t both = PP_SPAWN_SETSID | PP_SPAWN_SETCTTY;
+	const struct pp_action quiet = { .op = PP_OPEN, .fd = 9, .arg = PP_READ | PP_WRITE | PP_NOCTTY, .path = name }, plain = { .op = PP_OPEN, .fd = 9, .arg = PP_READ | PP_WRITE, .path = name };
+
+	want("a session has none", spawned(cmd, (struct pp_spawn){ .flags = PP_SPAWN_SETSID, .tty = tty }), 3);
+	want("... nor by PP_NOCTTY", spawned(cmd, (struct pp_spawn){ .flags = PP_SPAWN_SETSID, .actions = &quiet, .n_actions = 1 }), 3);
+	want("... but by PP_OPEN", spawned(cmd, (struct pp_spawn){ .flags = PP_SPAWN_SETSID, .actions = &plain, .n_actions = 1 }), 0);
+	want("x", read(m, &c, 1) == 1 && c == 'x', 1);
+	c = 0;
+	want("setctty", spawned(cmd, (struct pp_spawn){ .flags = both, .tty = tty }), 0);
+	want("x", read(m, &c, 1) == 1 && c == 'x', 1);
+	c = 0;
+	want("... of an action's, with a uid and the foreground", spawned(cmd, (struct pp_spawn){ .flags = both | PP_SPAWN_FOREGROUND | PP_SPAWN_SETUID, .uid = 65534, .actions = &quiet, .n_actions = 1, .tty = 9 }), 0);
+	want("x", read(m, &c, 1) == 1 && c == 'x', 1);
+	want("... that it has already", spawned(":", (struct pp_spawn){ .flags = both, .actions = &plain, .n_actions = 1, .tty = 9 }), 0);
+	want("... beside another", spawned(":", (struct pp_spawn){ .flags = both, .actions = &plain, .n_actions = 1, .tty = 0 }), -EPERM);
+	want("this session's", spawned(":", (struct pp_spawn){ .flags = both, .tty = 0 }), -EPERM);
+	want("no session", spawned(":", (struct pp_spawn){ .flags = PP_SPAWN_SETCTTY, .tty = tty }), -EINVAL);
+	want("no terminal", pp_pipe(p, 0) || spawned(":", (struct pp_spawn){ .flags = both, .tty = p[0] }) != -ENOTTY, 0);
+	want("not open", spawned(":", (struct pp_spawn){ .flags = both, .tty = 99 }), -EBADF);
+	want("negative", spawned(":", (struct pp_spawn){ .flags = both, .tty = -1 }), -EBADF);
+	want("the host's own", spawned(":", (struct pp_spawn){ .flags = both, .tty = 512 }), -EBADF);
+	want("closed by an action", spawned(":", (struct pp_spawn){ .flags = both, .actions = &(struct pp_action){ .op = PP_CLOSE, .fd = tty }, .n_actions = 1, .tty = tty }), -EBADF);
+	want("no program", spawned(":", (struct pp_spawn){ .path = "/nope", .flags = both, .tty = tty }), -ENOENT);
+	want("... and the terminal is free", spawned(cmd, (struct pp_spawn){ .flags = both, .tty = tty }), 0);
+	want("not looked at without a flag", spawned(":", (struct pp_spawn){ .tty = 99 }), 0);
+	want("this program's is as it was", foreground(), own);
+	return done("spawnctty");
+}
+
+/* PP_SPAWN_FOREGROUND: a job has the terminal before its program runs. SIGTTOU has its default: it would stop this program. */
+static int do_spawnfg(void)
+{
+	static const char cmd[] = "set -- $(cat /proc/$$/stat); [ $1 = $5 ] && [ $1 = $8 ]";
+	const uint32_t job_ = PP_SPAWN_SETPGROUP | PP_SPAWN_FOREGROUND;
+	const char *argv[] = { "sleep", "30", 0 };
+	char name[64];
+	int32_t own = foreground(), pid = -1, m = openpt(name), tty = open(name, O_RDWR | O_NOCTTY);
+
+	want("a group alone", spawned(cmd, (struct pp_spawn){ .flags = PP_SPAWN_SETPGROUP }), 1);
+	want("no program", spawned(cmd, (struct pp_spawn){ .path = "/nope", .flags = job_, .tty = 0 }), -ENOENT);
+	want("... and the foreground is as it was", foreground(), own);
+	want("another terminal", spawned(cmd, (struct pp_spawn){ .flags = job_, .tty = tty }), -ENOTTY);
+	want("not open", spawned(cmd, (struct pp_spawn){ .flags = job_, .tty = 99 }), -EBADF);
+	want("still", foreground(), own);
+	want("a job", spawned(cmd, (struct pp_spawn){ .flags = job_, .tty = 0 }), 0);
+	want("the foreground was given", foreground() != own, 1);
+	// This program is in the background now.
+	want("sleep", pp_spawn(&(struct pp_spawn){ .path = "sleep", .argv = argv, .flags = job_ | PP_SPAWN_SEARCH, .tty = 0 }, &pid), 0);
+	want("... from the background", foreground(), pid);
+	want("no program", spawned(cmd, (struct pp_spawn){ .path = "/nope", .flags = job_, .tty = 0 }), -ENOENT);
+	want("... and it is back", foreground(), pid);
+	want("into its group", spawned("set -- $(cat /proc/$$/stat); [ $5 = $8 ] && [ $1 != $5 ]", (struct pp_spawn){ .flags = job_, .pgroup = pid, .tty = 0 }), 0);
+	want("this program's own group", spawned("set -- $(cat /proc/$$/stat); [ $5 = $8 ]", (struct pp_spawn){ .flags = PP_SPAWN_FOREGROUND, .tty = 0 }), 0);
+	want("... which is back", foreground(), own);
+	want("kill", pp_kill(pid, SIGKILL), 0);
+	ends("sleep", pid, PP_KILLED, SIGKILL);
+	close(m);
+	return done("spawnfg");
+}
+
 int main(int argc, char **argv)
 {
 	const char *m = argc > 1 ? argv[1] : "";
@@ -327,5 +412,7 @@ int main(int argc, char **argv)
 	if (!strcmp(m, "drain")) return do_drain();
 	if (!strcmp(m, "ctty")) return do_ctty();
 	if (!strcmp(m, "emulate")) return do_emulate();
+	if (!strcmp(m, "spawnctty")) return do_spawnctty();
+	if (!strcmp(m, "spawnfg")) return do_spawnfg();
 	return 2;
 }

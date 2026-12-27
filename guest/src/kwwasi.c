@@ -242,7 +242,9 @@
  *   child just before the exec (become()): the kernel refuses there what it
  *   refuses this user, and the spawn fails with that. The umask, the cwd and
  *   the file actions come before them, so with this process's rights; the
- *   $PATH search and the exec after. Not posix_spawn() itself, which has no
+ *   $PATH search and the exec after. Between the actions and the ids it takes
+ *   its controlling terminal, or the terminal's foreground, which a failed one
+ *   gives back. Not posix_spawn() itself, which has no
  *   umask, no way to clear O_NONBLOCK, and a child that failed is one that
  *   another thread's wait4 and SIGCHLD see.
  * - An exec (do_exec()) is this process's own execve(), so the new program has
@@ -252,8 +254,8 @@
  *   umask and, if there are file actions, descriptors: so one that fails
  *   leaves nothing to undo, not even ids, and no other thread sees anything
  *   meanwhile. The kernel ends the other threads and closes every connection
- *   to the host, which ends the program there; there is no REPLY. A session or
- *   process group would be the process's at once: refused. The process's
+ *   to the host, which ends the program there; there is no REPLY. A session,
+ *   process group or terminal would be the process's at once: refused. The process's
  *   F_SETLK locks belong to the descriptor table that was left, so the new
  *   program has them after an exec without file actions only.
  * - This gives the program nothing that its user lacks: this process has
@@ -262,11 +264,11 @@
  *   and no call here is made by the host. What a guest process can reach on
  *   the host (its vsock ports, its network), this one can.
  *
- * Protocol (version 8): frames both ways, u32 op, u32 payload length, then
+ * Protocol (version 9): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (8), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (9), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
  *                             just before START is sent), u32 pid, ppid,
@@ -381,7 +383,7 @@
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 8
+#define KWWASI_VERSION 9
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
@@ -2130,8 +2132,11 @@ static char *rcstr(struct req *r)
 	return s;
 }
 
-/* R_SPAWN_PROC's and R_EXEC's flags: struct pp_spawn's (wasi-program.ts), and SP_INHERIT_ENV, for this process's environment. */
-enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 16, SP_SETGROUPS = 32, SP_ENVPATH = 64, SP_UMASK = 128, SP_INHERIT_ENV = 256, SP_ALL = 511 };
+/* R_SPAWN_PROC's and R_EXEC's flags: struct pp_spawn's (wasi-program.ts), from bit 0 up, and from bit 31 down SP_INHERIT_ENV, for this process's environment. */
+enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 16, SP_SETGROUPS = 32, SP_ENVPATH = 64, SP_UMASK = 128, SP_SETCTTY = 256, SP_FOREGROUND = 512, SP_PUBLIC = 1023 };
+#define SP_INHERIT_ENV (1u << 31)
+#define SP_ALL (SP_PUBLIC | SP_INHERIT_ENV)
+#define SP_TTY (SP_SETCTTY | SP_FOREGROUND)
 #define SP_IDS (SP_SETUID | SP_SETGID | SP_SETGROUPS)
 
 /* A file action: 1 `arg` at `fd`, 2 close `fd`, 3 open `path` there with the flags `arg` and `mode`, 4 clear O_NONBLOCK of `fd`. */
@@ -2143,7 +2148,7 @@ struct action {
 
 /* What R_SPAWN_PROC and R_EXEC ask for (read_plan()). */
 struct plan {
-	uint32_t flags, pgroup, umask, uid, gid, n_groups, n_actions;
+	uint32_t flags, pgroup, umask, tty, uid, gid, n_groups, n_actions;
 	uint64_t mask, dfl;
 	const char *path, *cwd;
 	char **vec[2], **envp; /* argv and the environment sent, and the one to use */
@@ -2374,17 +2379,22 @@ static int act(struct action *a)
  */
 static int become(struct plan *p)
 {
-	int e = 0;
+	int e = 0, front = 0;
 
 	if (p->flags & SP_UMASK)
 		umask(p->umask);
 	if (*p->cwd && chdir(p->cwd) < 0)
 		return errno;
-	/* kwwasi's own descriptors are close-on-exec, but no action is to find them. */
-	for (const uint8_t *o = (const uint8_t *)own; p->n_actions && (o = memchr(o, 1, (const uint8_t *)own + OWN_MAX - o)); o++)
+	/* kwwasi's own descriptors are close-on-exec, but no action (or `tty`) is to find them. */
+	for (const uint8_t *o = (const uint8_t *)own; (p->n_actions || p->flags & SP_TTY) && (o = memchr(o, 1, (const uint8_t *)own + OWN_MAX - o)); o++)
 		close(o - (const uint8_t *)own);
 	for (uint32_t i = 0; !e && i < p->n_actions; i++)
 		e = act(&p->actions[i]);
+	if (!e && (p->flags & SP_SETCTTY) && ioctl(p->tty, TIOCSCTTY, 0) < 0)
+		e = errno;
+	/* SIGTTOU is blocked, so this is done from the background too. */
+	if (!e && (p->flags & SP_FOREGROUND) && (ioctl(p->tty, TIOCGPGRP, &front) < 0 || ioctl(p->tty, TIOCSPGRP, &(pid_t){ getpgrp() }) < 0))
+		e = errno;
 	if (!e && (((p->flags & SP_SETGROUPS) && syscall(SYS_setgroups, p->n_groups, p->groups)) ||
 			((p->flags & SP_SETGID) && syscall(SYS_setgid, p->gid)) ||
 			((p->flags & SP_SETUID) && syscall(SYS_setuid, p->uid))))
@@ -2398,6 +2408,11 @@ static int become(struct plan *p)
 	for (uint32_t i = p->n_actions; i--;)
 		if (p->actions[i].undo >= 0)
 			fcntl(p->actions[i].undo, F_SETFL, fcntl(p->actions[i].undo, F_GETFL) | O_NONBLOCK);
+	/* The terminal, as it was. Given up, not left to this session's end, which would hang up one that is no pseudoterminal. */
+	if (front > 0)
+		ioctl(p->tty, TIOCSPGRP, &front);
+	if (p->flags & SP_SETCTTY)
+		ioctl(p->tty, TIOCNOTTY);
 	return e;
 }
 
@@ -2405,9 +2420,9 @@ static int become(struct plan *p)
  * R_SPAWN_PROC and R_EXEC: u32 flags (SP_*), u32 pgroup, u32 umask, u64
  * signal mask, u64 signals set to their default, string path, string cwd ("":
  * this process's), u32 argc, strings, u32 envc, strings, u32 n, then n file
- * actions (struct action), each u32 op, fd, arg, mode, string path, and with
- * any of SP_IDS u32 uid, u32 gid, u32 n, n x u32 group. A string has its
- * length and its NUL, and is used in place. An errno; free_plan() in any case.
+ * actions (struct action), each u32 op, fd, arg, mode, string path, with any of
+ * SP_TTY u32 the terminal's descriptor, and with any of SP_IDS u32 uid, u32
+ * gid, u32 n, n x u32 group. A string has its length and its NUL, and is used in place. An errno; free_plan() in any case.
  */
 static int read_plan(struct req *r, struct plan *p)
 {
@@ -2420,7 +2435,7 @@ static int read_plan(struct req *r, struct plan *p)
 	p->dfl = ru64(r);
 	p->path = rcstr(r);
 	p->cwd = rcstr(r);
-	if (r->bad || (p->flags & ~SP_ALL))
+	if (r->bad || (p->flags & ~SP_ALL) || (p->flags & (SP_SETCTTY | SP_SETSID)) == SP_SETCTTY)
 		return EINVAL;
 	if (r->end - r->p > LINUX_MAX)
 		return E2BIG;
@@ -2456,6 +2471,11 @@ static int read_plan(struct req *r, struct plan *p)
 			return EBADF;
 	}
 	p->n_actions = n;
+	if (p->flags & SP_TTY) {
+		p->tty = ru32(r);
+		if (r->bad)
+			return EINVAL;
+	}
 	if (p->flags & SP_IDS) {
 		p->uid = ru32(r);
 		p->gid = ru32(r);
@@ -2568,7 +2588,7 @@ static int do_exec(struct req *r)
 	uint64_t old, ign = 0;
 	int e = read_plan(r, &p);
 
-	if (!e && (p.flags & (SP_SETSID | SP_SETPGROUP)))
+	if (!e && (p.flags & (SP_SETSID | SP_SETPGROUP | SP_TTY)))
 		e = EINVAL;
 	if (!e) {
 		started_ignored();

@@ -128,6 +128,37 @@ static int do_cwd(void)
 	return done("cwd");
 }
 
+/* sh -c CMD with `path` opened at 5, then those of `more`. */
+static int opened(const char *cmd, const char *path, uint32_t flags, const struct pp_action *more, uint32_t n)
+{
+	struct pp_action a[3] = { { .op = PP_OPEN, .fd = 5, .arg = flags, .path = path } };
+
+	for (uint32_t i = 0; i < n; i++)
+		a[1 + i] = more[i];
+	return run((const char *[]){ "sh", "-c", cmd, 0 }, (struct pp_spawn){ .actions = a, .n_actions = 1 + n }, -1);
+}
+/* PP_OPEN's flags that it shares with posix_fs_v0's pf_open(). */
+static void open_flags(void)
+{
+	const char *fifo = "/tmp/w/spawn.fifo", *link = "/tmp/w/spawn.link";
+	const struct pp_action both[] = { { .op = PP_OPEN, .fd = 6, .arg = PP_WRITE, .path = fifo }, { .op = PP_BLOCKING, .fd = 5 } };
+
+	want("a FIFO and a link", run((const char *[]){ "sh", "-c", "mkfifo /tmp/w/spawn.fifo && ln -s /etc/hostname /tmp/w/spawn.link", 0 }, (struct pp_spawn){ 0 }, -1), 0);
+	want("a link followed", opened("cat <&5 | cmp - /etc/hostname", link, PP_READ, 0, 0), 0);
+	want("PP_NOFOLLOW", opened(":", link, PP_READ | PP_NOFOLLOW, 0, 0), -ELOOP);
+	want("... on a file", opened("cat <&5 | cmp - /etc/hostname", "/etc/hostname", PP_READ | PP_NOFOLLOW, 0, 0), 0);
+	want("PP_DIRECTORY", opened(":", "/etc/hostname", PP_READ | PP_DIRECTORY, 0, 0), -ENOTDIR);
+	want("... on one", opened("[ -e /proc/self/fd/5/hostname ]", "/etc", PP_READ | PP_DIRECTORY, 0, 0), 0);
+	want("PP_NONBLOCK, nobody reads", opened(":", fifo, PP_WRITE | PP_NONBLOCK, 0, 0), -ENXIO);
+	want("PP_NONBLOCK, nobody writes", opened(":", fifo, PP_READ | PP_NONBLOCK, 0, 0), 0);
+	want("... a read does not wait", opened("cat <&5 2> /dev/null", fifo, PP_READ | PP_NONBLOCK, both, 1), 1);
+	want("... but after PP_BLOCKING", opened("(sleep 0.2; echo x >&6) & read a <&5; [ \"$a\" = x ]", fifo, PP_READ | PP_NONBLOCK, both, 2), 0);
+	// O_DSYNC, then O_SYNC, in octal with O_WRONLY and O_LARGEFILE; O_NOCTTY is not kept.
+	want("PP_DSYNC, PP_NOCTTY", opened("grep -q '^flags:[[:space:]]*0*410001$' /proc/$$/fdinfo/5", "/dev/null", PP_WRITE | PP_DSYNC | PP_NOCTTY, 0, 0), 0);
+	want("PP_SYNC", opened("grep -q '^flags:[[:space:]]*0*4410001$' /proc/$$/fdinfo/5", "/dev/null", PP_WRITE | PP_SYNC, 0, 0), 0);
+	want("clean up", run((const char *[]){ "rm", fifo, link, 0 }, (struct pp_spawn){ 0 }, -1), 0);
+}
+
 static int do_spawn(void)
 {
 	const char *uname[] = { "uname", "-m", 0 }, *none[] = { "no-such-program", 0 };
@@ -164,8 +195,8 @@ static int do_spawn(void)
 	want("its file", run(show, (struct pp_spawn){ 0 }, -1), 0);
 	more[0].arg = PP_WRITE | PP_CREATE | PP_EXCL;
 	want("a file that is there", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EEXIST);
-	const uint32_t bad[] = { 0, 64 | PP_READ, PP_CREATE, PP_WRITE | PP_EXCL, PP_READ | PP_TRUNC, PP_READ | PP_CREATE | PP_TRUNC };
-	for (int i = 0; i < 6; i++) {
+	const uint32_t bad[] = { 0, 512 | PP_READ, 8192 | PP_READ, PP_CREATE, PP_NOCTTY, PP_WRITE | PP_EXCL, PP_READ | PP_TRUNC, PP_READ | PP_CREATE | PP_TRUNC, PP_WRITE | PP_CREATE | PP_DIRECTORY };
+	for (int i = 0; i < 9; i++) {
 		more[0].arg = bad[i];
 		want("flags that are none", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EINVAL);
 	}
@@ -201,6 +232,7 @@ static int do_spawn(void)
 	want("no such cwd", run(uname, (struct pp_spawn){ .cwd = "/nope" }, -1), -ENOENT);
 	want("and left no child", reap(-1), -ECHILD);
 	close(f);
+	open_flags();
 	return done("spawn");
 }
 
@@ -975,9 +1007,12 @@ static int do_noexec(void)
 	want("no such cwd", exec_as("true", t, 0, "/nope", PP_SPAWN_SEARCH), ENOENT);
 	want("nor in the cwd", exec_as("./nope", t, 0, "/etc", 0), ENOENT);
 	want("the cwd is what it was", run(pwd, (struct pp_spawn){ 0 }, -1), 0);
-	want("a flag that is none", exec_as("true", t, 0, 0, 256), EINVAL);
+	want("a flag that is none", exec_as("true", t, 0, 0, 1024) & exec_as("true", t, 0, 0, 1u << 31), EINVAL);
 	want("a session", exec_as("true", t, 0, 0, PP_SPAWN_SETSID), EINVAL);
 	want("a process group", exec_as("true", t, 0, 0, PP_SPAWN_SETPGROUP), EINVAL);
+	want("a controlling terminal", exec_as("true", t, 0, 0, PP_SPAWN_SETCTTY), EINVAL);
+	want("... and its session", exec_as("true", t, 0, 0, PP_SPAWN_SETCTTY | PP_SPAWN_SETSID), EINVAL);
+	want("the foreground", exec_as("true", t, 0, 0, PP_SPAWN_FOREGROUND), EINVAL);
 	want("a NULL path", exec_as(0, t, 0, 0, 0), EFAULT);
 	want("an argv outside the memory", exec_as("true", beyond, 0, 0, PP_SPAWN_SEARCH), EFAULT);
 	want("an envp outside the memory", exec_as("true", t, beyond, 0, PP_SPAWN_SEARCH), EFAULT);
@@ -1296,8 +1331,12 @@ static int do_refused(void)
 	sp.argv = beyond;
 	want("an argv outside the memory", pp_spawn(&sp, &v), EFAULT);
 	sp.argv = t;
-	sp.flags = 256;
+	sp.flags = 1u << 31;
 	want("a flag that is none", pp_spawn(&sp, &v), EINVAL);
+	sp.flags = PP_SPAWN_SETCTTY;
+	want("a terminal without a session", pp_spawn(&sp, &v), EINVAL);
+	sp.flags = 1024;
+	want("the next flag", pp_spawn(&sp, &v), EINVAL);
 	// One order: a bad pointer, a value that is none, the call's own errors.
 	want("... and a NULL pid", pp_spawn(&sp, (void *)null), EFAULT);
 	sp.argv = beyond;
@@ -1348,7 +1387,7 @@ static int do_refused(void)
 	want("wait: ... and no child", pp_wait(-1, 8, &st, sizeof(st), &(uint32_t){ 0 }), EINVAL);
 	want("kill: no such signal, no such process", pp_kill(0x7ffffff0, 65), EINVAL);
 	want("kill: no such process", pp_kill(0x7ffffff0, 0), ESRCH);
-	want("pipe: a flag that is none", pp_pipe((int32_t *)more, 2), EINVAL);
+	want("pipe: a flag that is none", pp_pipe((int32_t *)more, 1) & pp_pipe((int32_t *)more, PP_NONBLOCK | PP_SYNC), EINVAL);
 	want("pipe: ... and NULL", pp_pipe((void *)null, 2), EFAULT);
 	want("dup: closed, a minimum that is none", pp_dup(99, -1, &v), EINVAL);
 	want("dup: ... and NULL", pp_dup(99, -1, (void *)null), EFAULT);
@@ -1369,7 +1408,7 @@ static int do_refused(void)
 	memset(big, 'x', sizeof(big) - 1);
 	t[0] = big;
 	want("arguments of more than 1 MiB", pp_spawn(&sp, &v), E2BIG);
-	sp.flags = 256;
+	sp.flags = 1024;
 	want("... and a flag that is none", pp_spawn(&sp, &v), EINVAL);
 	sp.flags = PP_SPAWN_SEARCH;
 	t[0] = "true";

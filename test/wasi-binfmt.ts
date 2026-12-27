@@ -51,7 +51,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createKernel, FakeSerialBackend, nodeFs, serveWasiPrograms, type VsockConnection } from "../js/node.ts";
-import { Enc, HOST_FUNCTIONS, HOST_NAMES, wasiErrno } from "../js/core/wasi-program.ts";
+import { Enc, HOST_FUNCTIONS, HOST_NAMES, WASI_PROTOCOL_VERSION, wasiErrno } from "../js/core/wasi-program.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const worker = process.argv.includes("--worker");
@@ -682,7 +682,7 @@ async function fakeGuestChecks() {
 	let connect!: (conn: VsockConnection) => void;
 	const vsock = { listen: (_port: number, f: typeof connect) => ((connect = f), { accept: () => new Promise<null>(() => {}), close() {} }) };
 	const server = serveWasiPrograms(vsock as unknown as Parameters<typeof serveWasiPrograms>[0], { sharedMemory: !messages });
-	const start = new Enc().u32(8).u32(3).u32(0).u32(1);
+	const start = new Enc().u32(WASI_PROTOCOL_VERSION).u32(3).u32(0).u32(1);
 	const identity = () => new Enc().u64(BigInt(module.length)).u64(1n).u64(1n).u64(1n).u64(1n).u64(0n).frame(0).slice(8);
 	start.bytes(identity()).u64(0n).u64(0n);
 	for (let i = 0; i < 6; i++) start.u32(0);
@@ -976,6 +976,8 @@ async function ttyChecks() {
 	await check("tty: ... none left: EAGAIN", `n=$(cat /proc/sys/kernel/pty/max); echo 0 > /proc/sys/kernel/pty/max; ${tty} openpt | head -n 1; echo $n > /proc/sys/kernel/pty/max`, { stdout: "openpt: 6, want 0\n", code: 0 });
 	await check("tty: a session takes its controlling terminal", pty(`${jobs} ctty; true`), { stdout: "ctty ok\n", code: 0 });
 	await check("tty: a shell on a pseudoterminal of the program's", `timeout -s KILL 30 ${jobs} emulate`, { stdout: "emulate ok\n", code: 0 });
+	await check("tty: a child's controlling terminal, by a flag of the spawn", pty(`${jobs} spawnctty; true`), { stdout: "spawnctty ok\n", code: 0 });
+	await check("tty: a job in the foreground from its start, also from the background, not one that fails", pty(`set -m; ${jobs} spawnfg; true`), { stdout: "spawnfg ok\n", code: 0 });
 	// By the same rules as cat.wasm in cwdChecks(): the module alone changes nothing.
 	const both = (cmd: string) => `cd /tmp/w/col && for p in "/root/work/cat.wasm" "${tty} cat"; do ${cmd}; done`;
 	const host = (await sh("cat /etc/hostname")).stdout;
@@ -1141,7 +1143,10 @@ async function kwwasiLinuxChecks() {
 		await ask("a spawn with no ids where its flags promise them", spawnAs(32), 22);
 		await ask("a spawn with 2^30 groups and none there", spawnAs(32, 0, 0, 0x40000000), 22);
 		await ask("a spawn with more groups than its bytes", spawnAs(32, 0, 0, 3, 1, 2), 22);
-		await ask("a spawn with an unknown flag", spawnAs(512, 0, 0, 0), 22);
+		await ask("a spawn with an unknown flag", spawnAs(1024, 0, 0, 0), 22);
+		await ask("a spawn with a terminal and no session", spawnAs(256, 0), 22);
+		await ask("a spawn with no terminal where its flags promise one", spawnAs(512), 22);
+		await ask("a spawn with kwwasi's connection as its terminal", spawnAs(512, 512), 9);
 		await ask("an exec with nothing but its flags", frame(51, 1), 22);
 		await ask("an exec with more arguments than its bytes", frame(51, 0, 0, 0, 0, 0, 0, 0, 1, 0x00000100, 0x00000000, 9), 22);
 		await ask("a spawn as another, of no program", spawnAs(56, 1, 1, 1, 1), 2);

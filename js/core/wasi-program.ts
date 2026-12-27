@@ -68,7 +68,7 @@
 // Universal: no node: imports, no DOM.
 
 /** @internal kwwasi.c's protocol version and the frames the owner handles. */
-export const WASI_PROTOCOL_VERSION = 8;
+export const WASI_PROTOCOL_VERSION = 9;
 export const OP_START = 1;
 export const OP_REPLY = 2;
 export const OP_EXIT = 3;
@@ -184,11 +184,10 @@ export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
 export const HOST_NAMES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 	[POSIX_MODULE, "exec.isolated " +
 		"PP_LIMIT_PATH PP_LIMIT_ARGS PP_LIMIT_GROUPS PP_LIMIT_SIGRTMIN PP_LIMIT_SIGRTMAX PP_LIMIT_SIGQUEUE PP_KEEP PP_SPAWN_SEARCH PP_SPAWN_SETSID PP_SPAWN_SETPGROUP " +
-		"PP_SPAWN_SETUID PP_SPAWN_SETGID PP_SPAWN_SETGROUPS PP_SPAWN_SEARCH_ENV PP_SPAWN_SETUMASK PP_DUP2 PP_CLOSE PP_OPEN PP_BLOCKING PP_READ PP_WRITE PP_CREATE PP_EXCL PP_TRUNC " +
-		"PP_APPEND PP_WAIT_NOHANG PP_WAIT_STOPPED PP_WAIT_CONTINUED PP_EXITED PP_KILLED PP_STOPPED PP_CONTINUED PP_COREDUMP PP_RUSAGE_SELF PP_RUSAGE_CHILDREN PP_RLIMIT_CORE " +
+		"PP_SPAWN_SETUID PP_SPAWN_SETGID PP_SPAWN_SETGROUPS PP_SPAWN_SEARCH_ENV PP_SPAWN_SETUMASK PP_SPAWN_SETCTTY PP_SPAWN_FOREGROUND PP_DUP2 PP_CLOSE PP_OPEN PP_BLOCKING PP_READ PP_WRITE PP_CREATE PP_EXCL PP_TRUNC " +
+		"PP_APPEND PP_DIRECTORY PP_NOFOLLOW PP_NONBLOCK PP_DSYNC PP_SYNC PP_NOCTTY PP_WAIT_NOHANG PP_WAIT_STOPPED PP_WAIT_CONTINUED PP_EXITED PP_KILLED PP_STOPPED PP_CONTINUED PP_COREDUMP PP_RUSAGE_SELF PP_RUSAGE_CHILDREN PP_RLIMIT_CORE " +
 		"PP_RLIMIT_CPU PP_RLIMIT_DATA PP_RLIMIT_FSIZE PP_RLIMIT_NOFILE PP_RLIMIT_STACK PP_RLIMIT_AS PP_RLIM_INFINITY PP_PRIO_PROCESS PP_PRIO_PGRP PP_PRIO_USER PP_SIG_DFL " +
-		"PP_SIG_IGN PP_SIG_CATCH PP_SIG_ALL PP_SIG_BLOCK PP_SIG_UNBLOCK PP_SIG_SETMASK PP_SI_OTHER PP_SI_USER PP_SI_QUEUE PP_SI_TIMER PP_SI_CHILD PP_SIG_FOREVER PP_ALARM_KEEP " +
-		"PP_NONBLOCK"],
+		"PP_SIG_IGN PP_SIG_CATCH PP_SIG_ALL PP_SIG_BLOCK PP_SIG_UNBLOCK PP_SIG_SETMASK PP_SI_OTHER PP_SI_USER PP_SI_QUEUE PP_SI_TIMER PP_SI_CHILD PP_SIG_FOREVER PP_ALARM_KEEP"],
 	[POSIX_FS_MODULE,
 		"path.unconfined PF_CWD PF_READ PF_WRITE PF_CREATE PF_EXCL PF_TRUNC PF_APPEND PF_DIRECTORY PF_NOFOLLOW PF_NONBLOCK PF_EFFECTIVE PF_DSYNC PF_SYNC PF_NOCTTY PF_KEEP PF_TIME_NOW " +
 		"PF_TIME_OMIT PF_RDONLY PF_NOSUID PF_NAME_MAX PF_PATH_MAX PF_LINK_MAX PF_PIPE_BUF PF_CHOWN_RESTRICTED PF_RDLCK PF_WRLCK PF_UNLCK PF_LOCK_WAIT PF_LOCK_OFD"],
@@ -216,8 +215,6 @@ const SYS_mknodat = 33, SYS_mkdirat = 34, SYS_statfs = 43, SYS_fstatfs = 44, SYS
 const AT_FDCWD = -100, PF_CWD = -2, PATH_MAX = 4096;
 /** arm64's own open flags, as SYS_openat takes them (R_OPENAT has asm-generic's, below), and fcntl's F_GETLK and F_OFD_GETLK (+ 1 is F_SETLK, + 2 F_SETLKW). */
 const ARM64_O_DIRECTORY = 0x4000, ARM64_O_NOFOLLOW = 0x8000, F_GETLK = 5, F_OFD_GETLK = 36, F_UNLCK = 2;
-/** pf_open()'s flags beyond pp_action's (openFlags()), as SYS_openat's. */
-const OPEN_MORE = [[64, ARM64_O_DIRECTORY], [128, ARM64_O_NOFOLLOW], [256, 0x800], [1024, 0x1000], [2048, 0x101000], [4096, 0x100]] as const;
 /** struct pf_stat, pf_statvfs and pf_lock; pt_termios and pt_winsize: the bytes of each that are known here, which are those of its first version. */
 const STAT_SIZE = 96, STATVFS_SIZE = 88, LOCK_SIZE = 32, TERMIOS_SIZE = 36, WINSIZE_SIZE = 8;
 /** pf_pathconf()'s PF_PIPE_BUF, and PF_LINK_MAX by f_type where the kernel has one that is not "as many as can be counted": ext4 (and ext2 and 3), and FAT and exFAT, which have no links. */
@@ -251,12 +248,13 @@ const IMM = 0, IN = 1, OUT = 2, INOUT = 3;
 const IOV_MAX = 1024, NAME_MAX = 128;
 /**
  * struct pp_spawn's size and flags (R_SPAWN_PROC's and R_EXEC's too, kwwasi.c
- * SP_*): all of them, a session's and a process group's (not for exec), those
+ * SP_*): all of them, those of the session, process group and terminal (not for
+ * exec), the session, its controlling terminal, those that use `tty`, those
  * that give the process a uid, gid or groups, the groups, the umask; and
  * those requests' own flag for no `envp` (kwwasi's environment); the most
  * groups (kwwasi.c GROUPS_MAX).
  */
-const SPAWN_SIZE = 72, SPAWN_FLAGS = 255, SPAWN_GROUP = 2 | 4, SPAWN_IDS = 8 | 16 | 32, SPAWN_GROUPS = 32, SPAWN_UMASK = 128, SPAWN_INHERIT_ENV = 256, GROUPS_MAX = 65536;
+const SPAWN_SIZE = 72, SPAWN_FLAGS = 1023, SPAWN_JOB = 2 | 4 | 256 | 512, SPAWN_SETSID = 2, SPAWN_SETCTTY = 256, SPAWN_TTY = 256 | 512, SPAWN_IDS = 8 | 16 | 32, SPAWN_GROUPS = 32, SPAWN_UMASK = 128, SPAWN_INHERIT_ENV = 0x80000000, GROUPS_MAX = 65536;
 /** The highest signal, and struct pp_start_info's size. */
 const SIGNALS = 64, START_INFO_SIZE = 48;
 /** pp_limit()'s, by PP_LIMIT_*: the longest path, a spawn's bytes, groups, the real-time signals (kwwasi's libc has 32 to 34), and how many of those are kept (kwwasi.c NOTES_MAX). */
@@ -265,8 +263,8 @@ const LIMITS = [PATH_MAX, LINUX_MAX, GROUPS_MAX, 35, SIGNALS, 128];
 const RLIMITS = [4, 0, 2, 1, 7, 3, 9], RUSAGE = 144, ITIMERVAL = 32;
 /** struct utsname's fields (Linux's, 65 bytes each) and struct pp_utsname's. */
 const UTS_FIELDS = 5, UTS_LINUX = 65, UTS_FIELD = 256;
-/** struct pp_action's op that opens a path, the last op, and the flag that makes a file (PP_CREATE). */
-const ACTION_OPEN = 3, ACTIONS = 4, OPEN_CREATE = 4;
+/** struct pp_action's op that opens a path, the last op, and the open flag that makes a file (PP_CREATE, PF_CREATE). */
+const ACTION_OPEN = 3, ACTIONS = 4, OPEN_CREATE = 4, OPEN_NONBLOCK = 256;
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 /** Those the terminal module's look at. */
@@ -577,10 +575,16 @@ function timevals(b: Uint8Array): [bigint, bigint] {
 	return [us(0), us(16)];
 }
 
-/** struct pp_action's open flags (1 read, 2 write, 4 create, 8 exclusive, 16 truncate, 32 append) as Linux's; undefined if they are none, or together what POSIX leaves undefined (8 without 4, 16 without 2). */
+/**
+ * The open flags of struct pp_action and pf_open() (1 read, 2 write, and these)
+ * as arm64's, which SYS_openat and kwwasi's file actions take.
+ */
+const OPEN_FLAGS = [[4, O_CREAT], [8, O_EXCL], [16, O_TRUNC], [32, O_APPEND], [64, ARM64_O_DIRECTORY], [128, ARM64_O_NOFOLLOW], [256, O_NONBLOCK], [1024, 0x1000], [2048, 0x101000], [4096, O_NOCTTY]] as const;
+const OPEN_ALL = OPEN_FLAGS.reduce((all, [f]) => all | f, 3);
+/** Undefined if `f` has another, no access, or together what POSIX leaves undefined (8 without 4, 16 without 2, 4 with 64). */
 function openFlags(f: number): number | undefined {
-	if (!(f & 3) || f & ~63 || (f & 8 && !(f & 4)) || (f & 16 && !(f & 2))) return undefined;
-	return ((f & 3) === 3 ? O_RDWR : f & 2 ? O_WRONLY : 0) | (f & 4 ? O_CREAT : 0) | (f & 8 ? O_EXCL : 0) | (f & 16 ? O_TRUNC : 0) | (f & 32 ? O_APPEND : 0);
+	if (!(f & 3) || f & ~OPEN_ALL || (f & 8 && !(f & 4)) || (f & 16 && !(f & 2)) || (f & 4 && f & 64)) return undefined;
+	return OPEN_FLAGS.reduce((fl, [bit, linux]) => f & bit ? fl | linux : fl, (f & 3) === 3 ? O_RDWR : f & 2 ? O_WRONLY : 0);
 }
 
 /** What the owner sends a program's worker (structured-cloneable). */
@@ -1263,23 +1267,18 @@ class Program {
 			for (const v of a) req.u32(v);
 			return this.#simple(R_SETIDS, req);
 		};
-		/**
-		 * A result struct that may grow (the header's conventions): what fits
-		 * into `size` bytes at `out` of the one that `fill` writes, `n` bytes, the
-		 * rest of them 0, and `n` at `known`.
-		 */
-		const struct = (out: number, size: number, known: number, n: number, call: () => Maybe<Reply> | number, fill: (r: Reply, dv: DataView, b: Uint8Array) => void): Maybe<number> => {
-			out >>>= 0, size >>>= 0, known >>>= 0;
-			if (!this.#inside(out, size) || !this.#inside(known, 4)) return E.FAULT;
-			const got = call();
-			return typeof got === "number" ? got : then(got, (r) => {
-				if (r.err) return r.err;
-				const b = new Uint8Array(n);
-				fill(r, new DataView(b.buffer), b);
-				this.#u8.fill(0, out, out + size).set(b.subarray(0, size), out);
-				return u32(known, n);
+		/** #grown() of the `n` bytes that `fill` writes from `call`'s reply. */
+		const struct = (out: number, size: number, known: number, n: number, call: () => Maybe<Reply> | number, fill: (r: Reply, dv: DataView, b: Uint8Array) => void): Maybe<number> =>
+			this.#grown(out, size, known, () => {
+				const got = call();
+				return typeof got === "number" ? got : then(got, (r) => {
+					if (r.err) return r.err;
+					const b = new Uint8Array(n);
+					fill(r, new DataView(b.buffer), b);
+					return b;
+				});
 			});
-		};
+
 		/** A path of the program's for `call`. */
 		const named = (ptr: number, call: (path: Uint8Array) => Maybe<number>) => {
 			const s = this.#cstr(ptr >>>= 0, PATH_MAX);
@@ -1450,7 +1449,7 @@ class Program {
 			}),
 			// (i32 fds[2], u32 flags: 1 non-blocking): the reading and the writing end
 			pipe: (out: number, flags: number) => result(out >>>= 0, 8,
-				() => flags & ~1 ? E.INVAL : this.#sys(SYS_pipe2, [[OUT, 8], O_CLOEXEC | (flags ? O_NONBLOCK : 0)]), (r) => {
+				() => flags & ~OPEN_NONBLOCK ? E.INVAL : this.#sys(SYS_pipe2, [[OUT, 8], O_CLOEXEC | (flags ? O_NONBLOCK : 0)]), (r) => {
 					this.#u8.set(r.data.subarray(12, 20), out);
 					return E.SUCCESS;
 				}),
@@ -1620,13 +1619,12 @@ class Program {
 					return E.SUCCESS;
 				}));
 			},
-			// (i32 dirfd, path, u32 flags, u32 mode, i32 *fd): the first six flags are PP_OPEN's, the others OPEN_MORE's. Close-on-exec, as path_open's.
+			// (i32 dirfd, path, u32 flags, u32 mode, i32 *fd): the flags are PP_OPEN's too (openFlags()). Close-on-exec, as path_open's.
 			open: (dirfd: number, path: number, flags: number, mode: number, out: number) => {
 				if (!this.#inside(out >>>= 0, 4)) return E.FAULT;
-				const more = OPEN_MORE.reduce((m, [f]) => m | f, 0), base = flags & ~(63 | more) ? undefined : openFlags(flags & 63), create = flags & 4;
-				const valid = base !== undefined && !(create && (flags & 64 || mode & ~0o777));
-				const fl = OPEN_MORE.reduce((fl, [f, linux]) => flags & f ? fl | linux : fl, base! | O_CLOEXEC);
-				return at(dirfd, path, valid, (dir, p) => u32(out, this.#sys(SYS_openat, [dir, [IN, p.length], fl, create ? mode : 0], [p])));
+				const fl = openFlags(flags), create = flags & OPEN_CREATE;
+				return at(dirfd, path, fl !== undefined && !(create && mode & ~0o777), (dir, p) =>
+					u32(out, this.#sys(SYS_openat, [dir, [IN, p.length], fl! | O_CLOEXEC, create ? mode : 0], [p])));
 			},
 			// (i32 fd, u32 flags: 1 wait, 2 the open file's, const struct pf_lock *: u32 type, whence, i64 start, len, i32 pid, u32 0, u32 size)
 			lock: (fd: number, flags: number, ptr: number, size: number) => {
@@ -1973,8 +1971,8 @@ class Program {
 	 *
 	 * u32 path, argv, envp (0: the program's own), cwd (0: the same), actions,
 	 * n_actions, flags (1 $PATH, 2 setsid, 4 setpgroup, 8 uid, 16 gid, 32
-	 * groups, 64 envp's $PATH, 128 umask), pgroup, u64 sigmask, u64 sigdefault,
-	 * u32 uid, gid, groups, n_groups, umask; an action is u32 op, fd, arg,
+	 * groups, 64 envp's $PATH, 128 umask, 256 controlling terminal, 512 foreground), pgroup, u64 sigmask, u64 sigdefault,
+	 * u32 uid, gid, groups, n_groups, umask, tty; an action is u32 op, fd, arg,
 	 * mode, path.
 	 */
 	#launch(ptr: number, out?: number): Maybe<number> {
@@ -2009,7 +2007,7 @@ class Program {
 		vector(u32(1));
 		if (envp) vector(envp);
 		else req.u32(0);
-		let bad = (flags & ~SPAWN_FLAGS) !== 0 || (out === undefined && (flags & SPAWN_GROUP) !== 0) || (umask & ~0o777) !== 0 || ngroups > GROUPS_MAX;
+		let bad = (flags & ~SPAWN_FLAGS) !== 0 || (out === undefined && (flags & SPAWN_JOB) !== 0) || (flags & (SPAWN_SETCTTY | SPAWN_SETSID)) === SPAWN_SETCTTY || (umask & ~0o777) !== 0 || ngroups > GROUPS_MAX;
 		req.u32(nact);
 		for (let i = 0; i < nact && !fault; i++) {
 			const f = (j: number) => dv.getUint32(acts + i * 20 + j * 4, true), op = f(0), open = op === ACTION_OPEN;
@@ -2022,6 +2020,7 @@ class Program {
 		if (fault) return E.FAULT;
 		if (bad) return E.INVAL;
 		if (room - ngroups * 4 <= 0) return E.TOOBIG;
+		if (flags & SPAWN_TTY) req.u32(u32(17));
 		if (flags & SPAWN_IDS) req.u32(u32(12)).u32(u32(13)).u32(ngroups).bytes(this.#bytes(groups, ngroups * 4));
 		return out === undefined ? this.#simple(R_EXEC, req) : this.#scalar(R_SPAWN_PROC, req, out, false);
 	}
