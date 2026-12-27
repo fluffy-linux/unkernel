@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attacks } from "./wasi/attacks.ts";
-import { STARTED } from "./wasi/guest.ts";
+import { LEFT, STARTED } from "./wasi/guest.ts";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance, type Pty } from "../js/node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -96,12 +96,11 @@ async function check(name: string, cmd: string, want: string | RegExp, workers =
 
 interface Left { loaded: number; running: number; fds: number; mappings: number; virtualGiB: number; procs: number; memMiB: number }
 async function left(): Promise<Left> {
-	await sh("echo 3 > /proc/sys/vm/drop_caches");
 	for (let i = 0; i < 5; i++) {
 		(globalThis as { gc?: () => void }).gc?.();
 		await sleep(100);
 	}
-	const g = (await sh("ls -d /proc/[0-9]* | wc -l; awk '/^MemAvailable/ { print $2 }' /proc/meminfo")).stdout.split("\n").map(Number);
+	const g = (await sh(LEFT)).stdout.split("\n").map(Number);
 	if (worker) await sleep(1100); // its stats come once a second
 	const { loaded, running, workers } = vm.stats().wasmPrograms!;
 	return {
@@ -112,14 +111,13 @@ async function left(): Promise<Left> {
 }
 /**
  * Nothing is left of the programs since `before`. Without --expose-gc V8 frees memories when it likes: not checked.
- * Each CPU caches free pages: the guest's free memory dips by a few MiB per CPU after native processes too.
  * gc() reaches this thread only. A program's memory belongs to its worker, whose V8 frees it when it likes while the
  * worker is kept, so there is a ceiling only, which many rounds must stay below: what 200 programs reserve.
  */
 function clean(what: string, before: Left, after: Left) {
 	const gc = !!(globalThis as { gc?: unknown }).gc;
 	const bad = after.loaded || after.running || after.fds > before.fds + 3 || after.procs > before.procs + 3 ||
-		after.memMiB < before.memMiB - 8 * (cpus ?? 1) || (gc && after.virtualGiB > 2500);
+		after.memMiB < before.memMiB - 8 || (gc && after.virtualGiB > 2500);
 	report(`nothing is left after ${what}`, bad && `${JSON.stringify(before)}, then ${JSON.stringify(after)}`);
 	if (!bad) console.log(`     ${JSON.stringify(after)}`);
 }

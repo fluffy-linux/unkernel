@@ -41,9 +41,9 @@ import type { CreateKernelOptions, KernelSnapshot, Pty } from "../js/node.ts";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProgHost } from "../js/core/prog.ts";
-import { num } from "./wasi/attacks.ts";
+import { attacks, num } from "./wasi/attacks.ts";
 import { browser, TRAP } from "./wasi/engines.ts";
-import { STARTED } from "./wasi/guest.ts";
+import { LEFT, STARTED } from "./wasi/guest.ts";
 import { named, preload, Threads, type Thread } from "./wasi/threads.ts";
 
 const worker = process.argv.includes("--worker"), cpus = Number(process.env.UNKERNEL_TEST_CPUS) || 1;
@@ -159,9 +159,8 @@ function mappings(): { large: number; small: number } {
 	}
 	return n;
 }
-/** The guest's processes are without the kernel's workers, which come and go; its free pages with those on the CPUs' own lists. */
 async function left(): Promise<Left> {
-	const g = (await sh("echo 3 > /proc/sys/vm/drop_caches; sleep 0.2; cat /proc/[0-9]*/comm 2> /dev/null | grep -vc '^kworker/'; cat /proc/meminfo /proc/zoneinfo | awk '/^MemFree/ { n += $2 } / count:/ { n += $2 * 4 } END { print n }'")).stdout.split("\n").map(Number);
+	const g = (await sh(LEFT)).stdout.split("\n").map(Number);
 	for (let i = 0; i < 5; i++) {
 		await all.gc();
 		await sleep(100);
@@ -555,6 +554,18 @@ async function limited() {
 	await sh("kill -9 $(cat /tmp/pid)");
 	await settles("... one ends", () => stats().running === 1, stats);
 	await check("... and there is room", "S hello.wasm again", { stdout: HELLO, code: 42 });
+	await sh("killall -9 kwwasi");
+	if (!browser) { // which does not say that a thread goes on
+		// V8 13.6 does not end these before their loop ends by itself (attacks.ts).
+		writeFileSync(path.join(dir, "fill.wasm"), attacks.find((a) => /memory\.fill/.test(a.name))!.module());
+		await sh("cp /mnt/kw/fill.wasm /root/w; for i in 1 2 3 4; do (S fill.wasm) & p=$!; started $p; sleep 0.3; kill -9 $p; wait $p; done 2> /dev/null; true");
+		await fresh();
+		const { workers, idle } = stats();
+		if (workers - idle < 4) console.log(`     this engine ends a thread in memory.fill (${workers - idle} of 4 go on): not checked how many may`);
+		else await check("... but not beside four threads that do not end", "S hello.wasm", { stdout: "", stderr: /./, code: 126 });
+		for (const t = performance.now(); stats().workers > stats().idle && performance.now() - t < 60000;) await sleep(100);
+		await check("... until they do", "S hello.wasm again", { stdout: HELLO, code: 42 });
+	}
 	await vm.stop();
 }
 

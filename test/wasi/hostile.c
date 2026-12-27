@@ -369,9 +369,6 @@ static int loop(const char *what)
 {
 	u32 n, size;
 
-	/* The fuel (js/core/prog-preempt.ts) is what lasts for code as fast as this. */
-	for (u32 i = 0; i < 100000000; i++)
-		__asm__ volatile("" : "+r"(i));
 	environ_sizes_get(P(&n), P(&size));
 	u32 ptrs = P(malloc(n * 4 + 4)), strings = P(malloc(size + 1));
 	memset(name, 'a', sizeof(name));

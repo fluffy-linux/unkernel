@@ -37,3 +37,9 @@ export const STARTED = `
 		done
 	}
 `;
+
+/**
+ * The guest's processes, without the kernel's workers, which come and go; and its free memory (KiB), with the pages on
+ * the CPUs' own lists, which hold up to 150 MiB for a while and which MemAvailable leaves out.
+ */
+export const LEFT = "echo 3 > /proc/sys/vm/drop_caches; sleep 0.5; cat /proc/[0-9]*/comm 2> /dev/null | grep -vc '^kworker/'; cat /proc/meminfo /proc/zoneinfo | awk '/^MemFree/ { n += $2 } / count:/ { n += $2 * 4 } END { print n }'";
