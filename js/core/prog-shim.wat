@@ -492,6 +492,7 @@
           (then
             (br_if $end (i64.ne (local.get $done) (i64.const 0)))
             (return (call $errno (local.get $r)))))
+        (if (i64.gt_u (local.get $r) (i64.extend_i32_u (local.get $take))) (then (unreachable)))
         (local.set $done (i64.add (local.get $done) (local.get $r)))
         (br_if $end (i64.ne (local.get $r) (i64.extend_i32_u (local.get $take))))
         (br_if $more (i64.lt_u (local.get $done) (local.get $all)))))
