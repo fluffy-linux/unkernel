@@ -7,11 +7,12 @@
  * 64-bit generic ABI (arm64's), not wasi-libc's; errors are negative.
  * Which calls there are, and why not others, is in guest/src/kwwasi.c.
  *
- * Processes and signals are a module of their own, posix-proc.h, which needs
- * no Linux. A program may import either or both, and they share one set of
+ * Processes and signals are a module of their own, posix-proc.h, and file
+ * modes and owners another, posix-fs.h, which need no Linux. A program may
+ * import any of them, and they share one set of
  * descriptors (WASI's: the same numbers) and one state of signals: one that
  * is caught there ends a call that waits here with -EINTR (-4). WASI's paths
- * are from "/" with this module as with that one, whatever the working
+ * are from "/" with this module as with those, whatever the working
  * directory, which is AT_FDCWD (-100) in the calls here.
  *
  * v0 may still change: build a program with the header of the unkernel

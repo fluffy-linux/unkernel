@@ -22,7 +22,8 @@
 // threads, one blocked on stdin beside them, proc_exit and a trap in a
 // thread, kills; on --messages a clean refusal), the process module (posix.c:
 // identity, spawn, wait, kill, signals, pipes, uids, what is refused;
-// posix-threads.zig), the Linux module (linux.c: sockets, the cwd, what is
+// posix-threads.zig), the file module (posix-fs.c: modes, owners, paths, the
+// umask, file systems, FIFOs), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
 // file locks; linux-alone.c: without the process module) and an embedder's import
 // module (extra.c), and that a module is sent only
@@ -65,7 +66,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "linux", "linux-io", "linux-alone", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "linux", "linux-io", "linux-alone", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
 // Two modules of the same size that print different things.
 for (const v of ["A", "B"]) cc("wasm32-wasi", path.join(root, "test/wasi/ver.c"), `ver${v}.wasm`, [`-DVARIANT="${v}"`]);
@@ -79,7 +80,7 @@ for (const t of ["threads", "posix-threads"]) execFileSync(zig, ["build-exe", pa
 	`-femit-bin=${path.join(dir, `${t}.wasm`)}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
-for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-threads", "posix_proc_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
+for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-fs", "posix_fs_v0"], ["posix-threads", "posix_proc_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
 	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, `${f}.wasm`)))).map((i) => i.module);
 	assert.equal([...new Set(mods)].filter((m) => /_v0$/.test(m)).sort().join(" "), want, `${f}.wasm's import modules`);
 }
@@ -174,6 +175,7 @@ try {
 	await socketChecks();
 	await threadChecks();
 	await posixChecks();
+	await posixFsChecks();
 	await linuxChecks();
 	await importChecks();
 	await check("trap", "/root/work/trap.wasm", { stdout: "before trap\n", stderr: /wasm trap: unreachable/, code: 134 });
@@ -693,6 +695,37 @@ async function posixChecks() {
 }
 
 /**
+ * The file module (test/wasi/posix-fs.h, posix-fs.c, which imports nothing
+ * else but WASI): against the guest's own `stat`, and as another user.
+ */
+async function posixFsChecks() {
+	const fs = "/root/work/posix-fs.wasm", d = "/tmp/w/pf";
+	await check("posix-fs: stat is what the guest's stat prints: files, a link, devices, a FIFO, modes, a 9p mount, proc", `set -e
+		mkdir ${d} && cd ${d} && echo data > f && chown 12:34 f && ln f hard && ln -s f l && mkfifo p && mkdir s && chmod 1777 s && cp f g && chmod 6711 g
+		touch -d '2001-02-03 04:05:06' old
+		set -- f hard l p s g old / /etc/alpine-release /bin/busybox /dev/null /dev/console /proc/version /mnt/kw /mnt/kw/hello.wasm
+		stat -c '%n %d %i %f %h %u %g %s %b %o %X %Y %Z' "$@" > ../pf.want; ${fs} stat "$@" > ../pf.got
+		diff ../pf.want ../pf.got; wc -l < ../pf.got; cd /; rm -r ${d}`, { stdout: "15\n", stderr: /^$/, code: 0 });
+	await check("posix-fs: paths from a descriptor, the preopen, the working directory and /; links", `set -e
+		mkdir -p ${d}/sub && cd ${d}/sub && echo x > f && ln -s f link && ln -s nowhere broken && ln -s loop loop && ln -s sub ../dirlink
+		KWWASI_CWD=cwd ${fs} paths; cd /; rm -r ${d}`, { stdout: "paths ok\n", stderr: /^$/, code: 0 });
+	await check("posix-fs: umask, chmod, chown, mkfifo, times, a device, a pipe",
+		`mkdir ${d} && touch -d @-100 ${d}/old && umask 022 && echo | ${fs} modes; rc=$?; stat -c '%n %a %u %g %F' ${d}/f ${d}/l ${d}/p; rm -r ${d}; exit $rc`,
+		{ stdout: `modes ok\n${d}/f 0 4000000000 5 regular file\n${d}/l 777 7 8 symbolic link\n${d}/p 640 0 0 fifo\n`, code: 0 });
+	await check("posix-fs: another user's rights", `set -e
+		mkdir -p ${d}/priv /tmp/w/pfu && chown nobody:nobody /tmp/w/pfu && touch ${d}/priv/x ${d}/f ${d}/open && chmod 700 ${d}/priv && chmod 600 ${d}/f && chmod 644 ${d}/open
+		cp ${fs} /tmp/w/ && su nobody -s /bin/sh -c "/tmp/w/posix-fs.wasm user"; rm -r ${d} /tmp/w/pfu`, { stdout: "user ok\n", code: 0 });
+	await check("posix-fs: access for the real user, or the effective one",
+		`touch /tmp/w/rootfile && chmod 600 /tmp/w/rootfile && /root/work/sockclient /tmp/w/posix-fs.wasm realuid /tmp/w/rootfile`, { stdout: "real ok\n", code: 0 });
+	await check("posix-fs: statvfs is what stat -f prints; read-only, nosuid", `set -e
+		mkdir -p ${d}/m && mount -t tmpfs -o ro,nosuid,size=64k none ${d}/m
+		for p in / ${d}/m /mnt/kw; do ${fs} statvfs $p > ../pf.got || { cat ../pf.got; exit 1; }; cut -d' ' -f1-7 ../pf.got > ../pf.a; cut -d' ' -f8- -s ../pf.got
+			stat -f -c '%s %S %b %f %a %c %l' $p > ../pf.b; diff ../pf.a ../pf.b; done; umount ${d}/m; rm -r ${d} ../pf.*`.replaceAll("../pf", "/tmp/w/pf"),
+	{ stdout: /^\n?ro nosuid\nro\n$/, code: 0 });
+	await check("posix-fs: pointers, flags, modes and descriptors that do not fit", `umask 022; cd / && timeout -s KILL 30 ${fs} refused`, { stdout: "refused ok\n", code: 0 });
+}
+
+/**
  * The Linux module (test/wasi/unkernel-linux.h, linux.c, linux-io.c, with the
  * process module's children and signals; linux-alone.c without): sockets, the
  * cwd and what is refused.
@@ -747,7 +780,7 @@ async function importChecks() {
 	await check("... one that does not load", "/root/work/extra.wasm", { stdout: "", stderr: /missing\.mjs/, code: 126 });
 	await reserve();
 	assert.throws(() => serve(vm, { imports: { wasi_snapshot_preview1: url("host.mjs") } }), /the host's own/);
-	assert.throws(() => serve(vm, { imports: { posix_proc_v0: url("host.mjs") } }), /the host's own/);
+	for (const m of ["posix_proc_v0", "posix_fs_v0"]) assert.throws(() => serve(vm, { imports: { [m]: url("host.mjs") } }), /the host's own/);
 }
 
 /** The Linux module's descriptor calls (linux-io.c), by the module's own checks. */

@@ -28,8 +28,8 @@
 // the owner's, not the kernel worker's, because the connection is here: a
 // request crosses one thread boundary, not two.
 //
-// Imports: WASI preview 1 and 0, the process module and the Linux module
-// (POSIX_MODULE: processes, signals and pipes; LINUX_MODULE: system calls of
+// Imports: WASI preview 1 and 0, the process, file and Linux modules
+// (POSIX_MODULE: processes, signals and pipes; POSIX_FS_MODULE: file modes, owners and FIFOs; LINUX_MODULE: system calls of
 // the guest; kwwasi.c's top), the embedder's (WasiExecOptions.imports), and for wasi-threads
 // wasi.thread-spawn and env.memory. A shared env.memory is made here, with
 // the limits read from the module's import section (importedMemory();

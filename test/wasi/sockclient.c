@@ -8,6 +8,9 @@
 //   sockclient PORT udp TEXT    send TEXT as a datagram, print the answer
 //   sockclient PROG filter ARG  run PROG ARG with a UDP socket on stdin that has
 //                               a classic BPF filter of 64 instructions
+//   sockclient PROG realuid ARG run "PROG real ARG" with the real uid 1000 and
+//                               this one's effective uid (root's)
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -42,6 +45,11 @@ int main(int argc, char **argv)
 		if (setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &fp, sizeof(fp)) || dup2(s, 0) < 0)
 			return 1;
 		execl(argv[1], argv[1], argv[3], NULL);
+		return 1;
+	}
+	if (!strcmp(argv[2], "realuid")) {
+		if (!setresuid(1000, -1, -1))
+			execl(argv[1], argv[1], "real", argv[3], NULL);
 		return 1;
 	}
 	a.sin_port = htons(atoi(argv[1]));

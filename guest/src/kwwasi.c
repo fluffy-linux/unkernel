@@ -80,22 +80,24 @@
  * thread-local, so a program without threads pays nothing for them: no
  * locks and no other system calls.
  *
- * The process module and the Linux module: preview 1 cannot spawn, signal or
- * make a socket, and tells neither the cwd nor a pid. A program can import
- * two modules for that, either or both:
+ * The process, file and Linux modules: preview 1 cannot spawn, signal, change
+ * a mode or make a socket, and tells neither the cwd nor a pid. A program can
+ * import modules for that, any of them:
  *
  *   posix_proc_v0 (test/wasi/posix-proc.h): processes, signals, pipes, dup
  *   and who the program is, with WASI's errnos and results through pointers.
  *   Nothing in it is Linux's: the host (wasi-program.ts) makes it from the
  *   requests here, and turns errnos and wait statuses into its own.
+ *   posix_fs_v0 (test/wasi/posix-fs.h): file modes, owners, access, the
+ *   umask, file systems and FIFOs, in the same way.
  *   unkernel_linux_v0 (test/wasi/unkernel-linux.h): this kernel's system
  *   calls, with arm64's numbers and structs and negative errnos.
  *
- * For a program that imports any of the two the host sends EXTEND, and then
+ * For a program that imports any of them the host sends EXTEND, and then
  * takes R_SYSCALL, R_HAS_SYSCALL, R_SPAWN_PROC, R_SIGACTION, R_SIGTAKE and
  * R_SIGFD for it: one mode here, one set of descriptors and one state of
- * signals. None of this is there for a program that imports neither. One
- * with the Linux module alone cannot catch a signal, so none of what is
+ * signals. None of this is there for a program that imports none. One
+ * without the process module cannot catch a signal, so none of what is
  * said of those below happens to it.
  *
  * - System calls run here, in this process, which is not the program's
@@ -227,8 +229,8 @@
  *                             program's token (TOKEN bytes)
  *                  3 EXIT     u32 status, then a message for stderr
  *                             (may be empty); the guest exits with status
- *                  8 EXTEND   (empty) the program imports the process module
- *                             or the Linux module (above); before its first
+ *                  8 EXTEND   (empty) the program imports one of the
+ *                             modules above; before its first
  *                             request
  *                  16.. requests, one at a time, each answered by REPLY;
  *                             the ops and their layouts are the R_ values
@@ -2117,7 +2119,7 @@ static int do_sigfd(int *fd)
 	return e;
 }
 
-/* OP_EXTEND: the program imports the process module or the Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
+/* OP_EXTEND: the program imports the process, file or Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
 static void extend(void)
 {
 	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };

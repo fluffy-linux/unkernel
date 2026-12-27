@@ -117,7 +117,7 @@ Open:
   calls, loop, trap, clock and linux, from source, by hand (2026-12-25), not
   posix. No test in the tree does it, and other engines were not tried. A small
   request takes 15-24 µs there on the shared path, 25-36 µs as messages.
-- The process module and the Linux module (js.md, WASI programs): no real
+- The process, file and Linux modules (js.md, WASI programs): no real
   program has been built on them. The Linux one has no sendmmsg, recvmmsg or
   epoll_pwait2, and a wait for a file lock polls.
 - The shared path's spin keeps the program's thread busy up to 200 µs per

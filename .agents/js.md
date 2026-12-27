@@ -1226,9 +1226,9 @@ parts that are easy to get wrong.
   uses std.Thread, with the no_panic handler (the default one does not
   build for threaded wasm32-wasi) and a page-aligned allocator buffer
   (std.Thread aligns relative to its allocation's start).
-- The process module and the Linux module: what preview 1 lacks, as two
-  import modules (`HOST_FUNCTIONS`), of which a program may import either or
-  both; kwwasi.c's top has the design and its reasons. The names have a
+- The process, file and Linux modules: what preview 1 lacks, as
+  import modules (`HOST_FUNCTIONS`), of which a program may import any;
+  kwwasi.c's top has the design and its reasons. The names have a
   version, as preview 1's; `v0` may still change without another name.
   - `posix_proc_v0` (`test/wasi/posix-proc.h` is its specification,
     `Program`'s `#posixCalls()` this side): `start_info` (pid, ppid, uid,
@@ -1246,13 +1246,21 @@ parts that are easy to get wrong.
     the new process's, not a preopen's. `wait`, `kill`, `pipe`, `dup` and
     `dup2` are R_SYSCALLs that the worker makes and whose results it turns
     into the module's.
+  - `posix_fs_v0` (`test/wasi/posix-fs.h` is its specification,
+    `#posixFsCalls()`): `stat` and `fstat` (mode, owner, birth time), `chmod`,
+    `chown`, `access`, `umask`, `statvfs`, `mkfifo`, by the same rule, all as
+    R_SYSCALLs. A path has a dirfd: a descriptor, or PF_CWD (-2, wasi-libc's
+    AT_FDCWD), which becomes Linux's (-100), as does any dirfd of an absolute
+    path. `stat` is statx, whose device numbers are packed as stat() does, so
+    that they equal a filestat's. `statvfs` in a directory opens the path
+    with O_PATH for the call, as statfs() has no dirfd.
   - `unkernel_linux_v0` (`test/wasi/unkernel-linux.h`, `#linuxCalls()`; not
     `unkernel`, the module of the kernel's own host imports): `syscall`
     (arm64 numbers and structs; each argument a number, or an in, out or
     inout buffer), `sendmsg` and `recvmsg` (a wasm32 msghdr with iovecs),
     and `has_syscall` (is a number, for ioctl and fcntl with its command,
     in `rules[]`). Errors are negative Linux errnos.
-  - Importing either sends OP_EXTEND, which turns on one mode in kwwasi:
+  - Importing any of them sends OP_EXTEND, which turns on one mode in kwwasi:
     paths from "/", its requests, SIGCHLD's handler for wait4. Only the
     process module can catch a signal, so only with it is the connection
     read ahead and a sleep a request (below), and only it gets START's ids
@@ -1261,7 +1269,7 @@ parts that are easy to get wrong.
     is done with real pointers into kwwasi's buffers, so each needs a rule
     that says what its arguments are and how large. Add a call with a rule
     there and a check in `test/wasi/linux.c` or `linux-io.c` (`posix.c` has
-    the process module's, and imports no other); one that may
+    the process module's, `posix-fs.c` the file module's, and each imports no other); one that may
     block also needs a case in `do_syscall()` that waits in `wait_fds()`. At
     most 1 MiB of buffers a call, and no pointers inside a struct: sendmsg
     and recvmsg are imports of their own (ENOSYS in `syscall`), whose msghdr
@@ -1274,7 +1282,7 @@ parts that are easy to get wrong.
   - A spawned process's groups, gid and uid are set in posix_spawn's child
     right before the exec, through musl's private `__fn` of the attribute
     (`exec_as()`): check it when the libc kwwasi is built with changes.
-  - Descriptors are WASI's, number for number, in both; kwwasi's own are EBADF.
+  - Descriptors are WASI's, number for number, in all of them; kwwasi's own are EBADF.
     `KWWASI_CWD` does not apply: descriptor 3 is "/" and paths on it are from
     "/"; the program makes relative ones absolute (`chdir()` in wasi-libc to
     start_cwd's first), or in system calls uses AT_FDCWD (-100), the
