@@ -1201,8 +1201,8 @@ class Program {
 	}
 }
 
-/** A program worker and whoever uses it now. */
-interface ProgramWorker {
+/** @internal A program worker and whoever uses it now. */
+export interface ProgramWorker {
 	ep: WasiProgramEndpoint;
 	/** The running program's handlers (undefined while idle). */
 	on: { message(m: WasiFromProgram): void; gone(err?: unknown): void } | undefined;
@@ -1210,20 +1210,21 @@ interface ProgramWorker {
 }
 
 /**
+ * @internal
  * Program workers: a new one per program, or an idle one whose last
  * program ended by itself (proc_exit, return, trap: its stack unwound and
  * its instance is garbage). Up to `max` idle ones are kept, so a program
  * run again does not wait for a worker to start. A worker ended for a
  * kill is terminated, never reused.
  */
-class WorkerPool {
+export class WorkerPool {
 	#spawn: () => WasiProgramEndpoint;
 	#idle: ProgramWorker[] = [];
 	#max: number;
-	#stats: WasiExecStats;
+	#stats: Pick<WasiExecStats, "workers" | "idle">;
 	#closed = false;
 
-	constructor(spawn: () => WasiProgramEndpoint, max: number, stats: WasiExecStats) {
+	constructor(spawn: () => WasiProgramEndpoint, max: number, stats: Pick<WasiExecStats, "workers" | "idle">) {
 		this.#spawn = spawn;
 		this.#max = max;
 		this.#stats = stats;

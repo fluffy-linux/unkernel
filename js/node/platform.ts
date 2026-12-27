@@ -18,6 +18,7 @@ import { nodeDevices } from "./devices.ts";
 import { loadTailscale } from "../core/tailscale-load.ts";
 import { spawnNodeCpu } from "./cpu.ts";
 import { spawnNodeSampler } from "./sampler.ts";
+import { spawnNodeWasi } from "./wasi.ts";
 import { spawnNodeWorker } from "./worker.ts";
 
 /** A file: URL, or a string without a URL scheme (a path). */
@@ -55,6 +56,7 @@ export function nodePlatform(bundledKernel: URL): Platform {
 		readFile: nodeReadFile(fileURLToPath(bundledKernel)),
 		spawnWorker: spawnNodeWorker,
 		spawnCpu: spawnNodeCpu,
+		spawnWasi: spawnNodeWasi,
 		spawnSampler: spawnNodeSampler,
 		absoluteUrl: (src) => pathToFileURL(resolve(src)).href,
 		devices: nodeDevices,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Assembles prog-tramp.wat, prog-enter.wat, prog-fuel.wat and prog-shim.wat with Binaryen's
-// wasm-as and embeds them in prog-shim.ts, so that the SDK runs from source:
+// Assembles prog-tramp.wat, prog-enter.wat, prog-fuel.wat, prog-shim.wat and prog-hop-shim.wat
+// with Binaryen's wasm-as and embeds them in prog-shim.ts, so that the SDK runs from source:
 //
 //   node js/core/prog-shim.build.mjs [--check] [WASM_AS]
 //
@@ -12,6 +12,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { wasiErrno } from "./wasi-common.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -49,19 +50,29 @@ const exportsText = EXPORTS.map((name, slot) => {
 	return `(func (export "${name}") ${type} (call_indirect $t ${type} ${types("param").map((_, i) => `(local.get ${i})`).join(" ")} (i32.const ${slot})))`;
 }).join("\n");
 
+// prog-hop-shim.wat's $wasi_errno: a Linux errno's WASI one, 8 of them in an i64.
+const words = Array.from({ length: 32 }, (_, w) => Array.from({ length: 8 }, (_, i) => BigInt(w || i ? wasiErrno(w * 8 + i) : 0) << BigInt(8 * i)).reduce((a, b) => a | b));
+while (words.at(-1) === words.at(-2)) words.pop(); // the last one is every other's
+const errnos = `(func $wasi_errno (param $e i32) (result i32)
+    (local $w i64)
+    (local.set $w ${words.slice(0, -1).reduceRight((rest, w, i) => `(if (result i64) (i32.eq (i32.shr_u (local.get $e) (i32.const 3)) (i32.const ${i})) (then (i64.const ${w})) (else ${rest}))`, `(i64.const ${words.at(-1)})`)})
+    (i32.wrap_i64 (i64.and (i64.shr_u (local.get $w) (i64.shl (i64.extend_i32_u (i32.and (local.get $e) (i32.const 7))) (i64.const 3))) (i64.const 255))))`;
+
 const dir = mkdtempSync(path.join(tmpdir(), "prog-shim-"));
 function assemble(name) {
 	const wat = readFileSync(path.join(here, name), "utf8").replace(";;@room@", room).replaceAll("@DEPTH@", String(ROOM_DEPTH - 1))
-		.replace(";;@exports@", exportsText).replaceAll("@SLOTS@", String(EXPORTS.length)).replace("@ELEM@", EXPORTS.map((n) => "$" + n).join(" "));
+		.replace(";;@exports@", exportsText).replaceAll("@SLOTS@", String(EXPORTS.length)).replace(";;@errnos@", errnos)
+		// The hop shim's program does not poll: that slot, the last, stays empty.
+		.replace("@ELEM@", EXPORTS.filter((n) => name !== "prog-hop-shim.wat" || n !== "poll").map((n) => "$" + n).join(" "));
 	writeFileSync(path.join(dir, "in.wat"), wat);
 	execFileSync(wasmAs, [path.join(dir, "in.wat"), "--enable-simd", "--enable-mutable-globals", "--enable-bulk-memory",
-		"--enable-multimemory", "--enable-exception-handling", "--enable-reference-types", "-o", path.join(dir, "out.wasm")]);
+		"--enable-multimemory", "--enable-exception-handling", "--enable-reference-types", "--enable-threads", "-o", path.join(dir, "out.wasm")]);
 	const text = readFileSync(path.join(dir, "out.wasm")).toString("base64");
 	return text.replace(/.{1,120}/g, '\n\t"$&" +').replace(/ \+$/, "");
 }
 const out = `// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Generated from prog-tramp.wat, prog-enter.wat, prog-fuel.wat and prog-shim.wat by prog-shim.build.mjs; do not edit.
+// Generated from prog-tramp.wat, prog-enter.wat, prog-fuel.wat, prog-shim.wat and prog-hop-shim.wat by prog-shim.build.mjs; do not edit.
 
 /** @internal What a program imports (prog-tramp.wat), base64. */
 export const progTrampWasm =${assemble("prog-tramp.wat")};
@@ -74,6 +85,9 @@ export const progFuelWasm =${assemble("prog-fuel.wat")};
 
 /** @internal The module between a program and the kernel (prog-shim.wat), base64. */
 export const progShimWasm =${assemble("prog-shim.wat")};
+
+/** @internal The module between a program in a worker and its task (prog-hop-shim.wat), base64. */
+export const progHopShimWasm =${assemble("prog-hop-shim.wat")};
 `;
 rmSync(dir, { recursive: true });
 const file = path.join(here, "prog-shim.ts");

@@ -17,6 +17,7 @@ import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialSta
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
 import { checkProgramsOnce } from "./prog-check.ts";
 import type { ProgStats } from "./prog.ts";
+import type { WasiProgramEndpoint } from "./wasi-program.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
@@ -556,6 +557,8 @@ export interface Platform {
 	spawnWorker?: () => WorkerEndpoint;
 	/** Start a thread running a secondary CPU of an SMP kernel (cpu.ts, runCpu()); without it the kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
+	/** Start a worker for a guest's WebAssembly program (serveWasiProgram(), wasi-program.ts) from the kernel's thread; without it the kernel serves none. */
+	spawnWasi?: () => WasiProgramEndpoint;
 	/** Why spawnCpu cannot work on the kernel's thread (browsers: no cross-origin isolation, a main thread), or undefined. */
 	whyNoCpus?: () => CpuBlocker | undefined;
 	/** A relative kernel or initrd location as an absolute URL, for the worker (Node: a path -> file: URL). */
@@ -1425,6 +1428,7 @@ export async function bootLocalKernel(
 			jit: opts.jit,
 			cpus: opts.cpus,
 			spawnCpu: platform.spawnCpu,
+			spawnWasi: platform.spawnWasi,
 			whyNoCpus: platform.whyNoCpus,
 			consoleRing: opts.consoleRing,
 			flushOutput: opts.flushOutput,

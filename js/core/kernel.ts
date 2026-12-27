@@ -42,6 +42,7 @@ import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJit
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
 import { PROG_COUNTER_WORDS, ProgHost, type TaskStack } from "./prog.ts";
+import type { WasiProgramEndpoint } from "./wasi-program.ts";
 import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
@@ -70,6 +71,8 @@ const IRQ_VSOCK = 6;
 const IRQ_SHM = 7;
 /** A kwprog module was compiled, or could not be (prog.ts). */
 const IRQ_PROG = 15;
+/** A kwprog program in a worker started, ended or has a system call (prog-serve.ts). */
+const IRQ_PROG_CALL = 16;
 /** Park every task and call wasm_snapshot_point (snapshot()). */
 const IRQ_SNAPSHOT = 8;
 /** kwvirtio: used buffers or a config change (virtio.ts). */
@@ -213,6 +216,8 @@ export interface KernelConfig {
 	shm?: boolean;
 	/** Offer kwprog (prog.ts): WebAssembly programs on their task's stack. Default false: no device. */
 	wasmPrograms?: boolean;
+	/** Start a worker for a WebAssembly program whose system calls the kernel does (Platform.spawnWasi, prog-serve.ts); without it there are none. */
+	spawnWasi?: () => WasiProgramEndpoint;
 	/**
 	 * Offer a virtio-gpu device (kwvirtio, virtio-gpu.ts): the guest's
 	 * /dev/dri/card0 (driver virtio_gpu, 2D KMS), whose scanout the display
@@ -608,6 +613,7 @@ export class Kernel {
 				return !!ep;
 			},
 			others: () => this.progCounters,
+			spawnWasi: opts.spawnWasi, raiseCall: () => this.raiseIrq(IRQ_PROG_CALL),
 		});
 		this.virtio = new VirtioHost({ memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VIRTIO), log: this.log });
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });
@@ -622,6 +628,7 @@ export class Kernel {
 		void this.exited.then(() => {
 			this.vsock.close();
 			this.shm.close();
+			this.prog.server.close();
 			for (const c of this.secondaries) c.terminate();
 			for (const c of this.standby.values()) c.ep.terminate();
 			this.standby.clear();

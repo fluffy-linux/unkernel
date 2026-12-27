@@ -25,21 +25,24 @@
 // error for the kernel to return; the carrier in the guest then runs the
 // program through wasi-exec.ts, which also has the messages about it.
 //
+// Programs for KWPROG_IOC_SERVE are not made preemptible, and run in workers
+// (prog-serve.ts); their modules come the same way.
+//
 // A trap in the program unwinds the task's stack down to the kernel's entry
 // (ret_from_fork, a promising export), whose promise then rejects:
 // stackEnded() tells the program's end apart from a kernel's trap.
 
+import { ARGS_HEADER, ProgServer, SCRATCH_MIN } from "./prog-serve.ts";
 import { compilePreemptible, ENTRY_EXPORT, REFUEL_EXPORT } from "./prog-preempt.ts";
 import { progEnterWasm, progFuelWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
 import type { CpuDown } from "./cpu.ts";
 import { type Compiled, importedMemory, ModuleCache } from "./wasi-exec.ts";
-import { endedBy, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-program.ts";
+import { endedBy, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-common.ts";
+import type { WasiProgramEndpoint } from "./wasi-program.ts";
 import { yieldToEventLoop } from "./wasi.ts";
 
 const ENOENT = -2, ENOEXEC = -8, EAGAIN = -11, ENOMEM = -12, EFAULT = -14, ENODEV = -19, EINVAL = -22, EINPROGRESS = -115;
 const WASI_ENOSYS = 52;
-/** struct kwprog_args, and KWPROG_SCRATCH_MIN (uapi/linux/kwprog.h). */
-const ARGS_HEADER = 32, SCRATCH_MIN = 65536;
 /** struct kw_prog_identity, and what follows a chunk (kwprog.c). */
 const IDENTITY = 40, MORE = 1, LAST_SAME = 2;
 /** At most this much of a trap's message, name included (bytes). */
@@ -76,6 +79,8 @@ interface Loaded {
 	sent?: boolean;
 	compiled?: Compiled;
 	status: number;
+	/** For a worker: compiled as it is. */
+	plain?: boolean;
 	/** The secondary CPUs whose hosts were given it. */
 	sentTo: Set<number>;
 	/** The module file's identity, when that is settled. */
@@ -92,6 +97,10 @@ export interface ProgStats {
 	cached: number;
 	/** Wasm stacks of the kernel's tasks, of all CPUs. */
 	stacks: number;
+	/** Programs that run in workers while their task does their system calls, and the workers: all, and those without a program. */
+	serving: number;
+	workers: number;
+	idle: number;
 }
 
 /** ProgRunner.counters: words, on a SharedArrayBuffer for a secondary CPU. */
@@ -347,6 +356,10 @@ export interface ProgHostOptions extends ProgRunnerOptions {
 	send: (cpu: number, msg: CpuDown) => boolean;
 	/** The secondary CPUs' counters. */
 	others: () => Iterable<Int32Array>;
+	/** Start a worker running serveWasiProgram(); without it no program is served. */
+	spawnWasi?: () => WasiProgramEndpoint;
+	/** Raise WASM_IRQ_PROG_CALL. */
+	raiseCall?: () => void;
 }
 
 /** CPU 0's host: the device and the modules, and the programs that run on CPU 0. */
@@ -357,6 +370,11 @@ export class ProgHost {
 	#counts = { cached: 0 };
 	/** Compiled code takes several times its module's size. */
 	#cache = new ModuleCache(16, 128 << 20, this.#counts, compileProgram);
+	#plainCounts = { cached: 0 };
+	/** The modules for workers. */
+	#plainCache = new ModuleCache(16, 128 << 20, this.#plainCounts);
+	/** The programs in workers. */
+	readonly server: ProgServer;
 	/**
 	 * The compilations, those of modules up to SMALL_MODULE and the others, each kind one after another:
 	 * one needs several times its module's size meanwhile, and 128 at once had turns of 0.8 s.
@@ -368,7 +386,9 @@ export class ProgHost {
 
 	constructor(opts: ProgHostOptions) {
 		this.#opts = opts;
-		this.#runner = new ProgRunner({ ...opts, compiled: (id) => this.#progs.get(id)?.compiled });
+		const compiled = (id: number) => this.#progs.get(id)?.compiled;
+		this.#runner = new ProgRunner({ ...opts, compiled });
+		this.server = new ProgServer({ memory: opts.memory, log: opts.log, spawn: opts.spawnWasi, compiled, raise: () => opts.raiseCall?.() });
 	}
 
 	/** ProgRunner's, for CPU 0. */
@@ -390,6 +410,11 @@ export class ProgHost {
 				this.#opts.log("[prog] WebAssembly programs need a kernel with a 32-bit memory; not offered");
 				return ENODEV;
 			},
+			wasm_prog_plain: (id: number): number => {
+				if (!this.server.available) return ENODEV;
+				this.#program(id).plain = true;
+				return 0;
+			},
 			wasm_prog_lookup: (id: number, ident: bigint): number => this.#lookup(id, Number(ident)),
 			wasm_prog_compile: (id: number, ptr: bigint, len: bigint, more: number): number => this.#compile(id, Number(ptr), Number(len), more),
 			wasm_prog_status: (id: number): number => this.#progs.get(id)?.status ?? ENOENT,
@@ -404,6 +429,7 @@ export class ProgHost {
 				for (const cpu of p.sentTo) this.#opts.send(cpu, { t: "prog-free", id });
 			},
 			...this.#runner.imports(),
+			...this.server.imports(),
 		};
 	}
 
@@ -420,7 +446,7 @@ export class ProgHost {
 	get stats(): ProgStats {
 		const all = [this.#runner.counters, ...this.#opts.others()];
 		const sum = (word: number) => all.reduce((n, c) => n + Atomics.load(c, word), 0);
-		return { loaded: this.#progs.size, attached: sum(ATTACHED), received: this.#received, cached: this.#counts.cached, stacks: sum(STACKS) };
+		return { loaded: this.#progs.size, attached: sum(ATTACHED), received: this.#received, cached: this.#counts.cached + this.#plainCounts.cached, stacks: sum(STACKS), serving: this.server.serving, ...this.server.workers };
 	}
 
 	#send(id: number, cpu: number): number {
@@ -443,10 +469,14 @@ export class ProgHost {
 		return p;
 	}
 
+	#cacheOf(p: Loaded): ModuleCache {
+		return p.plain ? this.#plainCache : this.#cache;
+	}
+
 	#lookup(id: number, ptr: number): number {
 		const p = this.#program(id);
 		p.identity = new Uint8Array(this.#opts.memory().buffer, ptr, IDENTITY).join();
-		p.compiled = this.#cache.lookup(p.identity);
+		p.compiled = this.#cacheOf(p).lookup(p.identity);
 		if (!p.compiled) return ENOENT;
 		p.sent = true;
 		p.status = 0;
@@ -491,7 +521,7 @@ export class ProgHost {
 
 	#refuse(p: Loaded, why: unknown): void {
 		p.status = ENOEXEC;
-		this.#opts.log(`[prog] not a program for a task's stack: ${why}`);
+		this.#opts.log(`[prog] not a program for ${p.plain ? "the kernel to serve" : "a task's stack"}: ${why}`);
 	}
 
 	/** Compile what came for `p`, `size` bytes; `same`: they are its identity's. */
@@ -502,12 +532,12 @@ export class ProgHost {
 			bytes.set(chunk, at);
 			at += chunk.length;
 		}
-		const { key, module } = await this.#cache.compile(bytes);
+		const { key, module } = await this.#cacheOf(p).compile(bytes);
 		const compiled = await module, unfit = this.#unfit(compiled);
 		if (unfit) throw new Error(unfit);
 		p.compiled = compiled;
 		p.status = 0;
-		if (same && p.identity !== undefined) this.#cache.remember(p.identity, key);
+		if (same && p.identity !== undefined) this.#cacheOf(p).remember(p.identity, key);
 	}
 
 	/** Why a module cannot run here (it may as one of kwwasi's), or undefined. */

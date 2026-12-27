@@ -62,7 +62,15 @@
 // instantiation end with an "exit" message; the stack has unwound and the
 // instance is garbage then, so the owner may keep the worker for its next
 // program (wasi-exec.ts, WorkerPool).
+//
+// A "start-direct" message brings a program whose calls the kernel does
+// itself, without kwwasi or this file's WASI: prog-worker.ts.
 // Universal: no node: imports, no DOM.
+
+import { type DirectStart, runDirect } from "./prog-worker.ts";
+import { endedBy, threadCpuUs, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-common.ts";
+
+export { endedBy, WASI_MEMORY, WASI_MODULES, wasiErrno };
 
 /** @internal kwwasi.c's protocol version and the frames the owner handles. */
 export const WASI_PROTOCOL_VERSION = 4;
@@ -112,14 +120,11 @@ const R_SIGACTION = 47;
 const R_SIGTAKE = 48;
 const R_SIGFD = 49;
 
-/** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
-export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
 /**
  * @internal wasi-threads: a module imports this function and a shared
  * memory (WASI_MEMORY), and exports `wasi_thread_start(tid, start_arg)`.
  */
 export const WASI_THREAD_SPAWN = { module: "wasi", name: "thread-spawn" } as const;
-export const WASI_MEMORY = { module: "env", name: "memory" } as const;
 /**
  * @internal The Linux module: system calls, processes and signals of the
  * guest, for a program that imports it (Program's #linuxCalls(); the C
@@ -242,25 +247,6 @@ export interface ProgramClock {
 	mono: bigint;
 	start: bigint;
 }
-/**
- * This thread's CPU time (us), where the engine tells it: Node's
- * process.threadCpuUsage() (getrusage(RUSAGE_THREAD), so in a worker its
- * own thread's). Browsers have none.
- */
-const threadCpuUs: (() => number) | undefined = (() => {
-	const p = (globalThis as { process?: { threadCpuUsage?: () => { user: number; system: number } } }).process;
-	const f = p?.threadCpuUsage;
-	if (typeof f !== "function") return undefined;
-	try {
-		f.call(p);
-	} catch {
-		return undefined;
-	}
-	return () => {
-		const u = f.call(p);
-		return u.user + u.system;
-	};
-})();
 let nowResNs: bigint | undefined;
 /**
  * The realtime and monotonic clocks' resolution: the step performance.now()
@@ -310,26 +296,6 @@ const AT_SYMLINK_FOLLOW = 0x400;
 const E = {
 	SUCCESS: 0, BADF: 8, FAULT: 21, INVAL: 28, IO: 29, NAMETOOLONG: 37, NOSYS: 52, NOTSUP: 58,
 } as const;
-// Linux errno (asm-generic, which arm64 uses) -> WASI errno. One with no
-// WASI counterpart (ENOTBLK, ENODATA, EREMOTEIO, ...) is EIO.
-const LINUX_TO_WASI: Record<number, number> = {
-	1: 63, 2: 44, 3: 71, 4: 27, 5: 29, 6: 60, 7: 1, 8: 45, 9: 8, 10: 12, 11: 6, 12: 48, 13: 2, 14: 21,
-	16: 10, 17: 20, 18: 75, 19: 43, 20: 54, 21: 31, 22: 28, 23: 41, 24: 33, 25: 59, 26: 74, 27: 22,
-	28: 51, 29: 70, 30: 69, 31: 34, 32: 64, 33: 18, 34: 68, 35: 16, 36: 37, 37: 46, 38: 52, 39: 55,
-	40: 32, 42: 49, 43: 24, 61: 29, 67: 47, 71: 65, 72: 36, 74: 9, 75: 61, 84: 25, 88: 57, 89: 17,
-	90: 35, 91: 67, 92: 50, 93: 66, 94: 58, 95: 58, 97: 5, 98: 3, 99: 4, 100: 38, 101: 40, 102: 39,
-	103: 13, 104: 15, 105: 42, 106: 30, 107: 53, 110: 73, 111: 14, 112: 23, 113: 23, 114: 7, 115: 26,
-	116: 72, 122: 19, 125: 11, 130: 62, 131: 56,
-};
-/**
- * @internal What ended a program that did not exit, for its stderr: the
- * engine's words, without JavaScriptCore's "(evaluating '…')", which is a
- * line of this SDK's.
- */
-export const endedBy = (e: unknown): string =>
-	(e instanceof WebAssembly.RuntimeError ? "wasm trap: " : "") + `${(e as Error)?.message ?? e}`.replace(/ \(evaluating '[^]*'\)$/, "");
-/** @internal A Linux errno as WASI's. */
-export const wasiErrno = (linux: number): number => LINUX_TO_WASI[linux] ?? E.IO;
 
 // WASI file types.
 const FT_UNKNOWN = 0;
@@ -455,6 +421,8 @@ export type WasiToProgram =
 		/** The embedder's import modules that this one imports (WasiExecOptions.imports): the URL of each. */
 		imports?: Record<string, string>;
 	}
+	/** Run this program, whose calls go to the kernel (prog.ts). */
+	| DirectStart
 	/** kwwasi's REPLY to the last request: i32 Linux errno, then the result. */
 	| { t: "reply"; body: Uint8Array };
 
@@ -523,6 +491,8 @@ export function serveWasiProgram(port: WasiProgramPort): void {
 			void p.run(msg).finally(() => {
 				if (prog === p) prog = undefined;
 			});
+		} else if (msg.t === "start-direct" && !prog) {
+			runDirect(msg, (m) => port.post({ t: "log", msg: m }));
 		} else if (msg.t === "reply") {
 			prog?.reply(msg.body);
 		}
