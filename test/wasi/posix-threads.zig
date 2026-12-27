@@ -28,20 +28,23 @@ const Spawn = extern struct {
     pad: u32 = 0,
 };
 const Action = extern struct { op: u32, fd: u32, arg: u32, mode: u32 = 0, path: [*:0]const u8 };
-const Status = extern struct { pid: i32 = -1, state: u32 = 0, value: u32 = 0 };
+const Status = extern struct { pid: i32 = -1, state: u32 = 0, value: u32 = 0, detail: u32 = 0, user: u64 = 0, system: u64 = 0 };
+const Info = extern struct { signal: u32 = 0, code: u32 = 0, pid: i32 = 0, uid: u32 = 0, value: i32 = 0 };
 const posix = struct {
     extern "posix_proc_v0" fn start_info(info: *[12]u32, size: u32, known: *u32) i32;
     extern "posix_proc_v0" fn spawn(sp: *const Spawn, pid: *i32) i32;
     extern "posix_proc_v0" fn exec(sp: *const Spawn) i32;
-    extern "posix_proc_v0" fn getids(ids: *[6]u32) i32;
+    extern "posix_proc_v0" fn getids(ids: *[6]u32, size: u32, known: *u32) i32;
     extern "posix_proc_v0" fn setresuid(real: u32, effective: u32, saved: u32) i32;
     extern "posix_proc_v0" fn setuid(uid: u32) i32;
 
-    extern "posix_proc_v0" fn wait(pid: i32, flags: u32, status: *Status) i32;
+    extern "posix_proc_v0" fn wait(pid: i32, flags: u32, status: *Status, size: u32, known: *u32) i32;
     extern "posix_proc_v0" fn kill(pid: i32, sig: u32) i32;
     extern "posix_proc_v0" fn sigaction(sig: u32, how: u32) i32;
     extern "posix_proc_v0" fn sigtake(mask: u64, taken: *u64) i32;
     extern "posix_proc_v0" fn sigfd(fd: *i32) i32;
+    extern "posix_proc_v0" fn sigqueue(pid: i32, sig: u32, value: i32) i32;
+    extern "posix_proc_v0" fn sigwait(mask: u64, timeout: u64, info: *Info, size: u32, known: *u32) i32;
 };
 const FileStat = extern struct { words: [12]u64 = @splat(0) };
 const Termios = extern struct { bytes: [36]u8 = @splat(0) };
@@ -53,6 +56,7 @@ const tty = struct {
 };
 const wasi = std.os.wasi;
 const usr1 = 10;
+const rt = 40;
 const keep: u32 = 0xffffffff;
 
 fn take(mask: u64) u64 {
@@ -78,7 +82,8 @@ var pid: i32 = 0;
 
 fn waiter() void {
     var st: Status = .{};
-    const ok = posix.wait(pid, 0, &st) == 0 and st.pid == pid and st.state == 1 and st.value == 5;
+    var known: u32 = 0;
+    const ok = posix.wait(pid, 0, &st, @sizeOf(Status), &known) == 0 and st.pid == pid and st.state == 1 and st.value == 5;
     reaped.store(if (ok) 1 else 2, .release);
 }
 
@@ -89,6 +94,17 @@ var sigfd: i32 = 0;
 fn watcher() void {
     const sub: wasi.subscription_t = .{ .userdata = 0, .u = .{ .tag = .FD_READ, .u = .{ .fd_read = .{ .fd = sigfd } } } };
     if (poll(sub) == .SUCCESS) taken.store(@truncate(take(1 << (usr1 - 1))), .release);
+}
+
+/// Waits for a signal with its number, in a thread; the main one sends it, and takes what this leaves.
+fn queued() void {
+    var si: Info = .{};
+    var known: u32 = 0;
+    for (0..50) |i| {
+        if (posix.sigwait(1 << (rt - 1), 20 * std.time.ns_per_s, &si, @sizeOf(Info), &known) != 0 or si.value != i) return taken.store(1, .release);
+    }
+    if (posix.sigwait(1 << (rt - 1), 30 * std.time.ns_per_ms, &si, @sizeOf(Info), &known) != 6) return taken.store(2, .release);
+    taken.store(50, .release);
 }
 
 var pid_text: [16]u8 = undefined;
@@ -114,8 +130,9 @@ fn opener() void {
     while (go.load(.acquire) == 0) _ = poll(.{ .userdata = 0, .u = .{ .tag = .CLOCK, .u = .{ .clock = clock } } });
     var fd: wasi.fd_t = -1;
     var ids: [6]u32 = undefined;
+    var known: u32 = 0;
     const e = wasi.path_open(3, .{ .SYMLINK_FOLLOW = true }, "etc/shadow", 10, .{}, .{ .FD_READ = true }, .{}, .{}, &fd);
-    if (posix.getids(&ids) != 0 or ids[0] != 65534 or ids[1] != 65534 or ids[2] != 65534) opened.store(3, .release) else opened.store(if (e == .ACCES) 1 else 2, .release);
+    if (posix.getids(&ids, 24, &known) != 0 or ids[0] != 65534 or ids[1] != 65534 or ids[2] != 65534) opened.store(3, .release) else opened.store(if (e == .ACCES) 1 else 2, .release);
 }
 
 const paths = [_][*:0]const u8{ "/etc/hostname", "/bin/busybox", "/dev/null", "/tmp", "/none" };
@@ -174,6 +191,11 @@ pub fn main() void {
     w.join();
     if (taken.load(.acquire) != 1 << (usr1 - 1)) return write("the thread did not see SIGUSR1\n");
     if (reaped.load(.acquire) != 1) return write("wait failed\n");
+    if (posix.sigaction(rt, 2) != 0) return write("no real-time signal\n");
+    const q = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, queued, .{}) catch return write("no waiting thread\n");
+    for (0..50) |i| if (posix.sigqueue(@intCast(info[0]), rt, @intCast(i)) != 0) return write("sigqueue failed\n");
+    q.join();
+    if (taken.load(.acquire) != 50) return write("the thread did not get the queued signals\n");
     // The pid in decimal, with a NUL after it.
     var rest = info[0];
     var digits: usize = 1;

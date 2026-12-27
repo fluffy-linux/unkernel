@@ -85,7 +85,7 @@
  * the cwd nor a pid. A program can import modules for that, any of them:
  *
  *   posix_proc_v0 (test/wasi/posix-proc.h): processes, signals, pipes, dup,
- *   and who the program is and becomes, with WASI's errnos and results through pointers.
+ *   its signals, limits, cwd, and who the program is and becomes, with WASI's errnos and results through pointers.
  *   Nothing in it is Linux's: the host (wasi-program.ts) makes it from the
  *   requests here, and turns errnos and wait statuses into its own.
  *   posix_fs_v0 (test/wasi/posix-fs.h): file modes, owners, access, the
@@ -111,7 +111,7 @@
  *   could write past its buffer into this process's heap, and the program
  *   would hang or fail later, somewhere else. Not on the list: what would
  *   act on this process instead of the program (fork, clone, execve, exit,
- *   mmap, brk, rt_sigaction, prctl, seccomp, setrlimit, and set*id, which
+ *   mmap, brk, rt_sigaction, prctl, seccomp, setrlimit (below), and set*id, which
  *   as a bare system call changes one thread: below), and what WASI has (read,
  *   write, lseek...: a descriptor works in both). An ioctl or fcntl is
  *   listed by its command.
@@ -211,6 +211,23 @@
  *   handler runs: a blocked SIGTERM does not kill, and a program could not
  *   lift a mask it inherited otherwise. Signals 32 to 34 are libc's here and
  *   stay unblocked.
+ * - Who sent a caught signal, and sigqueue()'s number, are kept with its bit
+ *   (notes[]) for R_SIGWAIT, which takes one signal and may wait for it. Of a real-time
+ *   signal (35 to 64) each that comes is kept, up to NOTES_MAX more than the first of
+ *   each number: beyond that one is lost, as the kernel, which had it queued
+ *   and could have refused it to the sender, has delivered it to on_signal().
+ * - The program's alarm (pp_alarm()) is this process's ITIMER_REAL, set with
+ *   R_SYSCALL: so an exec keeps it, a child has none, and SIGALRM ends a
+ *   program that does not catch it, all by the kernel. kwwasi uses no such timer.
+ * - Limits (R_RLIMIT): of a core dump's and a file's size they are this
+ *   process's own. The others would hit kwwasi, not the program, whose memory and
+ *   computation are the host's: they are kept here, and put in force in a
+ *   child and at an exec (exec_limited()). A Linux call (prlimit64) reads this
+ *   process's. A program started with a low RLIMIT_NOFILE fails: this process's
+ *   own descriptors start at 512.
+ * - CPU time: getrusage() of this process is the calls' work alone, and the
+ *   host adds the program's computation, which it knows. Of a child that is
+ *   a WASI program too, nobody here knows it.
  * - Ids (R_SETIDS) are set with libc's functions, not system calls: the
  *   kernel's change one thread, and the wasm threads' pthreads would stay
  *   who they were. musl has each of them do the call, in a signal handler;
@@ -241,11 +258,11 @@
  *   and no call here is made by the host. What a guest process can reach on
  *   the host (its vsock ports, its network), this one can.
  *
- * Protocol (version 6): frames both ways, u32 op, u32 payload length, then
+ * Protocol (version 7): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (6), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (7), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
  *                             just before START is sent), u32 pid, ppid,
@@ -343,6 +360,7 @@
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -353,10 +371,11 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/capability.h>
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 6
+#define KWWASI_VERSION 7
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
@@ -381,6 +400,11 @@
 #define BIT(sig) (1ull << ((sig) - 1))
 #define LIBC_SIGS (BIT(32) | BIT(33) | BIT(34))
 #define SIGSYNCCALL 34
+/* How many real-time signals are kept beside the first of each (wasi-program.ts LIMITS). */
+#define NOTES_MAX 128
+#ifndef AT_EXECVE_CHECK
+#define AT_EXECVE_CHECK 0x10000
+#endif
 
 enum {
 	OP_START = 1,
@@ -432,6 +456,9 @@ enum {
 	R_SETIDS = 52,    /* u32 what, u32 a, b, c (0 setuid(a), 1 setgid(a), 2 setresuid(a, b, c), 3 setresgid(a, b, c)), or u32 4, u32 n, n x u32 group (setgroups) */
 	R_SIGMASK = 53,   /* u32 how (0 block, 1 unblock, 2 set), u64 mask -> u64 this thread's mask before */
 	R_START_SIGNALS = 54, /* -> u64 the signals that were blocked at the start, u64 those that were ignored */
+	R_SIGQUEUE = 55,  /* i32 pid, u32 signal, i32 value */
+	R_SIGWAIT = 56,   /* u64 mask, u64 ns (~0: for ever) -> one caught signal in it: u32 signal, u32 PP_SI_*, i32 pid, u32 uid, i32 value; EAGAIN when the time is up */
+	R_RLIMIT = 57,    /* u32 a limit of Linux's (RLIMIT_*), u32 1: set it to u64 soft, u64 hard -> u64 soft, u64 hard */
 };
 
 /*
@@ -480,8 +507,25 @@ static uint64_t mask0;
 static __thread int in_exec;
 /* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
 static _Atomic uint64_t sig_caught, sig_pending;
-/* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()). */
+/* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()), but not for those in sig_quiet (do_sigwait()). */
 static _Atomic uint64_t sig_new;
+static __thread uint64_t sig_quiet;
+/*
+ * What is known of each signal in sig_pending (R_SIGWAIT), in the order they
+ * came: at least one of each, and of a real-time one those after it, up to
+ * NOTES_MAX in all. These, sig_pending and sig_new change with notes_busy
+ * held, which on_signal() takes too: with every signal blocked, so that no
+ * handler waits for the thread that it interrupted.
+ */
+static struct note {
+	uint32_t sig, code;
+	int32_t pid;
+	uint32_t uid;
+	int32_t value;
+} notes[64 + NOTES_MAX];
+static int n_notes;
+static atomic_flag notes_busy = ATOMIC_FLAG_INIT;
+enum { SI_IS_OTHER, SI_IS_USER, SI_IS_QUEUE, SI_IS_TIMER, SI_IS_CHILD }; /* struct pp_siginfo's code */
 /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
 static int sig_ev = -1;
 /* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
@@ -686,21 +730,68 @@ static __thread int host_spoke;
 
 static void send_all(const void *p, size_t n);
 
-/* A signal the program catches, or a child's end (extend()): note it, and wake whichever poll() waits. */
-static void on_signal(int sig)
+static void notes_lock(void)
+{
+	while (atomic_flag_test_and_set(&notes_busy))
+		sched_yield();
+}
+
+static void notes_unlock(void)
+{
+	atomic_flag_clear(&notes_busy);
+}
+
+/* What a signal's siginfo says, as struct pp_siginfo has it. */
+static struct note note_of(int sig, const siginfo_t *si)
+{
+	struct note n = { .sig = sig };
+
+	if (sig == SIGCHLD && si->si_code > 0 && si->si_code != SI_KERNEL)
+		n.code = SI_IS_CHILD;
+	else if (si->si_code == SI_USER || si->si_code == SI_TKILL)
+		n.code = SI_IS_USER;
+	else if (si->si_code == SI_QUEUE)
+		n.code = SI_IS_QUEUE;
+	else if (sig == SIGALRM && si->si_code == SI_KERNEL) /* setitimer()'s */
+		n.code = SI_IS_TIMER;
+	if (n.code == SI_IS_CHILD || n.code == SI_IS_USER || n.code == SI_IS_QUEUE) {
+		n.pid = si->si_pid;
+		n.uid = n.pid ? si->si_uid : 0;
+	}
+	if (n.code == SI_IS_QUEUE)
+		n.value = si->si_value.sival_int;
+	return n;
+}
+
+/* A signal the program catches, or a child's end (extend()): note it, and wake whichever poll() waits. Every signal is blocked (catch()). */
+static void on_signal(int sig, siginfo_t *si, void *context)
 {
 	int e = errno;
 	uint64_t one = 1, bit = 1ull << (sig - 1);
 
+	(void)context;
 	if (sig_caught & bit) {
+		notes_lock();
+		if (!(sig_pending & bit) || (sig > SIGSYNCCALL && n_notes - __builtin_popcountll(sig_pending) < NOTES_MAX))
+			notes[n_notes++] = note_of(sig, si);
 		sig_pending |= bit;
 		sig_new |= bit;
+		notes_unlock();
 		if (sig_fd >= 0 && !in_exec)
 			(void)!write(sig_fd, &one, sizeof(one));
 	}
 	if (!in_exec)
 		(void)!write(sig_ev, &one, sizeof(one));
 	errno = e;
+}
+
+/* sigaction() to on_signal(). */
+static int catch(int sig, int flags)
+{
+	struct sigaction sa = { .sa_sigaction = on_signal, .sa_flags = flags | SA_SIGINFO };
+
+	sigfillset(&sa.sa_mask);
+	return sigaction(sig, &sa, NULL);
 }
 
 /*
@@ -777,7 +868,7 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		return -ECANCELED;
 	}
 	for (;;) {
-		int pending = sig && (sig_new & sig_pending), ms = pending || !ns ? 0 : -1, last = !ns, k;
+		int pending = sig && (sig_new & sig_pending & ~sig_quiet), ms = pending || !ns ? 0 : -1, last = !ns, k;
 
 		if (!pending && ns > 0) {
 			int64_t left = end - mono_ns();
@@ -812,7 +903,7 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		if (k > 0)
 			return k;
 		if (pending) {
-			sig_new = 0;
+			sig_new &= sig_quiet;
 			return -EINTR;
 		}
 	}
@@ -1333,7 +1424,7 @@ static const struct syscall_rule {
 	{ SYS_getpriority, 2, 0, ANY, { I, I } },
 	{ SYS_setpriority, 3, 0, ANY, { I, I, I } },
 	{ SYS_getrusage, 2, 0, ANY, { I, OUT(144) } },
-	{ SYS_prlimit64, 4, 0, ANY, { I, I, NUL, OUT(16) } }, /* reads only: this process needs its own limits */
+	{ SYS_prlimit64, 4, 0, ANY, { I, I, NUL, OUT(16) } }, /* reads only: this process needs its own limits (R_RLIMIT) */
 	{ SYS_times, 1, 0, ANY, { OUT(32) } },
 	{ SYS_getcwd, 2, 1, ANY, { OUTN(1, 1), I } },
 	{ SYS_chdir, 1, 0, ANY, { S } },
@@ -1376,6 +1467,9 @@ static const struct syscall_rule {
 	{ SYS_timerfd_create, 2, 0, ANY, { I, I } },
 	{ SYS_timerfd_settime, 4, 0, ANY, { F, I, IN(32), OUT(32) } },
 	{ SYS_timerfd_gettime, 2, 0, ANY, { F, OUT(32) } },
+	/* struct itimerval: i64 interval s, us, value s, us. */
+	{ SYS_getitimer, 2, 0, ANY, { I, OUT(32) } },
+	{ SYS_setitimer, 3, 0, ANY, { I, IN(32), OUT(32) } },
 	{ SYS_ioctl, 3, 0, TCGETS, { F, I, OUT(36) } },
 	{ SYS_ioctl, 3, 0, TCSETS, { F, I, IN(36) } },
 	{ SYS_ioctl, 3, 0, TCSETSW, { F, I, IN(36) } },
@@ -2043,6 +2137,8 @@ struct plan {
 	const char *dirs; /* a $PATH, or NULL: the path is used as it is */
 	char *file;       /* room for the path in any of them */
 	char **shell;     /* sh's argv for a file that is no program, or NULL: that is an error */
+	struct rlimit lim[RLIM_NLIMITS]; /* those in `lims`, to put in force (do_rlimit()) */
+	uint32_t lims;
 	int err;          /* why it failed */
 };
 
@@ -2098,14 +2194,94 @@ static int find_dirs(struct plan *p)
 	return p->file ? 0 : ENOMEM;
 }
 
-/* execve(); a file that is no program is run by sh, if the program was to be looked for (as execvp()). */
+/*
+ * R_RLIMIT: the program's limits, by Linux's number, where they are not this
+ * process's: those in lim_own, which are put in force for a child and at an exec
+ * only (exec_limited()). This process has needs of its own: descriptors from 512 on, a
+ * heap, and no share in the program's computation. None is above this process's own hard
+ * limit, so putting one in force needs no privilege.
+ */
+static struct rlimit lim[RLIM_NLIMITS];
+static uint32_t lim_own;
+static pthread_mutex_t lim_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int do_rlimit(uint32_t which, int set, struct rlimit *l)
+{
+	const uint32_t direct = 1u << RLIMIT_CORE | 1u << RLIMIT_FSIZE;
+	struct rlimit now, old;
+	int e = 0;
+
+	if (which >= RLIM_NLIMITS || (set && l->rlim_cur > l->rlim_max))
+		return EINVAL;
+	if (direct & 1u << which) {
+		if (set && setrlimit(which, l) < 0)
+			return errno;
+		return getrlimit(which, l) < 0 ? errno : 0;
+	}
+	pthread_mutex_lock(&lim_lock);
+	if (getrlimit(which, &now) < 0)
+		e = errno;
+	old = lim_own & 1u << which ? lim[which] : now;
+	if (!e && set) {
+		struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
+		struct __user_cap_data_struct cap[2] = { 0 };
+
+		if (l->rlim_max > now.rlim_max) {
+			/* More than this process has: the kernel's to allow. */
+			now.rlim_max = l->rlim_max;
+			if (setrlimit(which, &now) < 0)
+				e = errno;
+		} else if (l->rlim_max > old.rlim_max && (syscall(SYS_capget, &h, cap) < 0 || !(cap[0].effective & 1u << CAP_SYS_RESOURCE))) {
+			e = EPERM;
+		}
+		if (!e) {
+			lim[which] = old = *l;
+			lim_own |= 1u << which;
+		}
+	}
+	*l = old;
+	pthread_mutex_unlock(&lim_lock);
+	return e;
+}
+
+/*
+ * execve() with the program's limits. In do_exec()'s thread they are this
+ * process's at once, and a lower hard limit cannot be taken back without
+ * the privilege, only the soft one as far as that lets it: so whether the file may run is
+ * asked first.
+ */
+static void exec_limited(const struct plan *p, const char *file, char *const *argv)
+{
+	struct rlimit was[RLIM_NLIMITS];
+	int e;
+
+	if (p->lims && syscall(SYS_execveat, AT_FDCWD, file, argv, p->envp, AT_EXECVE_CHECK) < 0 && errno != EINVAL)
+		return;
+	for (int i = 0; i < RLIM_NLIMITS; i++)
+		if (p->lims & 1u << i) {
+			prlimit(0, i, NULL, &was[i]);
+			prlimit(0, i, &p->lim[i], NULL);
+		}
+	execve(file, argv, p->envp);
+	e = errno;
+	for (int i = 0; i < RLIM_NLIMITS; i++)
+		if ((p->lims & 1u << i) && prlimit(0, i, &was[i], NULL) < 0) {
+			if (was[i].rlim_cur > p->lim[i].rlim_max)
+				was[i].rlim_cur = p->lim[i].rlim_max;
+			was[i].rlim_max = p->lim[i].rlim_max;
+			prlimit(0, i, &was[i], NULL);
+		}
+	errno = e;
+}
+
+/* The exec; a file that is no program is run by sh, if the program was to be looked for (as execvp()). */
 static void exec_file(const struct plan *p, const char *file)
 {
-	execve(file, p->vec[0], p->envp);
+	exec_limited(p, file, p->vec[0]);
 	if (errno != ENOEXEC || !p->shell)
 		return;
 	p->shell[1] = (char *)file;
-	execve(p->shell[0], p->shell, p->envp);
+	exec_limited(p, p->shell[0], p->shell);
 	errno = ENOEXEC;
 }
 
@@ -2273,6 +2449,10 @@ static int read_plan(struct req *r, struct plan *p)
 		if (r->bad || p->n_groups > GROUPS_MAX || p->n_groups * 4ull > (size_t)(r->end - r->p))
 			return EINVAL;
 	}
+	pthread_mutex_lock(&lim_lock);
+	memcpy(p->lim, lim, sizeof(lim));
+	p->lims = lim_own;
+	pthread_mutex_unlock(&lim_lock);
 	return find_dirs(p);
 }
 
@@ -2468,11 +2648,71 @@ static int do_sigmask(uint32_t how, uint64_t set, uint64_t *old)
 	return 0;
 }
 
+/* The caught signals in `mask`, which are taken, with all that is known of them; the others stay, in `left` (R_SIGTAKE). */
+static uint64_t take(uint64_t mask, uint64_t *left)
+{
+	uint64_t old = sig_pending, held;
+	int n = 0;
+
+	*left = old & ~mask;
+	if (!(old & mask))
+		return 0;
+	pthread_mutex_lock(&sig_lock);
+	held = kmask(SIG_BLOCK, ~LIBC_SIGS);
+	notes_lock();
+	old = sig_pending;
+	sig_pending = old & ~mask;
+	sig_new &= ~mask;
+	for (int i = 0; i < n_notes; i++)
+		if (!(mask & BIT(notes[i].sig)))
+			notes[n++] = notes[i];
+	n_notes = n;
+	notes_unlock();
+	kmask(SIG_SETMASK, held);
+	sig_sync();
+	pthread_mutex_unlock(&sig_lock);
+	*left = old & ~mask;
+	return old & mask;
+}
+
+/* One of them: the lowest signal, the oldest of its number. 0 if there is none. */
+static int take_one(uint64_t mask, struct note *out)
+{
+	int at = -1, more = 0;
+	uint64_t held;
+
+	if (!(sig_pending & mask))
+		return 0;
+	pthread_mutex_lock(&sig_lock);
+	held = kmask(SIG_BLOCK, ~LIBC_SIGS);
+	notes_lock();
+	for (int i = 0; i < n_notes; i++)
+		if ((mask & BIT(notes[i].sig)) && (at < 0 || notes[i].sig < notes[at].sig)) {
+			at = i;
+			more = 0;
+		} else if (at >= 0 && notes[i].sig == notes[at].sig) {
+			more = 1;
+		}
+	if (at >= 0) {
+		*out = notes[at];
+		memmove(notes + at, notes + at + 1, (--n_notes - at) * sizeof(*notes));
+		if (!more) {
+			sig_pending &= ~BIT(out->sig);
+			sig_new &= ~BIT(out->sig);
+		}
+	}
+	notes_unlock();
+	kmask(SIG_SETMASK, held);
+	sig_sync();
+	pthread_mutex_unlock(&sig_lock);
+	return at >= 0;
+}
+
 /* R_SIGACTION: what a signal does: its default, nothing, or a bit that R_SIGTAKE gives. */
 static int do_sigaction(uint32_t sig, uint32_t how)
 {
-	struct sigaction sa = { .sa_flags = SA_RESTART };
-	uint64_t bit;
+	int flags = SA_RESTART;
+	uint64_t bit, old;
 
 	if (!sig || sig > 64 || how > 2)
 		return EINVAL;
@@ -2483,42 +2723,58 @@ static int do_sigaction(uint32_t sig, uint32_t how)
 	bit = 1ull << (sig - 1);
 	/* The kernel sends them for a terminal's read, write or ioctl from the background, which would send them again for ever: EINTR, as POSIX has it. */
 	if (sig == SIGTTIN || sig == SIGTTOU)
-		sa.sa_flags = 0;
+		flags = 0;
 	/* SIGCHLD's default is a handler here too (do_wait4()). Ignored, the kernel reaps the children, and wait4() ends with ECHILD. */
-	sa.sa_handler = how == 1 ? SIG_IGN : how == 2 || sig == SIGCHLD ? on_signal : SIG_DFL;
 	if (sig == SIGCHLD)
 		chld_ignored = how == 1;
 	if (how == 2) {
 		sig_caught |= bit;
 		sig_on = 1;
 	}
-	if (sigaction(sig, &sa, NULL) < 0) {
+	if (how == 2 || (how == 0 && sig == SIGCHLD) ? catch(sig, flags) < 0 : signal(sig, how ? SIG_IGN : SIG_DFL) == SIG_ERR) {
 		sig_caught &= ~bit;
 		return errno;
 	}
 	if (how != 2) {
-		pthread_mutex_lock(&sig_lock);
 		sig_caught &= ~bit;
-		sig_pending &= ~bit;
-		sig_sync();
-		pthread_mutex_unlock(&sig_lock);
+		take(bit, &old);
 	}
 	return 0;
 }
 
-/* R_SIGTAKE: the caught signals in `mask`; the others stay, in `left`. */
-static uint64_t do_sigtake(uint64_t mask, uint64_t *left)
+/* R_SIGQUEUE: sigqueue(). A process, not a group. */
+static int do_sigqueue(int32_t pid, uint32_t sig, int32_t value)
 {
-	uint64_t old;
+	if (pid <= 0 || sig > 64)
+		return EINVAL;
+	return sigqueue(pid, sig, (union sigval){ .sival_int = value }) < 0 ? errno : 0;
+}
 
-	pthread_mutex_lock(&sig_lock);
-	/* In this order: a signal that comes in between still ends a call, unless it is taken here. */
-	sig_new &= ~mask;
-	old = atomic_fetch_and(&sig_pending, ~mask);
-	sig_sync();
-	pthread_mutex_unlock(&sig_lock);
-	*left = old & ~mask;
-	return old & mask;
+/* R_SIGWAIT: one caught signal in `mask`, waiting `ns` (-1: for ever) for it: 0, EAGAIN, EINTR for another, or ECANCELED (wait_fds()). */
+static int do_sigwait(uint64_t mask, int64_t ns, struct note *n)
+{
+	int64_t end = ns > 0 ? mono_ns() + ns : 0, left = ns;
+
+	for (;;) {
+		/* As do_wait4(): sig_ev's event ends the wait, in the program's own thread. */
+		struct pollfd p[3] = { { .fd = sig_ev, .events = POLLIN } };
+		int k, nap = thread_conn && (left < 0 || left > 20000000);
+
+		if (take_one(mask, n))
+			return 0;
+		if (!left)
+			return EAGAIN;
+		sig_quiet = mask;
+		k = wait_fds(p, !thread_conn, nap ? 20000000 : left);
+		sig_quiet = 0;
+		if (k < 0)
+			return -k;
+		if (ns > 0) {
+			left = end - mono_ns();
+			if (left < 0)
+				left = 0;
+		}
+	}
 }
 
 /*
@@ -2559,7 +2815,6 @@ static int kept_fd = -1, preopen_fd = 3;
  */
 static void extend(void)
 {
-	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
 	struct ksigaction chld = { 0 };
 
 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
@@ -2580,7 +2835,7 @@ static void extend(void)
 	ksigaction(SIGCHLD, NULL, &chld);
 	chld_ignored = chld.handler == SIG_IGN;
 	if (!chld_ignored)
-		sigaction(SIGCHLD, &sa, NULL);
+		catch(SIGCHLD, SA_RESTART);
 	mask0 = kmask(SIG_UNBLOCK, LIBC_SIGS);
 	chld_blocked = !!(mask0 & BIT(SIGCHLD));
 }
@@ -2997,8 +3252,37 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 
 		if (r->bad)
 			break;
-		bu64(out, do_sigtake(mask, &left));
+		bu64(out, take(mask, &left));
 		bu64(out, left);
+		break;
+	}
+	case R_SIGQUEUE: {
+		int32_t pid = ru32(r);
+		uint32_t sig = ru32(r), value = ru32(r);
+
+		e = r->bad ? EINVAL : do_sigqueue(pid, sig, value);
+		break;
+	}
+	case R_SIGWAIT: {
+		uint64_t mask = ru64(r), ns = ru64(r);
+		struct note n;
+
+		/* 146 years are for ever. */
+		e = r->bad ? EINVAL : do_sigwait(mask, ns >> 62 ? -1 : (int64_t)ns, &n);
+		if (!e)
+			bput(out, &n, sizeof(n));
+		break;
+	}
+	case R_RLIMIT: {
+		uint32_t which = ru32(r), set = ru32(r);
+		struct rlimit l = { .rlim_cur = ru64(r) };
+
+		l.rlim_max = ru64(r);
+		e = r->bad ? EINVAL : do_rlimit(which, set, &l);
+		if (!e) {
+			bu64(out, l.rlim_cur);
+			bu64(out, l.rlim_max);
+		}
 		break;
 	}
 	case R_SIGFD: {

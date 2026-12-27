@@ -91,7 +91,7 @@ static void op_spawn(void)
 	int32_t p;
 
 	check(!pp_spawn(&(struct pp_spawn){ .path = "/bin/true", .argv = argv }, &p), "spawn");
-	check(!pp_wait(p, 0, &st) && st.pid == p && st.state == PP_EXITED && !st.value, "wait");
+	check(!pp_wait(p, 0, &st, sizeof(st), &(uint32_t){ 0 }) && st.pid == p && st.state == PP_EXITED && !st.value, "wait");
 }
 static uint64_t taken(void)
 {

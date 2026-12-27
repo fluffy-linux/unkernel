@@ -10,6 +10,10 @@
  * - Conventions are preview 1's: a function returns a WASI errno (0, or the
  *   number that wasi-libc's <errno.h> has), and its result goes to a pointer,
  *   written only on success. Structs are laid out as wasm32's.
+ * - A host that provides this module gives a program every function that it
+ *   imports from it. One that the host does not have, or has never heard of,
+ *   returns ENOSYS and does nothing: such a program runs, and can do without.
+ *   pt_has() tells before a call.
  * - Errors are looked for in this order. First the pointers, each of them:
  *   one that is NULL, or to something that is not all in the memory, is
  *   EFAULT. Then flags, bits and values that are not defined here: EINVAL.
@@ -41,6 +45,27 @@
 #include <stdint.h>
 
 #define PT_IMPORT(name) __attribute__((import_module("posix_tty_v0"), import_name(name)))
+
+/*
+ * Does the host have `name`? `has` gets 1 or 0. A name is
+ * - a function's import name, as "getattr";
+ * - a constant's name in this header, as "PT_IXANY": the host takes it, or
+ *   gives it, where the header says so;
+ * - a property, with a dot in its name: what some hosts do and others do not.
+ *   There are none in this module yet.
+ * 0 also for a name that the host has never heard of. 1 is not a promise that
+ * a call succeeds, or that every terminal has the flag. The answers do not
+ * change while the program runs.
+ *
+ * ENOSYS: the host is older than this function. Ask nothing then, and assume
+ * the base set: the functions getattr, setattr, getwinsize, setwinsize,
+ * getpgrp, setpgrp, drain, flush, sendbreak and ttyname, with PT_IGNBRK to
+ * PT_IXOFF, PT_OPOST to PT_TAB3, PT_CSIZE to PT_CLOCAL, PT_ISIG to PT_IEXTEN,
+ * PT_VINTR to PT_NCCS, PT_VDISABLE, PT_SPEED_OTHER, and what setattr and flush
+ * take (PT_NOW, PT_DRAIN, PT_FLUSH, PT_FLUSH_IN, PT_FLUSH_OUT, PT_FLUSH_BOTH).
+ * Everything else, now and later, is outside of it.
+ */
+PT_IMPORT("has") int32_t pt_has(const char *name, uint32_t *has);
 
 /* iflag: input */
 enum {

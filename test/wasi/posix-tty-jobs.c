@@ -50,7 +50,7 @@ static void ends(const char *what, int32_t pid, uint32_t state, uint32_t value)
 {
 	struct pp_status st = { 0 };
 
-	want(what, pp_wait(pid, PP_WAIT_STOPPED, &st), 0);
+	want(what, pp_wait(pid, PP_WAIT_STOPPED, &st, sizeof(st), &(uint32_t){ 0 }), 0);
 	want(what, st.state, state);
 	want(what, st.value, value);
 }
@@ -229,7 +229,7 @@ static int do_drain(void)
 		want(calls[i], i == 0 ? pt_drain(0) : pt_sendbreak(0, 0), EINTR);
 		want("kill", pp_kill(child, SIGKILL), 0);
 		struct pp_status st;
-		while (pp_wait(child, 0, &st) == EINTR)
+		while (pp_wait(child, 0, &st, sizeof(st), &(uint32_t){ 0 }) == EINTR)
 			;
 		taken = 0;
 		want("sigtake", pp_sigtake(PP_SIG_ALL, &taken), 0);

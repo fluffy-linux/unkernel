@@ -113,7 +113,7 @@ static int do_both(void)
 	int32_t pid;
 	want("open", kept > 3 && ours > 3, 1);
 	want("spawn", pp_spawn(&sp, &pid), 0);
-	want("the child", pp_wait(pid, 0, &st) || st.value, 0);
+	want("the child", pp_wait(pid, 0, &st, sizeof(st), &(uint32_t){ 0 }) || st.value, 0);
 	want("catch SIGUSR1", pp_sigaction(L_SIGUSR1, PP_SIG_CATCH), 0);
 	want("kill", ul_call(NR_kill, ul_imm(info.pid), ul_imm(L_SIGUSR1)), 0);
 	want("a wait", ul_call(NR_ppoll, ul_imm(0), ul_imm(0), ul_imm(0), ul_imm(0), ul_imm(8)), -L_EINTR);

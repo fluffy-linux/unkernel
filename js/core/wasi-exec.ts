@@ -64,7 +64,7 @@
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
 	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
-	HOST_FUNCTIONS, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
@@ -662,10 +662,11 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	let threads = false, memoryImport = false, extended = false, posix = false;
 	const imports: Record<string, string> = {};
 	for (const imp of WebAssembly.Module.imports(module)) {
+		// A function that preview 1, 0 or a module of HOST_NAMES lacks here is ENOSYS (wasi-program.ts, imports()).
 		if (WASI_MODULES.includes(imp.module)) continue;
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;
 		else if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") threads = true;
-		else if (HOST_FUNCTIONS.get(imp.module)?.includes(imp.name) && imp.kind === "function") {
+		else if ((HOST_NAMES.has(imp.module) || HOST_FUNCTIONS.get(imp.module)?.includes(imp.name)) && imp.kind === "function") {
 			extended = true;
 			posix ||= imp.module === POSIX_MODULE;
 		}

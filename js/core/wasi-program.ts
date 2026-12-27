@@ -26,7 +26,7 @@
 // Threads need the shared path (the owner refuses them on the other).
 //
 // A module importing the process module (POSIX_MODULE) also gets processes,
-// ids, signals and pipes (#posixCalls()), one importing the file module
+// ids, limits, signals and pipes (#posixCalls()), one importing the file module
 // (POSIX_FS_MODULE) file modes, owners and FIFOs (#posixFsCalls()), one importing the Linux module
 // (LINUX_MODULE) the guest's system calls (#linuxCalls(); kwwasi.c's top
 // for all), and one importing a module of the embedder's
@@ -67,7 +67,7 @@
 // Universal: no node: imports, no DOM.
 
 /** @internal kwwasi.c's protocol version and the frames the owner handles. */
-export const WASI_PROTOCOL_VERSION = 6;
+export const WASI_PROTOCOL_VERSION = 7;
 export const OP_START = 1;
 export const OP_REPLY = 2;
 export const OP_EXIT = 3;
@@ -119,6 +119,9 @@ export const R_EXEC = 51;
 const R_SETIDS = 52;
 const R_SIGMASK = 53;
 const R_START_SIGNALS = 54;
+const R_SIGQUEUE = 55;
+const R_SIGWAIT = 56;
+const R_RLIMIT = 57;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -154,24 +157,52 @@ export const POSIX_TTY_MODULE = "posix_tty_v0";
  */
 export const LINUX_MODULE = "unkernel_linux_v0";
 /**
- * @internal These modules' functions. A program may import any of them.
+ * @internal These modules' functions. A program may import any of them, and of
+ * the first three (HOST_NAMES) also others, which are ENOSYS.
  * The names have a version, as WASI's `preview1`, so that another layout can
  * be served beside it; `v0` may still change without another name.
  */
 export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
-	[POSIX_MODULE, ["start_info", "start_cwd", "start_exe", "getids", "setuid", "setgid", "setresuid", "setresgid", "getgroups", "setgroups", "uname", "setsid", "setpgid", "getpgid", "getsid",
-		"spawn", "exec", "wait", "kill", "sigaction", "sigmask", "sigtake", "sigfd", "pipe", "dup", "dup2"]],
-	[POSIX_FS_MODULE, ["stat", "fstat", "chmod", "fchmod", "chown", "fchown", "access", "umask", "statvfs", "fstatvfs", "mkfifo", "mkdir", "open", "lock"]],
-	[POSIX_TTY_MODULE, ["getattr", "setattr", "getwinsize", "setwinsize", "getpgrp", "setpgrp", "drain", "flush", "sendbreak", "ttyname"]],
+	[POSIX_MODULE, ["has", "limit", "start_info", "start_cwd", "start_exe", "chdir", "fchdir", "getcwd", "getids", "setuid", "setgid", "setresuid", "setresgid", "getgroups", "setgroups", "uname", "setsid", "setpgid", "getpgid", "getsid",
+		"spawn", "exec", "wait", "kill", "sigqueue", "getrusage", "getrlimit", "setrlimit", "getpriority", "setpriority", "sigaction", "sigmask", "sigtake", "sigfd", "sigwait", "alarm", "pipe", "dup", "dup2"]],
+	[POSIX_FS_MODULE, ["has", "stat", "fstat", "chmod", "fchmod", "chown", "fchown", "access", "umask", "statvfs", "fstatvfs", "mkfifo", "mkdir", "open", "lock"]],
+	[POSIX_TTY_MODULE, ["has", "getattr", "setattr", "getwinsize", "setwinsize", "getpgrp", "setpgrp", "drain", "flush", "sendbreak", "ttyname"]],
 	[LINUX_MODULE, ["syscall", "sendmsg", "recvmsg", "has_syscall"]],
 ]);
+/**
+ * @internal The modules that answer `has` (and so give a program ENOSYS for a
+ * function they do not have), and what they say 1 to beside their functions:
+ * every constant of the module's header that this host takes or gives, which
+ * test/wasi-binfmt.ts compares with the header, and those of the header's
+ * properties of a host (with a dot) that are this one's.
+ */
+export const HOST_NAMES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+	[POSIX_MODULE, "exec.isolated " +
+		"PP_LIMIT_PATH PP_LIMIT_ARGS PP_LIMIT_GROUPS PP_LIMIT_SIGRTMIN PP_LIMIT_SIGRTMAX PP_LIMIT_SIGQUEUE PP_KEEP PP_SPAWN_SEARCH PP_SPAWN_SETSID PP_SPAWN_SETPGROUP " +
+		"PP_SPAWN_SETUID PP_SPAWN_SETGID PP_SPAWN_SETGROUPS PP_SPAWN_SEARCH_ENV PP_SPAWN_SETUMASK PP_DUP2 PP_CLOSE PP_OPEN PP_BLOCKING PP_READ PP_WRITE PP_CREATE PP_EXCL PP_TRUNC " +
+		"PP_APPEND PP_WAIT_NOHANG PP_WAIT_STOPPED PP_WAIT_CONTINUED PP_EXITED PP_KILLED PP_STOPPED PP_CONTINUED PP_COREDUMP PP_RUSAGE_SELF PP_RUSAGE_CHILDREN PP_RLIMIT_CORE " +
+		"PP_RLIMIT_CPU PP_RLIMIT_DATA PP_RLIMIT_FSIZE PP_RLIMIT_NOFILE PP_RLIMIT_STACK PP_RLIMIT_AS PP_RLIM_INFINITY PP_PRIO_PROCESS PP_PRIO_PGRP PP_PRIO_USER PP_SIG_DFL " +
+		"PP_SIG_IGN PP_SIG_CATCH PP_SIG_ALL PP_SIG_BLOCK PP_SIG_UNBLOCK PP_SIG_SETMASK PP_SI_OTHER PP_SI_USER PP_SI_QUEUE PP_SI_TIMER PP_SI_CHILD PP_SIG_FOREVER PP_ALARM_KEEP " +
+		"PP_NONBLOCK"],
+	[POSIX_FS_MODULE,
+		"PF_CWD PF_READ PF_WRITE PF_CREATE PF_EXCL PF_TRUNC PF_APPEND PF_DIRECTORY PF_NOFOLLOW PF_NONBLOCK PF_EFFECTIVE PF_KEEP PF_RDONLY PF_NOSUID PF_GETLK PF_SETLK PF_SETLKW " +
+		"PF_RDLCK PF_WRLCK PF_UNLCK"],
+	[POSIX_TTY_MODULE,
+		"PT_IGNBRK PT_BRKINT PT_IGNPAR PT_PARMRK PT_INPCK PT_ISTRIP PT_INLCR PT_IGNCR PT_ICRNL PT_IXON PT_IXANY PT_IXOFF PT_OPOST PT_ONLCR PT_OCRNL PT_ONOCR PT_ONLRET PT_TABDLY " +
+		"PT_TAB0 PT_TAB1 PT_TAB2 PT_TAB3 PT_CSIZE PT_CS5 PT_CS6 PT_CS7 PT_CS8 PT_CSTOPB PT_CREAD PT_PARENB PT_PARODD PT_HUPCL PT_CLOCAL PT_ISIG PT_ICANON PT_ECHO PT_ECHOE PT_ECHOK " +
+		"PT_ECHONL PT_NOFLSH PT_TOSTOP PT_IEXTEN PT_VINTR PT_VQUIT PT_VERASE PT_VKILL PT_VEOF PT_VTIME PT_VMIN PT_VSTART PT_VSTOP PT_VSUSP PT_VEOL PT_NCCS PT_VDISABLE " +
+		"PT_SPEED_OTHER PT_NOW PT_DRAIN PT_FLUSH PT_FLUSH_IN PT_FLUSH_OUT PT_FLUSH_BOTH"],
+].map(([module, names]) => [module!, new Set(names!.split(" "))]));
+/** The longest name that `has` looks at, with its NUL. */
+const NAME_ASKED = 256;
 /** Those answered here without a request, in either way of passing them. */
-const LOCAL_CALLS: ReadonlySet<string> = new Set(["start_cwd", "start_exe"]);
+const LOCAL_CALLS: ReadonlySet<string> = new Set(["has", "limit", "start_cwd", "start_exe"]);
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
 const LINUX_MAX = 1 << 20;
 /** arm64's numbers of the system calls that this side makes or looks at. */
 const SYS_dup3 = 24, SYS_fcntl = 25, SYS_close = 57, SYS_pipe2 = 59, SYS_kill = 129, SYS_getresuid = 148, SYS_getresgid = 150, SYS_setpgid = 154, SYS_getpgid = 155, SYS_getsid = 156,
-	SYS_setsid = 157, SYS_getgroups = 158, SYS_uname = 160, SYS_sendmsg = 211, SYS_recvmsg = 212, SYS_wait4 = 260;
+	SYS_setsid = 157, SYS_getgroups = 158, SYS_uname = 160, SYS_getcwd = 17, SYS_chdir = 49, SYS_fchdir = 50, SYS_getitimer = 102, SYS_setitimer = 103, SYS_setpriority = 140, SYS_getpriority = 141,
+	SYS_getrusage = 165, SYS_sendmsg = 211, SYS_recvmsg = 212, SYS_wait4 = 260;
 const F_DUPFD_CLOEXEC = 1030;
 /** ... and those of the file module. */
 const SYS_mknodat = 33, SYS_mkdirat = 34, SYS_statfs = 43, SYS_fstatfs = 44, SYS_fchmod = 52, SYS_fchmodat = 53, SYS_fchownat = 54, SYS_fchown = 55, SYS_openat = 56,
@@ -212,6 +243,10 @@ const IOV_MAX = 1024, NAME_MAX = 128;
 const SPAWN_SIZE = 72, SPAWN_FLAGS = 255, SPAWN_GROUP = 2 | 4, SPAWN_IDS = 8 | 16 | 32, SPAWN_GROUPS = 32, SPAWN_UMASK = 128, SPAWN_INHERIT_ENV = 256, GROUPS_MAX = 65536;
 /** The highest signal, and struct pp_start_info's size. */
 const SIGNALS = 64, START_INFO_SIZE = 48;
+/** pp_limit()'s, by PP_LIMIT_*: the longest path, a spawn's bytes, groups, the real-time signals (kwwasi's libc has 32 to 34), and how many of those are kept (kwwasi.c NOTES_MAX). */
+const LIMITS = [PATH_MAX, LINUX_MAX, GROUPS_MAX, 35, SIGNALS, 128];
+/** Linux's RLIMIT_* by PP_RLIMIT_*, and struct rusage's and struct itimerval's sizes. */
+const RLIMITS = [4, 0, 2, 1, 7, 3, 9], RUSAGE = 144, ITIMERVAL = 32;
 /** struct utsname's fields (Linux's, 65 bytes each) and struct pp_utsname's. */
 const UTS_FIELDS = 5, UTS_LINUX = 65, UTS_FIELD = 256;
 /** struct pp_action's op that opens a path, the last op, and the flag that makes a file (PP_CREATE). */
@@ -219,7 +254,7 @@ const ACTION_OPEN = 3, ACTIONS = 4, OPEN_CREATE = 4;
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 /** Those the terminal module's look at. */
-const EPERM = 1, ESRCH = 3, ENODEV = 19, ENOTTY = 25;
+const EPERM = 1, ENOENT = 2, ESRCH = 3, ENODEV = 19, ENOTTY = 25;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -519,6 +554,12 @@ function waitStatus(status: number): [state: number, value: number] {
 	return status & 0x7f ? [2, status & 0x7f] : [1, status >> 8 & 0xff];
 }
 
+/** Two struct timevals in ns: a struct rusage's user and system CPU time, or a struct itimerval's interval and time left. */
+function timevals(b: Uint8Array): [bigint, bigint] {
+	const v = new DataView(b.buffer, b.byteOffset, b.byteLength), us = (i: number) => (v.getBigInt64(i, true) * 1000000n + v.getBigInt64(i + 8, true)) * 1000n;
+	return [us(0), us(16)];
+}
+
 /** struct pp_action's open flags (1 read, 2 write, 4 create, 8 exclusive, 16 truncate, 32 append) as Linux's; undefined if they are none, or together what POSIX leaves undefined (8 without 4, 16 without 2). */
 function openFlags(f: number): number | undefined {
 	if (!(f & 3) || f & ~63 || (f & 8 && !(f & 4)) || (f & 16 && !(f & 2))) return undefined;
@@ -630,6 +671,7 @@ interface Reply {
 
 class Program {
 	memory: WebAssembly.Memory | undefined;
+	#name = "";
 	#port: WasiProgramPort;
 	#args: Uint8Array[];
 	#env: Uint8Array[];
@@ -700,6 +742,7 @@ class Program {
 	 */
 	async run(start: Extract<WasiToProgram, { t: "start" }>): Promise<void> {
 		const { module, name, thread } = start;
+		this.#name = name;
 		this.#posix = start.posix;
 		this.#sigHint = !!this.#ctl && !thread;
 		this.#clock = start.clock;
@@ -1118,6 +1161,17 @@ class Program {
 		return undefined;
 	}
 
+	/** `has` of a HOST_NAMES module: (const char *name, u32 *has: 1 or 0). */
+	#has(module: string) {
+		return (ptr: number, out: number): number => {
+			const s = this.#cstr(ptr >>>= 0, NAME_ASKED);
+			if ((!s && !this.#inside(ptr, NAME_ASKED)) || !this.#inside(out >>>= 0, 4)) return E.FAULT;
+			const name = s ? new TextDecoder().decode(s.subarray(0, -1)) : "";
+			this.#dv.setUint32(out, HOST_FUNCTIONS.get(module)!.includes(name) || HOST_NAMES.get(module)!.has(name) ? 1 : 0, true);
+			return E.SUCCESS;
+		};
+	}
+
 	/**
 	 * A system call made here, for these modules' functions: each argument a
 	 * number, or [IN, OUT or INOUT, length] of a buffer (`data`: the IN and INOUT ones' bytes).
@@ -1164,32 +1218,71 @@ class Program {
 			for (const v of a) req.u32(v);
 			return this.#simple(R_SETIDS, req);
 		};
+		/**
+		 * A result struct that may grow (the header's conventions): what fits
+		 * into `size` bytes at `out` of the one that `fill` writes, `n` bytes, the
+		 * rest of them 0, and `n` at `known`.
+		 */
+		const struct = (out: number, size: number, known: number, n: number, call: () => Maybe<Reply> | number, fill: (r: Reply, dv: DataView, b: Uint8Array) => void): Maybe<number> => {
+			out >>>= 0, size >>>= 0, known >>>= 0;
+			if (!this.#inside(out, size) || !this.#inside(known, 4)) return E.FAULT;
+			const got = call();
+			return typeof got === "number" ? got : then(got, (r) => {
+				if (r.err) return r.err;
+				const b = new Uint8Array(n);
+				fill(r, new DataView(b.buffer), b);
+				this.#u8.fill(0, out, out + size).set(b.subarray(0, size), out);
+				return u32(known, n);
+			});
+		};
+		/** A path of the program's for `call`. */
+		const named = (ptr: number, call: (path: Uint8Array) => Maybe<number>) => {
+			const s = this.#cstr(ptr >>>= 0, PATH_MAX);
+			return s ? call(s) : this.#inside(ptr, PATH_MAX) ? E.NAMETOOLONG : E.FAULT;
+		};
+		const failed = (r: Reply) => r.err;
 		return {
-			// (buf, len, u32 *size): u32 pid, ppid, uid, euid, gid, egid, u64 the signals blocked and ignored, i32 the preopen, u32 0 (later fields go after them; those a program knows and this does not are 0)
-			start_info: (buf: number, len: number, size: number) => {
-				buf >>>= 0, len >>>= 0, size >>>= 0;
-				if (!this.#inside(buf, len) || !this.#inside(size, 4)) return E.FAULT;
-				return then(this.#call(R_START_SIGNALS, new Enc()), (r) => {
-					if (r.err) return r.err;
-					const b = new Uint8Array(START_INFO_SIZE), dv = new DataView(b.buffer);
-					this.#posix!.ids.forEach((v, i) => dv.setUint32(i * 4, v, true));
-					b.set(r.data.subarray(0, 16), 24);
-					dv.setInt32(40, this.#preopen, true);
-					this.#u8.fill(0, buf, buf + len).set(b.subarray(0, len), buf);
-					return u32(size, b.length);
-				});
+			has: this.#has(POSIX_MODULE),
+			// (u32 which, u64 *value)
+			limit: (which: number, out: number) => {
+				if (!this.#inside(out >>>= 0, 8)) return E.FAULT;
+				const v = LIMITS[which >>> 0];
+				if (v === undefined) return E.INVAL;
+				this.#dv.setBigUint64(out, BigInt(v), true);
+				return E.SUCCESS;
 			},
+			// (struct pp_start_info *, u32 size, u32 *known): u32 pid, ppid, uid, euid, gid, egid, u64 the signals blocked and ignored, i32 the preopen, u32 0
+			start_info: (out: number, size: number, known: number) => struct(out, size, known, START_INFO_SIZE, () => this.#call(R_START_SIGNALS, new Enc()), (r, dv, b) => {
+				this.#posix!.ids.forEach((v, i) => dv.setUint32(i * 4, v, true));
+				b.set(r.data.subarray(0, 16), 24);
+				dv.setInt32(40, this.#preopen, true);
+			}),
 			// (buf, len, u32 *size)
 			start_cwd: (buf: number, len: number, size: number) => path(this.#posix!.cwd, buf, len, size),
 			start_exe: (buf: number, len: number, size: number) => path(this.#posix!.exe, buf, len, size),
-			// (struct pp_ids *): u32 uid, euid, suid, gid, egid, sgid
-			getids: (out: number) => {
+			// (path), (i32 fd)
+			chdir: (ptr: number) => named(ptr, (p) => then(this.#sys(SYS_chdir, [[IN, p.length]], [p]), failed)),
+			fchdir: (fd: number) => then(this.#sys(SYS_fchdir, [fd]), failed),
+			// (buf, len, u32 *size)
+			getcwd: (buf: number, len: number, size: number) => {
+				buf >>>= 0, len >>>= 0, size >>>= 0;
+				if (!this.#inside(buf, len) || !this.#inside(size, 4)) return E.FAULT;
+				return then(this.#sys(SYS_getcwd, [[OUT, PATH_MAX], PATH_MAX]), (r) => {
+					if (r.err) return r.err;
+					// Linux puts "(unreachable)" before one that is not below "/".
+					const s = r.data.slice(12, 12 + this.#u32(r) - 1);
+					return s[0] === 0x2f ? path(s, buf, len, size) : wasiErrno(ENOENT);
+				});
+			},
+			// (struct pp_ids *, u32 size, u32 *known): u32 uid, euid, suid, gid, egid, sgid
+			getids: (out: number, size: number, known: number) => {
+				const ids = new Uint8Array(24);
 				const three = (nr: number, at: number) => then(this.#sys(nr, [[OUT, 4], [OUT, 4], [OUT, 4]]), (r) => {
 					// An i64 result, then each with its length.
-					if (!r.err) for (let i = 0; i < 3; i++) this.#u8.set(r.data.subarray(12 + i * 8, 16 + i * 8), at + i * 4);
-					return r.err;
+					if (!r.err) for (let i = 0; i < 3; i++) ids.set(r.data.subarray(12 + i * 8, 16 + i * 8), at + i * 4);
+					return r;
 				});
-				return this.#inside(out >>>= 0, 24) ? then(three(SYS_getresuid, out), (err) => err || three(SYS_getresgid, out + 12)) : E.FAULT;
+				return struct(out, size, known, ids.length, () => then(three(SYS_getresuid, 0), (r) => r.err ? r : three(SYS_getresgid, 12)), (_r, _dv, b) => b.set(ids));
 			},
 			// (u32 id), then (u32 real, u32 effective, u32 saved: -1 keeps it)
 			setuid: (id: number) => setids(0, id, 0, 0),
@@ -1219,14 +1312,12 @@ class Program {
 					return u32(count, got);
 				});
 			},
-			// (struct pp_utsname *)
-			uname: (out: number) => result(out >>>= 0, UTS_FIELDS * UTS_FIELD, () => this.#sys(SYS_uname, [[OUT, 390]]), (r) => {
-				const mem = this.#u8.fill(0, out, out + UTS_FIELDS * UTS_FIELD);
+			// (struct pp_utsname *, u32 size, u32 *known)
+			uname: (out: number, size: number, known: number) => struct(out, size, known, UTS_FIELDS * UTS_FIELD, () => this.#sys(SYS_uname, [[OUT, 390]]), (r, _dv, b) => {
 				for (let i = 0; i < UTS_FIELDS; i++) {
 					const s = r.data.subarray(12 + i * UTS_LINUX, 12 + (i + 1) * UTS_LINUX), end = s.indexOf(0);
-					mem.set(end < 0 ? s : s.subarray(0, end), out + i * UTS_FIELD);
+					b.set(end < 0 ? s : s.subarray(0, end), i * UTS_FIELD);
 				}
-				return E.SUCCESS;
 			}),
 			// (i32 *sid)
 			setsid: (out: number) => result(out >>>= 0, 4, () => this.#sys(SYS_setsid, []), (r) => u32(out, this.#u32(r))),
@@ -1239,17 +1330,49 @@ class Program {
 			spawn: (ptr: number, out: number) => this.#launch(ptr >>> 0, out >>> 0),
 			// (const struct pp_spawn *)
 			exec: (ptr: number) => this.#launch(ptr >>> 0),
-			// (i32 pid, u32 flags: 1 do not wait, 2 stopped, 4 continued ones too, struct pp_status *: i32 pid, u32 state, u32 value)
-			wait: (pid: number, flags: number, out: number) => result(out >>>= 0, 12,
-				() => flags & ~7 ? E.INVAL : this.#sys(SYS_wait4, [pid, [OUT, 4], (flags & 3) | (flags & 4 ? 8 : 0), 0]), (r) => {
-					const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength), got = v.getInt32(0, true);
-					const [state, value] = got ? waitStatus(v.getInt32(12, true)) : [0, 0];
-					u32(out, got);
-					u32(out + 4, state);
-					return u32(out + 8, value);
+			// (i32 pid, u32 flags: 1 do not wait, 2 stopped, 4 continued ones too, struct pp_status *, u32 size, u32 *known): i32 pid, u32 state, value, detail (1 a core dump), u64 user, system
+			wait: (pid: number, flags: number, out: number, size: number, known: number) => struct(out, size, known, 32,
+				() => flags & ~7 ? E.INVAL : this.#sys(SYS_wait4, [pid, [OUT, 4], (flags & 3) | (flags & 4 ? 8 : 0), [OUT, RUSAGE]]), (r, dv) => {
+					const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength), got = v.getInt32(0, true), status = v.getInt32(12, true);
+					if (!got) return;
+					const [state, value] = waitStatus(status), [user, system] = timevals(r.data.subarray(20));
+					dv.setInt32(0, got, true);
+					dv.setUint32(4, state, true);
+					dv.setUint32(8, value, true);
+					dv.setUint32(12, state === 2 && status & 0x80 ? 1 : 0, true);
+					dv.setBigUint64(16, user, true);
+					dv.setBigUint64(24, system, true);
 				}),
 			// (i32 pid, u32 signal)
 			kill: (pid: number, sig: number) => sig >>> 0 > SIGNALS ? E.INVAL : then(this.#sys(SYS_kill, [pid, sig]), (r) => r.err),
+			// (i32 pid, u32 signal, i32 value)
+			sigqueue: (pid: number, sig: number, value: number) => this.#simple(R_SIGQUEUE, new Enc().u32(pid).u32(sig).u32(value)),
+			// (u32 who: 0 self, 1 children, struct pp_rusage *, u32 size, u32 *known): u64 user, system
+			getrusage: (who: number, out: number, size: number, known: number) => struct(out, size, known, 16,
+				() => who >>> 0 > 1 ? E.INVAL : this.#sys(SYS_getrusage, [who ? -1 : 0, [OUT, RUSAGE]]), (r, dv) => {
+					const [user, system] = timevals(r.data.subarray(12));
+					// kwwasi's own is all for the program's calls; what the program computes is counted here (which may ask the owner: `r` is read).
+					dv.setBigUint64(0, who ? user : this.#processCpu(), true);
+					dv.setBigUint64(8, who ? system : user + system, true);
+				}),
+			// (u32 which, u64 *soft, u64 *hard), (u32 which, u64 soft, u64 hard)
+			getrlimit: (which: number, soft: number, hard: number) => {
+				soft >>>= 0, hard >>>= 0;
+				if (!this.#inside(soft, 8) || !this.#inside(hard, 8)) return E.FAULT;
+				const nr = RLIMITS[which >>> 0];
+				return nr === undefined ? E.INVAL : then(this.#call(R_RLIMIT, new Enc().u32(nr).u32(0).u64(0n).u64(0n)), (r) => {
+					if (!r.err) this.#u8.set(r.data.subarray(0, 8), soft), this.#u8.set(r.data.subarray(8, 16), hard);
+					return r.err;
+				});
+			},
+			setrlimit: (which: number, soft: bigint, hard: bigint) => {
+				const nr = RLIMITS[which >>> 0];
+				return nr === undefined ? E.INVAL : this.#simple(R_RLIMIT, new Enc().u32(nr).u32(1).u64(soft).u64(hard));
+			},
+			// (u32 which: 0 a process, 1 a group, 2 a user, u32 who, i32 *nice), (..., i32 nice). The system call gives 20 less the value.
+			getpriority: (which: number, who: number, out: number) => result(out >>>= 0, 4,
+				() => which >>> 0 > 2 ? E.INVAL : this.#sys(SYS_getpriority, [which, who]), (r) => u32(out, 20 - this.#u32(r))),
+			setpriority: (which: number, who: number, nice: number) => which >>> 0 > 2 ? E.INVAL : then(this.#sys(SYS_setpriority, [which, who, nice]), failed),
 			// (u32 signal, u32 how: 0 default, 1 ignore, 2 catch)
 			sigaction: (sig: number, how: number) => this.#simple(R_SIGACTION, new Enc().u32(sig).u32(how)),
 			// (u32 how: 0 block, 1 unblock, 2 set, u64 mask, u64 *old)
@@ -1262,6 +1385,24 @@ class Program {
 			sigtake: (mask: bigint, out: number) => this.#sigtake(mask, out >>> 0),
 			// (i32 *fd)
 			sigfd: (out: number) => result(out >>>= 0, 4, () => this.#call(R_SIGFD, new Enc()), (r) => u32(out, this.#u32(r))),
+			// (u64 mask, u64 ns: ~0 for ever, struct pp_siginfo *, u32 size, u32 *known): u32 signal, code, i32 pid, u32 uid, i32 value, as kwwasi has them
+			sigwait: (mask: bigint, ns: bigint, out: number, size: number, known: number) => struct(out, size, known, 20, () => this.#call(R_SIGWAIT, new Enc().u64(mask).u64(ns)), (r, _dv, b) => {
+				b.set(r.data.subarray(0, 20));
+				// Others may have come before it whose EV_SIGNAL is still to come: the next #sigtake() asks.
+				if (this.#sigHint) Atomics.store(this.#ctl!, CH_SIGNAL, 1);
+			}),
+			// (u64 ns: 0 none, ~0 as it is, u64 interval, u64 old[2]). struct itimerval is i64 s, us of the interval, then of the time left; ITIMER_REAL is 0.
+			alarm: (ns: bigint, interval: bigint, out: number) => result(out >>>= 0, 16, () => {
+				ns = BigInt.asUintN(64, ns), interval = BigInt.asUintN(64, interval);
+				if (ns === 0xffffffffffffffffn) return this.#sys(SYS_getitimer, [0, [OUT, ITIMERVAL]]);
+				const us = [interval, ns].flatMap((t) => [(t + 999n) / 1000n / 1000000n, (t + 999n) / 1000n % 1000000n]);
+				return this.#sys(SYS_setitimer, [0, [IN, ITIMERVAL], [OUT, ITIMERVAL]], [new Uint8Array(new BigInt64Array(us).buffer)]);
+			}, (r) => {
+				const [every, left] = timevals(r.data.subarray(12)), dv = this.#dv;
+				dv.setBigUint64(out, left, true);
+				dv.setBigUint64(out + 8, every, true);
+				return E.SUCCESS;
+			}),
 			// (i32 fds[2], u32 flags: 1 non-blocking): the reading and the writing end
 			pipe: (out: number, flags: number) => result(out >>>= 0, 8,
 				() => flags & ~1 ? E.INVAL : this.#sys(SYS_pipe2, [[OUT, 8], O_CLOEXEC | (flags ? O_NONBLOCK : 0)]), (r) => {
@@ -1319,6 +1460,7 @@ class Program {
 			return r.err;
 		};
 		return {
+			has: this.#has(POSIX_FS_MODULE),
 			// (i32 dirfd, path, u32 flags: 128 the link itself, struct pf_stat *)
 			stat: (dirfd: number, path: number, flags: number, out: number) => !this.#inside(out >>>= 0, 96) ? E.FAULT :
 				at(dirfd, path, !(flags & ~NOFOLLOW), (dir, p) => stat(dir, p, flags ? AT_SYMLINK_NOFOLLOW : 0, out)),
@@ -1443,6 +1585,7 @@ class Program {
 			return SPEED_OTHER; // not reached: SPEEDS has all 32
 		};
 		return {
+			has: this.#has(POSIX_TTY_MODULE),
 			// (i32 fd, struct pt_termios *)
 			getattr: (fd: number, out: number) => !this.#inside(out >>>= 0, 36) ? E.FAULT : then(ioctl(fd, TCGETS, [OUT, 36]), (r) => {
 				if (r.err) return r.err;
@@ -1944,8 +2087,17 @@ class Program {
 			if ((!WASI_MODULES.includes(imp.module) && !ours) || imp.kind !== "function") continue;
 			const ns = (out[imp.module] ??= {});
 			if (ours) {
-				const f = host[imp.module]![imp.name];
+				const f = HOST_FUNCTIONS.get(imp.module)!.includes(imp.name) && host[imp.module]![imp.name];
 				if (imp.name === "sigfd") this.#sigHint = false;
+				if (!f && HOST_NAMES.has(imp.module)) {
+					// The module's header promises it: a program may be newer than its host. Said once, as it may not expect that.
+					let said = false;
+					ns[imp.name] = () => {
+						if (!said) this.#port.post({ t: "log", msg: `[wasi] ${this.#name}: called ${imp.module}.${imp.name}, which this host does not have (ENOSYS)` });
+						said = true;
+						return E.NOSYS;
+					};
+				}
 				if (f) ns[imp.name] = this.#ch || LOCAL_CALLS.has(imp.name) ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
 				continue;
 			}

@@ -13,7 +13,8 @@
  * descriptors (WASI's: the same numbers) and one state of signals: one that
  * is caught there ends a call that waits here with -EINTR (-4). WASI's paths
  * are from "/" with this module as with those, whatever the working
- * directory, which is AT_FDCWD (-100) in the calls here.
+ * directory, which is AT_FDCWD (-100) in the calls here (posix-proc.h's
+ * pp_chdir() and the chdir system call set the same one).
  *
  * v0 may still change: build a program with the header of the unkernel
  * version that runs it.

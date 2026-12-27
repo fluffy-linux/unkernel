@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// What the portable modules (posix-proc.h, posix-fs.h, posix-tty.h) say of
+// themselves: `has`, and functions that no host has, which are ENOSYS. With
+// REFUSED, a function of another module that is none ("MODULE"). Run and
+// judged by test/wasi-binfmt.ts.
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include "posix-fs.h"
+#include "posix-proc.h"
+#include "posix-tty.h"
+
+#ifdef REFUSED
+__attribute__((import_module(REFUSED), import_name("no_such_function"))) int32_t none(int32_t);
+int main(void)
+{
+	printf("%d\n", none(1));
+	return 0;
+}
+#else
+
+PP_IMPORT("no_such_function") int32_t pp_none(uint64_t a, const char *b, double c, uint32_t *out);
+PP_IMPORT("toString") int32_t pp_to_string(void);
+PF_IMPORT("no_such_function") int32_t pf_none(int32_t fd, uint64_t a, float b);
+PT_IMPORT("no_such_function") int32_t pt_none(void);
+
+typedef int32_t has_fn(const char *name, uint32_t *has);
+
+static int fails;
+static void want(const char *what, int64_t got, int64_t expect)
+{
+	if (got == expect)
+		return;
+	fails++;
+	printf("%s: %lld, want %lld\n", what, (long long)got, (long long)expect);
+}
+static void ask(has_fn *f, const char *name, uint32_t expect)
+{
+	uint32_t has = 7;
+
+	want(name, f(name, &has), 0);
+	want(name, has, expect);
+}
+
+int main(void)
+{
+	static struct { has_fn *f; const char *yes[8], *no[8]; } m[] = {
+		{ pp_has, { "has", "exec", "limit", "PP_SPAWN_SETUMASK", "PP_BLOCKING", "exec.isolated" }, { "sigaction.fault", "setrlimit.self", "stat", "PF_CREATE" } },
+		{ pf_has, { "has", "stat", "lock", "PF_SETLKW" }, { "lock.deadlock", "lock.woken", "spawn", "PP_OPEN" } },
+		{ pt_has, { "has", "getattr", "PT_IXANY", "PT_FLUSH_IN" }, { "stat", "PF_CREATE" } },
+	};
+	static const char *const none[] = { "", "no_such_function", "toString", "pp_exec", "exec ", "EXEC", "PP_IMPORT", "syscall" };
+	static char longest[70000];
+	uint32_t out = 7;
+
+	want("no function of the process module", pp_none(~0ull, "x", 1.5, &out), ENOSYS);
+	want("again", pp_none(0, 0, 0, 0), ENOSYS);
+	want("nothing was done", out, 7);
+	want("one that only JavaScript has", pp_to_string(), ENOSYS);
+	want("nor of the file module", pf_none(-1, 1, 2), ENOSYS);
+	want("nor of the terminal module", pt_none(), ENOSYS);
+	memset(longest, 'x', sizeof(longest) - 1);
+	for (int i = 0; i < 3; i++) {
+		has_fn *f = m[i].f;
+		for (int j = 0; j < 8 && m[i].yes[j]; j++)
+			ask(f, m[i].yes[j], 1);
+		for (int j = 0; j < 8 && m[i].no[j]; j++)
+			ask(f, m[i].no[j], 0);
+		for (unsigned j = 0; j < sizeof(none) / sizeof(*none); j++)
+			ask(f, none[j], 0);
+		ask(f, longest, 0);
+		want("a NULL name", f(0, &out), EFAULT);
+		want("a name outside the memory", f((const char *)0xfffffff0u, &out), EFAULT);
+		want("a NULL answer", f("has", 0), EFAULT);
+		want("not written", out, 7);
+	}
+	// One of two signals taken with sigwait: sigtake finds the other at once (here it may answer without a look at the guest, as sigfd is not imported).
+	struct pp_start_info info;
+	struct pp_siginfo si;
+	uint64_t taken = 0;
+	uint32_t n;
+	want("start_info", pp_start_info(&info, sizeof(info), &n), 0);
+	want("catch", pp_sigaction(40, PP_SIG_CATCH) | pp_sigaction(41, PP_SIG_CATCH), 0);
+	for (int i = 0; i < 20; i++) {
+		want("two signals", pp_kill(info.pid, 40) | pp_kill(info.pid, 41), 0);
+		want("one of them", pp_sigwait(PP_SIG_ALL, 0, &si, sizeof(si), &n) || si.signal != 40, 0);
+		want("the other", pp_sigtake(PP_SIG_ALL, &taken) || taken != PP_SIGBIT(41), 0);
+	}
+	if (!fails)
+		puts("has ok");
+	return fails != 0;
+}
+#endif

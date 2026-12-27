@@ -10,6 +10,10 @@
  * - Conventions are preview 1's: a function returns a WASI errno (0, or the
  *   number that wasi-libc's <errno.h> has), and its result goes to a pointer,
  *   written only on success. Structs are laid out as wasm32's.
+ * - A host that provides this module gives a program every function that it
+ *   imports from it. One that the host does not have, or has never heard of,
+ *   returns ENOSYS and does nothing: such a program runs, and can do without.
+ *   pf_has() tells before a call.
  * - Errors are looked for in this order. First the pointers, each of them:
  *   one that is NULL, or to something that is not all in the memory, is
  *   EFAULT; a path's is when the memory ends before its NUL and before 4096
@@ -33,11 +37,10 @@
  *   preopened directory and the path that wasi-libc makes for it, both reach
  *   the same file. ".." may lead out of the directory.
  * - PF_CWD as `dirfd` is the process's working directory: the one it was
- *   started in, and a child starts in. It is the same directory that
- *   posix_proc_v0's pp_start_cwd() names and that AT_FDCWD means in
- *   unkernel_linux_v0's system calls, also after one of those (chdir) changed
- *   it. wasi-libc's chdir() does not change it: that one is libc's own, which
- *   only libc's calls know.
+ *   started in, until posix_proc_v0's pp_chdir() or pp_fchdir() sets another.
+ *   That module says what else goes by it. wasi-libc's chdir() does not change
+ *   it: that one is libc's own, which only libc's calls know.
+ *   unkernel: AT_FDCWD in unkernel_linux_v0's system calls is the same one.
  *
  * Symbolic links: each function here that takes a path follows one that the
  * path ends in, unless told otherwise. Three can be told, with PF_NOFOLLOW:
@@ -53,6 +56,28 @@
 #include <stdint.h>
 
 #define PF_IMPORT(name) __attribute__((import_module("posix_fs_v0"), import_name(name)))
+
+/*
+ * Does the host have `name`? `has` gets 1 or 0. A name is
+ * - a function's import name, as "stat";
+ * - a constant's name in this header, as "PF_SETLKW": the host takes it, or
+ *   gives it, where the header says so;
+ * - a property, as "lock.deadlock": what some hosts do and others do not. They
+ *   are "lock.deadlock" (PF_SETLKW is EDEADLK for a wait that would never end),
+ *   "lock.woken" (one that waits has the lock as soon as it is free) and
+ *   "open.interrupted" (a caught signal ends pf_open()'s wait for a FIFO's
+ *   other end). unkernel has none of them.
+ * 0 also for a name that the host has never heard of. 1 is not a promise that
+ * a call succeeds. The answers do not change while the program runs.
+ *
+ * ENOSYS: the host is older than this function. Ask nothing then, and assume
+ * the base set: the functions stat, fstat, chmod, fchmod, chown, fchown,
+ * access, umask, statvfs, fstatvfs, mkfifo, mkdir, open and lock, with the
+ * constants PF_CWD, PF_KEEP, PF_READ to PF_EFFECTIVE, PF_RDONLY, PF_NOSUID,
+ * PF_GETLK to PF_SETLKW and PF_RDLCK to PF_UNLCK, but no property. Everything
+ * else, now and later, is outside of it.
+ */
+PF_IMPORT("has") int32_t pf_has(const char *name, uint32_t *has);
 
 /* A `dirfd`: the working directory (above). The number is wasi-libc's AT_FDCWD. Any other negative one is EBADF. */
 #define PF_CWD (-2)

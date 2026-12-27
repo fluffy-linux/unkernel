@@ -54,7 +54,7 @@ static int64_t sh(const char *cmd, const struct pp_action *actions, uint32_t n)
 
 	fflush(stdout);
 	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .flags = PP_SPAWN_SEARCH, .actions = actions, .n_actions = n }, &pid), 0);
-	want("wait", pp_wait(pid, 0, &st) || st.state != PP_EXITED, 0);
+	want("wait", pp_wait(pid, 0, &st, sizeof(st), &(uint32_t){ 0 }) || st.state != PP_EXITED, 0);
 	return st.value;
 }
 
@@ -120,7 +120,7 @@ static int do_wait(const char *me)
 	want("the lock is not had", lock(fd, PF_SETLK), EAGAIN);
 	close(in[1]);
 	want("the next wait has it", lock(fd, PF_SETLKW), 0);
-	want("its end", pp_wait(pid, 0, &st) || st.value, 0);
+	want("its end", pp_wait(pid, 0, &st, sizeof(st), &(uint32_t){ 0 }) || st.value, 0);
 	return done("wait");
 }
 

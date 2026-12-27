@@ -1066,7 +1066,7 @@ parts that are easy to get wrong.
 - The owner (`wasi-exec.ts`) is wherever `vm.vsock`'s VsockHost runs: the
   kernel's thread inline, the owner's thread in worker mode and with
   several CPUs. It parses START, gets the module (below), checks its
-  imports (WASI preview 1 and 0; the process, terminal and Linux modules and
+  imports (WASI preview 1 and 0; the process, file, terminal and Linux modules and
   the embedder's, below; for wasi-threads `wasi.thread-spawn` and `env.memory`; any other
   exits 126) and gives each running program (each of its
   threads, below) a worker of its own, started by the owner, not by the
@@ -1230,30 +1230,49 @@ parts that are easy to get wrong.
   import modules (`HOST_FUNCTIONS`), of which a program may import any;
   kwwasi.c's top has the design and its reasons. The names have a
   version, as preview 1's; `v0` may still change without another name.
-  - `posix_proc_v0` (`test/wasi/posix-proc.h` is its specification,
-    `Program`'s `#posixCalls()` this side): `start_info` (pid, ppid, uid,
-    euid, gid, egid, the signals blocked and ignored, the preopen's
-    descriptor; new fields go at the end), `start_cwd` and `start_exe`, as they
-    were at START, `getids`, `setuid`, `setgid`, `setresuid`, `setresgid`,
-    `getgroups`, `setgroups`, `uname`, `setsid`, `setpgid`, `getpgid`, `getsid`,
-    `spawn` (argv, environment, cwd, file actions, session, process group,
-    uid, gid, groups, umask, signal mask, $PATH or the new environment's) and
-    `exec` (below), which take the same struct (`#launch()`), `wait`,
-    `kill`, `sigaction`, `sigmask` (the calling thread's) and `sigtake` (a
-    caught signal is a bit taken, by mask, at a poll point), `sigfd` (a
-    descriptor that is readable while one is not taken), `pipe`, `dup` and
+  - The three portable modules (`posix_*_v0`: `HOST_NAMES`) give a program any
+    function it imports: one that is not in `HOST_FUNCTIONS` is a stub, ENOSYS,
+    with a line in the host's log at its first call (in each thread). An import
+    that is no function, or a function that the Linux module lacks, exits 126;
+    one that WASI lacks is ENOSYS too, logged at the start. `has` answers from
+    `HOST_FUNCTIONS` and `HOST_NAMES`: every constant of the module's header,
+    and the properties the header names ("exec.isolated") that hold here. Add
+    each new function and constant there; `test/wasi-binfmt.ts` compares both
+    with the headers before it boots.
+  - Growth, one rule for all three (posix-proc.h's top): a result struct is
+    passed with its size, and `known` gets the host's; fields only go at the
+    end (`#posixCalls()`'s `struct()`). `pp_spawn` has no size: a field comes
+    with a flag.
+  - `posix_proc_v0` (`test/wasi/posix-proc.h` is its specification, `Program`'s
+    `#posixCalls()` this side): `has`, `limit` (the host's: `LIMITS`),
+    `start_info` (pid, ppid, uid, euid, gid, egid, the signals blocked and
+    ignored, the preopen's descriptor; new fields go at the end), `start_cwd`
+    and `start_exe`, as they were at START, `chdir`, `fchdir`, `getcwd`
+    (kwwasi's cwd, which is AT_FDCWD and PF_CWD), `getids`, `setuid`, `setgid`,
+    `setresuid`, `setresgid`, `getgroups`, `setgroups`, `uname`, `setsid`,
+    `setpgid`, `getpgid`, `getsid`, `spawn` (argv, environment, cwd, file
+    actions, session, process group, uid, gid, groups, umask, signal mask,
+    $PATH or the new environment's) and `exec` (below), which take the same
+    struct (`#launch()`), `wait`, `kill`, `sigqueue`, `getrusage` (the worker's
+    CPU time as user, kwwasi's as system), `getrlimit`, `setrlimit` (R_RLIMIT:
+    but for CORE and FSIZE kept in kwwasi and put in force in children and at
+    an exec), `getpriority`, `setpriority`, `sigaction`, `sigmask` (the calling
+    thread's) and `sigtake` (a caught signal is a bit taken, by mask, at a poll
+    point), `sigfd` (a descriptor that is readable while one is not taken),
+    `sigwait` (one signal with its sender and value, kwwasi's `notes[]`, waited
+    for in `do_sigwait()`), `alarm` (kwwasi's ITIMER_REAL), `pipe`, `dup` and
     `dup2`. Errors have one order: bad pointers (EFAULT), undefined flags and
-    values (EINVAL), then the call's own. The rule for it: a function
-    belongs here only if it can be specified without citing Linux. So it
-    has preview 1's conventions (a WASI errno as the result, results
-    through pointers, which are checked before the request), flags and a wait
-    status of its own, wasi-libc's signal numbers (its `<signal.h>`'s, which
-    are arm64 Linux's too, so nothing translates them), and paths that are
-    the new process's, not a preopen's. All but `spawn`, `exec` and the
-    signal calls are answered in the worker, or are R_SYSCALLs that it makes
-    and whose results it turns into the module's.
+    values (EINVAL), then the call's own. The rule for it: a function belongs
+    here only if it can be specified without citing Linux. So it has preview
+    1's conventions (a WASI errno as the result, results through pointers,
+    which are checked before the request), flags and a wait status of its own,
+    wasi-libc's signal numbers (its `<signal.h>`'s, which are arm64 Linux's
+    too, so nothing translates them), and paths that are the new process's, not
+    a preopen's. All but `spawn`, `exec`, the limits and the signal calls are
+    answered in the worker, or are R_SYSCALLs that it makes and whose results
+    it turns into the module's.
   - `posix_fs_v0` (`test/wasi/posix-fs.h` is its specification,
-    `#posixFsCalls()`): `stat` and `fstat` (mode, owner, birth time), `chmod`,
+    `#posixFsCalls()`): `has`, `stat` and `fstat` (mode, owner, birth time), `chmod`,
     `chown`, `access`, `umask`, `statvfs`, `mkfifo`, `mkdir`, `open`, `lock`
     (fcntl's record locks), by the same rule, all as R_SYSCALLs. A path has a
     dirfd: a descriptor, or PF_CWD (-2, wasi-libc's AT_FDCWD), which becomes
@@ -1266,7 +1285,7 @@ parts that are easy to get wrong.
     config). `open` is R_SYSCALL's openat, so with arm64's flags, not
     R_OPENAT's.
   - `posix_tty_v0` (`test/wasi/posix-tty.h`, `#posixTtyCalls()`), by the same
-    rule: `getattr` and `setattr` (termios), `getwinsize`, `setwinsize`,
+    rule: `has`, `getattr` and `setattr` (termios), `getwinsize`, `setwinsize`,
     `getpgrp`, `setpgrp`, `drain`, `flush`, `sendbreak`, each an ioctl as
     R_SYSCALL, and `ttyname` (`#ttyPath()`: the link in /proc/self/fd, which
     is kwwasi's, if it still names the same file). The header's flags are
