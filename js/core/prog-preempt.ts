@@ -259,9 +259,9 @@ const Edit = {
 	Inner: 5,
 	/** The end of the loop that was put around it. */
 	EndInner: 6,
-	/** Control leaves the nest, or may: $fuel is what is left in the counter, less the value. */
+	/** Control leaves the nest, or goes on to a loop in it that takes the value again: $fuel is what is left in the counter, less the value. */
 	Leave: 7,
-	/** Instead of a br_if out of the nest: the same if it is taken. The next edit has the new label. */
+	/** Instead of a br_if out of the nest that takes no values along (it is in an `if` of its own then): Leave if it is taken. The next edit has the new label. */
 	LeaveIf: 8,
 	/** Instead of a label: the value, as loops were put between. */
 	Label: 9,
@@ -271,6 +271,8 @@ const Edit = {
 	Elements: 11,
 	/** Instead of a memory.fill, .copy or .init; the value is the helper's index. */
 	Bulk: 12,
+	/** Leave before a branch that may not be taken: the counter is less the value, too, as nothing else pays it then. */
+	MayLeave: 13,
 } as const;
 
 /** What the scan of a body finds. The arrays are reused. */
@@ -339,6 +341,8 @@ class Blocks {
 	/** Operands below it, and how many it leaves. */
 	height = new Int32Array(64);
 	results = new Int32Array(64);
+	/** How many a branch to it takes along: a loop's parameters, the results of others. */
+	takes = new Int32Array(64);
 	/** A try_table's handlers: indexes of blocks. */
 	handlers: (number[] | undefined)[] = [];
 	grow(): void {
@@ -358,6 +362,7 @@ class Blocks {
 		this.order = more(this.order);
 		this.height = more(this.height);
 		this.results = more(this.results);
+		this.takes = more(this.takes);
 	}
 }
 
@@ -685,7 +690,8 @@ class Rewriter {
 		let inner = 0;
 		this.nest = -1;
 		k.loop[0] = k.label[0] = k.thrown[0] = -1;
-		k.height[0] = k.results[0] = k.calls[0] = k.added[0] = 0;
+		k.height[0] = k.calls[0] = k.added[0] = 0;
+		k.takes[0] = this.returns;
 		s.edits = s.branches = 0;
 		s.uses = [];
 		s.outer = [];
@@ -698,7 +704,7 @@ class Rewriter {
 			s.add(at, at, inner ? Edit.PayInner : Edit.Pay, run);
 			run = since = 0;
 		};
-		/** Before a branch: what #branch() said. */
+		/** Before a branch in the nest, or where there is none: what #branch() said. */
 		const before = (at: number, most: number): void => {
 			if (!most) return;
 			if (most === PAY_ALL) return pay(at);
@@ -711,6 +717,23 @@ class Rewriter {
 				run = 0;
 			} else if (run > this.leaves) pay(at);
 		};
+		/** The branch at `at`, of any kind but br_table, over `label` blocks, as `immediate` says. */
+		const branch = (at: number, immediate: number, label: number): void => {
+			const d = depth - 1 - label, op = b[at];
+			if (!inner || d >= inner) before(at, this.#branch(label, depth, run, since));
+			else {
+				this.#branch(label, depth, 0, since);
+				if (op === 0x0d && !k.takes[d]) {
+					// Only the way out saves the counter.
+					s.add(at, this.skip(immediate), Edit.LeaveIf, run);
+					s.add(at, at, Edit.Label, label + 1 + this.#crossed(label, depth));
+					return;
+				}
+				s.add(at, at, op === 0x0c ? Edit.Leave : Edit.MayLeave, run);
+				run = 0;
+			}
+			this.#label(immediate, label, depth);
+		};
 		const from = p;
 		while (p < limit) {
 			const at = p, op = b[p++]!;
@@ -721,7 +744,7 @@ class Rewriter {
 			switch (op) {
 				case 0x02: case 0x03: case 0x04: case 0x06: case 0x1f: { // block, loop, if, try, try_table
 					const t = b[p]!;
-					let results = 1;
+					let results = 1, params = 0;
 					if (t === 0x63 || t === 0x64) p = this.#heapType(p + 1);
 					// A single byte that is negative is a type, else it is the first of an index.
 					else if ((t & 0xc0) === 0x40) {
@@ -729,7 +752,9 @@ class Rewriter {
 						else if (!valueType(t)) refuse(`an unknown block type 0x${t.toString(16)}`, p);
 						p++;
 					} else {
-						results = this.results[this.#number(p)] ?? 0;
+						const type = this.#number(p);
+						results = this.results[type] ?? 0;
+						params = this.params[type] ?? 0;
 						p = this.skip(p);
 					}
 					if (depth === k.loop.length) k.grow();
@@ -742,6 +767,7 @@ class Rewriter {
 					k.turns[depth] = 0;
 					k.height[depth] = height;
 					k.results[depth] = results;
+					k.takes[depth] = op === 0x03 ? params : results;
 					if (op === 0x03) {
 						this.#state += locals + height;
 						run++;
@@ -783,7 +809,9 @@ class Rewriter {
 							const kind = b[p++]!;
 							if (kind > 3) refuse(`an unknown catch kind ${kind}`, p - 1);
 							if (kind < 2) p = this.skip(p);
-							handlers.push(depth - 1 - this.#number(p));
+							const label = this.#number(p);
+							handlers.push(depth - 1 - label);
+							this.#label(p, label, depth);
 							p = this.skip(p);
 						}
 						k.handlers[depth] = handlers;
@@ -815,7 +843,10 @@ class Rewriter {
 					break;
 				}
 				case 0x0b: case 0x18: { // end, delegate
-					if (op === 0x18) p = this.skip(p);
+					if (op === 0x18) {
+						this.#label(p, this.#number(p), depth - 1); // counted from around the try
+						p = this.skip(p);
+					}
 					if (depth === 1) {
 						leave(at);
 						s.weight = total + weight;
@@ -894,20 +925,7 @@ class Rewriter {
 					since++;
 					total++;
 					weight = 0;
-					if (inner && depth - 1 - label < inner) {
-						this.#branch(label, depth, 0, since);
-						if (op === 0x0d && !(depth - 1 - label > 0 && k.results[depth - 1 - label])) {
-							// Only the way out saves the counter.
-							s.add(at, p, Edit.LeaveIf, run);
-							s.add(at, at, Edit.Label, label + 1 + this.#crossed(label, depth));
-						} else {
-							leave(at);
-							this.#label(immediate, label, depth);
-						}
-					} else {
-						before(at, this.#branch(label, depth, run, since));
-						this.#label(immediate, label, depth);
-					}
+					branch(at, immediate, label);
 					if (op === 0x0c) {
 						run = since = 0;
 						height = k.height[depth - 1]!;
@@ -1033,11 +1051,7 @@ class Rewriter {
 						since += CALL_WEIGHT;
 						total += CALL_WEIGHT;
 						weight = 0;
-						if (inner && depth - 1 - label < inner) {
-							leave(at);
-							this.#branch(label, depth, 0, since);
-						} else before(at, this.#branch(label, depth, run, since));
-						this.#label(p, label, depth);
+						branch(at, p, label);
 						p = this.#heapType(this.#heapType(this.skip(p)));
 						break;
 					}
@@ -1339,6 +1353,7 @@ class Rewriter {
 		const type = this.types[this.imported + index] ?? -1;
 		this.localParams = this.paramTypes[type] ?? [];
 		this.typed = false;
+		this.returns = this.results[type] ?? 0;
 		this.locals = this.params[type] ?? -1;
 		if (this.locals < 0) refuse("a function without a function's type", p);
 		if (size > MAX_FUNCTION) refuse("a function that is too large", p);
@@ -1356,6 +1371,8 @@ class Rewriter {
 	groups = 0;
 	declsAt = 0;
 	locals = 0;
+	/** How many results it has. */
+	returns = 0;
 	localParams: number[] = [];
 	/** What it costs to clear the locals. */
 	prelude = 0;
@@ -1463,12 +1480,13 @@ class Rewriter {
 			if (kind === Edit.Pay || kind === Edit.PayInner) this.#payNow(at, v, kind === Edit.PayInner);
 			else if (kind === Edit.Take) out.put(0x23, ...g, ...constant(v), 0x6b, 0x24, ...g);
 			else if (kind === Edit.TakeInner) out.put(0x20, ...l, ...constant(v), 0x6b, 0x21, ...l);
-			else if (kind === Edit.Leave || kind === Edit.LeaveIf) {
+			else if (kind === Edit.Leave || kind === Edit.MayLeave || kind === Edit.LeaveIf) {
 				if (kind === Edit.LeaveIf) out.put(0x04, VOID);
 				out.op(0x20, locals);
 				out.put(0x41);
 				out.s32(v);
 				out.put(0x6b);
+				if (kind === Edit.MayLeave) out.op(0x22, locals);
 				out.op(0x24, this.fuel);
 				if (kind === Edit.LeaveIf) {
 					out.op(0x0c, s.value[++i]!);

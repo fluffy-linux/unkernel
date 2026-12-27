@@ -6,11 +6,11 @@
 // polls. For test/wasm-preempt.ts (the polls' distance, in Node) and
 // test/wasm-programs-stress.ts (another process's latency, in the guest).
 
-const I32 = 0x7f, V128 = 0x7b, FUNCREF = 0x70, EXNREF = 0x69, VOID = 0x40;
-const BLOCK = 0x02, LOOP = 0x03, IF = 0x04, ELSE = 0x05, TRY = 0x06, CATCH_ALL = 0x19, THROW = 0x08, RETHROW = 0x09, END = 0x0b, BR = 0x0c, BR_IF = 0x0d, BR_TABLE = 0x0e;
+const I32 = 0x7f, V128 = 0x7b, FUNCREF = 0x70, EXNREF = 0x69, ANYREF = 0x6e, I31REF = 0x6c, VOID = 0x40;
+const BLOCK = 0x02, LOOP = 0x03, IF = 0x04, ELSE = 0x05, TRY = 0x06, CATCH_ALL = 0x19, THROW = 0x08, RETHROW = 0x09, END = 0x0b, BR = 0x0c, BR_IF = 0x0d, BR_TABLE = 0x0e, BR_ON_NULL = 0xd5, BR_ON_NON_NULL = 0xd6;
 const CALL = 0x10, CALL_INDIRECT = 0x11, RETURN_CALL = 0x12, RETURN_CALL_INDIRECT = 0x13, CALL_REF = 0x14, RETURN_CALL_REF = 0x15, DROP = 0x1a;
 const GET = 0x20, SET = 0x21, TEE = 0x22, GSET = 0x24, LOAD = 0x28, STORE8 = 0x3a, GROW = 0x40, CONST = 0x41;
-const EQZ = 0x45, ADD = 0x6a, SUB = 0x6b, MUL = 0x6c, DIV = 0x6e, AND = 0x71, SHL = 0x74;
+const EQZ = 0x45, ADD = 0x6a, SUB = 0x6b, MUL = 0x6c, DIV = 0x6e, AND = 0x71, SHL = 0x74, NULL = 0xd0;
 
 type Bytes = number[] | Uint8Array;
 const uleb = (v: number): number[] => {
@@ -118,46 +118,74 @@ const misses = (n: number): Bytes => join([GET, 0], times(n, [LOAD, 2, 0]), [SET
 /** Fuel is given by the clock: after this a lot of it lasts longest. */
 const fast = repeat(1, 3000000, []);
 
+/** Where a module of wander() counts what it works in loops without calls; and the number beyond which it traps, which the host moves on at each poll. */
+export const QUIET = 8, QUIET_LIMIT = 16;
+
 /**
  * A module that wanders at random through every way control can take. Each
  * piece of work, of n instructions, comes after a call of h.work(n), whose
- * result decides the next branches; it ends when that traps.
+ * result decides the next branches; it ends when that traps. In some loops
+ * nothing is called: there work adds n to the number at QUIET.
  */
 export function wander(random: () => number): Uint8Array<ArrayBuffer> {
 	const pick = (n: number): number => Math.floor(random() * n), functions = 1 + pick(6), X = 0;
 	const exceptions = pick(2) === 1, budget = { left: 60 };
-	const work = (): Bytes => {
+	const work = (quiet: boolean): Bytes => {
 		const n = pick(5) ? pick(40) : pick(3000);
-		return join(num(n), [CALL, 0, SET, X], times(n, [0x01]));
+		return join(quiet ? [...num(QUIET), ...num(QUIET), LOAD, 2, 0, ...num(n + 26), ADD, 0x36, 2, 0, ...num(QUIET), LOAD, 2, 0, ...num(QUIET_LIMIT), LOAD, 2, 0, 0x4a, IF, VOID, 0x00, END,
+			GET, X, ...num(1103515245), MUL, ...num(12345), ADD, TEE, X, ...num(16), 0x76, SET, X] : [...num(n), CALL, 0, SET, X], times(n, [0x01]));
 	};
 	/** A bit of what work() returned. */
 	const bit = (): number[] => [GET, X, ...num(1 << pick(8)), AND];
-	const code = (depth: number): Bytes => {
-		const parts: Bytes[] = [];
+	/** `labels`: of each open block, outermost first, whether a branch to it takes a number along. */
+	const code = (labels: boolean[], quiet = false): Bytes => {
+		const parts: Bytes[] = [], depth = labels.length - 1, takes = (label: number): boolean => labels[depth - label]!;
+		const some = (value: boolean): number[] => labels.flatMap((v, i) => v === value ? [depth - i] : []);
 		for (let n = 1 + pick(4); n > 0 && budget.left-- > 0; n--) {
-			const inner = (more = 1): Bytes => depth < 8 ? code(depth + more) : work();
-			switch (pick(exceptions ? 14 : 11)) {
-				case 0: parts.push([BLOCK, VOID], inner(), [END]); break;
-				case 1: case 2: parts.push([LOOP, VOID], inner(), bit(), [BR_IF, 0, END]); break;
-				case 3: parts.push(bit(), [IF, VOID], inner(), [ELSE], inner(), [END]); break;
-				case 4: parts.push(bit(), [IF, VOID], inner(), [END]); break;
-				case 5: parts.push(bit(), [BR_IF, pick(depth + 1)]); break;
-				case 6: parts.push([GET, X, BR_TABLE, 3, ...Array.from({ length: 4 }, () => pick(depth + 1))]); n = 0; break;
-				case 7: parts.push([CALL, 1 + pick(functions)]); break;
-				case 8: parts.push([GET, X, ...num(1), AND, IF, VOID, RETURN_CALL, 1 + pick(functions), END]); break;
-				case 9: parts.push([...num(pick(functions)), CALL_INDIRECT, 0, 0]); break;
-				case 10: parts.push(work()); break;
-				case 11: parts.push([TRY, VOID], inner(), pick(2) ? [CATCH_ALL] : [0x07, 0], inner(), [END]); break;
-				case 12: parts.push([BLOCK, VOID, 0x1f, VOID, 1, 0x02, pick(depth + 2)], inner(2), [END, END]); break;
-				case 13: parts.push(bit(), [IF, VOID, THROW, 0, END]); break;
+			const inner = (...more: boolean[]): Bytes => depth < 8 ? code([...labels, ...more], quiet) : work(quiet);
+			const what = pick(quiet ? 10 : exceptions ? 18 : 15);
+			switch (what) {
+				case 0: parts.push([BLOCK, VOID], inner(false), [END]); break;
+				case 1: case 2: parts.push([LOOP, VOID], quiet ? work(true) : [], inner(false), bit(), [BR_IF, 0, END]); break;
+				case 3: parts.push(bit(), [IF, VOID], inner(false), [ELSE], inner(false), [END]); break;
+				case 4: parts.push(bit(), [IF, VOID], inner(false), [END]); break;
+				case 5: {
+					const label = pick(depth + 1);
+					if (!takes(label)) parts.push(bit(), [BR_IF, label]);
+					else if (pick(2)) parts.push(num(1), bit(), [BR_IF, label, DROP]);
+					else parts.push(num(1), bit(), [IF, I31REF, NULL, I31REF, ELSE, ...num(1), 0xfb, 0x1c, END, BR_ON_NULL, label, DROP, DROP]);
+					break;
+				}
+				case 6: {
+					const to = some(pick(2) === 1), labels = to.length ? to : some(false); // the function's own takes none
+					parts.push(to.length && takes(to[0]!) ? num(1) : [], [GET, X, BR_TABLE, 3, ...Array.from({ length: 4 }, () => labels[pick(labels.length)]!)]);
+					n = 0;
+					break;
+				}
+				case 7: parts.push([BLOCK, I32], inner(true), num(1), [END, DROP]); break;
+				case 8: parts.push(num(1), [LOOP, 1, DROP], quiet ? work(true) : [], inner(true), num(1), bit(), [BR_IF, 0, DROP, END]); break;
+				case 9: parts.push(work(quiet)); break;
+				case 10: parts.push([CALL, 1 + pick(functions)]); break;
+				case 11: parts.push([GET, X, ...num(1), AND, IF, VOID, RETURN_CALL, 1 + pick(functions), END]); break;
+				case 12: parts.push([...num(pick(functions)), CALL_INDIRECT, 0, 0]); break;
+				case 13: case 14: // a nest of loops without calls, in a block that takes a number
+					parts.push([BLOCK, I32, LOOP, VOID], work(true), code([...labels, true, false], true), bit(), [BR_IF, 0, END], num(1), [END, DROP]);
+					break;
+				case 15: parts.push([TRY, VOID], inner(false), pick(2) ? [CATCH_ALL] : [0x07, 0], inner(false), [END]); break;
+				case 16: {
+					const to = [0, ...some(false).map((label) => label + 1)];
+					parts.push([BLOCK, VOID, 0x1f, VOID, 1, 0x02, to[pick(to.length)]!], inner(false, false), [END, END]);
+					break;
+				}
+				case 17: parts.push(bit(), [IF, VOID, THROW, 0, END]); break;
 			}
-			if (pick(2)) parts.push(work());
+			if (pick(2)) parts.push(work(quiet));
 		}
 		return join(...parts);
 	};
 	const funcs = Array.from({ length: functions }, (_, i): Func => {
 		budget.left = 60;
-		return { locals: [[1, I32]], code: i ? code(0) : forever(exceptions ? [TRY, VOID] : [BLOCK, VOID], code(2), exceptions ? [CATCH_ALL, END] : [END]) };
+		return { locals: [[1, I32]], code: i ? code([false]) : forever(exceptions ? [TRY, VOID] : [BLOCK, VOID], code([false, false, false]), exceptions ? [CATCH_ALL, END] : [END]) };
 	});
 	return build({ imports: ["work"], funcs, tables: [funcTable(functions)], elems: [active(1, functions)], tags: [0] });
 }
@@ -249,6 +277,12 @@ export const attacks: Attack[] = [
 	attack("a loop left at once, in one that could call", () => build({ pages: PAGES, funcs: [{ locals: [[2, I32]], code: join(chaseSetup, forever([BLOCK, VOID, LOOP, VOID], misses(20), [...num(1), BR_IF, 1, ...num(0), BR_IF, 0, END, END, ...num(0), IF, VOID, CALL, 1, END])) }, { code: [] }] })),
 	attack("... by a br_table and by a return, in a function called again and again", () => build({ pages: PAGES, funcs: [{ locals: [[2, I32]], code: join(chaseSetup, forever([GET, 0, CALL, 1, SET, 0])) },
 		{ type: 3, code: join([BLOCK, VOID, LOOP, VOID, LOOP, VOID], misses(20), [GET, 0, ...num(1), BR_TABLE, 2, 0, 1, 2, END, END, END, GET, 0]) }] })),
+	// Branches out of such a loop that take values along, and are never taken: what ran before them must be paid all the same.
+	...([["br_if", I32, [...num(7), ...num(0), BR_IF, 1]], ["br_on_null", I32, [...num(7), ...num(1), 0xfb, 0x1c, BR_ON_NULL, 1, DROP]], ["br_on_non_null", I31REF, [NULL, I31REF, BR_ON_NON_NULL, 1, NULL, I31REF]],
+		["br_on_cast", I31REF, [NULL, ANYREF, 0xfb, 0x18, 1, 1, ANYREF, I31REF]], ["br_on_cast_fail", ANYREF, [...num(1), 0xfb, 0x1c, 0xfb, 0x19, 1, 1, ANYREF, I31REF]]] as const).map(([name, type, branch]) =>
+		simple(`a loop with a ${name} out of it that takes a value along`, () => join(chaseSetup, fast, [BLOCK, type, LOOP, VOID], misses(490), branch, [DROP, BR, 0, END, 0x00, END, DROP]), { pages: PAGES })),
+	attack("... by a br_if that would return it", () => build({ pages: PAGES, funcs: [{ locals: [[2, I32]], code: join(chaseSetup, fast, [CALL, 1, DROP]) },
+		{ type: 2, locals: [[1, I32]], code: join([LOOP, VOID], misses(490), [...num(7), ...num(0), BR_IF, 1, DROP, BR, 0, END, 0x00]) }] })),
 	// One instruction that takes long.
 	simple("memory.fill of 1 GiB", () => forever([...num(0), ...num(1), ...num(1 << 30), 0xfc, 0x0b, 0]), { pages: 16384 }),
 	simple("memory.copy of 512 MiB", () => forever([...num(1 << 29), ...num(0), ...num(1 << 29), 0xfc, 0x0a, 0, 0]), { pages: 16384 }),

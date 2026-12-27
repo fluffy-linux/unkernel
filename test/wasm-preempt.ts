@@ -29,7 +29,7 @@ import { fileURLToPath } from "node:url";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { compilePreemptible, ENTRY_EXPORT, makePreemptible, REFUEL_EXPORT, UnsupportedModule } from "../js/core/prog-preempt.ts";
 import { progFuelWasm } from "../js/core/prog-shim.ts";
-import { attacks, build, num, wander } from "./wasi/attacks.ts";
+import { attacks, build, num, QUIET, QUIET_LIMIT, wander } from "./wasi/attacks.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bin = (name: string) => path.join(root, "vendor/toolchain/binaryen/bin", name);
@@ -167,9 +167,11 @@ const assemble = (wat: string): Uint8Array<ArrayBuffer> => {
 	return new Uint8Array(readFileSync(path.join(tmp, "out.wasm")));
 };
 
-// (func (result i32)): h.f's result, or a trap if that is negative. (The table takes only Wasm functions.)
+// (func (result i32)): h.f's result, or a trap if that is negative, or if it throws (that the stack ends): nothing
+// else may come from the kernel's side. (The table takes only Wasm functions.)
 const lift = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, ...section(1, 1, 0x60, 0, 1, 0x7f), ...section(2, 1, 1, 0x68, 1, 0x66, 0, 0),
-	...section(3, 1, 0), ...section(7, 1, 1, 0x66, 0, 1), ...section(10, 1, 17, 1, 1, 0x7f, 0x10, 0, 0x22, 0, 0x41, 0, 0x48, 0x04, 0x40, 0x00, 0x0b, 0x20, 0, 0x0b)]));
+	...section(3, 1, 0), ...section(7, 1, 1, 0x66, 0, 1), ...section(10, 1, 29, 1, 1, 0x7f, 0x02, 0x40, 0x1f, 0x7f, 1, 0x02, 0,
+		0x10, 0, 0x22, 0, 0x41, 0, 0x48, 0x04, 0x40, 0x00, 0x0b, 0x20, 0, 0x0f, 0x0b, 0x1a, 0x0b, 0x00, 0x0b)]));
 
 // (func (param i32) (result i32)): h.f's result, or a trap if that is negative.
 const guard = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, ...section(1, 1, 0x60, 1, 0x7f, 1, 0x7f), ...section(2, 1, 1, 0x68, 1, 0x66, 0, 0),
@@ -252,6 +254,24 @@ check("memory.init of more than a piece", () => {
 	}
 });
 
+// As bytes: wasm-as writes them in another way.
+check("labels of branches out of loops: values taken along, the function's own, handlers", () => {
+	/** local 0 += 1; is it less than `n`? */
+	const next = (n: number) => [0x20, 0, ...num(1), 0x6a, 0x22, 0, ...num(n), 0x48], value = [0x20, 0, ...num(7), 0x6c];
+	const bodies: Record<string, number[]> = {
+		"a br_if to the function's end": [0x03, 0x40, ...value, ...next(100), 0x45, 0x0d, 1, 0x1a, 0x0c, 0, 0x0b, 0x00],
+		"a br_if to a loop with a parameter": [...num(3), 0x03, 1, 0x10, 0, 0x21, 1, 0x03, 0x40, ...value, ...next(5), 0x0d, 1, 0x1a, ...next(100), 0x0d, 0, 0x0b, 0x0b, 0x20, 1],
+		"a try_table's catch to a block with a result": [0x02, 0x7f, 0x03, 0x40, 0x03, 0x40, 0x1f, 0x40, 1, 0, 0, 2, ...value, 0x21, 1, 0x0b, ...next(50), 0x0d, 0, 0x0b, ...next(100), 0x0d, 0, 0x0b, 0x20, 1, 0x0b],
+		"a delegate": [0x06, 0x40, 0x03, 0x40, 0x06, 0x40, ...value, 0x21, 1, 0x18, 1, ...next(50), 0x0d, 0, 0x0b, 0x19, 0x0b, 0x20, 1],
+	};
+	for (const [name, code] of Object.entries(bodies)) {
+		const plain = build({ tags: [1], imports: ["n"], funcs: [{ code: [] }, { type: 2, locals: [[2, 0x7f]], code }], exports: [[...str("f"), 0, 2]] });
+		assert.ok(WebAssembly.validate(plain), name);
+		const { log } = same(plain, 100);
+		assert.match(log.find((l) => l.startsWith("f: ")) ?? "", /^f: \d+$/, name);
+	}
+});
+
 check("random modules give the same results", () => {
 	const n = Number(process.env.FUZZ ?? 300), counts = { compared: 0, refused: 0, overflows: 0, polls: 0, bytes: 0 };
 	let seed = Number(process.env.SEED ?? 1);
@@ -291,29 +311,46 @@ check("random modules give the same results", () => {
 rmSync(tmp, { recursive: true });
 
 check("random control flow never works for long without a poll", () => {
-	/** Units of fuel at a time; what is allowed: that, a counter's slice, and what may be unpaid. */
-	const LOT = 16384, MOST = LOT + 8192 + 20000;
+	/** Units of fuel at a time; what is allowed: that, and what may be unpaid. */
+	const LOT = 16384, MOST = LOT + 8192;
 	const n = Number(process.env.FUZZ ?? 300) * 2;
 	let seed = Number(process.env.SEED ?? 1), most = 0, total = 0, polls = 0;
 	const random = () => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8) / 2 ** 24;
 	for (let i = 0; i < n; i++) {
 		const bytes = wander(random);
 		new WebAssembly.Module(bytes); // it is valid
-		let since = 0, left = 1000000;
+		let since = 0, left = 1000000, seen = 0, memory = new Int32Array(0);
+		/** Counts what it worked without a call, too. */
+		const quietly = (): number => {
+			const units = memory[QUIET >> 2]! - seen;
+			seen += units;
+			total += units;
+			return (since += units);
+		};
 		const work = (units: number): number => {
 			total += units;
+			quietly();
 			since += units;
 			most = Math.max(most, since);
 			return (left -= units + 10) < 0 || since >= MOST ? -1 : Math.floor(random() * 256);
 		};
 		const { exports } = new WebAssembly.Instance(new WebAssembly.Module(makePreemptible(bytes)), { h: { work: new WebAssembly.Instance(guard, { h: { f: work } }).exports.f! } });
-		(exports[REFUEL_EXPORT] as WebAssembly.Table).set(0, new WebAssembly.Instance(lift, { h: { f: () => ((since = 0), polls++, (left -= 100) < 0 ? -1 : LOT) } }).exports.f);
+		memory = new Int32Array((exports.memory as WebAssembly.Memory).buffer);
+		memory[QUIET_LIMIT >> 2] = 2 * MOST;
+		(exports[REFUEL_EXPORT] as WebAssembly.Table).set(0, new WebAssembly.Instance(lift, { h: { f: () => {
+			most = Math.max(most, quietly());
+			polls++;
+			left -= 100 + since / 10;
+			since = 0;
+			memory[QUIET_LIMIT >> 2] = seen + 2 * MOST;
+			return left < 0 ? -1 : LOT;
+		} } }).exports.f);
 		try {
 			(exports[ENTRY_EXPORT] as () => void)();
 		} catch (e) { // enough, too much recursion, or its own exception
 			if (!(e instanceof WebAssembly.RuntimeError || e instanceof RangeError || e instanceof (WebAssembly as unknown as { Exception: new () => Error }).Exception)) throw e;
 		}
-		assert.ok(since < MOST, `module ${i}: ${since} instructions without a poll`);
+		assert.ok(quietly() < MOST, `module ${i}: ${since} instructions without a poll`);
 	}
 	return `${n} modules, ${(total / 1e6).toFixed(0)} million instructions, ${polls} polls, at most ${most} instructions between two`;
 });
