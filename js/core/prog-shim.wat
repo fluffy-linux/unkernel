@@ -77,8 +77,9 @@
   (global $cwd (mut i32) (i32.const 0))
   ;; The preopened directory's descriptor ("/"), -1 once it is closed.
   (global $preopen (mut i32) (i32.const 3))
-  ;; What descriptors 0 to 31 are, 2 bits each: 0 not known, 1 a regular file, 2 a socket, 3 else.
+  ;; What descriptors 0 to 31 and 32 to 63 are, 2 bits each: 0 not known, 1 a regular file, 2 a socket, 3 else.
   (global $kinds (mut i64) (i64.const 0))
+  (global $kinds32 (mut i64) (i64.const 0))
   ;; $at's second result: the directory and the path for the system call.
   (global $dir (mut i64) (i64.const 0))
   (global $dirpath (mut i64) (i64.const 0))
@@ -329,21 +330,28 @@
     (i32.const 0))
 
   (func $forget (param $fd i32)
+    (local $keep i64)
+    (local.set $keep (i64.rotl (i64.const -4) (i64.shl (i64.extend_i32_u (local.get $fd)) (i64.const 1))))
     (if (i32.lt_u (local.get $fd) (i32.const 32))
-      (then (global.set $kinds (i64.and (global.get $kinds)
-        (i64.rotl (i64.const -4) (i64.shl (i64.extend_i32_u (local.get $fd)) (i64.const 1))))))))
-  ;; What $fd is ($kinds; its file never changes, so it is known until the descriptor is).
+      (then (global.set $kinds (i64.and (global.get $kinds) (local.get $keep))))
+      (else (if (i32.lt_u (local.get $fd) (i32.const 64))
+        (then (global.set $kinds32 (i64.and (global.get $kinds32) (local.get $keep))))))))
+  ;; What $fd is ($kinds; its file never changes, so it is known until the descriptor is). Shifts count modulo 64.
   (func $kind (param $fd i32) (result i32)
     (local $at i64) (local $v i32) (local $fmt i32)
     (local.set $at (i64.shl (i64.extend_i32_u (local.get $fd)) (i64.const 1)))
-    (if (i32.lt_u (local.get $fd) (i32.const 32))
-      (then (if (local.tee $v (i32.wrap_i64 (i64.and (i64.shr_u (global.get $kinds) (local.get $at)) (i64.const 3))))
+    (if (i32.lt_u (local.get $fd) (i32.const 64))
+      (then (if (local.tee $v (i32.and (i32.const 3) (i32.wrap_i64 (i64.shr_u
+          (select (global.get $kinds) (global.get $kinds32) (i32.lt_u (local.get $fd) (i32.const 32))) (local.get $at)))))
         (then (return (local.get $v))))))
     (if (call $fstat (local.get $fd)) (then (return (i32.const 3))))
     (local.set $fmt (call $filetype))
     (local.set $v (select (i32.const 1) (select (i32.const 2) (i32.const 3) (i32.eq (local.get $fmt) (i32.const 6))) (i32.eq (local.get $fmt) (i32.const 4))))
+    (local.set $at (i64.shl (i64.extend_i32_u (local.get $v)) (local.get $at)))
     (if (i32.lt_u (local.get $fd) (i32.const 32))
-      (then (global.set $kinds (i64.or (global.get $kinds) (i64.shl (i64.extend_i32_u (local.get $v)) (local.get $at))))))
+      (then (global.set $kinds (i64.or (global.get $kinds) (local.get $at))))
+      (else (if (i32.lt_u (local.get $fd) (i32.const 64))
+        (then (global.set $kinds32 (i64.or (global.get $kinds32) (local.get $at)))))))
     (local.get $v))
   ;; A new descriptor, or an errno.
   (func $new_fd (param $r i64) (param $out i32) (result i32)
