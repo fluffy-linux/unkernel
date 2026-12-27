@@ -1385,7 +1385,7 @@ parts that are easy to get wrong.
   using it while another begins to: the process aborts ("Check failed:
   jit_page.has_value()", under `Runtime_TierUpWasmToJSWrapper`) or glibc finds
   its heap corrupted. Threads that instantiate one small module are enough: 13
-  of 80 runs of 25 s failed on Node 24, none of 16 on Node 22 and on Node 26.
+  of 80 runs of 25 s failed on Node 24, none of 80 on Node 26 or 16 on Node 22.
   The wrappers are the process's, one for each type of function. `ProgServer`
   keeps an instance (`prog-keep.wat`) that has those of the shim's imports in
   use, with which none of 80 failed: a new import of the shim's of another
