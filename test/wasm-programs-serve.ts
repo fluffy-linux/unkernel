@@ -128,18 +128,31 @@ let others = 0;
 const workersLeft = (after: string) => settles(`no program and no thread but idle ones after ${after}`,
 	() => stats().serving === 0 && stats().loaded === 0 && stats().workers === stats().idle && threads.size - others - wasi.stats.workers === stats().idle, () => [stats(), threads.size, others, wasi.stats.workers]);
 
-interface Left { fds: number; mappings: number; procs: number; memMiB: number }
+interface Left { fds: number; large: number; small: number; procs: number; memMiB: number }
+/**
+ * The host's mappings above 256 KiB (memories, stacks), and below (code: about once in a run V8 begins another
+ * region of it, of some 200). Not V8's heap pages of 256 KiB, of which it keeps some 2000 of ended threads for 8 s.
+ */
+function mappings(): { large: number; small: number } {
+	const n = { large: 0, small: 0 };
+	for (const l of readFileSync("/proc/self/maps", "utf8").split("\n").filter(Boolean)) {
+		const [from, to] = l.split(" ", 1)[0]!.split("-").map((a) => parseInt(a, 16)), size = to! - from!;
+		if (size !== 256 << 10 || !l.includes(" rw-p 00000000 00:00 0")) n[size > 256 << 10 ? "large" : "small"]++;
+	}
+	return n;
+}
+/** The guest's processes are without the kernel's workers, which come and go. */
 async function left(): Promise<Left> {
-	const g = (await sh("echo 3 > /proc/sys/vm/drop_caches; sleep 0.2; ls -d /proc/[0-9]* | wc -l; awk '/^MemAvailable/ { print $2 }' /proc/meminfo")).stdout.split("\n").map(Number);
+	const g = (await sh("echo 3 > /proc/sys/vm/drop_caches; sleep 0.2; cat /proc/[0-9]*/comm 2> /dev/null | grep -vc '^kworker/'; awk '/^MemAvailable/ { print $2 }' /proc/meminfo")).stdout.split("\n").map(Number);
 	for (let i = 0; i < 5; i++) {
 		await all.gc();
 		await sleep(100);
 	}
-	return { fds: readdirSync("/proc/self/fd").length, mappings: readFileSync("/proc/self/maps", "utf8").split("\n").length, procs: g[0]!, memMiB: Math.round(g[1]! / 1024) };
+	return { fds: readdirSync("/proc/self/fd").length, ...mappings(), procs: g[0]!, memMiB: Math.round(g[1]! / 1024) };
 }
 /** V8 frees memories when it likes, unless it is told (--expose-gc). */
 function clean(after: string, a: Left, b: Left) {
-	const bad = b.fds > a.fds + 5 || b.procs > a.procs + 2 || b.memMiB < a.memMiB - 8 || ((globalThis as { gc?: unknown }).gc && b.mappings > a.mappings + 300);
+	const bad = b.fds > a.fds + 5 || b.procs > a.procs + 2 || b.memMiB < a.memMiB - 8 || ((globalThis as { gc?: unknown }).gc && (b.large > a.large + 150 || b.small > a.small + 300));
 	console.log(`     ${JSON.stringify(a)}, then ${JSON.stringify(b)}`);
 	report(`nothing is left after ${after}`, bad ? "see above" : undefined);
 }

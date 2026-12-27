@@ -66,9 +66,9 @@ async function sh(cmd: string, seconds = 60): Promise<string> {
 	}
 }
 const threads = () => [...all.live].filter((t) => t.threadName === "unkernel-wasi").length;
-/** Free pages with those on the CPUs' own lists, which hold up to 150 MiB for a while. */
+/** Processes without the kernel's workers, which come and go; free pages with those on the CPUs' own lists, which hold up to 150 MiB for a while. */
 async function left() {
-	const [procs, kib] = (await sh("echo 3 > /proc/sys/vm/drop_caches; sleep 0.5; ls -d /proc/[0-9]* | wc -l; cat /proc/meminfo /proc/zoneinfo | awk '/^MemFree/ { n += $2 } / count:/ { n += $2 * 4 } END { print n }'")).split("\n").map(Number);
+	const [procs, kib] = (await sh("echo 3 > /proc/sys/vm/drop_caches; sleep 0.5; cat /proc/[0-9]*/comm 2> /dev/null | grep -vc '^kworker/'; cat /proc/meminfo /proc/zoneinfo | awk '/^MemFree/ { n += $2 } / count:/ { n += $2 * 4 } END { print n }'")).split("\n").map(Number);
 	return { procs: procs!, memMiB: Math.round(kib! / 1024) };
 }
 
