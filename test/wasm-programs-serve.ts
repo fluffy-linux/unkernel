@@ -141,9 +141,9 @@ function mappings(): { large: number; small: number } {
 	}
 	return n;
 }
-/** The guest's processes are without the kernel's workers, which come and go. */
+/** The guest's processes are without the kernel's workers, which come and go; its free pages with those on the CPUs' own lists. */
 async function left(): Promise<Left> {
-	const g = (await sh("echo 3 > /proc/sys/vm/drop_caches; sleep 0.2; cat /proc/[0-9]*/comm 2> /dev/null | grep -vc '^kworker/'; awk '/^MemAvailable/ { print $2 }' /proc/meminfo")).stdout.split("\n").map(Number);
+	const g = (await sh("echo 3 > /proc/sys/vm/drop_caches; sleep 0.2; cat /proc/[0-9]*/comm 2> /dev/null | grep -vc '^kworker/'; cat /proc/meminfo /proc/zoneinfo | awk '/^MemFree/ { n += $2 } / count:/ { n += $2 * 4 } END { print n }'")).stdout.split("\n").map(Number);
 	for (let i = 0; i < 5; i++) {
 		await all.gc();
 		await sleep(100);
@@ -152,9 +152,9 @@ async function left(): Promise<Left> {
 }
 /** V8 frees memories when it likes, unless it is told (--expose-gc). */
 function clean(after: string, a: Left, b: Left) {
-	const bad = b.fds > a.fds + 5 || b.procs > a.procs + 2 || b.memMiB < a.memMiB - 8 || ((globalThis as { gc?: unknown }).gc && (b.large > a.large + 150 || b.small > a.small + 300));
+	const bad = b.fds > a.fds + 5 || b.procs > a.procs + 2 || b.memMiB < a.memMiB - 4 || ((globalThis as { gc?: unknown }).gc && (b.large > a.large + 150 || b.small > a.small + 300));
 	console.log(`     ${JSON.stringify(a)}, then ${JSON.stringify(b)}`);
-	report(`nothing is left after ${after}`, bad ? "see above" : undefined);
+	report(`nothing is left after ${after}`, bad ? `${JSON.stringify(a)}, then ${JSON.stringify(b)}` : undefined);
 }
 
 async function checks() {
@@ -473,7 +473,7 @@ async function bench() {
 		console.log(`${name}: ${runs.map(([, few, what], i) => `${((best[i]![1]! - best[i]![0]!) * 1000 / (4 * few)).toFixed(2)} us ${what}`).join(", ")}`);
 	}
 	await sh("mkdir -p /tmp/b; mount -t tmpfs b /tmp/b");
-	for (const size of [65536, 1 << 20, 4 << 20]) {
+	for (const size of [65536, 1 << 20]) {
 		const best = runs.map(() => [0, 0]);
 		for (let round = 0; round < 3; round++) for (const [i, [run]] of runs.entries()) {
 			const r = await sh(`KWWASI_RUN=${run} exec $W/kwwasi $W/calls.wasm calls.wasm rate ${size} /tmp/b/f`), rate = /(\d+) MB\/s reading, (\d+) MB\/s/.exec(r.stdout);
