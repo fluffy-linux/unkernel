@@ -103,11 +103,11 @@
     (try (do (call $kw_prog_poll)) (catch_all (unreachable)))
     (global.set $in_kernel (i32.const 0)))
 
-  ;; A system call's result as a WASI errno.
+  ;; A system call's result as a WASI errno: EIO for one beyond the table, such as the kernel's own from 512 on.
   (func $errno (param $r i64) (result i32)
-    (if (result i32) (i64.ge_s (local.get $r) (i64.const 0))
-      (then (i32.const 0))
-      (else (i32.load8_u $own (i32.and (i32.wrap_i64 (i64.sub (i64.const 0) (local.get $r))) (i32.const 255))))))
+    (if (i64.ge_s (local.get $r) (i64.const 0)) (then (return (i32.const 0))))
+    (if (i64.lt_s (local.get $r) (i64.const -255)) (then (return (i32.const 29))))
+    (i32.load8_u $own (i32.wrap_i64 (i64.sub (i64.const 0) (local.get $r)))))
   (func $fd64 (param $fd i32) (result i64) (i64.extend_i32_s (local.get $fd)))
   ;; An address in the window for a system call.
   (func $at_va (param $off i32) (result i64) (i64.add (global.get $va) (i64.extend_i32_u (local.get $off))))
