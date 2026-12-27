@@ -364,6 +364,11 @@ export class ProgHost {
 		return !!this.#opts.enabled && this.#opts.supported();
 	}
 
+	/** A task has a program on its stack, on any CPU. */
+	get running(): boolean {
+		return this.stats.attached > 0;
+	}
+
 	get stats(): ProgStats {
 		const all = [this.#runner.counters, ...this.#opts.others()];
 		const sum = (word: number) => all.reduce((n, c) => n + Atomics.load(c, word), 0);

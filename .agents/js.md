@@ -1402,7 +1402,8 @@ parts that are easy to get wrong.
   ends, 134) and more than 1024 buffers EINVAL; clocks are the guest's at
   any moment (`date -s` shows); the engine's stack holds fewer frames;
   `kw_prog.poll` (no arguments) is one extra import, which no program needs;
-  and a snapshot is refused while one runs.
+  and a snapshot is refused while one runs (`Kernel.snapshot()` says so at
+  once, the kernel if one starts meanwhile).
 - Preemption: only a poll can interrupt a Wasm frame, so `prog-preempt.ts`
   rewrites each module before it is compiled (the rule and the accounting at
   its top): every path pays fuel for what it runs, and when that is used up

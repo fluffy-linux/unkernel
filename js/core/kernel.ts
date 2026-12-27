@@ -1082,6 +1082,8 @@ export class Kernel {
 		// tasks waiting on that device may not park within the time given).
 		const held = this.virtio.held();
 		if (held) return Promise.reject(new Error(`snapshot: ${held} in flight (a program holds them)`));
+		// Its frames are on its task's stack, which the kernel would refuse too (kw_park_refused()), without saying why.
+		if (this.prog.running) return Promise.reject(new Error("snapshot: a WebAssembly program runs on its task's stack (kwprog), which no snapshot can hold; with KWWASI_RUN=worker in its environment it runs in a worker instead"));
 		for (const [i, d] of this.block.disks.entries()) {
 			const why = typeof d.snapshotSeal !== "function" ? "it does not support snapshots" : (() => {
 				try {
