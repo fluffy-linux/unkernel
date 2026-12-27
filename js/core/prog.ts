@@ -243,7 +243,8 @@ export class ProgRunner {
 		}
 		const { table, poll, ...all } = new WebAssembly.Instance(this.#tramp).exports;
 		// Preview 1, and preview 0, whose own variants end in "0"; it has no sock_accept.
-		const wasi: Record<string, Record<string, WebAssembly.ImportValue>> = { wasi_snapshot_preview1: {}, wasi_unstable: {} };
+		// Without Object.prototype: a module may import any name.
+		const wasi: Record<string, Record<string, WebAssembly.ImportValue>> = { wasi_snapshot_preview1: Object.create(null), wasi_unstable: Object.create(null) };
 		for (const [name, fn] of Object.entries(all)) {
 			if (name.endsWith("0")) continue;
 			wasi.wasi_snapshot_preview1![name] = fn as WebAssembly.ImportValue;

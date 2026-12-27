@@ -1442,6 +1442,8 @@ class Program {
 		};
 		const linux = this.#linuxCalls();
 		const out: Record<string, Record<string, unknown>> = {};
+		/** `table`'s own, not Object.prototype's: a module may import any name. */
+		const own = <T>(table: Record<string, T>, name: string): T | undefined => (Object.hasOwn(table, name) ? table[name] : undefined);
 		for (const imp of WebAssembly.Module.imports(module)) {
 			if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") {
 				(out[imp.module] ??= {})[imp.name] = this.memory;
@@ -1462,15 +1464,15 @@ class Program {
 				continue;
 			}
 			if ((!WASI_MODULES.includes(imp.module) && imp.module !== LINUX_MODULE) || imp.kind !== "function") continue;
-			const ns = (out[imp.module] ??= {});
+			const ns = (out[imp.module] ??= Object.create(null) as Record<string, unknown>); // not Object.prototype's: a module may import __proto__
 			if (imp.module === LINUX_MODULE) {
-				const f = linux[imp.name];
+				const f = own(linux, imp.name);
 				if (imp.name === "sigfd") this.#sigHint = false;
 				if (f) ns[imp.name] = this.#ch || imp.name.startsWith("start_") ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
 				continue;
 			}
-			const r = (imp.module === "wasi_unstable" ? remote0 : remote)[imp.name];
-			const l = local[imp.name];
+			const r = own(imp.module === "wasi_unstable" ? remote0 : remote, imp.name);
+			const l = own(local, imp.name);
 			if (r) {
 				ns[imp.name] = this.#ch ? r : new WebAssembly.Suspending(r as (...a: any[]) => Promise<number>);
 			} else if (l) {
