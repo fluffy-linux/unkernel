@@ -602,9 +602,9 @@ export class Kernel {
 		this.prog = new ProgHost({
 			enabled: opts.wasmPrograms, memory: () => this.memory, supported: () => !this.memory64,
 			raise: () => this.raiseIrq(IRQ_PROG), log: this.log,
-			send: (cpu, id, compiled) => {
+			send: (cpu, msg) => {
 				const ep = this.cpuEndpoints.get(cpu);
-				ep?.post({ t: "prog", id, compiled });
+				ep?.post(msg);
 				return !!ep;
 			},
 			others: () => this.progCounters,

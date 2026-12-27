@@ -31,6 +31,7 @@
 
 import { compilePreemptible, ENTRY_EXPORT, REFUEL_EXPORT } from "./prog-preempt.ts";
 import { progEnterWasm, progFuelWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
+import type { CpuDown } from "./cpu.ts";
 import { type Compiled, importedMemory, ModuleCache } from "./wasi-exec.ts";
 import { endedBy, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-program.ts";
 import { yieldToEventLoop } from "./wasi.ts";
@@ -73,6 +74,8 @@ interface Loaded {
 	sent?: boolean;
 	compiled?: Compiled;
 	status: number;
+	/** The secondary CPUs whose hosts were given it. */
+	sentTo: Set<number>;
 	/** The module file's identity, when that is settled. */
 	identity?: string;
 }
@@ -141,7 +144,7 @@ export class ProgRunner {
 	#opts: ProgRunnerOptions;
 	#exports: WebAssembly.Exports | undefined;
 	#fault: ((len: number) => Promise<unknown>) | undefined;
-	/** Modules sent here for the next wasm_prog_attach() of their program; the oldest go when nobody comes for them. */
+	/** Modules sent here for the next wasm_prog_attach() of their program; they go with it, and the oldest when there are many. */
 	#given = new Map<number, Compiled>();
 	/** About as many programs as a Chromium process has room for (125 memories): fewer would push each other's module out. */
 	static readonly GIVEN_LIMIT = 128;
@@ -173,6 +176,11 @@ export class ProgRunner {
 	give(id: number, compiled: Compiled): void {
 		this.#given.set(id, compiled);
 		if (this.#given.size > ProgRunner.GIVEN_LIMIT) this.#given.delete(this.#given.keys().next().value!);
+	}
+
+	/** Program `id` is no more: nobody comes for a module given for it. An instance has its own reference. */
+	forget(id: number): void {
+		this.#given.delete(id);
 	}
 
 	/** This thread has `n` tasks' stacks. */
@@ -333,8 +341,8 @@ export interface ProgHostOptions extends ProgRunnerOptions {
 	supported: () => boolean;
 	/** Raise WASM_IRQ_PROG. */
 	raise: () => void;
-	/** Give the host of secondary CPU `cpu` a module (ProgRunner.give()); false if there is no such CPU. */
-	send: (cpu: number, id: number, compiled: Compiled) => boolean;
+	/** Post to the host of secondary CPU `cpu`, in order; false if there is no such CPU. */
+	send: (cpu: number, msg: CpuDown) => boolean;
 	/** The secondary CPUs' counters. */
 	others: () => Iterable<Int32Array>;
 }
@@ -382,8 +390,12 @@ export class ProgHost {
 			wasm_prog_status: (id: number): number => this.#progs.get(id)?.status ?? ENOENT,
 			wasm_prog_send: (id: number, cpu: number): number => this.#send(id, cpu),
 			wasm_prog_free: (id: number): void => {
-				this.#pending -= this.#progs.get(id)?.bytes ?? 0;
+				const p = this.#progs.get(id);
+				if (!p) return;
+				this.#pending -= p.bytes;
 				this.#progs.delete(id);
+				// After every "prog" of it: those come from here too, and none follows.
+				for (const cpu of p.sentTo) this.#opts.send(cpu, { t: "prog-free", id });
 			},
 			...this.#runner.imports(),
 		};
@@ -406,10 +418,13 @@ export class ProgHost {
 	}
 
 	#send(id: number, cpu: number): number {
-		const compiled = this.#progs.get(id)?.compiled;
-		if (!compiled) return ENOENT; // the module's host is gone: a restored snapshot
+		const p = this.#progs.get(id);
+		if (!p?.compiled) return ENOENT; // the module's host is gone: a restored snapshot
+		if (!cpu) return 0; // its ProgRunner looks here
 		try {
-			return !cpu || this.#opts.send(cpu, id, compiled) ? 0 : ENODEV; // CPU 0's ProgRunner looks here
+			if (!this.#opts.send(cpu, { t: "prog", id, compiled: p.compiled })) return ENODEV;
+			p.sentTo.add(cpu);
+			return 0;
 		} catch (e) {
 			this.#opts.log(`[prog] cannot send the module to CPU ${cpu}: ${(e as Error)?.message ?? e}`);
 			return ENOEXEC;
@@ -418,7 +433,7 @@ export class ProgHost {
 
 	#program(id: number): Loaded {
 		let p = this.#progs.get(id);
-		if (!p) this.#progs.set(id, (p = { chunks: [], bytes: 0, status: EINPROGRESS }));
+		if (!p) this.#progs.set(id, (p = { chunks: [], bytes: 0, status: EINPROGRESS, sentTo: new Set() }));
 		return p;
 	}
 

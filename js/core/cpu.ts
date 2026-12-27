@@ -13,8 +13,8 @@
 // kwemu's JIT tier: this CPU's kwemu compiles what it
 // finds hot into this instance's own function table (jit.ts), whose
 // counters it mirrors for CPU 0's stats(), and the WebAssembly programs of
-// the tasks here (prog.ts), whose compiled modules CPU 0's host sends (the one
-// message after the first). The one device call it serves is
+// the tasks here (prog.ts), whose compiled modules CPU 0's host sends (and
+// says when to forget one: the only messages after the first). The one device call it serves is
 // kwblk's submit, for reads of disks that its platform can read on this
 // thread (block.ts, F_ANY_CPU; CpuHooks); it hands the rest back to the
 // kernel, which sends them to CPU 0. Its idle blocks the thread in
@@ -133,7 +133,9 @@ export interface CpuInit {
 /** From CPU 0's host to a running CPU, which gets it when the kernel next yields to its host there. */
 export type CpuDown =
 	/** The module of a program that will run there (ProgRunner.give()). */
-	{ t: "prog"; id: number; compiled: Compiled };
+	| { t: "prog"; id: number; compiled: Compiled }
+	/** That program is no more (ProgRunner.forget()). */
+	| { t: "prog-free"; id: number };
 
 /** What the platform's CPU entry adds (Node: cpu-entry.ts). */
 export interface CpuHooks {
@@ -349,7 +351,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
 	});
 	const prog = new ProgRunner({ memory: () => memory, log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }), counters: init.progCounters });
-	port.listen((m) => prog.give(m.id, m.compiled));
+	port.listen((m) => (m.t === "prog" ? prog.give(m.id, m.compiled) : prog.forget(m.id)));
 	const stacks = new Map<bigint, TaskStack>();
 	/** The kernel runs nothing on `task`'s stack here any more. */
 	const stackDone = (task: bigint) => {
