@@ -20,7 +20,9 @@
 // tracer while a program waits in a call and while it computes, a terminal and
 // its job control, interrupted calls; every exit status; traps, a recursion
 // without end among them; a worker that dies; programs that cannot start,
-// which kwwasi takes, and those that ask for more than WASI: refused; a call beside a process that computes; and that nothing is left
+// which kwwasi takes, and those that ask for more than WASI: refused; a call beside a process that computes; snapshots
+// and park cycles while programs wait, compute, copy, start and end: the machine goes on as if
+// there had been none, and in one restored from them they end as kwwasi's do; and that nothing is left
 // of any of them, on the host (threads, programs, file descriptors, with
 // --expose-gc memories) and in the guest (processes, memory).
 import assert from "node:assert/strict";
@@ -29,7 +31,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { cpus as hostCpus, loadavg, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Pty } from "../js/node.ts";
+import type { KernelSnapshot, Pty } from "../js/node.ts";
 import { num } from "./wasi/attacks.ts";
 import { TRAP } from "./wasi/engines.ts";
 import { STARTED } from "./wasi/guest.ts";
@@ -79,9 +81,10 @@ writeFileSync(path.join(dir, "own.wasm"), Uint8Array.from([0, 97, 115, 109, 1, 0
 
 const all = new Threads(worker), threads = all.live;
 const hostLog: string[] = [];
-const vm = await createKernel({
-	kernel, distro, worker, cpus, log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } },
+const boot = (restore?: KernelSnapshot) => createKernel({
+	kernel, distro, worker, cpus, log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } }, restore,
 });
+let vm = await boot();
 let wasi = serveWasiPrograms(vm.vsock!);
 let failed = 0;
 const report = (name: string, e?: unknown) => {
@@ -201,6 +204,7 @@ async function checks() {
 	await unfit();
 	await busy();
 	await many();
+	await snapshots();
 	await sh("rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; (S cat.wasm) < /tmp/p > /dev/null 2>&1 & a=$!; (S loop.wasm 1000000000000) > /dev/null 2>&1 & b=$!; (S calls.wasm write 1000000000) > /dev/null 2>&1 & started $a $b $!");
 	const t = performance.now();
 	const { reason } = await vm.stop();
@@ -456,6 +460,160 @@ async function many() {
 	await crowd(5);
 	await workersLeft("those");
 	clean("those", before, await left());
+}
+
+/** Programs whose shells outlive the connection that starts them: each one's status is in /tmp/s/NAME.rc, its stderr in .err. */
+const APART = 'rm -rf /tmp/s; mkdir /tmp/s; cd /tmp/s; apart() { n=$1; ( (echo $(exec sh -c \'echo $PPID\') > $n.pid; eval "$2"); echo $? > $n.rc) 2> $n.err > /dev/null < /dev/null & };';
+/**
+ * One that waits for its stdin, one that computes for ever and one for a while, one blocked writing to a full pipe, one in ppoll(),
+ * two that copy a file of 30 MB with calls of 4 MB, again and again until there is a file "stop", one that makes many small calls,
+ * and one of kwwasi's.
+ */
+const ALL = `${APART} mkfifo in full; exec 5<> in; exec 6<> full;
+	apart wait "S cat.wasm < in > wait.out"; apart loop "S loop.wasm 1000000000000"; apart sum "S loop.wasm 6000000000 > sum.out";
+	apart full "S cat.wasm /tmp/big > full"; apart poll "S clock.wasm abs 10000 > poll.out";
+	apart copy "while [ ! -e stop ]; do (S calls.wasm copy 4000000) < /tmp/huge > copy.out || exit; cmp copy.out /tmp/huge || exit 99; done";
+	apart pipe "while [ ! -e stop ]; do { (S calls.wasm copy 4000000) < /tmp/huge; echo \\$? >&2; } | cmp - /tmp/huge || exit 99; done";
+	apart small "S calls.wasm write 3000000 > small.out";
+	apart kwwasi "KWWASI_RUN=worker exec $W/kwwasi $W/cat.wasm cat.wasm < in";
+	for n in kwwasi wait loop sum full poll small; do until [ -s $n.pid ]; do sleep 0.01; done; [ $n = kwwasi ] || started $(cat $n.pid); done; sleep 0.3; [ ! -e kwwasi.rc ] || cat kwwasi.err; echo $n`;
+const NAMES = ["wait", "loop", "sum", "full", "poll", "copy", "pipe", "small", "kwwasi"];
+const LOST = /^kwwasi: lost the connection to the host \([^)]+\): [^\n]*snapshot[^\n]*\n$/;
+
+/** In a machine restored while ALL ran: each ended at once, in kwwasi's words; and the next programs run. */
+async function restored(of: string) {
+	/** Which error the connection had is all that may differ. */
+	const same = (a: string, b: string) => a.replace(/\([^)]+\)/g, "") === b.replace(/\([^)]+\)/g, "");
+	const t = performance.now();
+	await sh("touch /tmp/s/stop");
+	const ended = async () => (await sh("cd /tmp/s; ls *.rc | wc -l")).stdout.trim() === `${NAMES.length}`;
+	while (!(await ended()) && performance.now() - t < 5000) await sleep(20);
+	const took = Math.round(performance.now() - t), got = async (f: string) => (await sh(`cat /tmp/s/${f}`)).stdout;
+	const words = await got("kwwasi.err");
+	report(`${of}: kwwasi's program ended`, LOST.test(words) && await got("kwwasi.rc") === "126\n" ? undefined : JSON.stringify(words));
+	const bad: string[] = [];
+	for (const n of NAMES) {
+		const rc = await got(`${n}.rc`), err = await got(`${n}.err`);
+		// Those two may have been between two programs. A pipeline's status is that of cmp, which finds the copy too short.
+		if ((n === "copy" && rc === "0\n" && !err) || (n === "pipe" && (rc === "0\n" ? /^(0\n)*$/.test(err) : rc === "99\n" && LOST.test(err.replace(/^(0\n)*|126\n(cmp: .*\n)?$/g, ""))))) continue;
+		if (rc !== "126\n" || !same(err, words)) bad.push(`${n}: ${JSON.stringify([rc, err])}, not ${JSON.stringify(words)}`);
+	}
+	report(`${of}: all the programs that ran ended with 126 and the same words, in ${took} ms`, bad.length ? bad.join(", ") : undefined);
+	await check(`${of}: no process of them is left`, "pidof kwwasi", { code: 1 });
+	await fresh();
+	report(`${of}: the host has none`, stats().serving || stats().loaded ? JSON.stringify(stats()) : undefined);
+	await check(`${of}: programs run`, "(S hello.wasm again) | head -1; (S calls.wasm copy 4000000) < /tmp/huge | cmp - /tmp/huge; (S prog.wasm trap) 2> /dev/null; echo $?; for i in $(seq 20); do (S cat.wasm /etc/hostname) > /tmp/o$i & done; wait; for i in $(seq 20); do cmp /tmp/o$i /etc/hostname; done",
+		{ stdout: "argv[0]=/root/w/hello.wasm\n134\n" });
+	await settles(`${of}: ... and end`, () => stats().serving === 0 && stats().loaded === 0 && stats().workers === stats().idle, stats);
+	await check(`${of}: no warning in the guest's log`, "dmesg | grep -E 'WARNING|BUG:|rcu.*stall|detected|hung|Oops|corrupt'", { stdout: "", code: 1 });
+}
+
+async function snapshots() {
+	const first = vm;
+	/** Go on in a machine restored from `snap`, and come back. */
+	const inside = async (snap: KernelSnapshot, fn: () => Promise<void>) => {
+		vm = await boot(snap);
+		serveWasiPrograms(vm.vsock!);
+		try {
+			await fn();
+		} finally {
+			await vm.stop();
+			vm = first;
+		}
+	};
+	/** A snapshot must be taken, whatever programs do; its time in ms. */
+	const take = async (opts?: Parameters<typeof vm.snapshot>[0]) => {
+		const t = performance.now(), snap = await vm.snapshot(opts);
+		return { snap, ms: performance.now() - t };
+	};
+	try {
+		await sh("for i in $(seq 10); do cat /tmp/big; done > /tmp/huge");
+		await check("programs that wait, compute, write and copy", ALL, { stdout: "small\n" });
+		const snaps: KernelSnapshot[] = [], from = performance.now();
+		let longest = 0;
+		for (let i = 0; i < 12; i++) {
+			const { snap, ms } = await take(i % 4 === 3 ? { commit: () => sleep(200).then(() => {}), hold: () => "continue" } : {});
+			if (i === 0 || i === 3) snaps.push(snap); // one with a wait at the snapshot point
+			longest = Math.max(longest, ms);
+			await sleep(Math.random() * 100);
+		}
+		report(`12 snapshots beside them, the longest in ${Math.round(longest)} ms`);
+		await check("100 park cycles beside them", "i=0; while [ $i -lt 100 ]; do echo > /proc/kwpark; until read a r b d c < /proc/kwpark; [ $r = $d ]; do :; done; case $c in 'result 0 '*) ;; *) echo $c;; esac; i=$((i+1)); done", { stdout: "" });
+		const parked = performance.now() - from;
+		// What each would have done without: all of it, once.
+		await check("... the one that waits gets its input", "cd /tmp/s; [ ! -e wait.rc ] || echo over; kill -9 $(cat kwwasi.pid); echo once > in; sleep 0.3; cat wait.out", { stdout: "once\n" });
+		await check("... the full pipe's is all there", "cd /tmp/s; [ ! -e full.rc ] || echo over; head -c 3000000 < full | cmp - /tmp/big; until [ -e full.rc ]; do sleep 0.05; done; cat full.rc full.err", { stdout: "0\n" });
+		await check("... the others compute, copy and count as if there had been none",
+			"cd /tmp/s; touch stop; (S loop.wasm 6000000000) > want; for n in sum poll copy pipe small; do until [ -e $n.rc ]; do sleep 0.05; done; echo $n $(cat $n.rc $n.err | uniq); done; cmp want sum.out; wc -c < small.out; [ ! -e loop.rc ] || echo over",
+			{ stdout: "sum 0\npoll 0\ncopy 0\npipe 0\nsmall 0\n3000000\n" });
+		// A ppoll() that is interrupted goes on with what was left then, so the parked time comes on top, as a stop's does.
+		const polled = (await sh("cat /tmp/s/poll.out")).stdout, times = [...polled.matchAll(/ ok (\d+)$/gm)].map((m) => Number(m[1]));
+		report("... ppoll() took as long as it was to", times.length === 2 && times.every((ms) => ms >= 9990 && ms < 10500 + parked) ? undefined : `${polled}, ${Math.round(parked)} ms of snapshots`);
+		await sh("killall -9 kwwasi; sleep 0.1");
+		await workersLeft("the snapshots");
+
+		// Restored, twice from the same one; then one that programs run in is saved again, and stops.
+		await inside(snaps[1]!, () => restored("restored from one that waited for its commit"));
+		await inside(snaps[0]!, async () => {
+			await restored("restored");
+			await check("programs in the restored machine", ALL, { stdout: "small\n" });
+			const { snap } = await take({ stop: true });
+			await vm.exited;
+			vm = await boot(snap);
+			serveWasiPrograms(vm.vsock!);
+			await restored("restored from a restored one that stopped");
+		});
+
+		// Not one that did nothing yet: it starts again (here one whose start function does not end).
+		await sh("rm -f /tmp/st.*; ((S start.wasm); echo $? > /tmp/st.rc) > /dev/null 2> /tmp/st.err < /dev/null &");
+		const starts = async () => {
+			const t = performance.now();
+			while (!stats().serving && performance.now() - t < 5000) await sleep(20);
+			await sleep(200);
+			await fresh();
+			return stats().serving === 1;
+		};
+		report("a program that starts", await starts() ? undefined : JSON.stringify(stats()));
+		const starting = await take();
+		await inside(starting.snap, async () => {
+			report("... starts again in a machine restored from then", await starts() ? undefined : JSON.stringify(stats()));
+			await check("... and is ended there", "kill -9 $(pidof kwwasi); until [ -e /tmp/st.rc ]; do sleep 0.01; done; cat /tmp/st.rc /tmp/st.err", { stdout: /^137\n(Killed\n)?$/ });
+			await settles("... with its thread", () => stats().serving === 0 && stats().loaded === 0 && stats().workers === 0, stats);
+		});
+		report("... goes on starting in the one that goes on", await starts() ? undefined : JSON.stringify(stats()));
+		await sh("killall -9 kwwasi");
+
+		// While programs start and end, at any moment of that.
+		const lanes = [1, 2, 3], each = 150;
+		await sh(`rm -rf /tmp/l; mkdir /tmp/l; cd /tmp/l; for l in ${lanes.join(" ")}; do (i=0; while [ $i -lt ${each} ]; do (S hello.wasm x) > /dev/null 2>> err.$l; echo $? >> rc.$l; i=$((i+1)); done; echo end >> rc.$l) > /dev/null 2>&1 < /dev/null & done`);
+		const taken: KernelSnapshot[] = [];
+		const over = async () => (await sh("cat /tmp/l/rc.* | grep -c end")).stdout.trim() === `${lanes.length}`;
+		let n = 0;
+		longest = 0;
+		while (!(await over())) {
+			const { snap, ms } = await take();
+			longest = Math.max(longest, ms);
+			// A few, from all of the time (they are large).
+			if (taken.length < 5) taken.push(snap);
+			else if (Math.random() < 5 / ++n) taken[Math.floor(Math.random() * 5)] = snap;
+			await sleep(Math.random() * 20);
+		}
+		report(`${taken.length + n} snapshots while programs start and end, the longest in ${Math.round(longest)} ms`, taken.length < 5 ? "too few" : undefined);
+		await check("... each program ran", "cd /tmp/l; cat rc.* | sort | uniq -c | awk '{ print $1, $2 }'; cat err.*", { stdout: `${lanes.length * each} 42\n${lanes.length} end\n` });
+		for (const [i, snap] of taken.entries())
+			await inside(snap, async () => {
+				for (const t = performance.now(); !(await over()) && performance.now() - t < 50000;) await sleep(100);
+				const { stdout } = await sh("cd /tmp/l; cat rc.* | sort | uniq -c | awk '{ print $1, $2 }'; echo; cat err.*"), at = stdout.indexOf("\n\n");
+				const count = Object.fromEntries(stdout.slice(0, at).split("\n").map((l) => l.split(" ").reverse())) as Record<string, string>;
+				const { 42: ran, 126: lost = 0, end, ...other } = count, words = stdout.slice(at + 2).match(/[^\n]*\n/g) ?? [];
+				const ok = Number(ran) + Number(lost) === lanes.length * each && Number(lost) <= lanes.length && Number(end) === lanes.length && !Object.keys(other).length &&
+					words.length === Number(lost) && words.every((w) => LOST.test(w));
+				report(`restored from one of them (${i + 1}): ${lost} that ran then are lost, the others run`, ok ? undefined : stdout);
+			});
+		await workersLeft("those snapshots");
+	} catch (e) {
+		report("snapshots", (e as Error)?.stack ?? e);
+	}
 }
 
 async function bench() {

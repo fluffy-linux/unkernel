@@ -45,7 +45,7 @@
 // module cached) and as aarch64 in the guest, how fast a small program
 // starts with and without idle workers, a 16 MiB copy through kwwasi and
 // what one small request costs.
-// Without --direct and --serve it also saves a snapshot with programs running (one
+// Without --direct it also saves a snapshot with programs running (one
 // computing, one waiting for its stdin, one blocked writing to a full pipe,
 // and on the shared path one with two threads computing),
 // stops, resumes it and checks that kwwasi tells them they are gone. A host
@@ -267,7 +267,7 @@ try {
 	await until(quiet, 2000, "every worker to end");
 	console.log(`ok   no worker left (stats ${JSON.stringify(wasi.stats)})`);
 
-	if (direct) skip("snapshot with programs running", serving ? "a restored one's programs hang yet" : "refused (test/wasm-programs.ts checks that)");
+	if (direct && !serving) skip("snapshot with programs running", "refused (test/wasm-programs.ts checks that)");
 	else await snapshotCheck();
 } finally {
 	await vm.stop();
@@ -994,29 +994,32 @@ async function refusedAtRun() {
  * Snapshots with a program computing, one waiting for its stdin, one
  * blocked writing to a full pipe and (shared path) one with two threads
  * computing: they are not blocked, one without stop
- * leaves the three running, the programs' workers end when the machine
+ * leaves them running, the programs' workers end when the machine
  * stops, and in the resumed machine kwwasi
  * finds its connection reset and exits 126.
  */
 async function snapshotCheck() {
+	/** Programs that run through kwwasi, and with --serve (all but the one with threads) those that the kernel serves. */
+	const running = () => wasi.stats.running + (serving ? vm.stats().wasmPrograms!.serving : 0);
+	const env = serving ? { KWWASI_RUN: own } : undefined;
 	const names = messages ? ["l", "c", "p"] : ["l", "c", "p", "t"], n = names.length;
 	await sh(`rm -f /tmp/w/*.rc
 		(/root/work/loop.wasm 100000000000 >/tmp/w/l.out 2>/tmp/w/l.err; echo $? > /tmp/w/l.rc) >/dev/null 2>&1 &
 		sleep 100000 | (/root/work/cat.wasm >/tmp/w/c.out 2>/tmp/w/c.err; echo $? > /tmp/w/c.rc) >/dev/null 2>&1 &
 		(/root/work/calls.wasm copy 4096 </dev/zero 2>/tmp/w/p.err; echo $? > /tmp/w/p.rc) | sleep 100000 >/dev/null 2>&1 &
 		${messages ? "" : "(/root/work/threads.wasm spin 2 >/dev/null 2>/tmp/w/t.err; echo $? > /tmp/w/t.rc) >/dev/null 2>&1 &"}`);
-	await until(() => wasi.stats.running === n && wasi.stats.threads === 2 * (n - 3), 10000, `${n} programs running`);
+	await until(() => running() === n && wasi.stats.threads === 2 * (n - 3), 10000, `${n} programs running`);
 	await sleep(300);
 	// In a worker only a snapshot with commit may have host file systems, and these have none.
 	if (worker) await vm.mounts.get("/mnt/kw")!.unmount();
 	const old = wasi;
 	// One without stop: the guest and the programs go on.
 	await vm.snapshot();
-	await sleep(200);
-	if (old.stats.running === n && old.stats.workers - old.stats.idle === n + 2 * (n - 3)) console.log(`ok   a snapshot without stop leaves the ${n} programs running`);
+	await sleep(serving && worker ? 1100 : 200); // the kernel's worker sends its stats twice a second
+	if (running() === n && old.stats.workers - old.stats.idle === old.stats.running + 2 * (n - 3)) console.log(`ok   a snapshot without stop leaves the ${n} programs running`);
 	else {
 		failed++;
-		console.log(`FAIL a snapshot without stop: ${JSON.stringify(old.stats)}`);
+		console.log(`FAIL a snapshot without stop: ${JSON.stringify([old.stats, vm.stats().wasmPrograms])}`);
 	}
 	const t = performance.now();
 	const snap = await vm.snapshot({ stop: true });
@@ -1044,7 +1047,7 @@ async function snapshotCheck() {
 			failed++;
 			console.log(`FAIL after the restore: ${(e as Error).message}`);
 		}
-		const h = await vm2.exec("sh", ["-c", "/root/work/hello.wasm"], { user: "root" });
+		const h = await vm2.exec("sh", ["-c", "/root/work/hello.wasm"], { user: "root", env });
 		if (h.exitCode === 41) console.log("ok   a program runs in the resumed machine");
 		else {
 			failed++;

@@ -15,7 +15,7 @@ export interface Thread {
 	postMessage(m: unknown): unknown;
 }
 type Asked = { ask: number; to?: number; id?: number; op: "terminate" | "post" | "gc"; m?: unknown };
-type Told = { from: number; id: number; name?: string | null } | { from: number; done: number };
+type Told = { from: number; id: number; name?: string | null; ended?: true } | { from: number; done: number };
 
 const CHANNEL = "unkernel-test-threads";
 const gc = () => (globalThis as { gc?: () => void }).gc?.();
@@ -61,7 +61,7 @@ export class Threads {
 				return;
 			}
 			const key = `${m.from}/${m.id}`, t = this.#far.get(key);
-			if (t) return this.#gone(key, t);
+			if (m.ended) return void (t && this.#gone(key, t)); // unless its owner ended before this came
 			const far: Thread = {
 				threadName: m.name ?? null,
 				terminate: () => this.#ask({ to: m.from, id: m.id, op: "terminate" }),
@@ -116,7 +116,7 @@ if (!isMainThread && process.execArgv.includes(import.meta.url)) {
 		tell({ from: threadId, id, name: w.threadName });
 		w.once("exit", () => {
 			own.delete(id);
-			tell({ from: threadId, id });
+			tell({ from: threadId, id, ended: true });
 		});
 	});
 	channel.onmessage = (e: unknown) => {
