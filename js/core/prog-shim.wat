@@ -537,14 +537,15 @@
     (i64.store $p offset=8 align=1 (local.get $out) (i64.load $k offset=8 (local.get $st)))
     (i64.store $p offset=16 align=1 (local.get $out) (i64.extend_i32_u (call $filetype)))
     (if (local.get $p0)
-      (then
-        (i32.store $p offset=20 align=1 (local.get $out) (local.get $nlink))
-        (local.set $out (i32.sub (local.get $out) (i32.const 8))))
-      (else (i64.store $p offset=24 align=1 (local.get $out) (i64.extend_i32_u (local.get $nlink)))))
-    (i64.store $p offset=32 align=1 (local.get $out) (i64.load $k offset=48 (local.get $st)))
-    (i64.store $p offset=40 align=1 (local.get $out) (call $ns (i32.add (local.get $st) (i32.const 72))))
-    (i64.store $p offset=48 align=1 (local.get $out) (call $ns (i32.add (local.get $st) (i32.const 88))))
-    (i64.store $p offset=56 align=1 (local.get $out) (call $ns (i32.add (local.get $st) (i32.const 104))))
+      (then (i32.store $p offset=20 align=1 (local.get $out) (local.get $nlink)))
+      (else
+        (i64.store $p offset=24 align=1 (local.get $out) (i64.extend_i32_u (local.get $nlink)))
+        ;; Never down from $out: an address with its offset does not wrap.
+        (local.set $out (i32.add (local.get $out) (i32.const 8)))))
+    (i64.store $p offset=24 align=1 (local.get $out) (i64.load $k offset=48 (local.get $st)))
+    (i64.store $p offset=32 align=1 (local.get $out) (call $ns (i32.add (local.get $st) (i32.const 72))))
+    (i64.store $p offset=40 align=1 (local.get $out) (call $ns (i32.add (local.get $st) (i32.const 88))))
+    (i64.store $p offset=48 align=1 (local.get $out) (call $ns (i32.add (local.get $st) (i32.const 104))))
     (i32.const 0))
 
   ;; fstat() to $ST (AT_EMPTY_PATH, for which AT_FDCWD would be the cwd).

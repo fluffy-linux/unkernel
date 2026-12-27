@@ -110,6 +110,15 @@ void _start(void)
 		st[i] = 0xaa;
 	check(!path_filestat_get(3, 1, path, len(path), st), "path_filestat_get");
 	check_filestat(st, "path_filestat_get layout");
+	/* To the first bytes of memory (volatile: to the compiler, 0 is no address). */
+	for (volatile uintptr_t at = 0; at < 8; at += 7) {
+		uint8_t *low = (uint8_t *)at;
+
+		for (int i = 0; i < 64; i++)
+			low[i] = 0xaa;
+		check(!fd_filestat_get(fd, low), "fd_filestat_get at 0");
+		check_filestat(low, "fd_filestat_get layout at 0");
+	}
 
 	/* A 30 ms clock (with an identifier before its clock id) and a readable file: the file's event. */
 	for (int i = 0; i < (int)sizeof(subs); i++)
