@@ -44,7 +44,7 @@ For one CPU so far.  kernel/prog.c tells the whole story at its top.
  arch/wasm/include/asm/mmu_context.h |  47 +-
  arch/wasm/include/asm/processor.h   |  12 +
  arch/wasm/include/asm/prog.h        |  96 ++++
- arch/wasm/include/asm/progs.h       | 156 ++++++
+ arch/wasm/include/asm/progs.h       | 159 ++++++
  arch/wasm/include/asm/uaccess.h     |  10 +-
  arch/wasm/kernel/Makefile           |   1 +
  arch/wasm/kernel/binfmt_wasm.c      | 734 ++++++++++++++++++++++++++++
@@ -56,7 +56,7 @@ For one CPU so far.  kernel/prog.c tells the whole story at its top.
  arch/wasm/mm/fault.c                |   6 +
  fs/proc/array.c                     |   3 +
  mm/gup.c                            |  13 +
- 19 files changed, 1817 insertions(+), 28 deletions(-)
+ 19 files changed, 1820 insertions(+), 28 deletions(-)
  create mode 100644 arch/wasm/include/asm/prog.h
  create mode 100644 arch/wasm/include/asm/progs.h
  create mode 100644 arch/wasm/kernel/binfmt_wasm.c
@@ -414,7 +414,7 @@ diff --git a/arch/wasm/include/asm/progs.h b/arch/wasm/include/asm/progs.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/progs.h
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,159 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * WebAssembly programs: what the files that run them (kernel/prog.c,
@@ -499,6 +499,9 @@ new file mode 100644
 + */
 +void wasm_prog_free(int prog, bool foreign)
 +	__prog_import(wasm_prog_free);
++/* The most pages that one program's memory can have. */
++unsigned long wasm_prog_most(void)
++	__unkernel_import(wasm_prog_most);
 +
 +/* kernel/binfmt_wasm.c */
 +int kw_prog_send(struct file *file, int number, loff_t pos, loff_t end);
@@ -1060,7 +1063,7 @@ new file mode 100644
 +
 +static bool kw_prog_may_have(struct mm_struct *mm, unsigned long bytes)
 +{
-+	return bytes <= KW_PROG_MAX - mm->brk &&
++	return bytes <= wasm_prog_most() * KW_PROG_PAGE - mm->brk &&
 +	       bytes <= rlimit(RLIMIT_AS) - min(rlimit(RLIMIT_AS), mm->total_vm << PAGE_SHIFT) &&
 +	       bytes <= rlimit(RLIMIT_DATA) - min(rlimit(RLIMIT_DATA), mm->data_vm << PAGE_SHIFT);
 +}

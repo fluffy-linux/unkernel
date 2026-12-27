@@ -23,7 +23,7 @@
 // No function of this file is ever between a program and the kernel: JSPI
 // cannot suspend a stack with a JavaScript frame on it.
 
-import { SIGABRT, SIGILL, SIGNALS, constant, own, variable, words } from "./prog.ts";
+import { SIGABRT, SIGILL, SIGNALS, constant, most, own, variable, words } from "./prog.ts";
 import { collect, collectNow, thread } from "./prog-clock.ts";
 import { progPagesWasm } from "./prog-shim.ts";
 import { progsEnterWasm, progsMemoryWasm, progsShimWasm } from "./progs-shim.ts";
@@ -314,6 +314,7 @@ export class ProgsHost {
 		};
 		return Object.assign(this.#told({
 			wasm_prog_limit: (): bigint => BigInt((this.#opts.programsMiB ?? 4096) * 16),
+			wasm_prog_most: (): bigint => BigInt(most(this.#opts.programMiB)),
 			wasm_prog_piece: (n: number, at: bigint, len: bigint): void => {
 				const pieces = this.#pieces.get(n);
 				if (!len) this.#pieces.delete(n);
@@ -354,7 +355,7 @@ export class ProgsHost {
 			wasm_prog_memory: (id: number, pages: bigint, end: bigint, known: bigint): number => {
 				let object: WebAssembly.Memory;
 				try {
-					object = new WebAssembly.Memory({ initial: Number(pages), maximum: (this.#opts.programMiB ?? 4096) * 16, shared: true });
+					object = new WebAssembly.Memory({ initial: Number(pages), maximum: most(this.#opts.programMiB), shared: true });
 				} catch (e) {
 					// The engine has no addresses for another memory, however small: in Chrome there can be some 120.
 					this.#why = words(e);

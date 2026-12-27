@@ -127,7 +127,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		initrd = cpio([
 			["dev", 0o40755], ["dev/console", 0o20600, undefined, [5, 1]], ["tmp", 0o41777], ["home", 0o40755],
 			["run", 0o100755, readFileSync(path.join(dir, "run"))], ...["thief", "forks"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
-			...["plugins"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
+			...["plugins", "limit"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
 		]);
 	});
 	after(() => rmSync(dir, { recursive: true, force: true }));
@@ -158,5 +158,10 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 
 	test("no file's functions get the places of another's", async () => {
 		assert.deepEqual(await run(["1000 /plugins =/home/thief", "0 /plugins"]), ["no such plug-in (1)", "its own function (0)"]);
+	});
+
+	test("a program that is at its limit is told so, and the machine goes on", async () => {
+		const [said] = await run(["1000 /limit", "0 /plugins"], { programMiB: 64 });
+		assert.match(said!, /^ENOMEM \([23]\)$/);
 	});
 });

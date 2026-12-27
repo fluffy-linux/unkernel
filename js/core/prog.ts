@@ -123,6 +123,8 @@ export const own = (base64: string): WebAssembly.Module => new WebAssembly.Modul
 export const words = (e: unknown): string => String((e as Error)?.message ?? e);
 export const constant = (value: "i32" | "i64", v: number | bigint) => new WebAssembly.Global({ value }, v as never);
 export const variable = (value: "i32" | "i64") => new WebAssembly.Global({ value, mutable: true }, (value === "i64" ? 0n : 0) as never);
+/** The most pages that one program's memory can have. (Not all 65536: so every size in bytes is a number of 32 bits.) */
+export const most = (programMiB = 4096): number => Math.min(programMiB * 16, 65535);
 
 /** The two modules in `pieces`. */
 function load(pieces: Uint8Array[]): File {
@@ -186,6 +188,7 @@ export class ProgHost {
 	#sp = 0n;
 	#signal = SIGILL;
 	#clock: Clock | undefined;
+	#most: number;
 	#shim = own(progShimWasm);
 	#pages = own(progPagesWasm);
 	#enter = new WebAssembly.Instance(own(progEnterWasm)).exports;
@@ -199,6 +202,7 @@ export class ProgHost {
 
 	constructor(opts: ProgHostOptions) {
 		this.#opts = opts;
+		this.#most = most(opts.programMiB);
 		// Not a kernel for several processors.
 		if (WebAssembly.Module.exports(opts.module).some((e) => e.name === "kw_prog_fault")) this.#clock = new Clock(opts.log);
 	}
@@ -260,6 +264,7 @@ export class ProgHost {
 				return this.#signal;
 			},
 			wasm_prog_sp: (): bigint => this.#sp,
+			wasm_prog_most: (): bigint => BigInt(this.#most),
 		};
 	}
 
@@ -349,7 +354,7 @@ export class ProgHost {
 	#make(pages: number): number {
 		const memory = this.#take(pages * PAGE, () => {
 			try {
-				return new WebAssembly.Memory({ initial: pages, maximum: (this.#opts.programMiB ?? 4096) * 16, shared: true });
+				return new WebAssembly.Memory({ initial: pages, maximum: this.#most, shared: true });
 			} catch (e) {
 				// The engine has no addresses for another memory, however small: in Chrome there can be some 120. Nobody has to die for that.
 				throw new Refused(words(e), EAGAIN);
@@ -411,7 +416,7 @@ export class ProgHost {
 	#grow(s: Shell, pages: number): number {
 		const has = s.memory.buffer.byteLength / PAGE, needs = pages - has;
 		if (needs > 0) {
-			const more = Math.min(Math.max(needs, has >> 2, STEP), (this.#opts.programMiB ?? 4096) * 16 - has), grow = (n: number) => this.#take(n * PAGE, () => s.memory.grow(n));
+			const more = Math.min(Math.max(needs, has >> 2, STEP), this.#most - has), grow = (n: number) => this.#take(n * PAGE, () => s.memory.grow(n));
 			try {
 				grow(more);
 			} catch (e) {

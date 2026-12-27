@@ -1032,7 +1032,7 @@ new file mode 100644
 +		int err = -ENOMEM;
 +
 +		if (step > more)
-+			err = kw_prog_enlarge(prog, min(p->pages + step, SZ_4G / SZ_64K));
++			err = kw_prog_enlarge(prog, min(p->pages + step, wasm_prog_most()));
 +		if (err)
 +			err = kw_prog_enlarge(prog, pages);
 +		if (err)
