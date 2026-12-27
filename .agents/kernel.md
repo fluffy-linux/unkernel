@@ -351,14 +351,16 @@ restored snapshot's `__kw_resume()`, which the host answers with
 `wasm_prog_lookup`/`compile`/`status`/`send`/`free` (CPU 0's host) and
 `wasm_prog_attach`/`detach` (each CPU's own host; both in
 `js/core/prog.ts`, whose shim calls the exports `kw_prog_syscall` and
-`kw_prog_poll`, and which calls `kw_prog_fault`) and kwemu's
+`kw_prog_poll`, and which calls `kw_prog_fault`), on UP kernels
+`wasm_prog_plain`/`start`/`ready`/`take`/`answer`/`end` (programs in
+workers, `js/core/prog-serve.ts`) and kwemu's
 `kw_host_jit_caps`/`compile`/`free` (host `js/core/jit.ts`). **`env`**
 holds only `memory`, fixed size, chosen by the host.
 
 The host writes kernel memory only for `wasm_host_irqs` (and with a
 profile the other CPUs' words, and `kw_prof`'s flags, period and ring
 tails), kwblk and kwnet data, kwinput events, kwsnd's captured PCM,
-kwcam's frames (and a compressed stream's chunks and `struct kwcam_chunk`), kwvsock packets, kwshm requests, kwserial's received bytes, kwbt's received packets, kwusb's IN data, isochronous packet results and completion records (during `wasm_driver_usb_reap`), the pages of shmem files exported to it, and WASI results (and all of it for a restored
+kwcam's frames (and a compressed stream's chunks and `struct kwcam_chunk`), kwvsock packets, kwshm requests, kwserial's received bytes, kwbt's received packets, kwusb's IN data, isochronous packet results and completion records (during `wasm_driver_usb_reap`), the calls of kwprog's programs in workers and what those write to their windows (during `wasm_prog_take`), the pages of shmem files exported to it, and WASI results (and all of it for a restored
 snapshot, before `kw_resume`). It does not write `boot_command_line` or the
 initrd bounds. `node test/wasi-node.ts` checks the WASI side against
 Node's `node:wasi`.
@@ -381,7 +383,8 @@ Node's `node:wasi`.
   port change; on SMP also another CPU's submits, cancels and resets for
   CPU 0), bt = 14 (kwbt: packets received,
   room to send, a controller attached or detached; on SMP also another
-  CPU's sends for CPU 0), prog = 15 (kwprog: a module was compiled).
+  CPU's sends for CPU 0), prog = 15 (kwprog: a module was compiled),
+  prog call = 16 (kwprog: a program in a worker has a system call).
   A bit taken before its driver has a handler is cleared and marked
   pending in its `irq_desc`; `request_irq()` (or `enable_irq()`) raises
   it again on CPU 0 (`wasm_irq_retrigger()`, irq.c), so a snapshot asked
