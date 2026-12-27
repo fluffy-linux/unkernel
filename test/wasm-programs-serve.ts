@@ -2,12 +2,15 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // WebAssembly programs that run in a worker of the host while their guest
 // process does their system calls (KWWASI_RUN=serve; js/core/prog-serve.ts,
-// prog-worker.ts), on Alpine, with one CPU and the kernel in this thread.
+// prog-worker.ts), on Alpine, with one CPU.
 // Builds kwwasi and the test programs in test/wasi/ with zig.
 //
-//   node [--expose-gc] test/wasm-programs-serve.ts [--bench]
+//   node [--expose-gc] test/wasm-programs-serve.ts [--worker] [--bench]
+//   --worker     the kernel in a worker, which starts the programs' (Node starts
+//                this again with test/wasi/threads.ts in every thread, to see them)
 //   --bench      instead: what a call costs, next to programs on their task's
 //                stack and in kwwasi's workers, by turns in one guest
+//   UNKERNEL_DIST=1 ...   the built package (pnpm build) instead of the sources
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
 //
 // Exit 0 when every check passes: arguments, files, exit statuses and errors,
@@ -25,11 +28,14 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { cpus as hostCpus, loadavg, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Worker } from "node:worker_threads";
-import { createKernel, nodeFs, serveWasiPrograms, type Pty } from "../js/node.ts";
+import type { Pty } from "../js/node.ts";
 import { TRAP } from "./wasi/engines.ts";
 import { STARTED } from "./wasi/guest.ts";
+import { named, preload, Threads, type Thread } from "./wasi/threads.ts";
 
+const worker = process.argv.includes("--worker");
+if (worker) preload();
+const { createKernel, nodeFs, serveWasiPrograms } = await import(process.env.UNKERNEL_DIST ? "unkernel" : "../js/node.ts") as typeof import("../js/node.ts");
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
 const distro = path.join(path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? path.join(root, "vendor/build/distro")), "alpine.erofs");
@@ -49,17 +55,10 @@ writeFileSync(path.join(dir, "bad.wasm"), "not a module");
 writeFileSync(path.join(dir, "start.wasm"), Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 3, 2, 0, 0, 5, 3, 1, 0, 1,
 	7, 19, 2, 6, 95, 115, 116, 97, 114, 116, 0, 0, 6, 109, 101, 109, 111, 114, 121, 2, 0, 8, 1, 1, 10, 12, 2, 2, 0, 11, 7, 0, 3, 64, 12, 0, 11, 11]));
 
-/** Every thread of this process, until it ended; `started`: all there were. */
-const threads = new Set<Worker>();
-let started = 0;
-process.on("worker", (w) => {
-	started++;
-	threads.add(w);
-	w.once("exit", () => threads.delete(w));
-});
+const all = new Threads(worker), threads = all.live;
 const hostLog: string[] = [];
 const vm = await createKernel({
-	kernel, distro, log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } },
+	kernel, distro, worker, log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } },
 });
 let wasi = serveWasiPrograms(vm.vsock!);
 let failed = 0;
@@ -94,12 +93,15 @@ async function check(name: string, cmd: string, want: { stdout?: string | RegExp
 }
 const stats = () => vm.stats().wasmPrograms!;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Until stats() has what is so now: a kernel's worker sends them twice a second. */
+const fresh = () => sleep(worker ? 1100 : 0);
 /** What `ok` tests, at most 5 s after it is first asked: threads end a moment after they are told to. */
 async function settles(name: string, ok: () => boolean, what: () => unknown) {
+	await fresh();
 	for (const t = performance.now(); !ok() && performance.now() - t < 5000;) await sleep(10);
 	report(name, ok() ? undefined : JSON.stringify(what()));
 }
-/** The threads that are not programs' (the kernel's disks); kwwasi's programs have their own. */
+/** The threads that are not programs' (the kernel's own, its disks'); kwwasi's programs have their own. */
 let others = 0;
 const workersLeft = (after: string) => settles(`no program and no thread but idle ones after ${after}`,
 	() => stats().serving === 0 && stats().loaded === 0 && stats().workers === stats().idle && threads.size - others - wasi.stats.workers === stats().idle, () => [stats(), threads.size, others, wasi.stats.workers]);
@@ -108,7 +110,7 @@ interface Left { fds: number; mappings: number; procs: number; memMiB: number }
 async function left(): Promise<Left> {
 	const g = (await sh("echo 3 > /proc/sys/vm/drop_caches; sleep 0.2; ls -d /proc/[0-9]* | wc -l; awk '/^MemAvailable/ { print $2 }' /proc/meminfo")).stdout.split("\n").map(Number);
 	for (let i = 0; i < 5; i++) {
-		(globalThis as { gc?: () => void }).gc?.();
+		await all.gc();
 		await sleep(100);
 	}
 	return { fds: readdirSync("/proc/self/fd").length, mappings: readFileSync("/proc/self/maps", "utf8").split("\n").length, procs: g[0]!, memMiB: Math.round(g[1]! / 1024) };
@@ -124,6 +126,7 @@ async function checks() {
 	const HELLO = "argv[0]=/root/w/hello.wasm\nargv[1]=again\nKW_GREETING=(unset)\ngetcwd=/\n";
 	await check("argv, env, exit status", "KW_GREETING=hola S hello.wasm one 'two words'",
 		{ stdout: "argv[0]=/root/w/hello.wasm\nargv[1]=one\nargv[2]=two words\nKW_GREETING=hola\ngetcwd=/\n", code: 43 });
+	await fresh();
 	try {
 		const { received, serving, workers, idle, attached } = stats();
 		assert.deepEqual({ received, serving, workers, idle, attached }, { received: 1, serving: 0, workers: 1, idle: 1, attached: 0 });
@@ -152,6 +155,7 @@ async function checks() {
 	await check("20 programs at once", "for i in $(seq 20); do (S cat.wasm /etc/hostname) > /tmp/o$i & done; wait; for i in $(seq 20); do cmp /tmp/o$i /etc/hostname || exit 1; done", {});
 	await check("50 programs one after another", "for i in $(seq 50); do (S hello.wasm again) > /tmp/h; [ $? = 42 ] || exit 1; done; cat /tmp/h", { stdout: HELLO });
 	await check("not a module: an error, without another way", "S bad.wasm", { stderr: /bad\.wasm/, code: 126 });
+	await fresh();
 	others = threads.size - stats().workers;
 	await workersLeft("those");
 	await signals();
@@ -166,7 +170,7 @@ async function checks() {
 	const t = performance.now();
 	const { reason } = await vm.stop();
 	report("the kernel stops", performance.now() - t < 10000 && reason !== "panic" ? undefined : `${reason} after ${performance.now() - t} ms`);
-	await settles("... and with it the threads of the programs that ran", () => threads.size === 0, () => [stats(), threads.size]);
+	await settles("... and with it the threads of the programs that ran", () => threads.size === 0 && named("unkernel-wasi") === 0, () => [stats(), threads.size, named("unkernel-wasi")]);
 }
 
 /** A program that waits in read(), or computes without a call; its pid in $p. */
@@ -301,7 +305,7 @@ async function ends() {
 /** Threads that end by themselves: here because the test ends them. */
 async function deaths() {
 	const programs = () => [...threads].filter((w) => w.threadName === "unkernel-wasi");
-	const dies = async (name: string, cmd: string, want: { stdout: string; stderr: RegExp }, kill = (w: Worker) => void w.terminate()) => {
+	const dies = async (name: string, cmd: string, want: { stdout: string; stderr: RegExp }, kill = (w: Thread) => void w.terminate()) => {
 		await sh("rm -f /tmp/on");
 		const r = sh(`${cmd} & p=$!; started $p; sleep 0.1; echo > /tmp/on; ${ENDED}`);
 		await sh("until [ -e /tmp/on ]; do sleep 0.01; done");
@@ -324,7 +328,7 @@ async function deaths() {
 	await check("a program runs then", "S hello.wasm again | head -1", { stdout: "argv[0]=/root/w/hello.wasm\n" });
 	{
 		// One that throws: a message it does not know what to do with, while it is idle. The next program may get it all the same.
-		for (const w of programs()) w.postMessage({ t: "start-direct" });
+		for (const w of programs()) await w.postMessage({ t: "start-direct" });
 		await check("... and after an idle thread threw", "KWWASI_RUN=serve $W/kwwasi $W/hello.wasm hello.wasm again | head -1", { stdout: "argv[0]=/root/w/hello.wasm\n" });
 	}
 	{
@@ -350,9 +354,9 @@ async function deaths() {
 }
 
 async function unfit() {
-	const before = started, wasi0 = wasi.stats.started;
+	const before = all.started, wasi0 = wasi.stats.started;
 	await check("a program that cannot be instantiated: kwwasi's worker runs it", "for i in $(seq 20); do KWWASI_RUN=serve $W/kwwasi $W/mistyped.wasm mistyped.wasm < /dev/null || echo $?; done", { stdout: "ready\n".repeat(20) });
-	report("... 20 of them, one after another, in two threads", wasi.stats.started - wasi0 === 20 && started - before <= 2 ? undefined : `${wasi.stats.started - wasi0} programs, ${started - before} threads`);
+	report("... 20 of them, one after another, in two threads", wasi.stats.started - wasi0 === 20 && all.started - before <= 2 ? undefined : `${wasi.stats.started - wasi0} programs, ${all.started - before} threads`);
 	await check("... and with serve-only: an error", "S mistyped.wasm < /dev/null", { stdout: "", stderr: /^kwwasi: \/root\/w\/mistyped\.wasm: Exec format error\n$/, code: 126 });
 	report("... the host's log says why", hostLog.filter((m) => /cannot instantiate the program: .*sched_yield/.test(m)).length === 21 ? undefined : hostLog.slice(-3).join("\n"));
 	await check("killed while it still starts", "S start.wasm & p=$!; sleep 0.3; kill -STOP $p; sleep 0.05; kill -CONT $p; sleep 0.05; kill -9 $p; " + ENDED, { stdout: "137\n" });
@@ -417,7 +421,7 @@ async function many() {
 
 async function bench() {
 	const load = () => loadavg().map((l) => l.toFixed(1)).join(" ");
-	console.log(`${new Date().toISOString().slice(0, 10)}, ${hostCpus()[0]?.model.trim()}, Node ${process.version}, load ${load()}; best of 7`);
+	console.log(`${new Date().toISOString().slice(0, 10)}, ${hostCpus()[0]?.model.trim()}, Node ${process.version}, the kernel ${worker ? "in a worker" : "inline"}, load ${load()}; best of 7`);
 	const runs = [["direct-only", 100000, "on its task's stack"], ["serve-only", 10000, "in a worker, served by its task"], ["worker", 3000, "in a worker, through kwwasi"]] as const;
 	const calls: [string, (n: number) => string][] = [["stat()", (n) => `stat ${n} /etc/hostname`], ["pread() of 16 bytes", (n) => `pread ${n} /etc/hostname`], ["write() of 1 byte", (n) => `write ${n} > /dev/null`]];
 	for (const [name, args] of calls) {

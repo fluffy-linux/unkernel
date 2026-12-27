@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The tests of WebAssembly programs on their task's stack in every mode the
-// kernel runs in: inline and in a worker, on 1, 2 and 4 CPUs.
+// The tests of WebAssembly programs that run without kwwasi's connection to
+// the host in every mode the kernel runs in: inline and in a worker, on 1, 2
+// and 4 CPUs.
 //
 //   node test/wasm-programs-matrix.ts [--bench] [SUITE...]
 //   SUITE: programs (wasm-programs.ts), smp (wasm-programs-smp.ts), stress
-//     (wasm-programs-stress.ts), binfmt (wasi-binfmt.ts --direct); default all
+//     (wasm-programs-stress.ts), binfmt (wasi-binfmt.ts --direct), and with
+//     one CPU serve (wasm-programs-serve.ts) and binfmt-serve (wasi-binfmt.ts
+//     --serve); default all
 //   --bench      instead: what a call costs and what a file copies at in each
 //                mode, on the task's stack and through kwwasi
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
@@ -24,7 +27,10 @@ const modes = [false, true].flatMap((worker) => [1, 2, 4].map((cpus) => ({ worke
 const suites: Record<string, string[]> = {
 	programs: ["test/wasm-programs.ts"], smp: ["test/wasm-programs-smp.ts"],
 	stress: ["--expose-gc", "test/wasm-programs-stress.ts"], binfmt: ["test/wasi-binfmt.ts", "--direct"],
+	serve: ["--expose-gc", "test/wasm-programs-serve.ts"], "binfmt-serve": ["test/wasi-binfmt.ts", "--serve"],
 };
+/** Whether a suite has anything to check with so many CPUs. */
+const fits = (suite: string, cpus: number) => suite === "smp" ? cpus > 1 : suite.endsWith("serve") ? cpus === 1 : true;
 const table = (rows: string[][]) => rows.forEach((r) => console.log(`| ${r.join(" | ")} |`));
 const args = process.argv.slice(2);
 
@@ -73,7 +79,7 @@ const failures: string[] = [], rows = [["", ...names], Array(names.length + 1).f
 for (const { worker, cpus, name } of modes) {
 	const row = [name];
 	for (const suite of names) {
-		if (suite === "smp" && cpus === 1) {
+		if (!fits(suite, cpus)) {
 			row.push("-");
 			continue;
 		}
