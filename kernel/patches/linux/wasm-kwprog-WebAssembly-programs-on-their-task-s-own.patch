@@ -64,14 +64,14 @@ Without a host that offers it nothing is registered.
  arch/wasm/include/asm/tlbflush.h              |    3 +
  arch/wasm/kernel/Makefile                     |    1 +
  arch/wasm/kernel/entry.S                      |   26 +
- arch/wasm/kernel/kwprog.c                     | 1188 +++++++++++++++++
+ arch/wasm/kernel/kwprog.c                     | 1211 +++++++++++++++++
  arch/wasm/kernel/park.c                       |   40 +-
  arch/wasm/kernel/process.c                    |   25 +-
  arch/wasm/kernel/traps.c                      |   74 +-
  arch/wasm/mm/tlb.c                            |   36 +-
  include/uapi/linux/kwprog.h                   |   94 ++
  kernel/sched/core.c                           |    5 +-
- 16 files changed, 1567 insertions(+), 32 deletions(-)
+ 16 files changed, 1590 insertions(+), 32 deletions(-)
  create mode 100644 arch/wasm/include/asm/kwprog.h
  create mode 100644 arch/wasm/kernel/kwprog.c
  create mode 100644 include/uapi/linux/kwprog.h
@@ -316,7 +316,7 @@ diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -0,0 +1,1188 @@
+@@ -0,0 +1,1211 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwprog: WebAssembly programs on their task's own stack.
@@ -393,7 +393,8 @@ new file mode 100644
 + * user_mode_loop() calls kw_prog_serve() instead of kw_run(). All of its state
 + * is in its pt_regs and in struct kw_prog, so that it handles signals, stops
 + * and parks between two steps as any task does. The program computes beside
-+ * the guest, and needs no poll.
++ * the guest, and needs no poll; a stopped task's goes on until its next call.
++ * What a tracer can do to the task is as above: an execve() ends it.
 + */
 +
 +#include <linux/context_tracking.h>
@@ -523,6 +524,11 @@ new file mode 100644
 +#define KW_PROG_STARTING	0
 +#define KW_PROG_RUNS		1
 +#define KW_PROG_CALLS		2	/* and waits for the answer to a system call */
++/*
++ * Its thread died: nobody waits for the call it made last. Once that is
++ * answered, the host makes calls in its name, as after a trap.
++ */
++#define KW_PROG_DIED		3
 +int wasm_prog_ready(u32 id)
 +	__unkernel_import(wasm_prog_ready);
 +/* Copy the call of a program that KW_PROG_CALLS, and what it reads, here. */
@@ -553,6 +559,7 @@ new file mode 100644
 +	/* KWPROG_IOC_SERVE */
 +	bool begun;		/* the first step was made */
 +	bool again;		/* the call in the task's registers is still to be done */
++	struct task_struct *task;	/* that serves it, from the first step on */
 +	int state;		/* what the task last knew of the program: KW_PROG_* */
 +	wait_queue_head_t wait;	/* the task, until that changes */
 +	struct list_head serving;	/* from wasm_prog_start() to wasm_prog_end() */
@@ -914,6 +921,7 @@ new file mode 100644
 +	if (!p->begun) {
 +		p->begun = true;
 +		p->pc = regs->user.pc;
++		p->task = current;
 +		memcpy(p->regs, &regs->user.x[1], sizeof(p->regs));
 +		/* As in kw_prog_run(): not in the ioctl. */
 +		local_irq_enable();
@@ -924,8 +932,15 @@ new file mode 100644
 +	if (unlikely(regs->user.pc != p->pc))
 +		kw_prog_kill(regs, SIGKILL);
 +
++	/* A call that starts over, or one that was not begun: nobody wants it. */
++	p->state = wasm_prog_ready(p->id);
++	if (unlikely(p->state == KW_PROG_DIED)) {
++		p->again = false;
++		p->call.ret = -EINTR;
++		wasm_prog_answer(p->id);
++		return;
++	}
 +	if (!p->again) {
-+		p->state = wasm_prog_ready(p->id);
 +		if (p->state == KW_PROG_RUNS) {
 +			irqentry_enter_from_user_mode(regs);
 +			local_irq_enable();
@@ -966,15 +981,22 @@ new file mode 100644
 +		kw_user_slice_end(regs, cpu);
 +}
 +
-+/* A program started, ended or has a system call: wake the tasks that wait for theirs. */
++/*
++ * A program started, ended or has a system call: wake the tasks that wait for
++ * theirs. One whose program died in a call leaves that, as for a signal that
++ * is ignored.
++ */
 +static irqreturn_t kw_prog_call_irq(int irq, void *dev_id)
 +{
 +	struct kw_prog *p;
 +
 +	spin_lock(&kw_prog_serving_lock);
-+	list_for_each_entry(p, &kw_prog_serving_list, serving)
++	list_for_each_entry(p, &kw_prog_serving_list, serving) {
 +		if (waitqueue_active(&p->wait) && wasm_prog_ready(p->id) != p->state)
 +			wake_up_interruptible(&p->wait);
++		else if (p->again && wasm_prog_ready(p->id) == KW_PROG_DIED)
++			set_notify_signal(p->task);
++	}
 +	spin_unlock(&kw_prog_serving_lock);
 +	return IRQ_HANDLED;
 +}
@@ -1335,7 +1357,8 @@ new file mode 100644
 +	err = wasm_prog_ready(p->id);
 +	if (err < 0) {
 +		kw_prog_end(p);
-+		return err;
++		/* Lost before it ran: the caller may do without, unlike later. */
++		return err == -ESTALE ? -EIO : err;
 +	}
 +	p->started = true;
 +	kref_get(&p->ref);
