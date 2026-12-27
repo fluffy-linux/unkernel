@@ -16,7 +16,7 @@
 //
 // The module, prepared. WALI's modules define and export a shared memory and
 // do not export their function table. prepareWali() edits sections, never
-// code: the memory becomes the import env.memory, so that threads and forked
+// code (but for signals, below): the memory becomes the import env.memory, so that threads and forked
 // programs can be given one (without a shared channel it is made an
 // unshared one: such a page may have no SharedArrayBuffer, and atomics work
 // there too), and the table and the mutable globals are exported, for signal
@@ -42,9 +42,13 @@
 //
 // Signals. kwwasi catches them and tells the owner (EV_SIGNAL), here a flag
 // (WaliHost.signalled()). Handlers run on the program's stack inside the import that finds the
-// flag, before it returns, as on a kernel's way back to user space; a
-// program that computes without a system call sees none (a default action
-// that kills works any time: it kills kwwasi).
+// flag, before it returns, as on a kernel's way back to user space. For a
+// program that computes meanwhile, loopChecks() puts a look at a word of its
+// memory at the head of every loop, as WALI's own engine has it: the owner
+// sets the word (CH_FLAG), and #check() runs the handler there. Not on the
+// message path, whose owner cannot reach the memory: a loop without a system
+// call sees no handler there. (A default action that kills works any time: it
+// kills kwwasi.)
 //
 // fork, setjmp and longjmp need the wasm stack, which no JavaScript host can
 // copy. They work in a module instrumented by Binaryen's Asyncify pass
@@ -221,6 +225,145 @@ function editSections(b: Uint8Array, shared: boolean): Uint8Array {
 	return out;
 }
 
+const FLAG = "__wali_flag", CHECK = "__wali_check";
+
+/**
+ * `b` with a look for signals at the head of every loop: when the word at
+ * the address in the global FLAG is not 0, call entry 0 of the table CHECK.
+ * The type, table and global are added after the module's own, so that no
+ * index in the code changes. Undefined: the module has something unknown here.
+ */
+function loopChecks(b: Uint8Array): Uint8Array | undefined {
+	const r = reader(b);
+	const secs: Array<{ id: number; start: number; end: number }> = [];
+	while (r.at < b.length) {
+		const id = r.byte(), n = r.leb();
+		secs.push({ id, start: r.at, end: r.at + n });
+		r.at += n;
+	}
+	const sec = (id: number) => secs.find((s) => s.id === id);
+	const code = sec(10), types = sec(1), exps = sec(7);
+	if (!code || !types || !exps || !sec(6)) return undefined;
+	const count = (s?: { start: number }) => s ? ((r.at = s.start), r.leb()) : 0;
+	const type = count(types);
+	for (let i = 0; i < type; i++) {
+		if (r.byte() !== 0x60) return undefined; // a type of the GC proposal
+		for (let k = 0; k < 2; k++) for (let n = r.leb(); n > 0; n--) r.valtype();
+	}
+	let table = count(sec(4)), global = count(sec(6));
+	const imp = sec(2);
+	if (imp) {
+		for (let n = count(imp); n > 0; n--) {
+			r.name();
+			r.name();
+			const kind = r.byte();
+			if (kind === 0) r.leb();
+			else if (kind === 1) (r.valtype(), r.limits(), table++);
+			else if (kind === 2) r.limits();
+			else if (kind === 3) (r.valtype(), r.byte(), global++);
+			else (r.byte(), r.leb()); // a tag
+		}
+	}
+	const look = Uint8Array.from([0x23, ...leb(global), 0x28, 2, 0, 0x04, 0x40, 0x41, 0, 0x11, ...leb(type), ...leb(table), 0x0b]);
+
+	const skip = (n = 1) => {
+		while (n-- > 0) while (r.byte() & 0x80);
+	};
+	const memarg = () => skip(r.leb() & 64 ? 2 : 1);
+	const blocktype = () => {
+		const t = b[r.at]!;
+		if (t === 0x63 || t === 0x64) (r.at++, skip());
+		else skip();
+	};
+	/** The immediates of `op`, read past; false: unknown. */
+	const immediates = (op: number): boolean => {
+		if (op >= 0x45 && op <= 0xc4) return true;
+		if (op >= 0x28 && op <= 0x3e) return (memarg(), true);
+		if (op >= 0x20 && op <= 0x26) return (skip(), true);
+		switch (op) {
+			case 0x00: case 0x01: case 0x05: case 0x0a: case 0x0b: case 0x0f: case 0x19: case 0x1a: case 0x1b: case 0xd1: return true;
+			case 0x02: case 0x03: case 0x04: case 0x06: return (blocktype(), true);
+			case 0x07: case 0x08: case 0x09: case 0x0c: case 0x0d: case 0x10: case 0x12: case 0x14: case 0x15: case 0x18:
+			case 0x3f: case 0x40: case 0x41: case 0x42: case 0xd0: case 0xd2: case 0xd4: case 0xd5: case 0xd6: return (skip(), true);
+			case 0x11: case 0x13: return (skip(2), true);
+			case 0x0e: return (skip(r.leb() + 1), true);
+			case 0x1c:
+				for (let n = r.leb(); n > 0; n--) r.valtype();
+				return true;
+			case 0x1f:
+				blocktype();
+				for (let n = r.leb(); n > 0; n--) skip(r.byte() < 2 ? 2 : 1);
+				return true;
+			case 0x43: return ((r.at += 4), true);
+			case 0x44: return ((r.at += 8), true);
+			case 0xfc: {
+				const n = [0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1][r.leb()];
+				return n !== undefined && (skip(n), true);
+			}
+			case 0xfd: {
+				const o = r.leb();
+				if (o <= 11 || o === 92 || o === 93) memarg();
+				else if (o === 12 || o === 13) r.at += 16;
+				else if (o >= 21 && o <= 34) r.at++;
+				else if (o >= 84 && o <= 91) (memarg(), r.at++);
+				return true;
+			}
+			case 0xfe:
+				if (r.leb() === 3) r.at++;
+				else memarg();
+				return true;
+		}
+		return false;
+	};
+	const bodies: Uint8Array[] = [];
+	const functions = count(code);
+	for (let i = 0; i < functions; i++) {
+		const size = r.leb(), start = r.at, end = start + size, loops: number[] = [];
+		for (let n = r.leb(); n > 0; n--) (r.leb(), r.valtype());
+		while (r.at < end) {
+			const op = r.byte();
+			if (!immediates(op)) return undefined;
+			if (op === 0x03) loops.push(r.at);
+		}
+		if (r.at !== end) return undefined;
+		bodies.push(Uint8Array.from(leb(size + loops.length * look.length)));
+		let from = start;
+		for (const at of loops) {
+			bodies.push(b.subarray(from, at), look);
+			from = at;
+		}
+		bodies.push(b.subarray(from, end));
+	}
+	const parts: Uint8Array[] = [b.subarray(0, 8)];
+	const put = (id: number, body: Uint8Array[]) => parts.push(Uint8Array.from([id, ...leb(body.reduce((n, x) => n + x.length, 0))]), ...body);
+	const grown = (s: { start: number; end: number }, n: number, extra: number[]) => {
+		const had = count(s);
+		return [Uint8Array.from(leb(had + n)), b.subarray(r.at, s.end), Uint8Array.from(extra)];
+	};
+	const one = [0x70, 0, 1]; // a table of one funcref
+	let tabled = false;
+	for (const s of secs) {
+		if (!tabled && !sec(4) && (s.id > 4 || s.id === 0) && s.start > (sec(3)?.start ?? 0)) (put(4, [Uint8Array.from([1, ...one])]), (tabled = true));
+		if (s.id === 1) put(1, grown(s, 1, [0x60, 0, 0]));
+		else if (s.id === 4) put(4, grown(s, 1, one));
+		else if (s.id === 6) put(6, grown(s, 1, [0x7f, 1, 0x41, 0, 0x0b]));
+		else if (s.id === 7) put(7, grown(s, 2, [...lebName(FLAG), 3, ...leb(global), ...lebName(CHECK), 1, ...leb(table)]));
+		else if (s.id === 10) put(10, [Uint8Array.from(leb(functions)), ...bodies]);
+		else put(s.id, [b.subarray(s.start, s.end)]);
+	}
+	const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+	let at = 0;
+	for (const p of parts) {
+		out.set(p, at);
+		at += p.length;
+	}
+	return WebAssembly.validate(out) ? out : undefined;
+}
+/** A module that exports the function it imports: a table takes no other JavaScript function. */
+const wasmFunction = (f: () => void) => new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from([
+	0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 2, 7, 1, 1, 0x61, 1, 0x66, 0, 0, 7, 5, 1, 1, 0x66, 0, 0,
+])), { a: { f } }).exports.f;
+
 /** WasiExecOptions.wali. */
 export interface WaliOptions {
 	/**
@@ -231,6 +374,12 @@ export interface WaliOptions {
 	 * instrumented (it exports no `asyncify_start_unwind`), before it is compiled.
 	 */
 	asyncify?: (module: Uint8Array, imports: string[]) => Uint8Array | Promise<Uint8Array>;
+	/**
+	 * Let signal handlers interrupt a computation, by a look for signals at the
+	 * head of every loop of a module that sets handlers. Default true; false
+	 * saves that look, and handlers run at system calls only.
+	 */
+	loopSignals?: boolean;
 	/** Log each system call that is not implemented (once per program), and other gaps a program meets. */
 	debug?: boolean;
 }
@@ -253,6 +402,17 @@ export async function prepareWali(bytes: Uint8Array, shared: boolean, opts: Wali
 		} catch (e) {
 			log(`[wasi] wali: asyncify failed, no fork, setjmp or longjmp: ${(e as Error)?.message ?? e}`);
 		}
+	}
+	// Last: Asyncify would take the call for one that can unwind.
+	if (shared && opts.loopSignals !== false && names.has("SYS_rt_sigaction")) {
+		let checked: Uint8Array | undefined;
+		try {
+			checked = loopChecks(bytes);
+		} catch {
+			// not a module this can read
+		}
+		if (checked) return checked;
+		log("[wasi] wali: no signals in loops: the module has instructions that are not known here");
 	}
 	return bytes;
 }
@@ -328,6 +488,8 @@ export interface WaliHost {
 	random(buf: number, len: number): void;
 	/** Has an EV_SIGNAL come since the last call? */
 	signalled(): boolean;
+	/** The word of the memory to set then, too (the shared path). */
+	flagAt(ptr: number): void;
 	/** Ends the program: throws. */
 	exit(code: number): never;
 	/** Start a thread that calls table entry `fn` with (tid, arg); its tid or -errno. */
@@ -466,7 +628,7 @@ class ThreadExit {}
 /** A page's state (one byte each): mapped, written since it was last zero, and its protection. */
 const P_USED = 1, P_DIRTY = 2, P_PROT = 2 /* the shift of PROT_READ 1, WRITE 2, EXEC 4 */;
 /** The state buffer: Int32 words, then the file mappings, the signal actions and the pages. */
-const S_LOCK = 0, S_BASE = 1, S_HINT = 2, S_CAUGHT = 3, S_LIVE = 4, S_MAIN_GONE = 5, S_MM = 6, S_SHARED = 7;
+const S_LOCK = 0, S_BASE = 1, S_HINT = 2, S_CAUGHT = 3, S_LIVE = 4, S_MAIN_GONE = 5, S_MM = 6, S_SHARED = 7, S_FLAGS = 8;
 const MAPS_AT = 256, MAPS = 512, MAP_WORDS = 8, ACTIONS_AT = MAPS_AT + MAPS * MAP_WORDS * 4, ACTION_WORDS = 8, PAGES_AT = 0x8000;
 const PAGES = 1 << 20;
 
@@ -922,11 +1084,58 @@ class Wali {
 		// Not after a longjmp() out of it: the mask stays then, as on Linux.
 		yield* this.#setMask(before);
 	}
+	/**
+	 * Point the module's loops (loopChecks()) and the owner at a word for this
+	 * thread. They are in one page of the program's that stays: an owner that
+	 * sets one late, after its thread ended, does no harm. Not before a
+	 * program needs it, as it takes memory.
+	 */
+	#watchLoops(): void {
+		const flag = this.#ex[FLAG] as WebAssembly.Global | undefined;
+		if (!flag || this.#flag || !this.#h.sync) return;
+		const w = this.#arena.words;
+		if (!w[S_FLAGS]) {
+			const page = this.#arena.take(1, 3);
+			if (page < 0) return;
+			if (Atomics.compareExchange(w, S_FLAGS, 0, page)) this.#arena.free(page, 1);
+		}
+		// Pairs: the word, and whether it is a thread's.
+		const at = w[S_FLAGS]! * PAGE, words = new Int32Array(this.#h.memory.buffer as ArrayBuffer, at, PAGE / 4);
+		let i = 0;
+		while (i < words.length && Atomics.compareExchange(words, i + 1, 0, 1)) i += 2;
+		if (i >= words.length) return;
+		Atomics.store(words, i, 0);
+		(this.#ex[CHECK] as WebAssembly.Table).set(0, wasmFunction(() => this.#check()) as never);
+		this.#flag = at + i * 4;
+		flag.value = this.#flag;
+		this.#h.flagAt(this.#flag);
+		// One that came before the owner knew.
+		if (this.#due()) Atomics.store(words, i, 1);
+	}
+	#unwatchLoops(): void {
+		if (!this.#flag) return;
+		this.#h.flagAt(0);
+		Atomics.store(new Int32Array(this.#h.memory.buffer as ArrayBuffer), (this.#flag >> 2) + 1, 0);
+		this.#flag = 0;
+	}
+	#flag = 0;
+	/** A loop saw its word set: run the handlers here. */
+	#check(): void {
+		// A stack that is being rewound goes on first.
+		if (this.#ex.asyncify_get_state?.()) return;
+		if (this.#flag) Atomics.store(new Int32Array(this.#h.memory.buffer as ArrayBuffer), this.#flag >>> 2, 0);
+		if (!this.#due()) return;
+		// A function that calls nothing may use 128 bytes below the stack pointer without moving it.
+		const sp = this.#ex[STACK] as WebAssembly.Global | undefined, was = sp?.value;
+		if (sp) sp.value = was - 128;
+		drive(this.#deliver());
+		if (sp) sp.value = was;
+	}
 	*#sigaction(sig: number, act: number, old: number, size: number): Task<number> {
 		if (size !== 8 || sig < 1 || sig > 64 || (act && (sig === SIGKILL || sig === SIGSTOP))) return -EINVAL;
 		if ((act && !this.#arena.ok(act, 24, false)) || (old && !this.#arena.ok(old, 24, true))) return -EFAULT;
 		const dv = this.#dv;
-		// musl's own (32 to 34) are kwwasi's libc's there: only noted here.
+		// musl's own (32 to 34) are kwwasi's libc's there: only noted here (kwwasi.c, do_tkill()).
 		const reserved = sig >= 32 && sig <= 34;
 		const next = act ? { handler: dv.getUint32(act, true), flags: dv.getBigUint64(act + 4, true), restorer: dv.getUint32(act + 12, true), mask: dv.getBigUint64(act + 16, true) } : undefined;
 		if (!this.#known(sig) && !reserved) {
@@ -937,7 +1146,10 @@ class Wali {
 		const how = (h: number) => h === 0 ? 0 : h === SIG_IGN ? 1 : 2;
 		const was = this.#action(sig);
 		if (next) {
-			if (how(next.handler) === 2) Atomics.store(this.#arena.words, S_CAUGHT, 1);
+			if (how(next.handler) === 2) {
+				Atomics.store(this.#arena.words, S_CAUGHT, 1);
+				this.#watchLoops();
+			}
 			this.#action(sig, next);
 			if (!reserved && how(next.handler) !== how(was.handler)) {
 				const r: number = yield this.#simple(R_SIGACTION, new Enc().u32(sig).u32(how(next.handler)));
@@ -1790,6 +2002,8 @@ class Wali {
 			words[S_LOCK] = words[S_MM] = 0;
 			/** What another thread changed since is this program's to write back, not the child's. */
 			const clean = (u8: Uint8Array) => {
+				// None of the parent's threads is in the child.
+				if (words[S_FLAGS]) u8.fill(0, words[S_FLAGS]! * PAGE, (words[S_FLAGS]! + 1) * PAGE);
 				for (const m of this.#arena.maps()) if (m.shadow) u8.copyWithin(m.shadow * PAGE, m.page * PAGE, (m.page + m.n) * PAGE);
 			};
 			const fork: WaliFork = {
@@ -1859,16 +2073,12 @@ class Wali {
 	#spawn(fn: number, arg: number): number {
 		if (!this.#h.sync) return (this.#debug("threads need SharedArrayBuffer"), -EAGAIN);
 		const w = this.#arena.words;
+		// From now on others may set handlers, and signal this one.
+		this.#watchLoops();
 		Atomics.add(w, S_LIVE, 1);
 		const tid = this.#h.spawn(fn, arg);
 		if (tid < 0) Atomics.sub(w, S_LIVE, 1);
 		return tid;
-	}
-	/** kill(), tkill(): signals 32 to 34 are kwwasi's libc's own in that process. */
-	#tkill(nr: number, args: number[]): Maybe<number> {
-		const sig = args.at(-1)!;
-		if (sig >= 32 && sig <= 34) return (this.#debug(`signal ${sig} to a thread`), -ENOSYS);
-		return this.#sys(nr, args);
 	}
 
 	// ---- The imports ----
@@ -2006,8 +2216,8 @@ class Wali {
 			// The process.
 			getpid: () => h.ids[0]!, gettid: tid, set_tid_address: tid,
 			sched_yield: () => 0, set_robust_list: () => 0,
-			tkill: (t: number, sig: number) => this.#tkill(NR.tkill, [t, sig]),
-			tgkill: (p: number, t: number, sig: number) => this.#tkill(NR.tgkill, [p, t, sig]),
+			tkill: (t: number, sig: number) => this.#sys(NR.tkill, [t, sig]),
+			tgkill: (p: number, t: number, sig: number) => this.#sys(NR.tgkill, [p, t, sig]),
 			prctl: (op: number, a: bigint, b: bigint, c: bigint, d: bigint) => {
 				const ptr = Number(BigInt.asUintN(32, a));
 				let arg: Part | undefined = a;
@@ -2188,11 +2398,15 @@ class Wali {
 		if (fork) this.#setGlobals(fork.globals);
 		const fn: ((...a: number[]) => unknown) | null | undefined = t ? this.#table?.get(t.fn) : ex._start;
 		if (!fn) throw new Error(`the thread's function, table entry ${t?.fn}, is not there`);
+		// The program's own thread waits with it until it sets a handler.
+		if (this.#other || (fork && this.#arena.words[S_CAUGHT])) this.#watchLoops();
 		try {
 			yield* this.#root(fn, t ? [t.tid, t.arg] : [], !!fork);
 		} catch (e) {
 			if (e instanceof ThreadExit) return "done";
 			throw e;
+		} finally {
+			this.#unwatchLoops();
 		}
 		yield* this.#mm(() => this.#writeBackAll());
 		return this.#other ? "done" : "exit";

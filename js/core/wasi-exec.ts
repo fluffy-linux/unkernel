@@ -61,7 +61,7 @@
 
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
-	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs, R_EXEC,
+	CH_CPU0, CH_DATA, CH_FLAG, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs, R_EXEC,
 	LINUX_FUNCTIONS, LINUX_MODULE, OP_DATA, OP_END, OP_EXIT, OP_FORK, OP_LINUX, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
@@ -902,8 +902,11 @@ class Link {
 			const h = await this.reader.into(this.#replyHead);
 			const op = h ? this.#replyView.getUint32(0, true) : 0, len = h ? this.#replyView.getUint32(4, true) : 0;
 			if (op === EV_SIGNAL && len === 0) {
-				if (this.#ctl) Atomics.store(this.#ctl, CH_SIGNAL, 1);
-				else this.signal = true;
+				if (this.#ctl) {
+					Atomics.store(this.#ctl, CH_SIGNAL, 1);
+					const flag = Atomics.load(this.#ctl, CH_FLAG) >>> 2;
+					if (flag && this.memory) Atomics.store(new Int32Array(this.memory.buffer), flag, 1);
+				} else this.signal = true;
 				continue;
 			}
 			return { h, len: op === OP_REPLY ? len : -1 };
@@ -911,6 +914,8 @@ class Link {
 	}
 	/** The message path: an EV_SIGNAL came since the last reply was posted. */
 	signal = false;
+	/** The program's memory, for CH_FLAG. */
+	memory: WebAssembly.Memory | undefined;
 	/** The next REPLY's header, read ahead: for the program's own connection when it imports the Linux module, as its signals come between requests too. */
 	#next: Promise<{ h: boolean; len: number }> | undefined;
 	watch(): void {
@@ -1131,6 +1136,7 @@ class Program {
 			ctx.stats.running++;
 		}
 		const channel = ctx.shared ? link.channel() : undefined;
+		link.memory = this.#memory;
 		if (this.#start.linux && (!thread || this.#start.wali)) link.watch();
 		if (channel && this.#cpu) {
 			// Counted before its worker starts (CPU_LIVE), from its start on (CH_CPU0, the worker writes it).

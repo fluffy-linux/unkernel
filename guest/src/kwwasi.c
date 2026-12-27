@@ -722,6 +722,9 @@ __asm__(
 	"	ret\n"
 	".size sys_intr, . - sys_intr\n");
 
+/* A SIGCHLD of this process's own to one of its threads, that stands for the signal in its value (do_tkill()). */
+#define SI_LIBC (-100)
+
 /* A signal the program catches, or a child's end (linux_enter()): note it, and wake whichever poll() waits. */
 static void on_signal(int sig, siginfo_t *info, void *context)
 {
@@ -729,6 +732,12 @@ static void on_signal(int sig, siginfo_t *info, void *context)
 	uint64_t one = 1, bit = 1ull << (sig - 1);
 
 	uintptr_t pc = ((ucontext_t *)context)->uc_mcontext.pc;
+	int libc = sig == SIGCHLD && info->si_code == SI_LIBC;
+
+	if (libc) { /* do_tkill() */
+		sig = info->si_value.sival_int;
+		bit = 1ull << (sig - 1);
+	}
 
 	/* WALI: a fault of this process itself, which its handler cannot mend (do_sigaction()). */
 	if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS) && info->si_code > 0) {
@@ -739,7 +748,7 @@ static void on_signal(int sig, siginfo_t *info, void *context)
 	if (pc >= (uintptr_t)sys_intr_look && pc < (uintptr_t)sys_intr_end)
 		((ucontext_t *)context)->uc_mcontext.pc = (uintptr_t)sys_intr_out;
 	if (t_info) {
-		if (sig_caught & bit) {
+		if (libc || (sig_caught & bit)) {
 			t_info[sig] = *info;
 			t_told &= ~bit;
 			t_pending |= bit;
@@ -751,7 +760,7 @@ static void on_signal(int sig, siginfo_t *info, void *context)
 		return;
 	}
 	/* WALI: a blocked SIGCHLD waits whatever its action is, for do_sigwait(). */
-	if ((sig_caught & bit) || (wali_mode && sig == SIGCHLD && (soft_mask & bit) && !chld_ignored)) {
+	if (libc || (sig_caught & bit) || (wali_mode && sig == SIGCHLD && (soft_mask & bit) && !chld_ignored)) {
 		sig_info[sig] = *info;
 		sig_told &= ~bit;
 		sig_pending |= bit;
@@ -1972,6 +1981,24 @@ static long do_prlimit(pid_t pid, int res, const void *new, void *old)
 	return 0;
 }
 
+/*
+ * WALI's tkill() and tgkill(). The program's libc has 32 to 34 for itself (34
+ * has every thread do a set*id), as this one's has: they go as a SIGCHLD,
+ * which no thread here blocks, with SI_LIBC.
+ */
+static long do_tkill(uint32_t nr, const uint64_t v[])
+{
+	int group = nr == SYS_tgkill, tid = (int)v[group], sig = (int)v[group + 1];
+	siginfo_t info = { .si_signo = SIGCHLD, .si_code = SI_LIBC };
+
+	if (sig < 32 || sig > 34)
+		return raw(syscall(nr, v[0], v[1], v[2]));
+	if (group && (int)v[0] != getpid())
+		return -EPERM;
+	info.si_value.sival_int = sig;
+	return raw(syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, SIGCHLD, &info));
+}
+
 /* set*id and setgroups for WALI: libc's, which every thread of this process does. */
 static long do_setid(uint32_t nr, const uint64_t v[])
 {
@@ -2156,6 +2183,10 @@ static int do_syscall(struct req *r, struct buf *out)
 	case SYS_setresgid:
 	case SYS_setgroups:
 		ret = do_setid(nr, v);
+		break;
+	case SYS_tkill:
+	case SYS_tgkill:
+		ret = do_tkill(nr, v);
 		break;
 	case SYS_prlimit64:
 		ret = do_prlimit(fd, (int)v[1], p[2], p[3]);

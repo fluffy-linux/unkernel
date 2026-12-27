@@ -184,9 +184,11 @@ const MAX_IO = 1 << 20;
  * CH_SPAWNED, an Int32 index (bytes 20-23): how many thread-spawns of this
  * thread have returned a tid, written by the worker as the last thing before
  * each returns (after its "spawned", which can take long: it wakes the owner).
+ * CH_FLAG, an Int32 index (bytes 56-59), written by the worker (WALI): the
+ * address of a word in the program's memory that the owner sets with CH_SIGNAL.
  */
 export const CH_REQ = 0, CH_REP = 1, CH_LEN = 2, CH_SLEEP = 3, CH_CPU0 = 4, CH_WAITED = 5, CH_WAITING = 6;
-export const CH_SIGNAL = 4, CH_SPAWNED = 5;
+export const CH_SIGNAL = 4, CH_SPAWNED = 5, CH_FLAG = 14;
 /**
  * @internal A request on the channel that the owner answers itself, never
  * sent to kwwasi (no payload): the CPU time of the program's threads but
@@ -712,6 +714,7 @@ class Program {
 					this.#signal = false;
 					return s;
 				},
+				flagAt: (ptr) => this.#ctl && Atomics.store(this.#ctl, CH_FLAG, ptr),
 				exit(code) {
 					throw new ProcExit(code);
 				},
