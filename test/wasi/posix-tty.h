@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (C) 2026 Pooya Parsa <pooya@pi0.io> */
 /*
- * Terminal control for a wasm32-wasi program (import module
- * "posix_tty_v0"): what POSIX has in <termios.h> and WASI preview 1 lacks but
- * for isatty(). This file is the module's specification. It needs nothing
+ * Terminals for a wasm32-wasi program (import module "posix_tty_v0"): what
+ * POSIX has in <termios.h> and for pseudoterminals, and WASI preview 1 lacks
+ * but for isatty(). This file is the module's specification. It needs nothing
  * from the host but what POSIX says, so that any WASI runtime could provide
- * it; unkernel's serveWasiPrograms() does.
+ * it; unkernel's serveWasiPrograms() does. What "unkernel:" precedes is said
+ * of that host only.
  *
  * - Conventions are preview 1's: a function returns a WASI errno (0, or the
  *   number that wasi-libc's <errno.h> has), and its result goes to a pointer,
@@ -14,6 +15,19 @@
  *   imports from it. One that the host does not have, or has never heard of,
  *   returns ENOSYS and does nothing: such a program runs, and can do without.
  *   pt_has() tells before a call.
+ * - A result struct that may get more fields is passed with its size
+ *   (sizeof(the struct)): the host writes the fields that it knows and that fit,
+ *   makes the rest of the given size 0, and reports in `known` how many bytes it
+ *   knows. Fields are only ever added at the end. So a field whose end is
+ *   beyond `known` is 0 because the host does not have it. A size that cuts a
+ *   field in two leaves that one undefined; with size 0 the struct may be NULL.
+ * - A struct that the program fills in is passed with its size too. Bytes
+ *   beyond those that the host knows must be 0, else EINVAL: the program asks
+ *   for what this host cannot do. Those that a program of an older header does
+ *   not have count as 0, which in a field that is added means what was done
+ *   before it was there. A size below that of the struct in this first version
+ *   is EINVAL. Fill the whole struct, as `= { ... }` does: no struct has
+ *   padding without a name, and a field called `zero` stays that for ever.
  * - Errors are looked for in this order. First the pointers, each of them:
  *   one that is NULL, or to something that is not all in the memory, is
  *   EFAULT. Then flags, bits and values that are not defined here: EINVAL.
@@ -24,7 +38,7 @@
  *   <termios.h> of the host or another C library.
  * - Job control is POSIX's. A program in a background process group of its
  *   controlling terminal that calls pt_setattr(), pt_setpgrp(), pt_drain(),
- *   pt_flush() or pt_sendbreak() gets SIGTTOU, which stops it by default;
+ *   pt_flush(), pt_flow() or pt_sendbreak() gets SIGTTOU, which stops it by default;
  *   once it goes on, so does the call. Where SIGTTOU is ignored the call is
  *   done, where it is caught (posix_proc_v0's pp_sigaction()) it is EINTR,
  *   and in an orphaned group EIO (pt_setpgrp(): ENOTTY). WASI's calls are
@@ -34,9 +48,14 @@
  * - A changed window size arrives as SIGWINCH (28 in wasi-libc's
  *   <signal.h>), ignored by default: catch it with posix_proc_v0's
  *   pp_sigaction(), then ask with pt_getwinsize().
- * - WASI's paths, in a program that imports this module and has "/"
- *   preopened, are from "/", whatever its working directory, as with
- *   posix_proc_v0 (posix-proc.h), whose pp_start_cwd() tells that directory.
+ * - Importing this module changes nothing else: WASI's paths, its preopened
+ *   directory and its descriptors are what they are without it (which differs
+ *   from posix_proc_v0 and posix_fs_v0).
+ *
+ * The flags and characters below are all that POSIX has, so none will be added
+ * to these words later: that would turn off, in a program that does not know
+ * them, what the terminal had. The host's other settings are kept and not shown
+ * (pt_getattr()).
  *
  * v0 may still change: build a program with the header of the host's version.
  */
@@ -52,7 +71,10 @@
  * - a constant's name in this header, as "PT_IXANY": the host takes it, or
  *   gives it, where the header says so;
  * - a property, with a dot in its name: what some hosts do and others do not.
- *   There are none in this module yet.
+ *   There is "open.setctty" (a terminal that is opened, by any call and without
+ *   posix_fs_v0's PF_NOCTTY, becomes the controlling one of a program that leads
+ *   its session and has none; so does one that pp_spawn()'s PP_OPEN opens with
+ *   PP_SPAWN_SETSID). unkernel has it.
  * 0 also for a name that the host has never heard of. 1 is not a promise that
  * a call succeeds, or that every terminal has the flag. The answers do not
  * change while the program runs.
@@ -60,7 +82,7 @@
  * ENOSYS: the host is older than this function. Ask nothing then, and assume
  * the base set: the functions getattr, setattr, getwinsize, setwinsize,
  * getpgrp, setpgrp, drain, flush, sendbreak and ttyname, with PT_IGNBRK to
- * PT_IXOFF, PT_OPOST to PT_TAB3, PT_CSIZE to PT_CLOCAL, PT_ISIG to PT_IEXTEN,
+ * PT_IXOFF, PT_OPOST to PT_ONLRET, PT_TABDLY to PT_TAB3, PT_CSIZE to PT_CLOCAL, PT_ISIG to PT_IEXTEN,
  * PT_VINTR to PT_NCCS, PT_VDISABLE, PT_SPEED_OTHER, and what setattr and flush
  * take (PT_NOW, PT_DRAIN, PT_FLUSH, PT_FLUSH_IN, PT_FLUSH_OUT, PT_FLUSH_BOTH).
  * Everything else, now and later, is outside of it.
@@ -72,10 +94,20 @@ enum {
 	PT_IGNBRK = 0x1, PT_BRKINT = 0x2, PT_IGNPAR = 0x4, PT_PARMRK = 0x8, PT_INPCK = 0x10, PT_ISTRIP = 0x20,
 	PT_INLCR = 0x40, PT_IGNCR = 0x80, PT_ICRNL = 0x100, PT_IXON = 0x400, PT_IXANY = 0x800, PT_IXOFF = 0x1000,
 };
-/* oflag: output. PT_TABDLY is a mask: PT_TAB3 turns tabs into spaces, PT_TAB1 and PT_TAB2 are delays. */
+/*
+ * oflag: output. The *DLY are masks of delays after a character, for terminals
+ * that need them, with fill characters (NUL, or DEL with PT_OFDEL) in place of
+ * time with PT_OFILL; but PT_TAB3 turns tabs into spaces. A host keeps them all
+ * and may do nothing else with any but PT_TAB3 (unkernel: so it does).
+ */
 enum {
-	PT_OPOST = 0x1, PT_ONLCR = 0x4, PT_OCRNL = 0x8, PT_ONOCR = 0x10, PT_ONLRET = 0x20,
+	PT_OPOST = 0x1, PT_ONLCR = 0x4, PT_OCRNL = 0x8, PT_ONOCR = 0x10, PT_ONLRET = 0x20, PT_OFILL = 0x40, PT_OFDEL = 0x80,
+	PT_NLDLY = 0x100, PT_NL0 = 0, PT_NL1 = 0x100,
+	PT_CRDLY = 0x600, PT_CR0 = 0, PT_CR1 = 0x200, PT_CR2 = 0x400, PT_CR3 = 0x600,
 	PT_TABDLY = 0x1800, PT_TAB0 = 0, PT_TAB1 = 0x800, PT_TAB2 = 0x1000, PT_TAB3 = 0x1800,
+	PT_BSDLY = 0x2000, PT_BS0 = 0, PT_BS1 = 0x2000,
+	PT_VTDLY = 0x4000, PT_VT0 = 0, PT_VT1 = 0x4000,
+	PT_FFDLY = 0x8000, PT_FF0 = 0, PT_FF1 = 0x8000,
 };
 /* cflag: the line. PT_CSIZE is a mask: the bits of a byte. */
 enum {
@@ -128,8 +160,8 @@ enum {
 	PT_DRAIN = 1, /* once what was written is sent */
 	PT_FLUSH = 2, /* then too, and input that was not read is dropped */
 };
-PT_IMPORT("getattr") int32_t pt_getattr(int32_t fd, struct pt_termios *);
-PT_IMPORT("setattr") int32_t pt_setattr(int32_t fd, uint32_t when, const struct pt_termios *);
+PT_IMPORT("getattr") int32_t pt_getattr(int32_t fd, struct pt_termios *, uint32_t size, uint32_t *known);
+PT_IMPORT("setattr") int32_t pt_setattr(int32_t fd, uint32_t when, const struct pt_termios *, uint32_t size);
 
 /*
  * The window's size, 0 for what is not known. Setting another sends SIGWINCH
@@ -140,8 +172,8 @@ struct pt_winsize {
 	uint16_t xpixel, ypixel; /* of the whole window */
 };
 _Static_assert(sizeof(struct pt_winsize) == 8, "layout");
-PT_IMPORT("getwinsize") int32_t pt_getwinsize(int32_t fd, struct pt_winsize *);
-PT_IMPORT("setwinsize") int32_t pt_setwinsize(int32_t fd, const struct pt_winsize *);
+PT_IMPORT("getwinsize") int32_t pt_getwinsize(int32_t fd, struct pt_winsize *, uint32_t size, uint32_t *known);
+PT_IMPORT("setwinsize") int32_t pt_setwinsize(int32_t fd, const struct pt_winsize *, uint32_t size);
 
 /*
  * As tcgetpgrp() and tcsetpgrp(): the foreground process group of the
@@ -152,6 +184,18 @@ PT_IMPORT("setwinsize") int32_t pt_setwinsize(int32_t fd, const struct pt_winsiz
  */
 PT_IMPORT("getpgrp") int32_t pt_getpgrp(int32_t fd, int32_t *pgrp);
 PT_IMPORT("setpgrp") int32_t pt_setpgrp(int32_t fd, int32_t pgrp);
+/* As tcgetsid(): the session whose controlling terminal it is, which is the program's own; ENOTTY for another terminal. */
+PT_IMPORT("getsid") int32_t pt_getsid(int32_t fd, int32_t *sid);
+/*
+ * Makes the terminal the program's controlling one, for which POSIX has no
+ * function. The program leads its session (posix_proc_v0's pp_setsid(), or it
+ * was started so) and has no controlling terminal, and the terminal is no other
+ * session's: else EPERM. 0 if it is the program's already. Whether opening a
+ * terminal does the same by itself is the host's (pt_has() of "open.setctty";
+ * unkernel: it does for such a program): posix_fs_v0's PF_NOCTTY keeps it from that. No call gives the
+ * terminal up: pp_setsid() leaves the session, and so its terminal.
+ */
+PT_IMPORT("setctty") int32_t pt_setctty(int32_t fd);
 
 /*
  * As tcdrain(): waits until what was written is sent. It, pt_sendbreak() and
@@ -164,6 +208,13 @@ PT_IMPORT("drain") int32_t pt_drain(int32_t fd);
 /* As tcflush(): drops input that was not read, output that was not sent, or both. */
 enum { PT_FLUSH_IN = 0, PT_FLUSH_OUT = 1, PT_FLUSH_BOTH = 2 };
 PT_IMPORT("flush") int32_t pt_flush(int32_t fd, uint32_t which);
+/*
+ * As tcflow(): stops the output to the terminal, so that writes wait (EAGAIN
+ * if they do not), and starts it again; or sends the terminal's PT_VSTOP or
+ * PT_VSTART character, which asks the other end to stop its own.
+ */
+enum { PT_FLOW_STOP = 0, PT_FLOW_START = 1, PT_FLOW_SEND_STOP = 2, PT_FLOW_SEND_START = 3 };
+PT_IMPORT("flow") int32_t pt_flow(int32_t fd, uint32_t action);
 /*
  * As tcsendbreak(): a break of a quarter to half a second, after what was
  * written is sent; nothing on a terminal that has no line to break.
@@ -179,4 +230,31 @@ PT_IMPORT("sendbreak") int32_t pt_sendbreak(int32_t fd, uint32_t duration);
  * (it was removed, say).
  */
 PT_IMPORT("ttyname") int32_t pt_ttyname(int32_t fd, char *buf, uint32_t len, uint32_t *size);
+
+/*
+ * A new pseudoterminal: posix_openpt(), grantpt() and unlockpt() in one, so
+ * its terminal can be opened at once. `master` gets the lowest free
+ * descriptor, that of the end which plays the terminal: what is written there
+ * is typed, what the terminal's programs write is read there. It is as one
+ * from path_open, for WASI's calls and in that no child gets it, and never
+ * becomes the controlling terminal. `flags` is 0. EAGAIN when there are none
+ * left, ENODEV if the host has none.
+ *
+ * pt_ptsname(), as ptsname(), tells the path to open the terminal by, with
+ * path_open or pf_open(): as pt_ttyname(), and ENOTTY for a descriptor that is
+ * no pseudoterminal's master.
+ *
+ * pt_getattr(), pt_setattr(), pt_getwinsize() and pt_setwinsize() work on the
+ * master too, for its terminal; whether other calls do is the host's. Once no
+ * program has the terminal open any more, a read of the master ends with no
+ * bytes or with EIO, as the host has it (unkernel: EIO; before the first one
+ * opens it, it waits). With the master's end the terminal hangs up.
+ *
+ * To run a program on it, start that in a session of its own (pp_spawn() with
+ * PP_SPAWN_SETSID) with the terminal at 0, 1 and 2. Where the host has "open.setctty"
+ * (pt_has()), as unkernel, opening it there by its path with PP_OPEN makes it the
+ * controlling terminal.
+ */
+PT_IMPORT("openpt") int32_t pt_openpt(uint32_t flags, int32_t *master);
+PT_IMPORT("ptsname") int32_t pt_ptsname(int32_t master, char *buf, uint32_t len, uint32_t *size);
 #endif

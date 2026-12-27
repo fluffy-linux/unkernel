@@ -47,8 +47,8 @@ int main(void)
 {
 	static struct { has_fn *f; const char *yes[8], *no[8]; } m[] = {
 		{ pp_has, { "has", "exec", "limit", "PP_SPAWN_SETUMASK", "PP_BLOCKING", "exec.isolated" }, { "sigaction.fault", "setrlimit.self", "stat", "PF_CREATE" } },
-		{ pf_has, { "has", "stat", "lock", "PF_SETLKW" }, { "lock.deadlock", "lock.woken", "spawn", "PP_OPEN" } },
-		{ pt_has, { "has", "getattr", "PT_IXANY", "PT_FLUSH_IN" }, { "stat", "PF_CREATE" } },
+		{ pf_has, { "has", "stat", "lock", "getlock", "PF_LOCK_OFD", "PF_TIME_OMIT", "path.unconfined" }, { "lock.deadlock", "lock.woken", "spawn", "PP_OPEN" } },
+		{ pt_has, { "has", "getattr", "PT_IXANY", "PT_FLUSH_IN", "openpt", "PT_FFDLY", "open.setctty" }, { "stat", "PF_CREATE" } },
 	};
 	static const char *const none[] = { "", "no_such_function", "toString", "pp_exec", "exec ", "EXEC", "PP_IMPORT", "syscall" };
 	static char longest[70000];

@@ -1241,7 +1241,7 @@ parts that are easy to get wrong.
     with the headers before it boots.
   - Growth, one rule for all three (posix-proc.h's top): a result struct is
     passed with its size, and `known` gets the host's; fields only go at the
-    end (`#posixCalls()`'s `struct()`). `pp_spawn` has no size: a field comes
+    end (`#posixCalls()`'s `struct()`, the others' `#grown()`). `pp_spawn` has no size: a field comes
     with a flag.
   - `posix_proc_v0` (`test/wasi/posix-proc.h` is its specification, `Program`'s
     `#posixCalls()` this side): `has`, `limit` (the host's: `LIMITS`),
@@ -1271,24 +1271,34 @@ parts that are easy to get wrong.
     a preopen's. All but `spawn`, `exec`, the limits and the signal calls are
     answered in the worker, or are R_SYSCALLs that it makes and whose results
     it turns into the module's.
+  - A struct of the file and terminal modules that the program fills in has a
+    size too, and what is beyond the known bytes must be 0 (`#given()`). When
+    adding a field to one, keep the first version's size as the least that
+    `#given()` takes, never reuse `zero`, and leave no unnamed padding.
   - `posix_fs_v0` (`test/wasi/posix-fs.h` is its specification,
     `#posixFsCalls()`): `has`, `stat` and `fstat` (mode, owner, birth time), `chmod`,
-    `chown`, `access`, `umask`, `statvfs`, `mkfifo`, `mkdir`, `open`, `lock`
-    (fcntl's record locks), by the same rule, all as R_SYSCALLs. A path has a
+    `chown`, `access`, `umask`, `utimens`, `truncate`, `statvfs`, `pathconf`,
+    `mkfifo`, `mkdir`, `open`, `lock` and `getlock` (fcntl's record locks and
+    the open file's), by the same rule, as R_SYSCALLs; and `unlink`, `rename`,
+    `link`, `symlink` and `readlink`, which WASI has only from a descriptor,
+    by the requests of WASI's calls. A path has a
     dirfd: a descriptor, or PF_CWD (-2, wasi-libc's AT_FDCWD), which becomes
     Linux's (-100), as does any dirfd of an absolute path. `stat` is statx,
     whose `dev` is packed as stat() does, so that it equals a filestat's;
     `rdev` is its major and minor. `statvfs` in a directory opens the path
     with O_PATH for the call, as statfs() has no dirfd; its close drops none
-    of the process's record locks, as another open's would. Its `type` is a
+    of the process's record locks, as another open's would; so does
+    `truncate`, by the path in /proc/self/fd. Its `type` is a
     name for f_type (`FS_TYPES`: add one with a file system in the kernel's
     config). `open` is R_SYSCALL's openat, so with arm64's flags, not
     R_OPENAT's.
   - `posix_tty_v0` (`test/wasi/posix-tty.h`, `#posixTtyCalls()`), by the same
     rule: `has`, `getattr` and `setattr` (termios), `getwinsize`, `setwinsize`,
-    `getpgrp`, `setpgrp`, `drain`, `flush`, `sendbreak`, each an ioctl as
-    R_SYSCALL, and `ttyname` (`#ttyPath()`: the link in /proc/self/fd, which
-    is kwwasi's, if it still names the same file). The header's flags are
+    `getpgrp`, `setpgrp`, `getsid`, `setctty`, `drain`, `flush`, `flow`,
+    `sendbreak`, each an ioctl as
+    R_SYSCALL, `ttyname` (`#ttyPath()`: the link in /proc/self/fd, which
+    is kwwasi's, if it still names the same file), and `openpt` and `ptsname`
+    (/dev/ptmx, unlocked at once). The header's flags are
     POSIX's with the kernel's (asm-generic) numbers, so only masks translate
     them; the terminal's other bits, and its other `c_cc`, are not shown, and
     `setattr` reads them (TCGETS) to write them back: two requests, not
@@ -1304,10 +1314,12 @@ parts that are easy to get wrong.
     inout buffer), `sendmsg` and `recvmsg` (a wasm32 msghdr with iovecs),
     and `has_syscall` (is a number, for ioctl and fcntl with its command,
     in `rules[]`). Errors are negative Linux errnos.
-  - Importing any of them sends OP_EXTEND, which turns on one mode in kwwasi:
-    paths from "/", "/" at the lowest descriptor from 3 on that was not
-    inherited (START's last word; `fd_prestat_get` answers tag 1 for those
-    below), its requests, SIGCHLD's handler for wait4. Only the
+  - Importing any of them sends OP_EXTEND, which turns on their requests in
+    kwwasi, and SIGCHLD's handler for wait4. Its flag EXTEND_PATHS, for any
+    but the terminal module, turns on paths from "/", and "/" at the lowest
+    descriptor from 3 on that was not inherited (START's last word;
+    `fd_prestat_get` answers tag 1 for those below). A program with the
+    terminal module alone keeps its paths as without a module. Only the
     process module can catch a signal, so only with it is the connection
     read ahead and a sleep a request (below), and only it gets START's ids
     and cwd.
@@ -1339,7 +1351,7 @@ parts that are easy to get wrong.
     kill, without the log line. The new program, if it is WASI too, comes as
     a new START with the same pid. `rules[]` still refuses execve.
   - Descriptors are WASI's, number for number, in all of them; kwwasi's own are EBADF.
-    `KWWASI_CWD` does not apply: the preopen is "/" and paths on it are from
+    With EXTEND_PATHS `KWWASI_CWD` does not apply: the preopen is "/" and paths on it are from
     "/"; the program makes relative ones absolute (`chdir()` in wasi-libc to
     start_cwd's first), or in system calls uses AT_FDCWD (-100), the
     process's cwd. What the program opens is close-on-exec, but for a

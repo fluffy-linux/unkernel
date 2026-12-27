@@ -24,8 +24,8 @@
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, inherited
 // descriptors, limits, CPU times, what is refused;
 // posix-threads.zig), the file module (posix-fs.c: modes, owners, paths, the
-// umask, file systems, FIFOs, open, record locks; posix-fs-child.c: what children and signals do to those), the terminal module (posix-tty.c, posix-tty-jobs.c, on
-// pty.c's terminals and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
+// umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), the terminal module (posix-tty.c, posix-tty-jobs.c, on
+// pty.c's terminals, their own and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
 // file locks; linux-alone.c: without the process module) and an embedder's import
 // module (extra.c), what the portable modules say they have and what a program
@@ -682,7 +682,7 @@ async function fakeGuestChecks() {
 	let connect!: (conn: VsockConnection) => void;
 	const vsock = { listen: (_port: number, f: typeof connect) => ((connect = f), { accept: () => new Promise<null>(() => {}), close() {} }) };
 	const server = serveWasiPrograms(vsock as unknown as Parameters<typeof serveWasiPrograms>[0], { sharedMemory: !messages });
-	const start = new Enc().u32(7).u32(3).u32(0).u32(1);
+	const start = new Enc().u32(8).u32(3).u32(0).u32(1);
 	const identity = () => new Enc().u64(BigInt(module.length)).u64(1n).u64(1n).u64(1n).u64(1n).u64(0n).frame(0).slice(8);
 	start.bytes(identity()).u64(0n).u64(0n);
 	for (let i = 0; i < 6; i++) start.u32(0);
@@ -867,7 +867,7 @@ async function posixFsChecks() {
 		mkdir -p ${d}/sub && cd ${d}/sub && echo x > f && ln -s f link && ln -s nowhere broken && ln -s loop loop && ln -s sub ../dirlink
 		KWWASI_CWD=cwd ${fs} paths; cd /; rm -r ${d}`, { stdout: "paths ok\n", stderr: /^$/, code: 0 });
 	await check("posix-fs: umask, chmod, chown, mkfifo, mkdir, times, a device, a pipe",
-		`mkdir ${d} && touch -d @-100 ${d}/old && umask 022 && echo | ${fs} modes; rc=$?; stat -c '%n %a %u %g %F' ${d}/f ${d}/l ${d}/p; rm -r ${d}; exit $rc`,
+		`mkdir ${d} && touch -d @-100 ${d}/old && touch -d @10000000000 ${d}/late && umask 022 && echo | ${fs} modes; rc=$?; stat -c '%n %a %u %g %F' ${d}/f ${d}/l ${d}/p; rm -r ${d}; exit $rc`,
 		{ stdout: `modes ok\n${d}/f 0 4000000000 5 regular file\n${d}/l 777 7 8 symbolic link\n${d}/p 640 0 0 fifo\n`, code: 0 });
 	await check("posix-fs: another user's rights", `set -e
 		mkdir -p ${d}/priv /tmp/w/pfu && chown nobody:nobody /tmp/w/pfu && touch ${d}/priv/x ${d}/f ${d}/open && chmod 700 ${d}/priv && chmod 600 ${d}/f && chmod 644 ${d}/open
@@ -887,11 +887,23 @@ async function posixFsChecks() {
 		for t in 9p binfmt_misc cgroup2 devpts erofs overlay proc ramfs sysfs tmpfs vfat; do grep -q " $t$" /tmp/w/mounts || echo "no $t"; done
 		${fs} types < /tmp/w/mounts; umount ${d}/fat ${d}/ram; rm -r ${d} /tmp/w/mounts`, { stdout: "types ok\n", stderr: /^$/, code: 0 });
 	await check("posix-fs: open: modes, flags, a FIFO, and its descriptor in WASI's calls", `umask 022; mkdir ${d} && timeout -s KILL 30 ${fs} open; rc=$?; rm -r ${d}; exit $rc`, { stdout: "open ok\n", code: 0 });
+	await check("posix-fs: names from the working directory, a descriptor and /: links, renames, removals, times, sizes",
+		`umask 022; mkdir -p ${d}/sub && cd ${d}/sub && timeout -s KILL 30 ${fs} names; rc=$?; cd /; rm -r ${d}; exit $rc`, { stdout: "names ok\n", stderr: /^$/, code: 0 });
+	// NAME_MAX as stat -f has it; the FAT of the last check but one is gone, its number of links is not asked for again.
+	await check("posix-fs: limits", `mkdir ${d} && truncate -s 1M ${d}/img && mkdosfs ${d}/img > /dev/null && mkdir ${d}/fat && mount -t vfat -o loop ${d}/img ${d}/fat && ${fs} limits / ${d} ${d}/fat; rc=$?
+		stat -f -c %l / ${d} ${d}/fat; umount ${d}/fat; rm -r ${d}; exit $rc`,
+	{ stdout: new RegExp(`^/ (\\d+) 4096 -1 4096 1\n${d} (\\d+) 4096 -1 4096 1\n${d}/fat (\\d+) 4096 1 4096 1\n\\1\n\\2\n\\3\n$`), stderr: /^$/, code: 0 });
+	await check("posix-fs: structs of other sizes", `mkdir ${d} && timeout -s KILL 30 ${fs} grow; rc=$?; rm -r ${d}; exit $rc`, { stdout: "grow ok\n", code: 0 });
+	await check("posix-fs: an open file's locks", `mkdir ${d} && timeout -s KILL 30 ${fs} ofd; rc=$?; rm -r ${d}; exit $rc`, { stdout: "ofd ok\n", code: 0 });
+	// Where cwdChecks()'s cat.wasm gets the cwd's, and a warning.
+	const host = (await sh("cat /etc/hostname")).stdout;
+	await check("posix-fs: WASI's paths are from /, whatever the cwd has and KWWASI_CWD says", `cd /tmp/w/col && for m in "" cwd; do KWWASI_CWD=$m ${fs} cat /etc/hostname etc/hostname lib/x ./etc/hostname 3< /tmp/w/col/lib/x; done`,
+		{ stdout: `${host}${host}No such file or directory\nfake-hostname\n`.repeat(2), stderr: /^$/, code: 0 });
 	await check("posix-fs: record locks between two programs: ranges, whose, a wait, a close, an exit",
 		`mkdir ${d} && cd ${d} && : > f && mkfifo go held && { ${fs} hold > out & p=$!; timeout -s KILL 60 ${fs} locks $p; rc=$?; wait $p; echo "$? $(cat out)"; }; cd /; rm -r ${d}; exit $rc`,
 		{ stdout: "locks ok\n0 \n", code: 0 });
 	const child = "/root/work/posix-fs-child.wasm";
-	await check("posix-fs: a child gets neither pf_open's descriptor nor a lock", `timeout -s KILL 30 ${child} child ${fs}`, { stdout: "child ok\n", code: 0 });
+	await check("posix-fs: a child gets neither pf_open's descriptor nor a lock, but an open file's lock with its descriptor", `timeout -s KILL 30 ${child} child ${fs}`, { stdout: "child ok\n", code: 0 });
 	await check("posix-fs: exec ends the locks, but not one through stdin", `${child} exec ${fs}; ${child} exec0 ${fs}`, { stdout: "locked\nResource temporarily unavailable\n", code: 0 });
 	await signalled("posix-fs: a signal ends a wait for a record lock with EINTR, the holder's end the next", child, "wait");
 }
@@ -931,6 +943,7 @@ async function ttyChecks() {
 		["raw", "raw mode, VMIN and back"],
 		["flush", "what drops input that was not read; drain, sendbreak"],
 		["refused", "pointers and values that do not fit"],
+		["grow", "structs of other sizes"],
 	]) await check(`tty: ${what}`, `${pty(`${tty} ${mode}`)} | tail -n 1`, { stdout: `${mode} ok\n`, code: 0 });
 	await check("tty: a read with VTIME alone ends by itself", pty(`${tty} vtime`), { stdout: /^read ended after (2[5-9]\d|[3-9]\d\d|1\d\d\d) ms\nvtime ok\n$/, code: 0 });
 	await check("tty: the console", `${tty} line < /dev/console`, { stdout: "line ok\n", code: 0 });
@@ -953,11 +966,22 @@ async function ttyChecks() {
 	await check("tty: the window's size, as stty has it", pty(`${tty} size; stty rows 33 cols 99; ${tty} size; ${tty} size 50 132 800 600; stty size; ${tty} size`),
 		{ stdout: "24 80 0 0\n33 99 0 0\n50 132 800 600\n50 132\n50 132 800 600\n", code: 0 });
 	// pty's sh is the session's leader, and its group is in the foreground.
-	await check("tty: the foreground group", pty(`echo $$; ${tty} pgrp; true`), { stdout: /^(\d+)\n\1\n$/, code: 0 });
+	await check("tty: the foreground group and the session", pty(`echo $$; ${tty} pgrp; true`), { stdout: /^(\d+)\n\1 \1\n$/, code: 0 });
 	await check("tty: its name, as tty(1) has it", `${pty(`${tty} name; tty; ${tty} name < /dev/tty`)}; ${tty} name < /dev/console`, { stdout: /^(\/dev\/pts\/\d+)\n\1\n\/dev\/tty\n\/dev\/console\n$/, code: 0 });
 	await check("tty: ... not one that another file has, or none", `mkdir /tmp/w/pts && mount -t devpts -o newinstance,ptmxmode=666 none /tmp/w/pts && ${pty(`${tty} name; mount --bind /tmp/w/pts /dev/pts; ${tty} name; umount /dev/pts; ${tty} name`)}; umount /tmp/w/pts; rmdir /tmp/w/pts`,
 		{ stdout: /^(\/dev\/pts\/\d+)\nNo such device\n\1\n$/, code: 0 });
 	await check("tty: ... of another session's terminal: ENOTTY", pty(`setsid ${tty} other > /tmp/w/other.out; cat /tmp/w/other.out`), { stdout: "other ok\n", code: 0 });
+	// Not the shell's own process (`rc`): a session's leader without a terminal would get this one as it opens it.
+	await check("tty: a pseudoterminal of its own: both ends, their size and settings, stopped output", `cd /tmp/w/col && { timeout -s KILL 30 ${tty} openpt; rc=$?; exit $rc; }`, { stdout: "openpt ok\n", stderr: /^$/, code: 0 });
+	await check("tty: ... none left: EAGAIN", `n=$(cat /proc/sys/kernel/pty/max); echo 0 > /proc/sys/kernel/pty/max; ${tty} openpt | head -n 1; echo $n > /proc/sys/kernel/pty/max`, { stdout: "openpt: 6, want 0\n", code: 0 });
+	await check("tty: a session takes its controlling terminal", pty(`${jobs} ctty; true`), { stdout: "ctty ok\n", code: 0 });
+	await check("tty: a shell on a pseudoterminal of the program's", `timeout -s KILL 30 ${jobs} emulate`, { stdout: "emulate ok\n", code: 0 });
+	// By the same rules as cat.wasm in cwdChecks(): the module alone changes nothing.
+	const both = (cmd: string) => `cd /tmp/w/col && for p in "/root/work/cat.wasm" "${tty} cat"; do ${cmd}; done`;
+	const host = (await sh("cat /etc/hostname")).stdout;
+	await check("tty: WASI's paths are as without a module: the cwd's, one warning, / in place of an inherited descriptor 3", both("$p /etc/hostname lib/x 3< /tmp/w/hh"),
+		{ stdout: "fake-hostname\nmine\n".repeat(2), stderr: /^(kwwasi: warning: "etc\/hostname" may mean .*\n)\1$/, code: 0 });
+	await check("tty: ... with KWWASI_CWD", both("for m in root cwd off; do KWWASI_CWD=$m $p etc/hostname; done"), { stdout: `${host}fake-hostname\n${host}`.repeat(2), stderr: /^$/, code: 0 });
 	await check("tty: SIGWINCH for a size that this and another program sets", pty(`${jobs} winch`), { stdout: "winch ok\n", code: 0 });
 	await check("tty: job control: a job stopped, the terminal given and taken back", pty(`set -m; ${jobs} jobs; true`), { stdout: "jobs ok\n", code: 0 });
 	await check("tty: SIGTTIN caught ends a read from the background, SIGTTOU a write with tostop", `${pty(`set -m; ${jobs} background; true`)} | tail -n 1`, { stdout: "background ok\n", code: 0 });
@@ -1073,7 +1097,7 @@ async function kwwasiLinuxChecks() {
 		void w.write(frame(4, 0)); // MODULE: have it
 		await ask("a syscall before OP_EXTEND", frame(SYSCALL, getpid, 0), 38);
 		await ask("a spawn before OP_EXTEND", frame(SPAWN, 0, 0), 38);
-		void w.write(frame(8)); // OP_EXTEND
+		void w.write(frame(8, 1)); // OP_EXTEND, EXTEND_PATHS
 		await ask("getpid", frame(SYSCALL, getpid, 0), 0);
 		await ask("is getpid done", frame(HAS, getpid, 0), 0);
 		await ask("is execve", frame(HAS, 221, 0), 38);

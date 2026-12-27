@@ -64,7 +64,7 @@
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
 	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
-	HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, POSIX_TTY_MODULE, type ProgramClock, R_EXEC, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
@@ -597,7 +597,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	};
 	let args: Uint8Array[], env: Uint8Array[], identity: Uint8Array, size: number, unsettled: boolean, clock: ProgramClock;
 	const preopens: Array<[number, Uint8Array]> = [];
-	/** pid, ppid, uid, euid, gid, egid, the cwd, the program's file, and the preopen's descriptor after OP_EXTEND. */
+	/** pid, ppid, uid, euid, gid, egid, the cwd, the program's file, and the preopen's descriptor after OP_EXTEND with EXTEND_PATHS. */
 	let ids: number[], cwd: Uint8Array, exe: Uint8Array, extendedFd: number;
 	try {
 		const version = u32();
@@ -699,8 +699,10 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		}
 	}
 	if (extended) {
-		link.send(new Enc().frame(OP_EXTEND));
-		preopens[0]![0] = extendedFd;
+		// The terminal module alone leaves WASI's paths and the preopen as a program without a module has them.
+		const paths = WebAssembly.Module.imports(module).some((i) => HOST_FUNCTIONS.has(i.module) && i.module !== POSIX_TTY_MODULE);
+		link.send(new Enc().u32(paths ? EXTEND_PATHS : 0).frame(OP_EXTEND));
+		if (paths) preopens[0]![0] = extendedFd;
 	}
 	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, posix: posix ? { ids, cwd, exe } : undefined }, memory);
 	prog.run(link);

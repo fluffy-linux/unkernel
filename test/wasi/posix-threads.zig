@@ -49,10 +49,10 @@ const posix = struct {
 const FileStat = extern struct { words: [12]u64 = @splat(0) };
 const Termios = extern struct { bytes: [36]u8 = @splat(0) };
 const files = struct {
-    extern "posix_fs_v0" fn stat(dirfd: i32, path: [*:0]const u8, flags: u32, st: *FileStat) i32;
+    extern "posix_fs_v0" fn stat(dirfd: i32, path: [*:0]const u8, flags: u32, st: *FileStat, size: u32, known: *u32) i32;
 };
 const tty = struct {
-    extern "posix_tty_v0" fn getattr(fd: i32, t: *Termios) i32;
+    extern "posix_tty_v0" fn getattr(fd: i32, t: *Termios, size: u32, known: *u32) i32;
 };
 const wasi = std.os.wasi;
 const usr1 = 10;
@@ -148,10 +148,11 @@ fn asker(own: usize) void {
     for (0..200) |i| {
         var st: FileStat = .{};
         var t: Termios = .{};
+        var known: u32 = 0;
         const none = own == paths.len - 1;
-        if (files.stat(-2, paths[own], 0, &st) != @as(i32, if (none) 44 else 0) or !std.meta.eql(st, first[own])) _ = wrong.fetchAdd(1, .acq_rel);
+        if (files.stat(-2, paths[own], 0, &st, @sizeOf(FileStat), &known) != @as(i32, if (none) 44 else 0) or !std.meta.eql(st, first[own])) _ = wrong.fetchAdd(1, .acq_rel);
         // One thread asks for a descriptor that is not open.
-        if (tty.getattr(if (none) 99 else 0, &t) != @as(i32, if (none) 8 else 0)) _ = wrong.fetchAdd(1, .acq_rel);
+        if (tty.getattr(if (none) 99 else 0, &t, @sizeOf(Termios), &known) != @as(i32, if (none) 8 else 0)) _ = wrong.fetchAdd(1, .acq_rel);
         if (!none and !std.meta.eql(t, settings)) _ = wrong.fetchAdd(1, .acq_rel);
         if (i % 16 == own) _ = wasi.sched_yield();
     }
@@ -162,8 +163,9 @@ var stacks: [1 << 20]u8 align(64 << 10) = undefined;
 
 pub fn main() void {
     var fba = std.heap.FixedBufferAllocator.init(&stacks);
-    for (paths[0 .. paths.len - 1], first[0 .. paths.len - 1]) |p, *st| if (files.stat(-2, p, 0, st) != 0) return write("stat failed\n");
-    if (tty.getattr(0, &settings) != 0) return write("getattr failed\n");
+    var known: u32 = 0;
+    for (paths[0 .. paths.len - 1], first[0 .. paths.len - 1]) |p, *st| if (files.stat(-2, p, 0, st, @sizeOf(FileStat), &known) != 0) return write("stat failed\n");
+    if (tty.getattr(0, &settings, @sizeOf(Termios), &known) != 0) return write("getattr failed\n");
     var askers: [paths.len - 1]std.Thread = undefined;
     for (&askers, 1..) |*a, own| a.* = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, asker, .{own}) catch return write("no asking thread\n");
     asker(0);
@@ -171,7 +173,6 @@ pub fn main() void {
     if (wrong.load(.acquire) != 0) return write("threads that asked at once got wrong answers\n");
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", "sleep 0.5; kill -USR1 $PPID; sleep 0.5; exit 5" };
     var info: [12]u32 = undefined;
-    var known: u32 = 0;
     if (posix.start_info(&info, 48, &known) != 0 or known < 48 or info[10] != 3) return write("start_info failed\n");
     if (posix.sigaction(usr1, 2) != 0) return write("sigaction failed\n");
     if (posix.spawn(&.{ .path = "sh", .argv = &argv, .flags = 1 }, &pid) != 0) return write("spawn failed\n");

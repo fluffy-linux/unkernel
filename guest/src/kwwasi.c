@@ -89,10 +89,11 @@
  *   Nothing in it is Linux's: the host (wasi-program.ts) makes it from the
  *   requests here, and turns errnos and wait statuses into its own.
  *   posix_fs_v0 (test/wasi/posix-fs.h): file modes, owners, access, the
- *   umask, file systems, FIFOs and record locks, in the same way.
- *   posix_tty_v0 (test/wasi/posix-tty.h): terminals, by the same rules; the
- *   host makes it from R_SYSCALL's ioctls, and a terminal's name from
- *   /proc/self/fd.
+ *   umask, file systems, FIFOs, locks, and WASI's path calls for any path,
+ *   also from the cwd, in the same way.
+ *   posix_tty_v0 (test/wasi/posix-tty.h): terminals and pseudoterminals, by
+ *   the same rules; the host makes it from R_SYSCALL's ioctls, and a
+ *   terminal's name from /proc/self/fd.
  *   unkernel_linux_v0 (test/wasi/unkernel-linux.h): this kernel's system
  *   calls, with arm64's numbers and structs and negative errnos.
  *
@@ -152,11 +153,14 @@
  *   which, extend() does it, and the host answers fd_prestat_get for
  *   those below with a type that is no directory, which wasi-libc goes past in
  *   its search from 3 on (BADF would end it). A program without these modules
- *   cannot know the number, so it has "/" at 3.
+ *   has "/" at 3, and so has one with the terminal module alone (below).
  * - Paths: every path on that descriptor is from "/", and KWWASI_CWD
  *   does not apply: no guess, as the program can learn its cwd (START told
- *   the process module's start_cwd, and there is getcwd()), against which it
+ *   the process module's start_cwd, and there is getcwd()) or name it (the
+ *   file module's PF_CWD), against which it
  *   makes a relative path absolute (wasi-libc: chdir(cwd) first).
+ *   The terminal module has neither, so a program that imports it alone keeps
+ *   its paths and its "/" as they are without a module: EXTEND says which.
  *   As a WASI call's directory or a system call's, AT_FDCWD (-100) is this
  *   process's cwd, which chdir() changes, and which a child starts in.
  * - A call that blocks (accept4, connect, recvfrom, sendto, recvmsg, sendmsg,
@@ -258,11 +262,11 @@
  *   and no call here is made by the host. What a guest process can reach on
  *   the host (its vsock ports, its network), this one can.
  *
- * Protocol (version 7): frames both ways, u32 op, u32 payload length, then
+ * Protocol (version 8): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (7), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (8), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
  *                             just before START is sent), u32 pid, ppid,
@@ -270,7 +274,8 @@
  *                             strings, preopens x (u32 fd, string name),
  *                             string cwd ("" when it cannot be told),
  *                             string the program's file (absolute, or ""),
- *                             u32 the preopen's fd after EXTEND
+ *                             u32 the preopen's fd after EXTEND with
+ *                             EXTEND_PATHS
  *                  7 THREAD   the first frame of a wasm thread's
  *                             connection: u32 version, the program's
  *                             token (TOKEN bytes), u32 tid, u32 start
@@ -290,9 +295,10 @@
  *                             program's token (TOKEN bytes)
  *                  3 EXIT     u32 status, then a message for stderr
  *                             (may be empty); the guest exits with status
- *                  8 EXTEND   (empty) the program imports one of the
+ *                  8 EXTEND   u32 flags; the program imports one of the
  *                             modules above; before its first
- *                             request
+ *                             request. 1 (EXTEND_PATHS): one other than the
+ *                             terminal module, so its paths are from "/"
  *                  16.. requests, one at a time, each answered by REPLY;
  *                             the ops and their layouts are the R_ values
  *                             below (wasi-program.ts has the same table)
@@ -375,11 +381,13 @@
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 7
+#define KWWASI_VERSION 8
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
 #define UNSETTLED 1
+/* EXTEND's flag (the top). */
+#define EXTEND_PATHS 1
 /* A frame's header: u32 op, u32 payload length. */
 #define HDR 8
 /* The program's token (MODULE), which THREAD frames carry. */
@@ -934,6 +942,8 @@ static int tty_signal(void)
  * poll() does not tell, and ends so. Nor does poll() tell that such a
  * program is in the background of its terminal, where a read is SIGTTIN (or
  * EIO) at once, with input or without: a read of no bytes is that alone.
+ * Neither is of a pseudoterminal's master, though that shows its terminal's
+ * settings and foreground group.
  */
 static int wait_ready(int fd, short events)
 {
@@ -941,10 +951,11 @@ static int wait_ready(int fd, short events)
 	int fl = fcntl(fd, F_GETFL), k;
 	struct termios t;
 	int64_t ns = -1;
+	unsigned int pts;
 
 	if (fl < 0 || (fl & O_NONBLOCK))
 		return 0;
-	if (extended && events == POLLIN && !tcgetattr(fd, &t)) {
+	if (extended && events == POLLIN && !tcgetattr(fd, &t) && ioctl(fd, TIOCGPTN, &pts)) {
 		pid_t fg = tcgetpgrp(fd);
 
 		if (fg > 0 && fg != getpgrp())
@@ -1475,11 +1486,13 @@ static const struct syscall_rule {
 	{ SYS_ioctl, 3, 0, TCSETSW, { F, I, IN(36) } },
 	{ SYS_ioctl, 3, 0, TCSETSF, { F, I, IN(36) } },
 	{ SYS_ioctl, 3, 0, TCSBRK, { F, I, I } },
+	{ SYS_ioctl, 3, 0, TCXONC, { F, I, I } },
 	{ SYS_ioctl, 3, 0, TCFLSH, { F, I, I } },
 	{ SYS_ioctl, 3, 0, TIOCGWINSZ, { F, I, OUT(8) } },
 	{ SYS_ioctl, 3, 0, TIOCSWINSZ, { F, I, IN(8) } },
 	{ SYS_ioctl, 3, 0, TIOCGPGRP, { F, I, OUT(4) } },
 	{ SYS_ioctl, 3, 0, TIOCSPGRP, { F, I, IN(4) } },
+	{ SYS_ioctl, 3, 0, TIOCGSID, { F, I, OUT(4) } },
 	{ SYS_ioctl, 3, 0, TIOCSCTTY, { F, I, I } },
 	{ SYS_ioctl, 3, 0, TIOCGPTN, { F, I, OUT(4) } },
 	{ SYS_ioctl, 3, 0, TIOCSPTLCK, { F, I, IN(4) } },
@@ -1495,6 +1508,8 @@ static const struct syscall_rule {
 	{ SYS_fstatfs, 2, 0, ANY, { F, OUT(120) } },
 	{ SYS_faccessat, 3, 0, ANY, { F, S, I } },
 	{ SYS_faccessat2, 4, 0, ANY, { F, S, I, I } },
+	{ SYS_truncate, 2, 0, ANY, { S, I } },
+	{ SYS_utimensat, 4, 0, ANY, { F, S, IN(32), I } }, /* the path may be NULL: the descriptor's own file */
 	{ SYS_fchmod, 2, 0, ANY, { F, I } },
 	{ SYS_fchmodat, 3, 0, ANY, { F, S, I } },
 	{ SYS_fchown, 3, 0, ANY, { F, I, I } },
@@ -2810,28 +2825,31 @@ static int kept_fd = -1, preopen_fd = 3;
 
 /*
  * OP_EXTEND: the program imports the process, file, terminal or Linux module.
- * Its "/" is the root, with no guess at what a path meant (KWWASI_CWD), and at
- * preopen_fd: it has every descriptor that was inherited.
+ * With EXTEND_PATHS (not for the terminal module alone) its "/" is the root,
+ * with no guess at what a path meant (KWWASI_CWD), and at preopen_fd: it has
+ * every descriptor that was inherited.
  */
-static void extend(void)
+static void extend(uint32_t flags)
 {
 	struct ksigaction chld = { 0 };
 
 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
 	own[sig_ev] = 1;
 	extended = 1;
-	virt_fd = -1;
-	if (kept_fd >= 0) {
-		if (dup3(kept_fd, 3, 0) < 0)
+	if (flags & EXTEND_PATHS) {
+		virt_fd = -1;
+		if (kept_fd >= 0) {
+			if (dup3(kept_fd, 3, 0) < 0)
+				die("dup3");
+			own[kept_fd] = 0;
+			close(kept_fd);
+			kept_fd = -1;
+		}
+		if (dup3(root_fd, preopen_fd, O_CLOEXEC) < 0)
 			die("dup3");
-		own[kept_fd] = 0;
-		close(kept_fd);
-		kept_fd = -1;
+		forget_kind(3);
+		forget_kind(preopen_fd);
 	}
-	if (dup3(root_fd, preopen_fd, O_CLOEXEC) < 0)
-		die("dup3");
-	forget_kind(3);
-	forget_kind(preopen_fd);
 	ksigaction(SIGCHLD, NULL, &chld);
 	chld_ignored = chld.handler == SIG_IGN;
 	if (!chld_ignored)
@@ -3516,11 +3534,15 @@ static _Noreturn void serve_requests(void)
 			continue;
 		}
 		if (h[0] == OP_EXTEND && !thread_conn) {
-			extend();
+			uint32_t flags = 0;
+
+			if (h[1] >= 4)
+				memcpy(&flags, payload, 4);
+			extend(flags);
 			continue;
 		}
 		if (kept_fd >= 0 && !thread_conn) {
-			/* No OP_EXTEND before the first request: the inherited 3 is replaced. */
+			/* No EXTEND_PATHS before the first request: the inherited 3 is replaced. */
 			own[kept_fd] = 0;
 			close(kept_fd);
 			kept_fd = -1;
