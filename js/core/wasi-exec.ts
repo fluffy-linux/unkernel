@@ -61,13 +61,13 @@
 
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
-	CH_CPU0, CH_DATA, CH_FLAG, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs, R_EXEC,
+	CH_CPU0, CH_DATA, CH_FLAG, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, EXECED, H_CPU, hostClockNs, R_EXEC,
 	LINUX_FUNCTIONS, LINUX_MODULE, OP_DATA, OP_END, OP_EXIT, OP_FORK, OP_LINUX, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
 import { errorText } from "./output.ts";
-import { prepareWali, WALI_MODULE, WALI_STATE_BYTES, type WaliOptions, type WaliStart } from "./wasi-wali.ts";
+import { prepareWali, waliGone, WALI_MODULE, WALI_STATE_BYTES, type WaliOptions, type WaliStart } from "./wasi-wali.ts";
 
 export type { WaliOptions } from "./wasi-wali.ts";
 export type { WasiFromProgram, WasiImportContext, WasiImportFactory, WasiProgramEndpoint, WasiProgramPort, WasiToProgram } from "./wasi-program.ts";
@@ -792,6 +792,7 @@ class Link {
 		this.busyEnd();
 		if (this.stopped) return;
 		this.stopped = true;
+		this.memory = undefined; // it may be another program's soon (Program's #left())
 		this.reader.cancel();
 		if (this.#ctl) Atomics.notify(this.#ctl, CH_REQ); // ends the channel's waitAsync
 	}
@@ -882,6 +883,12 @@ class Link {
 			body = at ? ((await this.reader.into(at)) ? at : null) : await this.reader.exact(len);
 		}
 		if (this.stopped) return null;
+		// It worked: the worker ends the program itself (EXECED), and can run the next.
+		if (!h && this.exec) {
+			body = place?.(4) ?? new Uint8Array(4);
+			view(body).setInt32(0, EXECED, true);
+			return body;
+		}
 		if (!body) {
 			// kwwasi went away mid-request, or broke the protocol.
 			if (h) this.#ctx.log(`[wasi] ${this.name}: unexpected frame from kwwasi; connection reset`);
@@ -1124,9 +1131,14 @@ class Program {
 			if (thread) {
 				link.conn.reset();
 				this.end({ code: 126, msg });
-			} else link.exit(126, msg);
+			} else {
+				link.exit(126, msg);
+				this.ended = true;
+			}
+			this.#left();
 			return;
 		}
+		this.#workers++;
 		const part: Part = { link, worker, tid: thread?.tid ?? 0, done: false, seen: 0n };
 		this.#parts.add(part);
 		if (thread) {
@@ -1185,6 +1197,7 @@ class Program {
 		};
 		void link.conn.closed.then(() => {
 			if (this.ended || part.done) return;
+			if (link.exec && this.#parts.size === 1) return; // "exit" comes (EXECED)
 			if (!link.exec) ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
 			this.end();
 		});
@@ -1203,6 +1216,14 @@ class Program {
 		};
 		if (thread) this.#hold(thread.tid, go);
 		else go();
+	}
+
+	/** The workers that run the program, terminated ones until they have stopped. */
+	#workers = 0;
+	/** `n` of them have left; with the last of a program that ended, its memory is nobody's. */
+	#left(n = 0): void {
+		this.#workers -= n;
+		if (this.ended && !this.#workers && this.#start.wali) waliGone(this.#start.wali);
 	}
 
 	/** One of the two things that thread `tid` starts on (#held) is there: start it if the other one is too. */
@@ -1232,6 +1253,7 @@ class Program {
 		part.link.stop();
 		part.link.closeWrite();
 		this.#ctx.pool.release(part.worker, true);
+		this.#left(1);
 	}
 
 	/**
@@ -1266,7 +1288,10 @@ class Program {
 				part.link.closeWrite();
 				ctx.stats.threads--;
 			}
-			ctx.pool.release(part.worker, part.worker === by);
+			const { worker } = part, left = () => this.#left(1);
+			if (worker === by || !worker.alive) left();
+			else if (worker.ep.exits) worker.left = left;
+			ctx.pool.release(worker, worker === by);
 		}
 		this.#parts.clear();
 		this.#held.clear();
@@ -1280,6 +1305,8 @@ interface ProgramWorker {
 	/** The running program's handlers (undefined while idle). */
 	on: { message(m: WasiFromProgram): void; gone(err?: unknown): void } | undefined;
 	alive: boolean;
+	/** Called once when it has stopped. */
+	left?: () => void;
 }
 
 /**
@@ -1322,6 +1349,7 @@ class WorkerPool {
 			const on = w.on;
 			w.on = undefined;
 			on?.gone(err);
+			w.left?.();
 		};
 		w.ep.listen({
 			message: (m) => w.on?.message(m),

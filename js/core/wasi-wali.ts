@@ -65,7 +65,7 @@
 // Universal: no node: imports, no DOM.
 
 import {
-	Enc, type Maybe, R_EXEC, R_FORK, R_FSYNC, R_FTRUNCATE, R_MMAP, R_MREAD, R_MREMAP, R_MSYNC, R_MUNMAP, R_MWRITE, R_PREAD, R_PWRITE, R_READ, R_SEEK, R_SIGACTION, R_SIGINFO, R_SIGMASK, R_SIGWAIT, R_SYSCALL, R_WRITE, type Reply, then,
+	Enc, EXECED, type Maybe, R_EXEC, R_FORK, R_FSYNC, R_FTRUNCATE, R_MMAP, R_MREAD, R_MREMAP, R_MSYNC, R_MUNMAP, R_MWRITE, R_PREAD, R_PWRITE, R_READ, R_SEEK, R_SIGACTION, R_SIGINFO, R_SIGMASK, R_SIGWAIT, R_SYSCALL, R_WRITE, type Reply, then,
 } from "./wasi-program.ts";
 
 /** @internal The import module. */
@@ -514,7 +514,7 @@ const NR = {
 	timerfd_create: 85, timerfd_settime: 86, timerfd_gettime: 87, utimensat: 88, getitimer: 102, setitimer: 103, sched_getaffinity: 123, kill: 129, tkill: 130, tgkill: 131, setpriority: 140, getpriority: 141,
 	setregid: 143, setgid: 144, setreuid: 145, setuid: 146, setresuid: 147, setresgid: 149, times: 153, setpgid: 154, getpgid: 155, getsid: 156, setsid: 157, getgroups: 158, setgroups: 159, uname: 160,
 	getrusage: 165, umask: 166, prctl: 167, getppid: 173, getuid: 174, geteuid: 175, getgid: 176, getegid: 177, sysinfo: 179, socket: 198, socketpair: 199, bind: 200, listen: 201, connect: 203,
-	getsockname: 204, getpeername: 205, sendto: 206, recvfrom: 207, setsockopt: 208, getsockopt: 209, shutdown: 210, sendmsg: 211, recvmsg: 212, fadvise64: 223, accept4: 242, wait4: 260, prlimit64: 261,
+	getsockname: 204, getpeername: 205, sendto: 206, recvfrom: 207, setsockopt: 208, getsockopt: 209, shutdown: 210, sendmsg: 211, recvmsg: 212, fadvise64: 223, accept4: 242, waitid: 95, wait4: 260, prlimit64: 261,
 	renameat2: 276, memfd_create: 279, statx: 291, faccessat2: 439,
 } as const;
 
@@ -548,6 +548,7 @@ const FORWARD: Record<string, string> = {
 	getgroups: "getgroups i >[0]4", setgroups: "setgroups i <[0]4", kill: "kill i i", getpriority: "getpriority i i", setpriority: "setpriority i i i",
 	uname: "uname >390", sysinfo: "sysinfo >112", getrusage: "getrusage i >144", times: "times >32", sched_getaffinity: "sched_getaffinity i i >[1]1:65536",
 	getrlimit: "prlimit64 #0 i <0 >!16", setrlimit: "prlimit64 #0 i <!16 >0", prlimit64: "prlimit64 i i <16 >16",
+	waitid: "waitid i i >128 i >144",
 	getitimer: "getitimer i >32", setitimer: "setitimer i <32 >32",
 	// Descriptors that wait.
 	eventfd: "eventfd2 i #0", eventfd2: "eventfd2 i i", epoll_create1: "epoll_create1 i", timerfd_create: "timerfd_create i i", timerfd_settime: "timerfd_settime i i <32 >32",
@@ -569,9 +570,9 @@ const IOCTL_NUMBER = new Set([0x5409, 0x540a, 0x540b, 0x540c, 0x540d, 0x540e, 0x
 const FCNTL: Record<number, string> = { 5: "=32", 6: "<32", 7: "<32", 15: "<8", 16: ">8", 36: "=32", 37: "<32", 38: "<32" };
 const F_GETFL = 3, F_SETFL = 4;
 /** The calls that a handler with SA_RESTART lets go on (signal(7)); others that wait end with EINTR. */
-const RESTARTS = new Set(["read", "readv", "write", "writev", "open", "openat", "ioctl", "wait4", "flock", "fcntl", "futex", "connect", "accept", "accept4", "sendto", "sendmsg", "sendfile", "recvfrom", "recvmsg"]);
+const RESTARTS = new Set(["read", "readv", "write", "writev", "open", "openat", "ioctl", "wait4", "waitid", "flock", "fcntl", "futex", "connect", "accept", "accept4", "sendto", "sendmsg", "sendfile", "recvfrom", "recvmsg"]);
 /** The calls around which shared mappings are synchronized (#sync()): those that wait for another process, wake one, or change a file. */
-const SYNCS = new Set(["wait4", "flock", "fcntl", "futex", "kill", "read", "readv", "write", "writev", "pwrite64", "pwritev", "ftruncate", "sendto", "sendmsg", "recvfrom", "recvmsg",
+const SYNCS = new Set(["wait4", "waitid", "flock", "fcntl", "futex", "kill", "read", "readv", "write", "writev", "pwrite64", "pwritev", "ftruncate", "sendto", "sendmsg", "recvfrom", "recvmsg",
 	"poll", "ppoll", "select", "pselect6", "epoll_wait", "epoll_pwait", "pause", "rt_sigsuspend", "rt_sigtimedwait", "nanosleep", "clock_nanosleep", "sched_yield"]);
 /** Is it one of those, by its second argument: of fcntl's commands the locks', and no futex that is private to the program. */
 const takesTurns = (name: string, op: number) => name === "fcntl" ? (op >= 5 && op <= 7) || (op >= 36 && op <= 38) : name !== "futex" || !(op & 128);
@@ -586,8 +587,8 @@ const SYNC_PAGES = 256;
 /** The largest shared anonymous mapping (pages) that a forked child shares: it costs its size twice more. */
 const SHARED_PAGES = 16384;
 const SIG_IGN = 0xfffffffe;
-const SA_NODEFER = 0x40000000n, SA_RESETHAND = 0x80000000n, SA_RESTART = 0x10000000n;
-const SIGKILL = 9, SIGSTOP = 19;
+const SA_NOCLDSTOP = 1n, SA_NOCLDWAIT = 2n, SA_NODEFER = 0x40000000n, SA_RESETHAND = 0x80000000n, SA_RESTART = 0x10000000n;
+const SIGKILL = 9, SIGCHLD = 17, SIGSTOP = 19;
 const sigBit = (sig: number) => 1n << BigInt(sig - 1);
 /** The most one request reads or writes; a longer one goes on while all of it was done. */
 const CHUNK = 4 << 20;
@@ -628,7 +629,7 @@ class ThreadExit {}
 /** A page's state (one byte each): mapped, written since it was last zero, and its protection. */
 const P_USED = 1, P_DIRTY = 2, P_PROT = 2 /* the shift of PROT_READ 1, WRITE 2, EXEC 4 */;
 /** The state buffer: Int32 words, then the file mappings, the signal actions and the pages. */
-const S_LOCK = 0, S_BASE = 1, S_HINT = 2, S_CAUGHT = 3, S_LIVE = 4, S_MAIN_GONE = 5, S_MM = 6, S_SHARED = 7, S_FLAGS = 8, S_END = 9;
+const S_LOCK = 0, S_BASE = 1, S_HINT = 2, S_CAUGHT = 3, S_LIVE = 4, S_MAIN_GONE = 5, S_MM = 6, S_SHARED = 7, S_FLAGS = 8, S_END = 9, S_FREE = 10, S_THREADS = 11, S_SIZE = 12;
 const MAPS_AT = 256, MAPS = 512, MAP_WORDS = 8, ACTIONS_AT = MAPS_AT + MAPS * MAP_WORDS * 4, ACTION_WORDS = 8, PAGES_AT = 0x8000;
 const PAGES = 1 << 20;
 
@@ -694,13 +695,19 @@ class Arena {
 	 */
 	#grow(n: number): boolean {
 		try {
-			const at = this.#memory.grow(n) * 16;
+			// Not grow(0) without threads: V8 has every worker that has the memory look through all its memories then.
+			const alone = !n && !Atomics.load(this.words, S_THREADS);
+			const at = alone ? this.#memory.buffer.byteLength / PAGE : this.#memory.grow(n) * 16;
 			for (let p = this.words[S_END]!; p < at; p++) this.#pages[p]! = P_USED | 7 << P_PROT;
 			this.words[S_END] = at + n * 16;
 			return true;
 		} catch {
 			return false;
 		}
+	}
+	/** The program ends by itself, with this memory (makeRoom()). */
+	leave(): void {
+		if (!this.words[S_THREADS]) this.words[S_SIZE] = this.#memory.buffer.byteLength / 65536;
 	}
 	/** Have the memory reach page `end`. */
 	#reach(end: number): boolean {
@@ -800,6 +807,78 @@ class Arena {
 			return true;
 		});
 	}
+}
+
+/**
+ * A forked program's memory and state, made by its parent's worker, which
+ * uses them again once the program has ended (S_FREE): an engine frees them
+ * at a garbage collection only, and a worker that waits for its children
+ * hardly has one.
+ */
+interface Room {
+	memory: WebAssembly.Memory;
+	state: SharedArrayBuffer;
+	max: number;
+	/** Of a free one: its bytes. */
+	size: number;
+}
+let rooms: Room[] = [];
+/** The most rooms that wait for the next fork, and their bytes; and how much larger than needed one may be. */
+const ROOMS = 8, ROOM_BYTES = 64 << 20, ROOM_SLACK = 16 << 20;
+
+/** @internal The owner: no worker runs the program any more. A forked one's memory can serve another. */
+export function waliGone(start: WaliStart): void {
+	if (start.fork && !(start.state instanceof ArrayBuffer)) Atomics.store(new Int32Array(start.state), S_FREE, 1);
+}
+
+/** A copy of a program's memory `from` and its `state` for a forked child. */
+function makeRoom(from: Uint8Array, state: SharedArrayBuffer, max: number): Room {
+	const free = rooms.filter((r) => Atomics.load(new Int32Array(r.state), S_FREE));
+	for (const r of free) {
+		if (r.size) continue;
+		r.size = new Int32Array(r.state)[S_SIZE]! * 65536;
+		// It was killed or had threads; or this side's view is of before its memory grew.
+		if (!r.size || r.memory.buffer.byteLength !== r.size) r.size = (r.memory.grow(0), r.memory.buffer.byteLength);
+	}
+	const far = (r: Room) => Math.abs(r.size - from.length);
+	let room = free.filter((r) => r.max === max && r.size <= from.length + ROOM_SLACK).sort((a, b) => far(a) - far(b))[0];
+	// Of the others, those that are too many go.
+	let count = 0, bytes = 0;
+	rooms = rooms.filter((r) => r !== room && (!free.includes(r) || (++count <= ROOMS && (bytes += r.size) <= ROOM_BYTES)));
+	const more = room ? from.length - room.size : 0;
+	try {
+		if (more > 0) room!.memory.grow(more / 65536);
+	} catch {
+		room = undefined;
+	}
+	const fresh = !room;
+	room ??= { memory: new WebAssembly.Memory({ initial: from.length / 65536, maximum: max, shared: true } as WebAssembly.MemoryDescriptor), state: new SharedArrayBuffer(state.byteLength), max, size: 0 };
+	const to = new Uint8Array(room.memory.buffer), pages = to.length / PAGE, n = from.length / PAGE;
+	if (fresh) {
+		// Empty pages are so already, and cost nothing while nobody writes them.
+		const words = new Int32Array(from.buffer, 0, from.length / 4);
+		const empty = (p: number) => {
+			for (let i = p * PAGE / 4, end = i + PAGE / 4; i < end; i++) if (words[i]) return false;
+			return true;
+		};
+		for (let p = 0; p < n; p++) {
+			const at = p;
+			while (p < n && !empty(p)) p++;
+			if (p > at) to.set(from.subarray(at * PAGE, p * PAGE), at * PAGE);
+		}
+	} else {
+		to.set(from);
+		to.fill(0, from.length); // another program's
+	}
+	const was = new Uint8Array(state), st = new Uint8Array(room.state), words = new Int32Array(room.state, 0, PAGES_AT / 4);
+	st.set(was.subarray(0, PAGES_AT + n));
+	st.fill(0, PAGES_AT + n, PAGES_AT + pages);
+	// What the program had grown itself (Arena's #grow()).
+	for (let p = words[S_END]!; p < n; p++) st[PAGES_AT + p] = P_USED | 7 << P_PROT;
+	words[S_END] = pages;
+	words[S_FREE] = words[S_THREADS] = words[S_SIZE] = room.size = 0;
+	rooms.push(room);
+	return room;
 }
 
 interface Action {
@@ -1155,16 +1234,17 @@ class Wali {
 			const r: Reply = yield this.#h.call(R_SIGACTION, new Enc().u32(sig).u32(3));
 			this.#action(sig, { handler: !r.linux && this.#reply(r).getUint32(0, true) ? SIG_IGN : 0, flags: 0n, restorer: 0, mask: 0n });
 		}
-		const how = (h: number) => h === 0 ? 0 : h === SIG_IGN ? 1 : 2;
+		/** As R_SIGACTION has it; its flags matter for SIGCHLD only. */
+		const how = (a: Action) => (a.handler === 0 ? 0 : a.handler === SIG_IGN ? 1 : 2) | (sig === SIGCHLD ? (a.flags & SA_NOCLDSTOP ? 0x100 : 0) | (a.flags & SA_NOCLDWAIT ? 0x200 : 0) : 0);
 		const was = this.#action(sig);
 		if (next) {
-			if (how(next.handler) === 2) {
+			if ((how(next) & 3) === 2) {
 				Atomics.store(this.#arena.words, S_CAUGHT, 1);
 				this.#watchLoops();
 			}
 			this.#action(sig, next);
-			if (!reserved && how(next.handler) !== how(was.handler)) {
-				const r: number = yield this.#simple(R_SIGACTION, new Enc().u32(sig).u32(how(next.handler)));
+			if (!reserved && how(next) !== how(was)) {
+				const r: number = yield this.#simple(R_SIGACTION, new Enc().u32(sig).u32(how(next)));
 				if (r) {
 					this.#action(sig, was);
 					return r;
@@ -2009,11 +2089,11 @@ class Wali {
 		const pid = this.#reply(r).getUint32(0, true);
 		// The unwound stack is in the memory that is copied now. The arena's lock is free: this thread does not hold it, and no other goes on in the child.
 		try {
-			const from = this.#u8, state = new Uint8Array(this.#start.state as ArrayBuffer).slice();
-			const words = new Int32Array(state.buffer);
-			words[S_LOCK] = words[S_MM] = 0;
+			const from = this.#u8;
 			/** What another thread changed since is this program's to write back, not the child's. */
-			const clean = (u8: Uint8Array) => {
+			const clean = (u8: Uint8Array, state: SharedArrayBuffer | ArrayBuffer) => {
+				const words = new Int32Array(state as ArrayBuffer);
+				words[S_LOCK] = words[S_MM] = 0;
 				// None of the parent's threads is in the child.
 				if (words[S_FLAGS]) u8.fill(0, words[S_FLAGS]! * PAGE, (words[S_FLAGS]! + 1) * PAGE);
 				for (const m of this.#arena.maps()) if (m.shadow) u8.copyWithin(m.shadow * PAGE, m.page * PAGE, (m.page + m.n) * PAGE);
@@ -2023,16 +2103,14 @@ class Wali {
 				jumps: [...this.#jumps.values()].filter((j) => j.root === root).map((j) => ({ ...j, root: 1 })),
 			};
 			if (h.sync) {
-				const memory = new WebAssembly.Memory({ initial: from.length / 65536, maximum: this.#start.max, shared: true } as WebAssembly.MemoryDescriptor);
-				new Uint8Array(memory.buffer).set(from);
-				clean(new Uint8Array(memory.buffer));
-				const shared = new SharedArrayBuffer(state.length);
-				new Uint8Array(shared).set(state);
-				h.forked(pid, shared, fork, memory);
+				const { memory, state } = makeRoom(from, this.#start.state as SharedArrayBuffer, this.#start.max);
+				clean(new Uint8Array(memory.buffer), state);
+				h.forked(pid, state, fork, memory);
 			} else {
+				const state = (this.#start.state as ArrayBuffer).slice();
 				fork.image = from.slice();
-				clean(fork.image);
-				h.forked(pid, state.buffer, fork);
+				clean(fork.image, state);
+				h.forked(pid, state, fork);
 			}
 		} catch (e) {
 			this.#debug(`fork: no copy of the memory: ${(e as Error)?.message ?? e}`);
@@ -2060,8 +2138,9 @@ class Wali {
 			for (const x of strs) req.str(x);
 		}
 		yield* this.#mm(() => this.#writeBackAll());
-		// No reply when it works: the stand-in process is another program then, and its connection closed.
-		return yield this.#simple(R_EXEC, req);
+		// kwwasi replies to one that failed only: else the owner does, once the connection is closed.
+		const r: number = yield this.#simple(R_EXEC, req);
+		return r === -EXECED ? this.#h.exit(0) : r;
 	}
 	*#exit(code: number): Task<number> {
 		yield* this.#mm(() => this.#writeBackAll());
@@ -2087,6 +2166,7 @@ class Wali {
 		const w = this.#arena.words;
 		// From now on others may set handlers, and signal this one.
 		this.#watchLoops();
+		Atomics.store(w, S_THREADS, 1);
 		Atomics.add(w, S_LIVE, 1);
 		const tid = this.#h.spawn(fn, arg);
 		if (tid < 0) Atomics.sub(w, S_LIVE, 1);
@@ -2419,6 +2499,7 @@ class Wali {
 			throw e;
 		} finally {
 			this.#unwatchLoops();
+			this.#arena.leave();
 		}
 		yield* this.#mm(() => this.#writeBackAll());
 		return this.#other ? "done" : "exit";

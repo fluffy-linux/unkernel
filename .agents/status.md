@@ -126,7 +126,8 @@ Open:
   be coherent without a call between, one ends unexpectedly natively too in that harness. WALI's
   prebuilt lua, sqlite3, vim, memcached and bash scripts run; its bash traps
   after `-c` and in `$(...)`, in WALI's own engine too. A fork, exit and wait of a
-  small program takes 1.9 ms (shared) or 2.1 ms (messages). Handlers interrupt
+  small program takes 0.5 ms (shared) or 1.2 ms (messages), and bash starts 145 commands
+  a second. Handlers interrupt
   loops on the shared path by a look at every loop's head: Lua 5% slower, a sieve 35%
   (one run each). Open: that on the message path, atomic operations on memory shared between
   processes (shared mappings are copies, synchronized around some calls), robust and

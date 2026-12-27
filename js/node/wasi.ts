@@ -29,6 +29,7 @@ export function spawnNodeWasi(): WasiProgramEndpoint {
 			w.unref();
 		},
 		terminate: () => void w.terminate(),
+		exits: true,
 		// Read on the worker's thread (an interrupt, also while it computes or waits); Node 24.6 and later.
 		...(typeof w.cpuUsage === "function" && { cpuUsage: () => w.cpuUsage().then((u) => u.user + u.system) }),
 	};

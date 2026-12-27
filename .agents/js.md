@@ -1280,12 +1280,19 @@ parts that are easy to get wrong.
   (`WasiExecOptions.wali.asyncify`; no Binaryen in the SDK). A forked child's
   kwwasi is a real fork, whose connection starts with OP_FORK; the parent's
   worker posts "forked" with the copied memory, in either order
-  (`Program.fork()`). A mapping of a file, or a shared one, is a copy of a real
+  (`Program.fork()`). That memory is made in the parent's worker, which uses it for a
+  later fork once no worker runs the child any more (`makeRoom()`, `waliGone()`):
+  engines free shared memories only at a garbage collection, which a worker that
+  waits hardly has. No `memory.grow(0)` per call or fork: V8 then has every worker
+  with that memory go through all memories it knows, so each fork makes the next
+  slower. A mapping of a file, or a shared one, is a copy of a real
   one that kwwasi has (`R_MMAP`), brought together in `#sync()` by the bytes that
   differ from `shadow`; never by pages, or by a descriptor the program could
   replace. Mapping changes hold `#mm()`'s lock across their requests. Signals belong
   to a thread (kwwasi's `t_pending`), and `loopChecks()` rewrites the code section
-  so that loops look for them (after Asyncify, no index of the module changes). Check: `test/wali.ts` (its top: how to build the programs).
+  so that loops look for them (after Asyncify, no index of the module changes). SIGCHLD is blocked
+  and delivered by the kernel as any other signal; kwwasi's wait4 blocks there, and a
+  timer has it look for its host (`watch()`). Check: `test/wali.ts` (its top: how to build the programs).
 - `serveWasiPrograms(vsock, { imports: { NAME: URL } })`: import modules of
   the embedder's own. The URL is of an ES module whose default export
   (`WasiImportFactory`) gets the program's name, tid and memory and returns

@@ -527,6 +527,8 @@ export interface WasiProgramEndpoint {
 	}): void;
 	/** End the worker now, even in the middle of a computation. */
 	terminate(): void;
+	/** exit() comes once the thread has stopped, not already with terminate(). */
+	readonly exits?: boolean;
 	/**
 	 * The worker thread's CPU time (us) since it started, read on that
 	 * thread wherever it is (computing, waiting): Node's worker.cpuUsage().
@@ -560,6 +562,9 @@ export function serveWasiProgram(port: WasiProgramPort): void {
 		}
 	});
 }
+
+/** @internal The owner's errno in a reply to R_EXEC: the stand-in process runs another program now. */
+export const EXECED = -1;
 
 /** @internal */
 export interface Reply {

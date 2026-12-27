@@ -193,15 +193,18 @@
  *   set*id for every thread of this process, and setrlimit; a limit that
  *   this process could not live with (LIMIT_LATER) is kept until an exec.
  * - Signals: R_SIGMASK gives this thread the program's mask, which the
- *   kernel then has too, but for SIGCHLD, which do_wait4() needs: a caught
- *   one is held back here (soft_mask). R_SIGINFO takes signals with their
+ *   kernel then has too. R_SIGINFO takes signals with their
  *   siginfo. EV_SIGNAL comes before the REPLY of the call during which a
  *   signal came, so that the host runs the handler before that call returns.
- *   SIGCHLD can be ignored (SA_NOCLDWAIT), and a write to a socket whose peer
- *   is gone raises SIGPIPE. A signal belongs to the thread in which the
+ *   SIGCHLD is as any other (wait4 waits in the kernel, do_wait()), and a
+ *   write to a socket whose peer is gone raises SIGPIPE. A signal belongs to the thread in which the
  *   kernel ran the handler (t_pending), whose calls it ends, too.
- * - A blocking send on a stream socket sends all, and openat (of a FIFO) and
- *   sendfile, which wait in the kernel, are ended by a signal (sys_intr()).
+ * - A blocking send on a stream socket sends all, read and write know the
+ *   socket's timeouts, and openat (of a FIFO), sendfile, wait4 and waitid,
+ *   which wait in the kernel, are ended by a signal (sys_intr()), or within
+ *   WATCH_NS when the host ends the program (watch()).
+ * - /proc/self/exe is the program's file to these calls (exe_for()), and
+ *   /proc/PID/cmdline has its arguments (own_name()).
  * - A mapping of a file, or a shared anonymous one, is a mapping of this
  *   process too (R_MMAP...): the host copies between it and the program's
  *   memory. So it needs no descriptor, which the program could close or
@@ -400,7 +403,7 @@ enum {
 	/* Only after OP_LINUX (the Linux module, linux_*() below), else ENOSYS. */
 	R_SYSCALL = 45,   /* u32 nr, u32 n, n x (u32 kind, u32 len, u64 value; kind 0 with a len: a NULL buffer), the in and inout bytes -> i64 result, per out and inout u32 len, bytes */
 	R_SPAWN_PROC = 46, /* a process (not R_SPAWN's thread): do_spawn_proc() -> u32 pid */
-	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
+	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch; WALI: with HOW_*, and 3 asks (do_sigaction()) */
 	R_SIGTAKE = 48,   /* u64 mask -> u64 the caught signals in it that were not taken (bit n-1: signal n), u64 those left */
 	R_SIGFD = 49,     /* -> u32 fd, readable while a caught signal is not taken */
 	/* Only for WALI (OP_LINUX 1), else ENOSYS. */
@@ -416,6 +419,10 @@ enum {
 	R_MSYNC = 59,     /* u64 address, u64 len, u32 MS_* */
 	R_SIGWAIT = 60,   /* u64 signals, i64 timeout ns (-1: none) -> u32 signal, its siginfo (128 bytes) */
 };
+
+/* R_SIGACTION's flags for SIGCHLD (WALI): SA_NOCLDSTOP, SA_NOCLDWAIT. */
+#define HOW_NOCLDSTOP 0x100
+#define HOW_NOCLDWAIT 0x200
 
 /*
  * The connection this thread serves, one request at a time: the program's
@@ -434,7 +441,8 @@ static int prefer_root, warn_collision, strict_cwd;
 /*
  * kwwasi's own descriptors (its connections, "/", the module, sig_ev), which
  * the program may not name (own_fd()). They start at 512, but a program
- * with that many open gets some of its own there too.
+ * with that many open gets some of its own there too. WALI's are above
+ * RLIMIT_NOFILE where they can (dup_high()).
  */
 #define OWN_MAX 65536
 static _Atomic uint8_t own[OWN_MAX];
@@ -452,11 +460,36 @@ static int poll_fd(int fd)
 
 /* The program imports the Linux module (OP_LINUX), or WALI (then both are set). */
 static int linux_mode, wali_mode;
+
+/* WALI: RLIMIT_NOFILE: the first number for own[]'s (the limit at the start), the limit now, and the hard one; are own[]'s above it? */
+static rlim_t fd_first, fd_soft, fd_hard;
+static int fd_above;
+
+/* WALI: raise RLIMIT_NOFILE for a descriptor of kwwasi's own, or set it back; 0: it cannot be. */
+static int own_room(int up)
+{
+	struct rlimit lim;
+	int e = errno, ok;
+
+	if (!wali_mode)
+		return 0;
+	if (!fd_hard && !getrlimit(RLIMIT_NOFILE, &lim)) {
+		fd_first = fd_soft = lim.rlim_cur;
+		fd_hard = lim.rlim_max;
+	}
+	ok = fd_first < fd_hard && fd_first <= 4096 && !setrlimit(RLIMIT_NOFILE, &(struct rlimit){ up ? fd_hard : fd_soft, fd_hard });
+	errno = e;
+	return ok;
+}
+
 /* WALI: the descriptor 3 this process was given, until the program's kind is known (-1: none). */
 static int saved3 = -1;
-/* WALI: the signals the program blocks in this thread (R_SIGMASK), and that it ignores SIGCHLD. */
+/* WALI: the signals the program blocks in this thread (R_SIGMASK). */
 static __thread uint64_t soft_mask;
-static int chld_ignored;
+/* WALI: this thread's timer (watch()), -1 until it needs one. */
+static __thread int t_timer = -1;
+/* WALI: what /proc/self/exe is for the program: its file, not kwwasi (exe_for()). */
+static char *exe_path;
 /* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
 static _Atomic int threaded, sig_on;
 /* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
@@ -560,6 +593,8 @@ static void lost(int err)
 {
 	/* A wasm thread's connection ends this thread only: the host closes it when that thread returned, and the program's decides the rest. */
 	if (thread_conn) {
+		if (t_timer >= 0)
+			syscall(SYS_timer_delete, t_timer);
 		if (t_info) {
 			syscall(SYS_rt_sigprocmask, SIG_SETMASK, &(uint64_t){ ~0ull }, NULL, 8);
 			free(t_info);
@@ -722,8 +757,31 @@ __asm__(
 	"	ret\n"
 	".size sys_intr, . - sys_intr\n");
 
-/* A SIGCHLD of this process's own to one of its threads, that stands for the signal in its value (do_tkill()). */
+/*
+ * WALI: kwwasi's own signal, one that its libc keeps for a pthread_cancel()
+ * which is not used here, so no thread blocks it: watch()'s timer, or with
+ * SI_LIBC one that stands for the signal in its value (do_tkill()).
+ */
+#define SIG_OWN 33
 #define SI_LIBC (-100)
+
+/* The kernel's struct sigaction (libc's refuses SIG_OWN), whose handler returns through sig_return. */
+struct ksigaction {
+	void (*handler)(int, siginfo_t *, void *);
+	unsigned long flags;
+	void (*restorer)(void);
+	uint64_t mask;
+};
+#define SA_RESTORER 0x04000000
+void sig_return(void);
+__asm__(
+	".text\n"
+	".globl sig_return\n"
+	".type sig_return, %function\n"
+	"sig_return:\n"
+	"	mov x8, #139\n"
+	"	svc #0\n"
+	".size sig_return, . - sig_return\n");
 
 /* A signal the program catches, or a child's end (linux_enter()): note it, and wake whichever poll() waits. */
 static void on_signal(int sig, siginfo_t *info, void *context)
@@ -732,12 +790,7 @@ static void on_signal(int sig, siginfo_t *info, void *context)
 	uint64_t one = 1, bit = 1ull << (sig - 1);
 
 	uintptr_t pc = ((ucontext_t *)context)->uc_mcontext.pc;
-	int libc = sig == SIGCHLD && info->si_code == SI_LIBC;
-
-	if (libc) { /* do_tkill() */
-		sig = info->si_value.sival_int;
-		bit = 1ull << (sig - 1);
-	}
+	int libc = sig == SIG_OWN;
 
 	/* WALI: a fault of this process itself, which its handler cannot mend (do_sigaction()). */
 	if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS) && info->si_code > 0) {
@@ -747,6 +800,12 @@ static void on_signal(int sig, siginfo_t *info, void *context)
 	t_intr = 1;
 	if (pc >= (uintptr_t)sys_intr_look && pc < (uintptr_t)sys_intr_end)
 		((ucontext_t *)context)->uc_mcontext.pc = (uintptr_t)sys_intr_out;
+	if (libc) {
+		if (info->si_code != SI_LIBC)
+			return;
+		sig = info->si_value.sival_int;
+		bit = 1ull << (sig - 1);
+	}
 	if (t_info) {
 		if (libc || (sig_caught & bit)) {
 			t_info[sig] = *info;
@@ -759,8 +818,7 @@ static void on_signal(int sig, siginfo_t *info, void *context)
 		errno = e;
 		return;
 	}
-	/* WALI: a blocked SIGCHLD waits whatever its action is, for do_sigwait(). */
-	if (libc || (sig_caught & bit) || (wali_mode && sig == SIGCHLD && (soft_mask & bit) && !chld_ignored)) {
+	if (libc || (sig_caught & bit)) {
 		sig_info[sig] = *info;
 		sig_told &= ~bit;
 		sig_pending |= bit;
@@ -924,10 +982,21 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 }
 
 /*
+ * What a read or write of a program's descriptor can do, for may_block():
+ * not known yet, it cannot block, it may, or it may and the descriptor is
+ * a socket (written with send(), below) or a pipe. A descriptor's file never changes,
+ * so this is kept until the program closes or replaces it.
+ */
+enum { KIND_UNKNOWN, KIND_NEVER, KIND_MAY, KIND_SOCK, KIND_PIPE };
+
+/*
  * Before an operation that may block for long (a read or write of a
  * blocking pipe, tty or socket), wait until fd is ready (wait_fds()).
  * Returns 0 to go on with the operation, else the errno to answer.
  */
+static int64_t sock_timeout(int fd, int opt);
+static int fd_kind(int fd);
+
 static int wait_ready(int fd, short events)
 {
 	struct pollfd p[3] = { { .fd = fd, .events = events } };
@@ -938,17 +1007,17 @@ static int wait_ready(int fd, short events)
 	/* Not open for it (a pipe's other end): EBADF at once. */
 	if ((fl & O_ACCMODE) == (events & POLLIN ? O_WRONLY : O_RDONLY))
 		return 0;
-	k = wait_fds(p, 1, -1);
+	/* WALI: as the kernel would, for as long as the socket's timeout says. */
+	if (wali_mode && fd_kind(fd) == KIND_SOCK) {
+		k = wait_fds(p, 1, sock_timeout(fd, events & POLLIN ? SO_RCVTIMEO : SO_SNDTIMEO));
+		if (!k)
+			return EAGAIN;
+	} else {
+		k = wait_fds(p, 1, -1);
+	}
 	return k == -EINTR || k == -ECANCELED ? -k : 0;
 }
 
-/*
- * What a read or write of a program's descriptor can do, for may_block():
- * not known yet, it cannot block, it may, or it may and the descriptor is
- * a socket (written with send(), below). A descriptor's file never changes,
- * so this is kept until the program closes or replaces it.
- */
-enum { KIND_UNKNOWN, KIND_NEVER, KIND_MAY, KIND_SOCK };
 #define KINDS 512 /* kwwasi's own descriptors are at 512 and above */
 static uint8_t kind[KINDS];
 
@@ -978,6 +1047,8 @@ static int fd_kind(int fd)
 		return KIND_MAY; /* wait_ready() and the operation report it */
 	if (S_ISSOCK(st.st_mode)) {
 		k = KIND_SOCK;
+	} else if (S_ISFIFO(st.st_mode)) {
+		k = KIND_PIPE;
 	} else if (S_ISDIR(st.st_mode)) {
 		k = KIND_NEVER;
 	} else if (S_ISCHR(st.st_mode)) {
@@ -1523,6 +1594,7 @@ static const struct syscall_rule wali_rules[] = {
 	{ SYS_memfd_create, 2, 0, ANY, { S, I } },
 	{ SYS_sendfile, 4, 0, ANY, { F, F, INOUT(8), I } },
 	{ SYS_signalfd4, 4, 0, ANY, { F, IN(8), I, I } },
+	{ SYS_waitid, 5, 0, ANY, { I, I, OUT(128), I, OUT(144) } },
 	{ SYS_getitimer, 2, 0, ANY, { I, OUT(32) } },
 	{ SYS_setitimer, 3, 0, ANY, { I, IN(32), OUT(32) } },
 	{ SYS_tkill, 2, 0, ANY, { I, I } },
@@ -1597,6 +1669,17 @@ static const struct syscall_rule wali_rules[] = {
 #undef LEN
 #undef INANY
 #undef OUTANY
+
+/* WALI: /proc/self/exe is the program's file; other paths are as they are. */
+static const char *exe_for(const char *path)
+{
+	char own_exe[40];
+
+	if (!wali_mode || !exe_path || !path || strncmp(path, "/proc/", 6))
+		return path;
+	snprintf(own_exe, sizeof(own_exe), "/proc/%d/exe", getpid());
+	return strcmp(path, "/proc/self/exe") && strcmp(path, "/proc/thread-self/exe") && strcmp(path, own_exe) ? path : exe_path;
+}
 
 static const struct syscall_rule *rule_for(uint32_t nr, uint32_t first, uint32_t cmd)
 {
@@ -1758,40 +1841,143 @@ static long do_epoll_pwait(int ep, void *events, int max, int ms)
 	}
 }
 
-/* WALI: a call that waits in the kernel (sys_intr()): -EINTR, once, for a signal as wait_fds() has it, also one that came before the call. */
-static long wait_call(long nr, long a, long b, long c, long d)
+/*
+ * WALI: while a call waits in the kernel (sys_intr()), a timer ends it with
+ * -EINTR every WATCH_NS, so that the thread looks whether the host is still
+ * there, which wait_fds() does for the others.
+ */
+#define WATCH_NS 100000000l
+static void watch(int on)
 {
-	for (;;) {
-		long r;
+	struct itimerspec t = { { 0, on ? WATCH_NS : 0 }, { 0, on ? WATCH_NS : 0 } };
 
-		t_intr = 0;
-		if ((!t_info && (sig_new & sig_pending & ~soft_mask)) || (t_new & t_pending & ~soft_mask)) {
-			if (!t_info)
-				sig_new &= soft_mask;
-			t_new &= soft_mask;
-			return -EINTR;
+	if (t_timer < 0) {
+		struct {
+			uint64_t value;
+			int signo, notify, tid, pad[11];
+		} ev = { 0, SIG_OWN, 4 /* SIGEV_THREAD_ID */, gettid(), { 0 } };
+
+		if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &ev, &t_timer) < 0) {
+			t_timer = -1;
+			return;
 		}
-		r = sys_intr(&t_intr, nr, a, b, c, d, 0, 0);
-		if (r != -EINTR)
-			return r;
 	}
+	syscall(SYS_timer_settime, t_timer, 0, &t, NULL);
 }
 
-/* WALI's openat(): that of a FIFO waits for its other end, and is ended by a signal; that of another file is done in spite of one. */
+/* WALI: before a call waits in the kernel: -EINTR, once, for a signal as wait_fds() has it (which with no time to wait tells of none), -ECANCELED, or 0. */
+static int look(void)
+{
+	struct pollfd p[2];
+	int k = wait_fds(p, 0, 0);
+
+	if (k)
+		return k;
+	if (!(!thread_conn && (sig_new & sig_pending & ~soft_mask)) && !(t_new & t_pending & ~soft_mask))
+		return 0;
+	if (!thread_conn)
+		sig_new &= soft_mask;
+	t_new &= soft_mask;
+	return -EINTR;
+}
+
+/* WALI: a call that waits in the kernel: -EINTR, once, for a signal as wait_fds() has it, also one that came before the call. */
+static long wait_call(long nr, long a, long b, long c, long d)
+{
+	long r;
+
+	watch(1);
+	do {
+		r = look();
+		if (r < 0)
+			break;
+		r = sys_intr(&t_intr, nr, a, b, c, d, 0, 0);
+	} while (r == -EINTR);
+	watch(0);
+	return r;
+}
+
+/* WALI's wait4() and waitid(), which wait in the kernel. A child that has ended comes before a signal. */
+static long do_wait(long nr, const uint64_t v[])
+{
+	int id = nr == SYS_waitid, k = 0, on = 0;
+	siginfo_t none, *info = id && v[2] ? (siginfo_t *)(uintptr_t)v[2] : &none;
+	long a[5] = { v[0], v[1], id ? (long)info : (long)v[2], v[3], id ? (long)v[4] : 0 }, options = v[2 + id], r;
+
+	for (;;) {
+		info->si_pid = 0;
+		a[2 + id] = options | WNOHANG;
+		r = raw(syscall(nr, a[0], a[1], a[2], a[3], a[4]));
+		if (r || (options & WNOHANG) || (id && info->si_pid))
+			break;
+		if (k < 0) {
+			r = k;
+			break;
+		}
+		if (!on)
+			watch(on = 1);
+		k = look();
+		if (k < 0)
+			continue;
+		a[2 + id] = options;
+		r = sys_intr(&t_intr, nr, a[0], a[1], a[2], a[3], a[4], 0);
+		if (r != -EINTR)
+			break;
+	}
+	if (on)
+		watch(0);
+	return r;
+}
+
+/* WALI's openat(): that of a FIFO waits for its other end, and is ended by a signal. */
 static long do_openat(int dir, const char *path, int flags, int mode)
 {
 	struct stat st;
-	long r;
 
-	t_intr = 0;
-	if (!sig_new && !t_new) {
-		r = sys_intr(&t_intr, SYS_openat, dir, (long)path, flags, mode, 0, 0);
-		if (r != -EINTR)
-			return r;
-	}
-	if (fstatat(dir, path, &st, 0) < 0 || !S_ISFIFO(st.st_mode))
+	if ((flags & (O_NONBLOCK | O_PATH)) || fstatat(dir, path, &st, 0) < 0 || !S_ISFIFO(st.st_mode))
 		return raw(syscall(SYS_openat, dir, path, flags, mode));
 	return wait_call(SYS_openat, dir, (long)path, flags, mode);
+}
+
+/* WALI's sendfile(): all of it on a blocking descriptor, though the timer (watch()) ends the call. */
+static long do_sendfile(int to, int from, void *off, size_t n)
+{
+	long done = 0, r;
+
+	do {
+		r = wait_call(SYS_sendfile, to, from, (long)off, n - done);
+		if (r > 0)
+			done += r;
+	} while (r > 0 && t_intr && (size_t)done < n && blocking(to));
+	return done ? done : r;
+}
+
+/*
+ * WALI's write() to a pipe or socket: what fits at once, and on a blocking
+ * one the rest as room comes (wait_fds()), until a signal or the socket's
+ * timeout. -EOPNOTSUPP: a FIFO opened by its name knows no RWF_NOWAIT.
+ */
+static long do_write(int fd, const uint8_t *data, size_t n)
+{
+	int64_t end = 0;
+	size_t done = 0;
+	long r;
+
+	for (int waited = 0;; waited = 1) {
+		struct iovec v = { (void *)(data + done), n - done };
+
+		r = raw(syscall(SYS_pwritev2, fd, &v, 1, -1L, -1L, RWF_NOWAIT));
+		if (r > 0)
+			done += r;
+		if (done == n || (r < 0 && r != -EAGAIN) || !r || !blocking(fd))
+			break;
+		if (!waited && fd_kind(fd) == KIND_SOCK)
+			end = sock_end(fd, SO_SNDTIMEO);
+		r = sock_wait(fd, POLLOUT, end, EAGAIN, waited && r < 0);
+		if (r)
+			break;
+	}
+	return done ? (long)done : r;
 }
 
 /* WALI: did a blocking send of `n` bytes that did `r` leave some for another? Linux's sends all on a stream socket. */
@@ -1948,8 +2134,8 @@ static long do_msg(int fd, uint8_t *const p[], uint32_t n[], uint8_t *res, unsig
 }
 
 /*
- * WALI's limits that this process must not have itself (its memory, its
- * descriptors at 512 and above): kept, reported back, and set just before an exec.
+ * WALI's limits that this process must not have itself (its memory, and its
+ * descriptors unless fd_above): kept, reported back, and set just before an exec.
  */
 #define LIMITS 16
 static struct rlimit limit_later[LIMITS];
@@ -1967,6 +2153,8 @@ static long do_prlimit(pid_t pid, int res, const void *new, void *old)
 		cur = limit_later[res];
 	else if (getrlimit(res, &cur) < 0)
 		return -errno;
+	else if (res == RLIMIT_NOFILE && fd_above)
+		cur.rlim_cur = fd_soft; /* not another thread's own_room() */
 	if (new) {
 		memcpy(&want, new, sizeof(want));
 		if (want.rlim_cur > want.rlim_max)
@@ -1975,6 +2163,11 @@ static long do_prlimit(pid_t pid, int res, const void *new, void *old)
 			return -EPERM;
 		limit_later[res] = want;
 		limit_set |= 1u << res;
+		/* Descriptors: at once, as far as the hard limit here goes. */
+		if (res == RLIMIT_NOFILE && fd_above) {
+			fd_soft = want.rlim_cur < fd_hard ? want.rlim_cur : fd_hard;
+			own_room(0);
+		}
 	}
 	if (old)
 		memcpy(old, &cur, sizeof(cur));
@@ -1983,20 +2176,20 @@ static long do_prlimit(pid_t pid, int res, const void *new, void *old)
 
 /*
  * WALI's tkill() and tgkill(). The program's libc has 32 to 34 for itself (34
- * has every thread do a set*id), as this one's has: they go as a SIGCHLD,
- * which no thread here blocks, with SI_LIBC.
+ * has every thread do a set*id), as this one's has: they go as a SIG_OWN
+ * with SI_LIBC.
  */
 static long do_tkill(uint32_t nr, const uint64_t v[])
 {
 	int group = nr == SYS_tgkill, tid = (int)v[group], sig = (int)v[group + 1];
-	siginfo_t info = { .si_signo = SIGCHLD, .si_code = SI_LIBC };
+	siginfo_t info = { .si_signo = SIG_OWN, .si_code = SI_LIBC };
 
 	if (sig < 32 || sig > 34)
 		return raw(syscall(nr, v[0], v[1], v[2]));
 	if (group && (int)v[0] != getpid())
 		return -EPERM;
 	info.si_value.sival_int = sig;
-	return raw(syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, SIGCHLD, &info));
+	return raw(syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, SIG_OWN, &info));
 }
 
 /* set*id and setgroups for WALI: libc's, which every thread of this process does. */
@@ -2124,9 +2317,38 @@ static int do_syscall(struct req *r, struct buf *out)
 
 	fd = (int)v[0];
 	memcpy(msgn, len, sizeof(msgn));
+	switch (wali_mode ? nr : 0) {
+	case SYS_newfstatat:
+	case SYS_statx:
+		if ((int)v[nr == SYS_statx ? 2 : 3] & AT_SYMLINK_NOFOLLOW)
+			break;
+		/* fallthrough */
+	case SYS_openat:
+	case SYS_faccessat:
+	case SYS_faccessat2:
+		v[1] = (uintptr_t)exe_for((char *)p[1]);
+		break;
+	}
 	switch (nr) {
+	case SYS_readlinkat: {
+		const char *exe = exe_for((char *)p[1]);
+
+		if (exe == (char *)p[1] || !p[2] || !v[3]) {
+			ret = raw(syscall(nr, v[0], v[1], v[2], v[3]));
+		} else {
+			ret = strlen(exe) < v[3] ? strlen(exe) : v[3];
+			memcpy(p[2], exe, ret);
+		}
+		break;
+	}
 	case SYS_wait4:
-		ret = do_wait4(fd, (int *)p[1], (int)v[2], p[3]);
+		if (wali_mode)
+			ret = do_wait(nr, v);
+		else
+			ret = do_wait4(fd, (int *)p[1], (int)v[2], p[3]);
+		break;
+	case SYS_waitid:
+		ret = do_wait(nr, v);
 		break;
 	case SYS_ppoll: {
 		struct timespec ts = { 0 };
@@ -2170,10 +2392,10 @@ static int do_syscall(struct req *r, struct buf *out)
 		break;
 	}
 	case SYS_openat:
-		ret = wali_mode ? do_openat(fd, (char *)p[1], (int)v[2], (int)v[3]) : raw(syscall(nr, v[0], v[1], v[2], v[3]));
+		ret = wali_mode ? do_openat(fd, (char *)(uintptr_t)v[1], (int)v[2], (int)v[3]) : raw(syscall(nr, v[0], v[1], v[2], v[3]));
 		break;
 	case SYS_sendfile:
-		ret = wait_call(nr, v[0], v[1], v[2], v[3]);
+		ret = do_sendfile(fd, (int)v[1], p[2], v[3]);
 		break;
 	case SYS_setuid:
 	case SYS_setgid:
@@ -2457,28 +2679,28 @@ static int do_spawn_proc(struct req *r, struct buf *out)
 static int do_sigaction(uint32_t sig, uint32_t how)
 {
 	struct sigaction sa = { .sa_flags = SA_RESTART | SA_SIGINFO };
+	int more = !wali_mode ? 0 : (how & HOW_NOCLDSTOP ? SA_NOCLDSTOP : 0) | (how & HOW_NOCLDWAIT ? SA_NOCLDWAIT : 0);
 	uint64_t bit;
 
+	if (wali_mode)
+		how &= 3;
 	if (!sig || sig > 64 || how > 2)
 		return EINVAL;
 	/* A fault here is kwwasi's, not the program's, and returning from its handler would repeat it. */
 	if (!wali_mode && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS))
 		return EINVAL;
 	bit = 1ull << (sig - 1);
-	if (sig == SIGCHLD) {
+	if (sig == SIGCHLD && !wali_mode) {
 		/* Its handler stays (wait4() needs it), so ignoring it, with children reaped by the kernel, cannot be had. */
-		if (how == 1 && !wali_mode)
+		if (how == 1)
 			return EINVAL;
-		/* For WALI it can: its handler stays, and the kernel reaps the children. */
-		chld_ignored = how == 1;
-		sa.sa_sigaction = on_signal;
-		sa.sa_flags |= chld_ignored ? SA_NOCLDWAIT : 0;
 	} else if (how == 2) {
 		sa.sa_sigaction = on_signal;
 	} else {
 		sa.sa_flags = SA_RESTART;
 		sa.sa_handler = how == 1 ? SIG_IGN : SIG_DFL;
 	}
+	sa.sa_flags |= more;
 	if (how == 2) {
 		sig_caught |= bit;
 		sig_on = 1;
@@ -2540,16 +2762,41 @@ static int do_sigfd(int *fd)
 	return e;
 }
 
+/* This process's arguments: PATH, ARGV0 and the program's after its own (main()). */
+static int own_argc;
+static char **own_argv;
+
+/*
+ * WALI: /proc/PID/cmdline has the program's arguments, not kwwasi's before
+ * them, which its callers and ps then see. Its end moves only with
+ * CAP_SYS_RESOURCE; without it empty arguments follow.
+ */
+static void own_name(void)
+{
+	char *start = own_argv[0], *last = own_argv[own_argc - 1], *end = last + strlen(last) + 1, *from = own_argv[2];
+	size_t n = end - from;
+
+	memmove(start, from, n);
+	memset(start + n, 0, end - start - n);
+	prctl(PR_SET_MM, PR_SET_MM_ARG_END, start + n, 0, 0);
+}
+
 /* OP_LINUX: the program imports the Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
 static void linux_enter(int wali)
 {
-	struct sigaction sa = { .sa_sigaction = on_signal, .sa_flags = SA_RESTART | SA_SIGINFO }, was;
+	struct sigaction sa = { .sa_sigaction = on_signal, .sa_flags = SA_RESTART | SA_SIGINFO };
 	sigset_t chld, mask;
 
-	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
-	own[sig_ev] = 1;
 	linux_mode = 1;
 	wali_mode = wali;
+	if (wali) {
+		own[sock] = own[root_fd] = 0;
+		sock = high(sock, 512);
+		root_fd = high(root_fd, 520);
+		own[sock] = own[root_fd] = 1;
+	}
+	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
+	own[sig_ev] = 1;
 	virt_fd = -1;
 	if (wali ? saved3 >= 0 && dup2(saved3, 3) < 0 : dup3(root_fd, 3, O_CLOEXEC) < 0)
 		die("dup3");
@@ -2557,11 +2804,13 @@ static void linux_enter(int wali)
 		close(3);
 	forget_kind(3);
 	if (wali) {
+		struct ksigaction own_sa = { on_signal, SA_RESTART | SA_SIGINFO | SA_RESTORER, sig_return, 0 };
+
 		sigprocmask(SIG_BLOCK, NULL, &mask);
 		memcpy(&soft_mask, &mask, sizeof(soft_mask));
-		sigaction(SIGCHLD, NULL, &was);
-		chld_ignored = was.sa_handler == SIG_IGN;
-		sa.sa_flags |= chld_ignored ? SA_NOCLDWAIT : 0;
+		syscall(SYS_rt_sigaction, SIG_OWN, &own_sa, NULL, 8);
+		own_name();
+		return;
 	}
 	sigaction(SIGCHLD, &sa, NULL);
 	/* It may have been started with SIGCHLD blocked, and do_wait4() waits for the handler. */
@@ -2570,10 +2819,10 @@ static void linux_enter(int wali)
 	sigprocmask(SIG_UNBLOCK, &chld, NULL);
 }
 
-/* The program's blocked signals as this thread's kernel mask: not SIGCHLD, nor those that musl keeps for itself (32 to 34). */
+/* The program's blocked signals as this thread's kernel mask: not those that musl keeps for itself (32 to 34; SIG_OWN). */
 static uint64_t kernel_mask(uint64_t mask)
 {
-	return mask & ~(1ull << (SIGCHLD - 1) | 7ull << 31);
+	return mask & ~(7ull << 31);
 }
 
 /* R_SIGMASK. */
@@ -2621,8 +2870,11 @@ static int do_fork(struct buf *out)
 	pid_t pid, parent = getpid();
 	ssize_t n;
 
-	if (pipe2(st, O_CLOEXEC) < 0)
-		return errno;
+	own_room(1);
+	err = pipe2(st, O_CLOEXEC) < 0 ? errno : 0;
+	own_room(0);
+	if (err)
+		return err;
 	syscall(SYS_rt_sigprocmask, SIG_SETMASK, &all, &mask, 8);
 	pid = fork();
 	if (pid < 0)
@@ -2646,12 +2898,14 @@ static int do_fork(struct buf *out)
 	close(st[0]);
 	drop_own();
 	thread_conn = threaded = 0;
+	t_timer = -1; /* timers are not inherited */
 	rx.len = rx_at = 0;
 	mod_gone();
 	sig_pending = sig_new = sig_told = t_pending = t_new = t_told = 0;
 	free(t_info);
 	t_info = NULL;
 	sig_fd = -1;
+	own_room(1);
 	sig_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 	if (sig_ev >= 0)
 		sig_ev = high(sig_ev, 540);
@@ -2680,8 +2934,6 @@ static int do_fork(struct buf *out)
 static int do_exec(struct req *r)
 {
 	char *path = rcstr(r), **vec[2] = { 0 };
-	struct sigaction ign = { .sa_handler = SIG_IGN }, was;
-	uint64_t mask = soft_mask & ~(7ull << 31), old;
 	struct rlimit lim[LIMITS];
 	int e = 0;
 
@@ -2699,14 +2951,8 @@ static int do_exec(struct req *r)
 		for (int i = 0; i < LIMITS; i++)
 			if ((limit_set & (1u << i)) && !getrlimit(i, &lim[i]))
 				setrlimit(i, &limit_later[i]);
-		if (chld_ignored)
-			sigaction(SIGCHLD, &ign, &was);
-		syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, &old, 8);
-		execve(path, vec[0], vec[1]);
+		execve(exe_for(path), vec[0], vec[1]);
 		e = errno;
-		syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, NULL, 8);
-		if (chld_ignored)
-			sigaction(SIGCHLD, &was, NULL);
 		for (int i = 0; i < LIMITS; i++)
 			if (limit_set & (1u << i))
 				setrlimit(i, &lim[i]);
@@ -2820,7 +3066,7 @@ static int do_mwrite(struct req *r)
 
 /*
  * R_SIGWAIT (rt_sigtimedwait()): one of `set`, which the program blocks: the
- * kernel holds it, or this process a SIGCHLD.
+ * kernel holds it, or this process one that came before that.
  */
 static int do_sigwait(uint64_t set, int64_t ns, struct buf *out)
 {
@@ -2830,7 +3076,9 @@ static int do_sigwait(uint64_t set, int64_t ns, struct buf *out)
 	_Alignas(8) uint8_t info[128];
 	int sig = 0, e = 0;
 
+	own_room(1);
 	p[0].fd = syscall(SYS_signalfd4, -1, &held, 8, O_CLOEXEC | O_NONBLOCK);
+	own_room(0);
 	if (p[0].fd < 0)
 		return errno;
 	for (;;) {
@@ -2923,12 +3171,19 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 
 		if (r->bad)
 			return EINVAL;
+		if (wali_mode && (k == KIND_SOCK || k == KIND_PIPE)) {
+			n = do_write(fd, r->p, r->end - r->p);
+			if (n >= 0)
+				bu32(out, n);
+			if (n != -EOPNOTSUPP)
+				return n < 0 ? -n : 0;
+		}
 		if (k != KIND_NEVER && (e = wait_ready(fd, POLLOUT)))
 			return e;
 		/* A socket whose peer went away: EPIPE, not SIGPIPE (see the top). */
 		do
 			n = op == R_PWRITE ? pwrite(fd, r->p, r->end - r->p, off) :
-				k == KIND_SOCK && !wali_mode ? send(fd, r->p, r->end - r->p, MSG_NOSIGNAL) : write(fd, r->p, r->end - r->p);
+				k == KIND_SOCK ? send(fd, r->p, r->end - r->p, MSG_NOSIGNAL) : write(fd, r->p, r->end - r->p);
 		while (n < 0 && errno == EINTR);
 		if (n < 0)
 			e = errno;
@@ -3256,7 +3511,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		if (how == 3 && wali_mode && !r->bad) {
 			SYS(sigaction(sig, NULL, &was));
 			if (!e)
-				bu32(out, sig == SIGCHLD ? chld_ignored : was.sa_handler == SIG_IGN);
+				bu32(out, was.sa_handler == SIG_IGN);
 			break;
 		}
 		e = r->bad ? EINVAL : do_sigaction(sig, how);
@@ -3377,12 +3632,28 @@ static int open_dir(const char *path)
 	return fd;
 }
 
-/* A copy of fd at `at` or above, or where RLIMIT_NOFILE is lower than that, among its last 16 (close-on-exec). */
+/*
+ * A copy of fd for this process itself (close-on-exec): at `at` or above, or
+ * where the limit is lower than that, among its last 16. For WALI above
+ * RLIMIT_NOFILE, where the program can neither get nor name one, if the hard
+ * limit has room (raised for the moment: what is open stays).
+ */
 static int dup_high(int fd, int at)
 {
-	int hi = fcntl(fd, F_DUPFD_CLOEXEC, at);
 	struct rlimit lim;
+	int hi = -1;
 
+	/* Again: another thread's call may have set the limit back in between. */
+	for (int i = 0; wali_mode && i < 8 && hi < 0; i++) {
+		if (!own_room(1))
+			break;
+		hi = fcntl(fd, F_DUPFD_CLOEXEC, (int)fd_first);
+		own_room(0);
+	}
+	if (hi >= 0)
+		fd_above = 1;
+	else
+		hi = fcntl(fd, F_DUPFD_CLOEXEC, at);
 	if (hi < 0 && errno == EINVAL && !getrlimit(RLIMIT_NOFILE, &lim))
 		hi = fcntl(fd, F_DUPFD_CLOEXEC, lim.rlim_cur > 19 ? (int)lim.rlim_cur - 16 : 3);
 	return hi;
@@ -3426,7 +3697,7 @@ static void preopen(void)
 		virt_fd = 3;
 	}
 	fd = high(fd, 600);
-	saved3 = fcntl(3, F_DUPFD_CLOEXEC, 560);
+	saved3 = dup_high(3, 560);
 	if (saved3 >= 0)
 		own[saved3] = 1;
 	if (dup3(fd, 3, O_CLOEXEC) < 0)
@@ -3525,8 +3796,11 @@ static void tcp_listen(void)
 static int connect_host(void)
 {
 	struct sockaddr_vm addr = { .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = KWWASI_PORT };
-	int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0), hi;
+	int s, hi;
 
+	own_room(1);
+	s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	own_room(0);
 	if (s < 0)
 		return -1;
 	if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -3570,6 +3844,15 @@ static void module_asked(const uint8_t *payload, uint32_t len)
 		return;
 	if (want)
 		send_module(mod_fd, mod_path, mod_size);
+	{
+		char link[40], to[4096];
+		ssize_t n;
+
+		snprintf(link, sizeof(link), "/proc/self/fd/%d", mod_fd);
+		n = readlink(link, to, sizeof(to));
+		if (n > 0 && n < (ssize_t)sizeof(to))
+			exe_path = strndup(to, n);
+	}
 	own[mod_fd] = 0;
 	close(mod_fd);
 	mod_fd = -1;
@@ -3723,6 +4006,8 @@ int main(int argc, char **argv)
 	fd = open(argv[1], O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || fstat(fd, &st) < 0)
 		die(argv[1]);
+	own_argc = argc;
+	own_argv = argv;
 	mod_fd = high(fd, 530);
 	own[mod_fd] = 1;
 	mod_path = argv[1];
