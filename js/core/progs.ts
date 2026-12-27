@@ -11,7 +11,9 @@
 // table, an instance for each file, the shim between them and the kernel
 // (progs-shim.wat). It keeps them for the next process that has this memory:
 // as each start of a program has the same files in the same places, that one's
-// instances are there already.
+// instances are there already. But a user's own code could have put anything
+// into the tables: after a process that had such code the memory begins
+// another life, in which nothing of this is used.
 //
 // Memories and compiled modules go to all other CPUs' threads as soon as they
 // exist, by a message port to each. The kernel counts what was sent to a CPU
@@ -81,6 +83,8 @@ interface Place {
 	/** What copies another one's content into it, and which. */
 	copier?: { from: WebAssembly.Memory; copy: (from: number, to: number) => void };
 	shell?: Shell;
+	/** The memory's life that this shell is from. */
+	life?: number;
 }
 
 /** From one CPU's thread to another's. */
@@ -387,7 +391,12 @@ export class ProgsHost {
 				p.copier.copy(Number(from), Number(to));
 			}),
 			wasm_prog_deep: (): number => Number(calls(DEEP) >= DEEP),
-			wasm_prog_ready: (id: number, parts: bigint, have: number, count: number): number => answer(() => this.#ready(id, Number(parts), have, count)),
+			wasm_prog_ready: (id: number, parts: bigint, have: number, count: number, life: number): number => answer(() => {
+				const place = this.#places.get(id)!;
+				if (place.life !== life) place.shell = undefined;
+				place.life = life;
+				return this.#ready(id, Number(parts), have, count);
+			}),
 			wasm_prog_resume: (id: number, sp: bigint): number => {
 				let file: number | undefined;
 				return answer(() => void (file = this.#resume(this.#places.get(id)!, Number(sp)))) ? 0 : file ? -file : 1;
@@ -532,12 +541,8 @@ export class ProgsHost {
 	 */
 	trapped(e: unknown, onEnd: (e: unknown) => void): boolean {
 		if (!this.#running.value) return false;
-		// It may have been leaving its stack, without room for its frames; and the next process gets this shell.
 		const shell = this.#places.get(this.#running.value as number)?.shell;
-		if (shell) {
-			(shell.common.__leaving as WebAssembly.Global).value = 0;
-			this.#sp = BigInt((shell.common.__stack_pointer as WebAssembly.Global).value);
-		}
+		if (shell) this.#sp = BigInt((shell.common.__stack_pointer as WebAssembly.Global).value);
 		this.#running.value = 0;
 		Atomics.store(this.#k, this.#word(this.#cpu, USER), 0);
 		this.#why = words(e);

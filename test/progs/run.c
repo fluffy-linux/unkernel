@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Guest side of test/progs.test.ts: init (PID 1), static aarch64 musl, built by the test. Each argument
+// is a line to run: a number, the user and group that runs it, and a program with its arguments. It
+// says for each "run: NUMBER: WHAT IT WROTE (its status)", then powers off.
+//
+// All run on CPU 0, one after the other, so that the memory of one is there for the next. The root
+// file system is made read-only first, as a distribution's packages are; /tmp stays writable, with
+// what the test put into /home.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void copy(const char *from, const char *to)
+{
+	char buf[4096];
+	int in = open(from, O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	ssize_t n;
+
+	while ((n = read(in, buf, sizeof buf)) > 0)
+		if (write(out, buf, n) != n)
+			break;
+	close(in);
+	close(out);
+}
+
+static void run(int number, char *line)
+{
+	char *argv[16], said[512];
+	int ends[2], status, n = 0;
+	size_t have = 0;
+	ssize_t got;
+	pid_t pid;
+
+	for (char *word = strtok(line, " "); word && n < 15; word = strtok(NULL, " "))
+		argv[n++] = word;
+	argv[n] = NULL;
+	if (n < 2 || pipe(ends))
+		return;
+	pid = fork();
+	if (!pid) {
+		dup2(ends[1], 1);
+		close(ends[0]);
+		close(ends[1]);
+		if (setgid(atoi(argv[0])) || setuid(atoi(argv[0])))
+			_exit(99);
+		execv(argv[1], argv + 1);
+		perror(argv[1]);
+		_exit(98);
+	}
+	close(ends[1]);
+	while (have < sizeof said - 1 && (got = read(ends[0], said + have, sizeof said - 1 - have)) > 0)
+		have += got;
+	said[have] = 0;
+	said[strcspn(said, "\n")] = 0;
+	close(ends[0]);
+	waitpid(pid, &status, 0);
+	if (WIFSIGNALED(status))
+		printf("run: %d: %s (signal %d)\n", number, said, WTERMSIG(status));
+	else
+		printf("run: %d: %s (%d)\n", number, said, WEXITSTATUS(status));
+}
+
+int main(int argc, char **argv)
+{
+	cpu_set_t one;
+
+	setvbuf(stdout, NULL, _IONBF, 0);
+	CPU_ZERO(&one);
+	CPU_SET(0, &one);
+	sched_setaffinity(0, sizeof one, &one);
+	mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
+	copy("/home/thief", "/tmp/thief");
+	copy("/home/forks", "/tmp/forks");
+	if (mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL))
+		perror("run: read-only root");
+	/* A file that has just changed could do so again: the kernel keeps nothing of it. */
+	sleep(3);
+	for (int i = 1; i < argc; i++)
+		run(i, argv[i]);
+	printf("run: done\n");
+	reboot(RB_POWER_OFF);
+	return 0;
+}

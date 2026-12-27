@@ -17,6 +17,8 @@
 // instances, serves the next one: to clear the memory takes a fifth of the time
 // that new memory takes, and if the next one has the same files in the same
 // places, as each start of a program has, its instances are there already.
+// But not if a user's own code ran there (`foreign`): that could have put
+// anything into the tables, and such a shell keeps only its memory.
 //
 // A file has two modules. The second is its last section, "resume": code that
 // builds a stack again from the frames that the program left in its memory
@@ -85,18 +87,22 @@ interface Pages {
 	copy(from: number, to: number): void;
 }
 
-interface Shell {
-	memory: WebAssembly.Memory;
+/** What a process's code is made of, and can change. */
+interface Code {
 	table: WebAssembly.Table;
 	/** The second modules'. */
 	resumes: WebAssembly.Table;
 	/** What all its files import. */
 	common: Record<string, unknown>;
 	shim: WebAssembly.Exports;
+	parts: Part[];
+}
+
+interface Shell extends Code {
+	memory: WebAssembly.Memory;
 	/** What clears the memory, and copies it from that of the parent that it was made for (prog-pages.wat). */
 	cleaner: Pages;
 	parent?: WebAssembly.Memory;
-	parts: Part[];
 	/** The first so many parts are the process's that has it now. The others are from the last one, for the case that this one wants the same. */
 	used: number;
 	/** The memory's size as the kernel knows it. What is behind that nobody has touched, and is zero. */
@@ -247,11 +253,7 @@ export class ProgHost {
 			wasm_prog_fork: (id: number, from: bigint): number => answer(() => this.#fork(this.#shells.get(id)!, Number(from)), Number),
 			wasm_prog_grow: (id: number, pages: bigint): number => answer(() => this.#grow(this.#shells.get(id)!, Number(pages)), Number),
 			wasm_prog_resume: (id: number, sp: bigint): number => answer(() => this.#resume(this.#shells.get(id)!, Number(sp)), () => 0),
-			wasm_prog_free: (id: number): void => {
-				if (this.#size(id) * PAGE > LARGE) return this.#drop(id);
-				this.#spare.add(id);
-				while (this.#spare.size > SPARE || [...this.#spare].reduce((n, id) => n + this.#size(id), 0) * PAGE > SPARE_BYTES) this.#drop(this.#spare.values().next().value!);
-			},
+			wasm_prog_free: (id: number, foreign: number): void => this.#free(id, foreign !== 0),
 			wasm_prog_why: (at: bigint, size: number): number => {
 				const room = this.#bytes(at, size);
 				room[new TextEncoder().encodeInto(this.#why, room.subarray(0, size - 1)).written] = 0;
@@ -303,10 +305,19 @@ export class ProgHost {
 		try {
 			begin(s);
 		} catch (e) {
-			this.#spare.add(id);
+			this.#free(id, true); // (nobody knows how far it came)
 			throw e;
 		}
 		return id;
+	}
+
+	/** Nobody has shell `id` any more. */
+	#free(id: number, foreign: boolean): void {
+		if (this.#size(id) * PAGE > LARGE) return this.#drop(id);
+		const s = this.#shells.get(id)!;
+		if (foreign) Object.assign(s, this.#code(id, s.memory));
+		this.#spare.add(id);
+		while (this.#spare.size > SPARE || [...this.#spare].reduce((n, id) => n + this.#size(id), 0) * PAGE > SPARE_BYTES) this.#drop(this.#spare.values().next().value!);
 	}
 
 	/** `get` takes so many bytes more; or an error. Before anybody has to do without, what was given up is collected, and then spare shells go; that takes a moment. */
@@ -345,6 +356,13 @@ export class ProgHost {
 			}
 		});
 		const id = free(this.#shells);
+		this.#shells.set(id, { memory, ...this.#code(id, memory), cleaner: this.#cleaner(memory, memory), used: 0, pages: 0 });
+		this.#clock!.set(id, memory);
+		return id;
+	}
+
+	/** Without instances yet. */
+	#code(id: number, memory: WebAssembly.Memory): Code {
 		const table = new WebAssembly.Table({ element: "anyfunc", initial: 1 }), resumes = new WebAssembly.Table({ element: "anyfunc", initial: 0 });
 		const sp = variable("i64"), tp = variable("i64"), leaving = variable("i32"), frame = variable("i32");
 		const shim = new WebAssembly.Instance(this.#shim, {
@@ -352,10 +370,8 @@ export class ProgHost {
 			program: { memory, functions: table, resumes, sp, tp, leaving, frame, self: constant("i32", id) },
 		} as WebAssembly.Imports).exports;
 		const common = { memory, __indirect_function_table: table, __stack_pointer: sp, __thread_pointer: tp, __leaving: leaving, __frame: frame, __resume_table: resumes, ...this.#tags };
-		this.#shells.set(id, { memory, table, resumes, common, shim, cleaner: this.#cleaner(memory, memory), parts: [], used: 0, pages: 0 });
 		ENTRIES.forEach((name, i) => this.#entry(id, i, shim[name]));
-		this.#clock!.set(id, memory);
-		return id;
+		return { table, resumes, common, shim, parts: [] };
 	}
 
 	#cleaner(to: WebAssembly.Memory, from: WebAssembly.Memory): Pages {
@@ -485,12 +501,8 @@ export class ProgHost {
 	 */
 	trapped(e: unknown, onEnd: (e: unknown) => void): boolean {
 		if (!this.#running.value) return false;
-		// It may have been leaving its stack, without room for its frames; and the next process gets this shell.
 		const shell = this.#shells.get(this.#running.value as number);
-		if (shell) {
-			(shell.common.__leaving as WebAssembly.Global).value = 0;
-			this.#sp = BigInt((shell.common.__stack_pointer as WebAssembly.Global).value);
-		}
+		if (shell) this.#sp = BigInt((shell.common.__stack_pointer as WebAssembly.Global).value);
 		this.#running.value = 0;
 		this.#why = words(e);
 		this.#signal = e instanceof WebAssembly.Exception ? SIGABRT : (SIGNALS.find(([about]) => about.test(this.#why))?.[1] ?? SIGILL);

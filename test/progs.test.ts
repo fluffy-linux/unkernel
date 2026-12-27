@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Programs that are WebAssembly modules (the kernel's arch/wasm/kernel/prog.c; js/core/prog.ts and
+// progs.ts): what one of them leaves behind is not the next one's, and none can end the machine.
+// The programs are test/progs/*.wat, assembled here with Binaryen's wasm-as and put into files as the
+// kernel wants them (binfmt_wasm.c); test/progs/run.c, an aarch64 program that zig builds, starts them.
+//
+//   UNKERNEL_TEST_KERNEL=vendor/build/kernel/vmlinux32.wasm node --test test/progs.test.ts
+//   UNKERNEL_TEST_CPUS=N   the machine's CPUs, with an SMP kernel (vendor/build/kernel-smp's; default 1)
+//   WASM_AS=path           wasm-as (default: vendor/toolchain/binaryen's)
+//   ZIG=path               zig for the guest's init (default: zig on PATH)
+import test, { after, before, describe } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { bundledKernelUrl, createKernel, type CreateKernelOptions } from "../js/node.ts";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : fileURLToPath(bundledKernelUrl);
+const cpus = Number(process.env.UNKERNEL_TEST_CPUS || 1);
+const wasmAs = process.env.WASM_AS ?? path.join(root, "vendor/toolchain/binaryen/bin/wasm-as");
+const noProgs = !readFileSync(kernel).includes("kw_prog_syscall") && `${kernel} runs no WebAssembly programs (CONFIG_BINFMT_WASM)`;
+
+/** What each program imports, and its ways to the kernel. */
+const PRELUDE = `
+  (type $one (func (param i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) (result i64)))
+  (import "linux" "syscall" (func $syscall (param i64 i64 i64 i64 i64 i64 i64) (result i64)))
+  (import "env" "memory" (memory 1 65536 shared))
+  (import "env" "__indirect_function_table" (table $functions 1 funcref))
+  (import "env" "__stack_pointer" (global $sp (mut i64)))
+  (import "env" "__leaving" (global $leaving (mut i32)))
+  (import "env" "__frame" (global $frame (mut i32)))
+  (import "env" "__memory_base" (global $data i64))
+  (import "env" "__table_base32" (global $table i32))
+  (table (export "kw_prog:refuel") 1 funcref)
+  (global (export "resume.places") i32 (i32.const 2))
+  (func $openat (param i64 i64 i64) (result i64)
+    (call $syscall (i64.const 56) (local.get 0) (local.get 1) (local.get 2) (i64.const 0) (i64.const 0) (i64.const 0)))
+  (func $write (param i64 i64 i64) (result i64)
+    (call $syscall (i64.const 64) (local.get 0) (local.get 1) (local.get 2) (i64.const 0) (i64.const 0) (i64.const 0)))
+  (func $clock_gettime (param i64 i64) (result i64)
+    (call $syscall (i64.const 113) (local.get 0) (local.get 1) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)))
+  (func $mmap (param i64 i64 i64 i64 i64) (result i64)
+    (call $syscall (i64.const 222) (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4) (i64.const 0)))
+  (func $instance (param i64 i64 i64) (result i64)
+    (call $syscall (i64.const 1000) (local.get 0) (local.get 1) (local.get 2) (i64.const 0) (i64.const 0) (i64.const 0)))
+  (func $say (param i64 i64)
+    (drop (call $write (i64.const 1) (local.get 0) (local.get 1))))
+  ;; To copy a program, and to end it, the kernel wants it to have left its stack: so whoever calls these has to return at once.
+  (func $leave
+    (global.set $frame (i32.wrap_i64 (global.get $sp)))
+    (global.set $leaving (i32.const 1)))
+  (func $fork
+    (drop (call $syscall (i64.const 220) (i64.const 17) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)))
+    (call $leave))
+  (func $exit (param i64)
+    (drop (call $syscall (i64.const 94) (local.get 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)))
+    (call $leave))
+  ;; Function number $1 of the process, with $0.
+  (func $function (param i64 i32) (result i64)
+    (call_indirect $functions (type $one) (local.get 0) ${"(i64.const 0) ".repeat(15)}(local.get 1)))
+`;
+
+/** A number as WebAssembly writes it, in `size` bytes. */
+const leb = (n: number, size: number) => Array.from({ length: size }, (_, i) => ((n >>> (7 * i)) & 127) | (i < size - 1 ? 128 : 0));
+const custom = (name: string, content: Uint8Array) => Buffer.concat([Buffer.from([0, ...leb(1 + name.length + content.length, 5), name.length]), Buffer.from(name), content]);
+
+/** test/progs/NAME.wat as a file for the kernel: an ELF file in the first section, with everything but the code; the module; and last "resume", a second module, which none of these programs needs. */
+function program(name: string, dir: string): Buffer {
+	const texts: Buffer[] = [];
+	let size = 0;
+	const wat = readFileSync(path.join(root, `test/progs/${name}.wat`), "utf8").replace("@prelude@", () => PRELUDE).replace(/\(@text@ "(.*?)"\)/g, (_, s: string) => {
+		const text = Buffer.from(JSON.parse(`"${s}"`) as string), at = size;
+		texts.push(text);
+		size += text.length;
+		return `(i64.add (global.get $data) (i64.const ${at})) (i64.const ${text.length})`;
+	});
+	const from = path.join(dir, `${name}.wat`), to = path.join(dir, `${name}.wasm`);
+	writeFileSync(from, wat);
+	const as = spawnSync(wasmAs, [from, "--enable-threads", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-reference-types", "-o", to], { encoding: "utf8" });
+	assert.equal(as.status, 0, `${name}.wat: ${as.error ?? as.stderr}`);
+	const segments: [type: number, address: bigint, file: number, memory: number][] = [[1, 0n, size, size], [1, 2n ** 32n, 0, 16], [0x6474e551, 0n, 0, 65536]];
+	const elf = Buffer.alloc(64 + 56 * segments.length);
+	elf.write("\x7fELF\x02\x01\x01", "latin1");
+	elf.writeUInt16LE(3, 16); // a shared object, for
+	elf.writeUInt16LE(183, 18); // AArch64
+	elf.writeUInt32LE(1, 20);
+	elf.writeBigUInt64LE(2n ** 32n, 24); // it begins with its first function
+	elf.writeBigUInt64LE(64n, 32);
+	elf.writeUInt16LE(64, 52);
+	elf.writeUInt16LE(56, 54);
+	elf.writeUInt16LE(segments.length, 56);
+	segments.forEach(([type, address, file, memory], i) => {
+		const at = 64 + 56 * i;
+		elf.writeUInt32LE(type, at);
+		elf.writeBigUInt64LE(BigInt(elf.length), at + 8);
+		elf.writeBigUInt64LE(address, at + 16);
+		elf.writeBigUInt64LE(BigInt(file), at + 32);
+		elf.writeBigUInt64LE(BigInt(memory), at + 40);
+	});
+	const module = readFileSync(to), magic = module.subarray(0, 8);
+	return Buffer.concat([magic, custom("linux.elf", Buffer.concat([elf, ...texts])), module.subarray(8), custom("resume", magic)]);
+}
+
+/** An initramfs (cpio, newc). */
+function cpio(files: [name: string, mode: number, content?: Uint8Array, device?: [number, number]][]): Uint8Array {
+	const parts: Uint8Array[] = [];
+	const put = (b: Uint8Array) => parts.push(b, new Uint8Array(-b.length & 3));
+	[...files, ["TRAILER!!!", 0] as const].forEach(([name, mode, content = new Uint8Array(), [major, minor] = [0, 0]], i) => {
+		const n = [i + 1, mode, 0, 0, 1, 0, content.length, 0, 0, major, minor, name.length + 1, 0].map((v) => v.toString(16).padStart(8, "0")).join("");
+		put(Buffer.from(`070701${n}${name}\0`));
+		put(content);
+	});
+	return Buffer.concat(parts);
+}
+
+describe("WebAssembly programs", { skip: noProgs }, () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "kw-progs-"));
+	let initrd: Uint8Array;
+
+	before(() => {
+		const cc = spawnSync(process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", path.join(dir, "run"), path.join(root, "test/progs/run.c")], { encoding: "utf8" });
+		assert.equal(cc.status, 0, `building run: ${cc.error ?? cc.stderr}`);
+		initrd = cpio([
+			["dev", 0o40755], ["dev/console", 0o20600, undefined, [5, 1]], ["tmp", 0o41777], ["home", 0o40755],
+			["run", 0o100755, readFileSync(path.join(dir, "run"))], ...["thief", "forks"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
+			...["plugins"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
+		]);
+	});
+	after(() => rmSync(dir, { recursive: true, force: true }));
+
+	/** What each line's program said (test/progs/run.c), and its status. */
+	async function run(lines: string[], opts: Partial<CreateKernelOptions> = {}): Promise<string[]> {
+		const vm = await createKernel({
+			kernel, cpus, initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, ...opts,
+		});
+		let text = "";
+		const decoder = new TextDecoder();
+		vm.onOutput((b) => { text += decoder.decode(b, { stream: true }); });
+		const end = await Promise.race([vm.exited, sleep(60000, undefined, { ref: false })]);
+		await vm.stop().catch(() => {});
+		text = text.replaceAll("\r", "");
+		assert.ok(end?.code === 0 && text.includes("run: done"), `the machine ended: ${JSON.stringify(end)}\n${text}`);
+		return lines.map((_, i) => new RegExp(`^run: ${i + 1}: (.*)$`, "m").exec(text)?.[1] ?? "nothing");
+	}
+
+	test("a program's functions are its own, whoever had its memory before", async () => {
+		assert.deepEqual(await run(["0 /plugins", "0 /plugins", "1000 /plugins /tmp/thief", "0 /plugins"]),
+			["its own function (0)", "its own function (0)", "stolen (0)", "its own function (0)"]);
+	});
+
+	test("nor are they a child's that was never finished", async () => {
+		assert.equal((await run(["1000 /plugins /tmp/thief /tmp/forks", "0 /plugins"]))[1], "its own function (0)");
+	});
+
+	test("no file's functions get the places of another's", async () => {
+		assert.deepEqual(await run(["1000 /plugins =/home/thief", "0 /plugins"]), ["no such plug-in (1)", "its own function (0)"]);
+	});
+});

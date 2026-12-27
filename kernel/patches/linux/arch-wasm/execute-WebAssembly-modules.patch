@@ -28,6 +28,9 @@ What is new against arm64's:
   that the host's clock sets, and calls kw_prog_poll ().
 - A trap is a signal.  The stack is gone by then, so a handler can say what
   has happened and exit, but not go back.
+- What a process leaves, its memory and its instances, serves the next one
+  with the same files.  But where code of a user's own ran, only the memory
+  does: such code could have put anything into the function table.
 
 uname () says wasm64 to these programs, and RLIMIT_STACK how deep their calls
 may go on the engine's stack.  A snapshot is refused while one runs.
@@ -37,23 +40,23 @@ For one CPU so far.  kernel/prog.c tells the whole story at its top.
  arch/wasm/Kconfig                   |  10 +
  arch/wasm/Makefile                  |   7 +-
  arch/wasm/include/asm/futex.h       |  66 ++-
- arch/wasm/include/asm/mmu.h         |   3 +
+ arch/wasm/include/asm/mmu.h         |   4 +
  arch/wasm/include/asm/mmu_context.h |  47 +-
  arch/wasm/include/asm/processor.h   |  12 +
  arch/wasm/include/asm/prog.h        |  96 ++++
- arch/wasm/include/asm/progs.h       | 150 ++++++
+ arch/wasm/include/asm/progs.h       | 156 ++++++
  arch/wasm/include/asm/uaccess.h     |  10 +-
  arch/wasm/kernel/Makefile           |   1 +
- arch/wasm/kernel/binfmt_wasm.c      | 710 ++++++++++++++++++++++++++++
+ arch/wasm/kernel/binfmt_wasm.c      | 734 ++++++++++++++++++++++++++++
  arch/wasm/kernel/entry.S            |  25 +
  arch/wasm/kernel/park.c             |  24 +
  arch/wasm/kernel/process.c          |  21 +-
- arch/wasm/kernel/prog.c             | 510 ++++++++++++++++++++
+ arch/wasm/kernel/prog.c             | 518 ++++++++++++++++++++
  arch/wasm/kernel/traps.c            |  92 +++-
  arch/wasm/mm/fault.c                |   6 +
  fs/proc/array.c                     |   3 +
  mm/gup.c                            |  13 +
- 19 files changed, 1778 insertions(+), 28 deletions(-)
+ 19 files changed, 1817 insertions(+), 28 deletions(-)
  create mode 100644 arch/wasm/include/asm/prog.h
  create mode 100644 arch/wasm/include/asm/progs.h
  create mode 100644 arch/wasm/kernel/binfmt_wasm.c
@@ -209,12 +212,13 @@ diff --git a/arch/wasm/include/asm/futex.h b/arch/wasm/include/asm/futex.h
 diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
 --- a/arch/wasm/include/asm/mmu.h
 +++ b/arch/wasm/include/asm/mmu.h
-@@ -5,6 +5,9 @@
+@@ -5,6 +5,10 @@
  
  typedef struct {
  	unsigned long sigpage;	/* user address of the rt_sigreturn trampoline */
 +#ifdef CONFIG_BINFMT_WASM
 +	int prog;		/* the WebAssembly program whose memory this is (asm/prog.h) */
++	bool prog_foreign;	/* code ran in it that the system does not come with (kw_prog_installed()) */
 +#endif
  } mm_context_t;
  
@@ -410,7 +414,7 @@ diff --git a/arch/wasm/include/asm/progs.h b/arch/wasm/include/asm/progs.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/progs.h
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,156 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * WebAssembly programs: what the files that run them (kernel/prog.c,
@@ -487,12 +491,18 @@ new file mode 100644
 +/* The memory of @prog is to have @pages pages, more than before. 0, or an error. */
 +int wasm_prog_grow(int prog, unsigned long pages)
 +	__prog_import(wasm_prog_grow);
-+/* The host forgets @prog. What is still on its tasks' stacks never runs again. */
-+void wasm_prog_free(int prog)
++/*
++ * The host forgets @prog. What is still on its tasks' stacks never runs again.
++ * The next process that begins with the same files may get its instances, but
++ * not if @foreign: code that a user brought could have put functions of its own
++ * in their table, for the next one to call.
++ */
++void wasm_prog_free(int prog, bool foreign)
 +	__prog_import(wasm_prog_free);
 +
 +/* kernel/binfmt_wasm.c */
 +int kw_prog_send(struct file *file, int number, loff_t pos, loff_t end);
++bool kw_prog_installed(struct file *file);
 +#endif /* CONFIG_BINFMT_WASM */
 +
 +/* kernel/process.c: another CPU for a program */
@@ -616,7 +626,7 @@ diff --git a/arch/wasm/kernel/binfmt_wasm.c b/arch/wasm/kernel/binfmt_wasm.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/binfmt_wasm.c
-@@ -0,0 +1,710 @@
+@@ -0,0 +1,734 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * WebAssembly programs (prog.c tells the whole story): their files, and their
@@ -711,6 +721,20 @@ new file mode 100644
 +	id->ctime = timespec64_to_ns(&st.ctime);
 +	ktime_get_real_ts64(&now);
 +	return timespec64_to_ns(&now) - id->ctime >= 2 * NSEC_PER_SEC;
++}
++
++/*
++ * Is @file the system's own, as root has installed it: in an image that nobody
++ * can write to, and that nobody else can have mounted? (Users may mount some
++ * filesystems in a namespace of their own, or with a server of their own.) Such
++ * code changes nothing but its process's memory, as the linker has made it so.
++ * Of other code nobody knows that.
++ */
++bool kw_prog_installed(struct file *file)
++{
++	struct super_block *sb = file_inode(file)->i_sb;
++
++	return sb_rdonly(sb) && sb->s_user_ns == &init_user_ns && !(sb->s_type->fs_flags & FS_USERNS_MOUNT);
 +}
 +
 +/* What @file has from @pos to @end (or to where it ends before that) to the host. */
@@ -935,11 +959,13 @@ new file mode 100644
 +}
 +
 +/*
-+ * instance (fd, memory, table): ld.so has read a file's data to @memory, and
-+ * wants its functions. The one system call that Linux has not. With @memory -1
-+ * it only makes the file's module ready, for the programs that will want it
-+ * (kwprogs, of the guest's tools): nothing is read if the host has it, and
-+ * ENOEXEC says that the file is no module.
++ * instance (fd, memory, -1): ld.so has read a file's data to @memory, and wants
++ * its functions. They get the places at the end of the process's table, never
++ * others: those of another file could go to the next process with that file's
++ * instance. The one system call that Linux has not. With @memory -1 it only
++ * makes the file's module ready, for the programs that will want it (kwprogs,
++ * of the guest's tools): nothing is read if the host has it, and ENOEXEC says
++ * that the file is no module.
 + */
 +#define KW_NR_INSTANCE	1000
 +static long kw_prog_instance_fd(int fd, unsigned long memory, long table)
@@ -960,9 +986,15 @@ new file mode 100644
 +			wasm_prog_close(number);
 +		return ret;
 +	}
++	if (table != -1)
++		return -EINVAL;
 +	ret = kw_prog_open(fd_file(f), &im);
-+	if (!ret)
-+		ret = kw_prog_told(im.file, wasm_prog_instance(kw_prog(current->mm), im.number, memory, table, im.functions));
++	if (!ret) {
++		/* (Before: even an instance that fails can have changed the table.) */
++		if (!kw_prog_installed(im.file))
++			WRITE_ONCE(current->mm->context.prog_foreign, true);
++		ret = kw_prog_told(im.file, wasm_prog_instance(kw_prog(current->mm), im.number, memory, -1, im.functions));
++	}
 +	kw_prog_close(&im);
 +	return ret;
 +}
@@ -1077,6 +1109,7 @@ new file mode 100644
 +	if (prog < 0)
 +		return prog;
 +	mm->context.prog = prog;
++	mm->context.prog_foreign = READ_ONCE(oldmm->context.prog_foreign);
 +	kw_prog_count(mm, mm->brk);
 +	return 0;
 +}
@@ -1085,7 +1118,7 @@ new file mode 100644
 +{
 +	if (!kw_prog(mm))
 +		return;
-+	wasm_prog_free(kw_prog(mm));
++	wasm_prog_free(kw_prog(mm), mm->context.prog_foreign);
 +	mm->context.prog = 0;
 +	kw_prog_count(mm, -mm->brk);
 +}
@@ -1274,6 +1307,7 @@ new file mode 100644
 +		goto out;
 +	/* From here on it goes with the mm, whatever happens. */
 +	bprm->mm->context.prog = prog;
++	bprm->mm->context.prog_foreign = !kw_prog_installed(program.file) || (interpreter && !kw_prog_installed(interpreter));
 +	kw_prog_extend(bprm->mm, size);
 +
 +	/* Places in the table: none has number 0, which is NULL. */
@@ -1487,7 +1521,7 @@ diff --git a/arch/wasm/kernel/prog.c b/arch/wasm/kernel/prog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/prog.c
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,518 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Programs that are WebAssembly modules, beside arm64's ELF files. kwemu runs
@@ -1556,6 +1590,14 @@ new file mode 100644
 + * do_exit() on top of its frames, and the task's last switch lets the host drop
 + * the stack. A trap in the program takes the stack with it: the host then calls
 + * kw_prog_fault() on a fresh one, in the name of the same task.
++ *
++ * What it leaves. Its memory and its instances serve the next process that
++ * begins with the same files, whoever's that is: to make them takes ten times
++ * as long as all else in a fork. So nothing of the one may reach the other. The
++ * memory is cleared. The function table is as those files have made it, if
++ * nobody wrote to it since; and the system's files (kw_prog_installed()) have no
++ * instruction that does. Of a file that a user brings nobody knows that: where
++ * such code ran, only the memory is used again.
 + */
 +
 +#include <linux/entry-common.h>

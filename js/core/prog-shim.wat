@@ -50,6 +50,8 @@
     (local $n i32)
     (global.set $sp (local.get $at))
     (global.set $tp (local.get $t))
+    ;; (Whoever had this last may have trapped while it left its stack.)
+    (global.set $leaving (i32.const 0))
     (i32.store $p (i32.const 16) (i32.const 0))
     (global.set $running (global.get $self))
     (if (i64.eqz (local.get $pc))
