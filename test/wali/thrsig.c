@@ -75,14 +75,15 @@ int main(void) {
 			pthread_t u;
 			void *q;
 			stop = 0;
-			if (pthread_create(&t, 0, block, 0) || pthread_create(&u, 0, loop, 0)) _exit(1);
+			if (pipe(p) || pthread_create(&t, 0, block, 0) || pthread_create(&u, 0, loop, 0)) _exit(1);
 			usleep(20000);
 			if (setgid(1000) || setuid(1000) || getuid() != 1000 || getgid() != 1000 || setuid(0) != -1) _exit(2);
 			stop = 1;
 			if (write(p[1], "x", 1) != 1 || pthread_join(t, &r) || pthread_join(u, &q)) _exit(3);
 			_exit((long)r == 1000 && (long)q == 1000 ? 5 : 4);
 		}
-		CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 5);
+		CHECK(waitpid(c, &st, 0) == c);
+		if (st != 5 << 8) STEP("FAIL status %x", st);
 	}
 	STEP("setuid with threads that wait and compute");
 	unlink("/tmp/wali-ff");
