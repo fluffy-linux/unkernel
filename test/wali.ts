@@ -125,6 +125,7 @@ try {
 		if (unwinds) await pass("thrsig");
 	}
 	// T5: signals. T6: processes.
+	if (!messages) await pass("loops", unwinds ? "" : "nofork");
 	await pass("siginfo");
 	await check("a signal's default action", "/root/w/siginfo.wasm die; echo $?", { stdout: /143\n$/ }, ["siginfo.wasm"]);
 	await pass("more", [messages && "nothread", !unwinds && "nofork nojmp"].filter(Boolean).join(" "));

@@ -1283,7 +1283,9 @@ parts that are easy to get wrong.
   (`Program.fork()`). A mapping of a file, or a shared one, is a copy of a real
   one that kwwasi has (`R_MMAP`), brought together in `#sync()` by the bytes that
   differ from `shadow`; never by pages, or by a descriptor the program could
-  replace. Mapping changes hold `#mm()`'s lock across their requests. Check: `test/wali.ts` (its top: how to build the programs).
+  replace. Mapping changes hold `#mm()`'s lock across their requests. Signals belong
+  to a thread (kwwasi's `t_pending`), and `loopChecks()` rewrites the code section
+  so that loops look for them (after Asyncify, no index of the module changes). Check: `test/wali.ts` (its top: how to build the programs).
 - `serveWasiPrograms(vsock, { imports: { NAME: URL } })`: import modules of
   the embedder's own. The URL is of an ES module whose default export
   (`WasiImportFactory`) gets the program's name, tid and memory and returns
