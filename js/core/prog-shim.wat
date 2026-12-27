@@ -193,6 +193,13 @@
     (local.set $at (call $say (local.get $at) (i32.const 1184) (i32.const 62)))
     (drop (call $sys (i64.const 64) (i64.const 2) (call $at_va (i32.const 20480)) (i64.extend_i32_u (local.get $at)) (i64.const 0))))
 
+  ;; $n without the slashes that the first $n bytes of the path at $base end in, but at least $min.
+  (func $trim (param $base i32) (param $n i32) (param $min i32) (result i32)
+    (loop $next
+      (if (i32.and (i32.gt_u (local.get $n) (local.get $min)) (i32.eq (call $byte (local.get $base) (i32.sub (local.get $n) (i32.const 1))) (i32.const 47)))
+        (then (local.set $n (i32.sub (local.get $n) (i32.const 1))) (br $next))))
+    (local.get $n))
+
   ;; kwwasi.c's resolve(), for a path of $n bytes at $base on the preopened
   ;; directory: is it the root's (1) or the cwd's (0)? $creating: it names a new entry.
   (func $resolve (param $base i32) (param $n i32) (param $creating i32) (result i32)
@@ -216,13 +223,7 @@
     (local.set $c (call $exists (local.get $base) (local.get $x) (i32.const 0)))
     (local.set $r (call $exists (local.get $base) (local.get $x) (i32.const 1)))
     (if (i32.eqz (i32.or (local.get $c) (local.get $r))) (then (return (i32.const 0))))
-    ;; Without trailing slashes.
-    (block $trimmed
-      (loop $next
-        (br_if $trimmed (i32.le_u (local.get $n) (local.get $x)))
-        (br_if $trimmed (i32.ne (call $byte (local.get $base) (i32.sub (local.get $n) (i32.const 1))) (i32.const 47)))
-        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
-        (br $next)))
+    (local.set $n (call $trim (local.get $base) (local.get $n) (local.get $x)))
     (if (i32.ne (local.get $c) (local.get $r))
       (then
         (local.set $root (local.get $r))
@@ -242,12 +243,7 @@
                 (br_if $name (i32.eq (call $byte (local.get $base) (i32.sub (local.get $d) (i32.const 1))) (i32.const 47)))
                 (local.set $d (i32.sub (local.get $d) (i32.const 1)))
                 (br $next)))
-            (block $slash
-              (loop $next
-                (br_if $slash (i32.le_u (local.get $d) (local.get $x)))
-                (br_if $slash (i32.ne (call $byte (local.get $base) (i32.sub (local.get $d) (i32.const 1))) (i32.const 47)))
-                (local.set $d (i32.sub (local.get $d) (i32.const 1)))
-                (br $next)))
+            (local.set $d (call $trim (local.get $base) (local.get $d) (local.get $x)))
             (local.set $c (call $exists (local.get $base) (local.get $d) (i32.const 0)))
             (local.set $r (call $exists (local.get $base) (local.get $d) (i32.const 1)))))
         (local.set $root (if (result i32) (i32.ne (local.get $c) (local.get $r))
@@ -533,18 +529,14 @@
 
   ;; ---- stat
 
-  ;; The WASI file type of a Linux d_type (a mode's type is one, 12 bits up).
+  ;; The WASI file type of a Linux d_type (a mode's type is one, 12 bits up): 2 a character device,
+  ;; 4 a directory, 6 a block device, 8 a regular file, 10 a symbolic link, 12 a socket.
+  (data (memory $own) (i32.const 256) "\00\00\02\00\03\00\01\00\04\00\07\00\06\00\00\00")
   (func $type_of (param $dt i32) (result i32)
-    (if (i32.eq (local.get $dt) (i32.const 8)) (then (return (i32.const 4))))
-    (if (i32.eq (local.get $dt) (i32.const 4)) (then (return (i32.const 3))))
-    (if (i32.eq (local.get $dt) (i32.const 10)) (then (return (i32.const 7))))
-    (if (i32.eq (local.get $dt) (i32.const 2)) (then (return (i32.const 2))))
-    (if (i32.eq (local.get $dt) (i32.const 6)) (then (return (i32.const 1))))
-    (if (i32.eq (local.get $dt) (i32.const 12)) (then (return (i32.const 6))))
-    (i32.const 0))
+    (i32.load8_u $own offset=256 (i32.and (local.get $dt) (i32.const 15))))
   ;; Of the struct stat at $ST.
   (func $filetype (result i32)
-    (call $type_of (i32.and (i32.shr_u (i32.load $k offset=16400 (global.get $pa)) (i32.const 12)) (i32.const 15))))
+    (call $type_of (i32.shr_u (i32.load $k offset=16400 (global.get $pa)) (i32.const 12))))
 
   (func $ns (param $at i32) (result i64)
     (i64.add (i64.mul (i64.load $k (local.get $at)) (i64.const 1000000000)) (i64.load $k offset=8 (local.get $at))))
