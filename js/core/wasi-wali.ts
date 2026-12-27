@@ -628,7 +628,7 @@ class ThreadExit {}
 /** A page's state (one byte each): mapped, written since it was last zero, and its protection. */
 const P_USED = 1, P_DIRTY = 2, P_PROT = 2 /* the shift of PROT_READ 1, WRITE 2, EXEC 4 */;
 /** The state buffer: Int32 words, then the file mappings, the signal actions and the pages. */
-const S_LOCK = 0, S_BASE = 1, S_HINT = 2, S_CAUGHT = 3, S_LIVE = 4, S_MAIN_GONE = 5, S_MM = 6, S_SHARED = 7, S_FLAGS = 8;
+const S_LOCK = 0, S_BASE = 1, S_HINT = 2, S_CAUGHT = 3, S_LIVE = 4, S_MAIN_GONE = 5, S_MM = 6, S_SHARED = 7, S_FLAGS = 8, S_END = 9;
 const MAPS_AT = 256, MAPS = 512, MAP_WORDS = 8, ACTIONS_AT = MAPS_AT + MAPS * MAP_WORDS * 4, ACTION_WORDS = 8, PAGES_AT = 0x8000;
 const PAGES = 1 << 20;
 
@@ -659,7 +659,7 @@ class Arena {
 		this.#memory = memory;
 		this.#max = Math.min(max * 16, PAGES);
 		this.#blocks = !(state instanceof ArrayBuffer);
-		if (!this.words[S_BASE]) this.words[S_BASE] = this.words[S_HINT] = memory.buffer.byteLength / PAGE;
+		if (!this.words[S_BASE]) this.words[S_BASE] = this.words[S_HINT] = this.words[S_END] = memory.buffer.byteLength / PAGE;
 	}
 	get base(): number {
 		return this.words[S_BASE]!;
@@ -676,6 +676,8 @@ class Arena {
 	/** Held by a thread that changes mappings, across its requests to kwwasi. */
 	lockMaps(): void {
 		while (Atomics.compareExchange(this.words, S_MM, 0, 1)) if (this.#blocks) Atomics.wait(this.words, S_MM, 1, 1);
+		// Mappings that another thread made may be past the end of this one's buffer.
+		if (this.#blocks) this.lock(() => this.#grow(0));
 	}
 	unlockMaps(): void {
 		Atomics.store(this.words, S_MM, 0);
@@ -684,24 +686,32 @@ class Arena {
 	#u8(): Uint8Array {
 		return new Uint8Array(this.#memory.buffer);
 	}
-	/** Have the memory reach page `end`. */
-	#reach(end: number): boolean {
-		const have = this.#memory.buffer.byteLength / PAGE;
-		if (end <= have) return true;
-		if (end > this.#max) return false;
+	/**
+	 * Grow the memory by `n` pages of 64 KiB (0: only look). Its size is what
+	 * grow() says: when another thread grew it, this one's `buffer` may still be
+	 * the old, shorter one, until a grow() here. What was grown since the last
+	 * time, but not here (S_END), the program grew itself: those pages are its own.
+	 */
+	#grow(n: number): boolean {
 		try {
-			const at = this.#memory.grow(Math.ceil((end - have) / 16)) * 16;
-			// The program grew it itself meanwhile: those pages are its own.
-			for (let p = have; p < at; p++) this.#pages[p]! = P_USED | 7 << P_PROT;
+			const at = this.#memory.grow(n) * 16;
+			for (let p = this.words[S_END]!; p < at; p++) this.#pages[p]! = P_USED | 7 << P_PROT;
+			this.words[S_END] = at + n * 16;
 			return true;
 		} catch {
 			return false;
 		}
 	}
+	/** Have the memory reach page `end`. */
+	#reach(end: number): boolean {
+		const more = end - this.words[S_END]!;
+		return more <= 0 || (end <= this.#max && this.#grow(Math.ceil(more / 16)));
+	}
 	/** Take `n` pages (at page `at`: exactly there, with `free` only if they are), zeroed; the first, or -1. */
 	take(n: number, prot: number, at?: number, free = false): number {
 		return this.lock(() => {
 			const pages = this.#pages;
+			this.#grow(0);
 			if (at === undefined) {
 				let run = 0, p = this.words[S_HINT]!;
 				let first = -1;
@@ -1100,7 +1110,9 @@ class Wali {
 			if (Atomics.compareExchange(w, S_FLAGS, 0, page)) this.#arena.free(page, 1);
 		}
 		// Pairs: the word, and whether it is a thread's.
-		const at = w[S_FLAGS]! * PAGE, words = new Int32Array(this.#h.memory.buffer as ArrayBuffer, at, PAGE / 4);
+		const at = w[S_FLAGS]! * PAGE;
+		if (!this.#arena.ok(at, PAGE, true)) return;
+		const words = new Int32Array(this.#h.memory.buffer as ArrayBuffer, at, PAGE / 4);
 		let i = 0;
 		while (i < words.length && Atomics.compareExchange(words, i + 1, 0, 1)) i += 2;
 		if (i >= words.length) return;

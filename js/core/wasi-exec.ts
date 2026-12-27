@@ -905,6 +905,8 @@ class Link {
 				if (this.#ctl) {
 					Atomics.store(this.#ctl, CH_SIGNAL, 1);
 					const flag = Atomics.load(this.#ctl, CH_FLAG) >>> 2;
+					// (grow(0): one that the program has grown may still have its old buffer here.)
+					if (flag && this.memory && flag * 4 >= this.memory.buffer.byteLength) this.memory.grow(0);
 					if (flag && this.memory) Atomics.store(new Int32Array(this.memory.buffer), flag, 1);
 				} else this.signal = true;
 				continue;
