@@ -82,11 +82,11 @@ for (const { worker, cpus, name } of modes) {
 			row.push("-");
 			continue;
 		}
-		const { out, code } = await new Promise<{ out: string; code: number | null }>((resolve) => {
+		const { out, code } = await new Promise<{ out: string; code: number | string | null }>((resolve) => {
 			const p = spawn(process.execPath, [...suites[suite]!, ...(worker ? ["--worker"] : [])], { cwd: root, env: { ...process.env, UNKERNEL_TEST_CPUS: String(cpus) }, timeout: 1800000 });
 			let out = "";
 			for (const s of [p.stdout, p.stderr]) s.setEncoding("utf8").on("data", (d: string) => (out += d));
-			p.on("close", (code) => resolve({ out, code }));
+			p.on("close", (code, signal) => resolve({ out, code: code ?? signal }));
 		});
 		const count = (what: string) => out.match(new RegExp(`^${what}\\b`, "gm"))?.length ?? 0;
 		const cell = `${count("ok")} ok, ${count("FAIL")} failed, ${count("skip")} skipped${code ? ` (exit ${code})` : ""}`;
