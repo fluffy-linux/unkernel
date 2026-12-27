@@ -1471,8 +1471,8 @@ class Rewriter {
 		this.typed = true;
 	}
 
-	/** One body, its size included, from `p`; returns its end. */
-	#body(p: number, index: number): number {
+	/** One body, its size included, from `p`; returns its end. Yields among its edits. */
+	*#body(p: number, index: number): Generator<void, number> {
 		const { b, s } = this, out = this.out = this.code.next(), hints = this.hints.next();
 		const [code, limit] = this.#locals(p, index), { locals } = this;
 		this.leaves = this.pays[index] ? REST : this.rest![index]!;
@@ -1501,6 +1501,7 @@ class Rewriter {
 			const v = s.value[i]!, kind = s.kind[i]!;
 			out.copy(b, from, s.at[i]!);
 			from = s.end[i]!;
+			if (this.#due(from)) yield;
 			out.room(48);
 			if (kind <= Edit.TakeInner /* the first four */) this.#payNow(at, v, kind >= Edit.PayInner, kind === Edit.Pay || kind === Edit.PayInner);
 			else if (kind === Edit.Leave || kind === Edit.MayLeave || kind === Edit.LeaveIf) {
@@ -1608,7 +1609,7 @@ class Rewriter {
 		yield* this.#weigh(code);
 		let p = code.body;
 		for (let i = 0; i < code.count; i++) {
-			p = this.#body(p, i);
+			p = yield* this.#body(p, i);
 			if (this.#due(p)) yield;
 		}
 		const helpers = this.code.next();
