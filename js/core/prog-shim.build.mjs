@@ -42,12 +42,27 @@ const EXPORTS = `args_sizes_get args_get environ_sizes_get environ_get fd_presta
 	fd_readdir clock_time_get clock_res_get poll_oneoff poll_oneoff0 random_get proc_exit proc_raise sched_yield
 	sock_accept sock_recv sock_send sock_shutdown poll`.split(/\s+/);
 const shimText = readFileSync(path.join(here, "prog-shim.wat"), "utf8");
-const exportsText = EXPORTS.map((name, slot) => {
+/** Its type, whether it has a result, and its parameters as arguments. */
+function signature(name) {
 	const sig = new RegExp(`\\(func \\$${name}((?:\\s*\\((?:param|result) [^)]*\\))*)`).exec(shimText);
 	if (!sig) throw new Error(`prog-shim.wat has no $${name}`);
 	const types = (what) => [...sig[1].matchAll(/\((param|result) ([^)]*)\)/g)].filter((m) => m[1] === what).map((m) => m[2].split(" ").at(-1));
 	const type = [...types("param").map((t) => `(param ${t})`), ...types("result").map((t) => `(result ${t})`)].join(" ");
-	return `(func (export "${name}") ${type} (call_indirect $t ${type} ${types("param").map((_, i) => `(local.get ${i})`).join(" ")} (i32.const ${slot})))`;
+	return { type, result: types("result").length > 0, args: types("param").map((_, i) => `(local.get ${i})`).join(" ") };
+}
+const exportsText = EXPORTS.map((name, slot) => {
+	const { type, args } = signature(name);
+	return `(func (export "${name}") ${type} (call_indirect $t ${type} ${args} (i32.const ${slot})))`;
+}).join("\n");
+
+// prog-hop-shim.wat: those that do not use $k, and the others behind its gate. "poll" is not in it.
+const UNGATED = "args_sizes_get environ_sizes_get fd_prestat_get fd_prestat_dir_name fd_advise fd_fdstat_set_rights proc_raise".split(" ");
+const gated = (name) => name !== "poll" && !UNGATED.includes(name);
+const gatedText = EXPORTS.filter(gated).map((name) => {
+	const { type, result, args } = signature(name), call = `(call $${name} ${args})`;
+	return `(func $gated_${name} ${type} ${result ? "(local $r i32)" : ""}
+    (try (do (call $enter) ${result ? `(local.set $r ${call})` : call} (call $leave)) (catch_all (global.set $broken (i32.const 1)) (unreachable)))
+    ${result ? "(local.get $r)" : ""})`;
 }).join("\n");
 
 // prog-hop-shim.wat's $wasi_errno: a Linux errno's WASI one, 8 of them in an i64.
@@ -61,9 +76,9 @@ const errnos = `(func $wasi_errno (param $e i32) (result i32)
 const dir = mkdtempSync(path.join(tmpdir(), "prog-shim-"));
 function assemble(name) {
 	const wat = readFileSync(path.join(here, name), "utf8").replace(";;@room@", room).replaceAll("@DEPTH@", String(ROOM_DEPTH - 1))
-		.replace(";;@exports@", exportsText).replaceAll("@SLOTS@", String(EXPORTS.length)).replace(";;@errnos@", errnos)
+		.replace(";;@exports@", exportsText).replaceAll("@SLOTS@", String(EXPORTS.length)).replace(";;@errnos@", errnos).replace(";;@gated@", gatedText)
 		// The hop shim's program does not poll: that slot, the last, stays empty.
-		.replace("@ELEM@", EXPORTS.filter((n) => name !== "prog-hop-shim.wat" || n !== "poll").map((n) => "$" + n).join(" "));
+		.replace("@ELEM@", (name === "prog-hop-shim.wat" ? EXPORTS.filter((n) => n !== "poll").map((n) => (gated(n) ? "$gated_" : "$") + n) : EXPORTS.map((n) => "$" + n)).join(" "));
 	writeFileSync(path.join(dir, "in.wat"), wat);
 	execFileSync(wasmAs, [path.join(dir, "in.wat"), "--enable-simd", "--enable-mutable-globals", "--enable-bulk-memory",
 		"--enable-multimemory", "--enable-exception-handling", "--enable-reference-types", "--enable-threads", "-o", path.join(dir, "out.wasm")]);

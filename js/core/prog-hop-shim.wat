@@ -25,14 +25,21 @@
 ;; which ends the program. Addresses in $k never reach a system call: those
 ;; take $va's.
 ;;
-;; $k is a copy of the kernel's window: a call names what of it the kernel is
-;; to read ($in0, $in1) and what it writes ($out0, $out1), just before $sys,
-;; which forgets them. A range too few is a call that sees old bytes. $at names
-;; its path's.
+;; With one CPU $k is a copy of the kernel's window: a call names what of it
+;; the kernel is to read ($in0, $in1) and what it writes ($out0, $out1), just
+;; before $sys, which forgets them. A range too few is a call that sees old
+;; bytes. $at names its path's.
+;;
+;; On SMP $k is the kernel's own memory, whose window and channel may be
+;; something else's once the program is to end, before its thread is gone. So
+;; what uses $k does it inside a gate: whatever the program imports that does
+;; calls $enter first and $leave at last (prog-shim.build.mjs), and $hop is
+;; outside while it waits, and for good after the last call.
 ;;
 ;; Every call goes through $sys. $hop does not return before the answer is
-;; there; an exception out of it (the engine's stack ended in it) becomes a
-;; trap, which the program cannot catch: a call may be half posted.
+;; there. An exception in here (the engine's stack ended, or the gate is
+;; closed) becomes a trap, which the program cannot catch: a call may be half
+;; posted, and the gate open.
 ;;
 ;; The window's layout, as offsets from $pa and $va:
 ;;      0  a path: "/", the program's bytes and a NUL, so that at 0 it is taken
@@ -45,6 +52,8 @@
   (import "prog" "memory" (memory $p 0))
   ;; Post the call in the channel and wait for its answer; or (1) do not wait: it is the last one.
   (import "hop" "hop" (func $hop (param i32)))
+  (import "hop" "enter" (func $enter))
+  (import "hop" "leave" (func $leave))
   ;; The program's CPU time (ns), given its task's.
   (import "hop" "cpu" (func $cpu (param f64) (result f64)))
   (import "tramp" "table" (table $t @SLOTS@ funcref))
@@ -75,7 +84,7 @@
   ;; What descriptors 0 to 31 and 32 to 63 are, 2 bits each: 0 not known, 1 a regular file, 2 a socket, 3 else.
   (global $kinds (mut i64) (i64.const 0))
   (global $kinds32 (mut i64) (i64.const 0))
-  ;; 1: the engine's stack ended in $hop.
+  ;; 1: an exception came out of here.
   (global $broken (export "broken") (mut i32) (i32.const 0))
   ;; $at's second result: the directory and the path for the system call.
   (global $dir (mut i64) (i64.const 0))
@@ -108,7 +117,9 @@
     (i64.store $k offset=24 (global.get $call) (local.get $a2))
     (i64.store $k offset=32 (global.get $call) (local.get $a3))
     (i64.store $k offset=40 (global.get $call) (local.get $a4))
-    (try (do (call $hop (i64.eq (local.get $nr) (i64.const 94)))) (catch_all (global.set $broken (i32.const 1)) (unreachable)))
+    (call $hop (i64.eq (local.get $nr) (i64.const 94)))
+    ;; After the last call $k is not to be touched.
+    (if (i64.eq (local.get $nr) (i64.const 94)) (then (unreachable)))
     (call $in0 (i32.const 0) (i32.const 0))
     (call $in1 (i32.const 0) (i32.const 0))
     (call $out0 (i32.const 0) (i32.const 0))
@@ -1017,6 +1028,9 @@
   (func $sock_shutdown (param $fd i32) (param $how i32) (result i32)
     (if (i32.gt_u (i32.sub (local.get $how) (i32.const 1)) (i32.const 2)) (then (return (i32.const 28))))
     (call $do (i64.const 210) (call $fd64 (local.get $fd)) (i64.extend_i32_u (i32.sub (local.get $how) (i32.const 1))) (i64.const 0) (i64.const 0)))
+
+  ;; What the program calls: the functions above, those that use $k inside the gate.
+  ;;@gated@
 
   ;; In the order of the trampoline's table (prog-shim.build.mjs).
   (elem (table $t) (i32.const 0) func @ELEM@)

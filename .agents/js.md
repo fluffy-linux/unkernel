@@ -1358,16 +1358,18 @@ parts that are easy to get wrong.
   so kwwasi's own descriptors are gone in the program; descriptor 3 and
   KWWASI_TCPLISTEN's, close-on-exec for a spawned child's sake, are not so
   during RUN (`keep_open()`).
-- `KWWASI_RUN=serve` (for tests; inline and in worker mode, with one CPU;
-  not yet run in a browser; `serve-only`: as `direct-only`) runs the
+- `KWWASI_RUN=serve` (for tests; inline and in worker mode, with one CPU
+  or several; not yet run in a browser; `serve-only`: as `direct-only`) runs the
   program, compiled as it is, in a worker of the host, while its guest
   process does its system calls in the kernel (KWPROG_IOC_SERVE). The worker
   is started by the kernel's thread (`Platform.spawnWasi`), so in worker mode
   it is a nested one of the kernel worker, and no call passes the owner's
   thread. It has a copy of the shim, `prog-hop-shim.wat`, that posts each
-  call in a small shared memory (`prog-worker.ts`, where its layout is); the kernel's
+  call in a small shared memory (`prog-worker.ts`, where its layout is). With one CPU the kernel's
   thread hears a bell, a shared word, when the kernel reads its clock or is
-  idle, and copies what the call names of the window (`prog-serve.ts`). A
+  idle, and copies what the call names of the window (`prog-serve.ts`); with
+  several the worker has the kernel's memory and nothing is copied twice
+  (kernel/smp.md, Programs in workers). A
   new call in that shim must name what the kernel reads and writes (`$in0`,
   `$out0`, ...) right before `$sys`. The guest process is as any other
   between two calls and in them (signals, stops, a tracer, restarts); its

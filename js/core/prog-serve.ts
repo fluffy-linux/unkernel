@@ -3,17 +3,23 @@
 // The kernel's side of WebAssembly programs that run in workers and whose
 // system calls their task in the guest does (KWPROG_IOC_SERVE; kernel:
 // arch/wasm/kernel/kwprog.c; the worker's side and the layout of the memory
-// between the two: prog-worker.ts). It is where the kernel runs (one CPU, no
-// shared memory): prog.ts has the modules, this has the workers.
+// between the two: prog-worker.ts). It is in the thread of the kernel, of CPU
+// 0's on SMP: prog.ts has the modules, this has the workers.
 //
-// What the two say to each other: a worker counts the machine's bell up when
+// What the two say to each other with one CPU: a worker counts the machine's bell up when
 // its program started, failed or has a system call. The kernel's thread looks
 // at the bell when the kernel reads its clock and when it is idle (hear() and
 // listen(), wasi.ts), and raises WASM_IRQ_PROG_CALL; the kernel then asks for
 // the state of each program whose task sleeps (wasm_prog_ready()).
+//
+// On SMP the workers have the kernel's memory and talk to it by themselves.
+// Here they are started and ended, the latter only outside their gate
+// (Served.gate), and a dead one's part is played. The channel and the window
+// are the kernel's until wasm_prog_end() returned 0, which runs in this thread
+// too, so nothing here uses them later.
 // Universal: no node: imports, no DOM.
 
-import { ANSWER_BYTES, type DirectStart, CALL, EXITED, lastWords, LINKED, NR_exit_group, NR_write, RANGES, REP, REQ, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
+import { ANSWER_BYTES, type DirectStart, CALL, DEAD, EXITED, IN, lastWords, LINKED, NR_exit_group, NR_write, OUT, RANGES, REP, REQ, result, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
 import { type Compiled, type ProgramWorker, wasiSharedChannelAvailable, WorkerPool } from "./wasi-exec.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 
@@ -29,15 +35,17 @@ const IDLE_WORKERS = 2;
 
 interface Served {
 	worker: ProgramWorker;
-	/** The channel and the window's copy, as the shared memory, words and bytes. */
-	memory: WebAssembly.Memory;
+	/** The channel, and where in its memory it is. */
 	ctl: Int32Array;
-	/** The shim's part of the window: here, in the kernel, and its length. */
+	channel: number;
+	/** SMP: the worker's gate (prog-worker.ts, OUT). */
+	gate?: Int32Array;
+	/** The shim's part of the window: in the channel's memory, in the kernel, and its length. */
 	at: number;
 	pa: number;
 	va: bigint;
 	len: number;
-	/** struct kw_prog_call_regs in the kernel. */
+	/** One CPU: struct kw_prog_call_regs in the kernel. */
 	call: number;
 	/** argv[0], for messages. */
 	name: string;
@@ -121,7 +129,8 @@ export class ProgServer {
 
 	imports(): Record<string, unknown> {
 		return {
-			wasm_prog_start: (id: number, pa: bigint, va: bigint, len: number, call: bigint): number => this.#start(id, Number(pa), va, len, Number(call)),
+			wasm_prog_start: (id: number, pa: bigint, va: bigint, len: number, call: bigint): number => this.#start(id, Number(pa), va, len, Number(call), false),
+			wasm_prog_start_shared: (id: number, pa: bigint, va: bigint, len: number, channel: bigint): number => this.#start(id, Number(pa), va, len, Number(channel), true),
 			wasm_prog_ready: (id: number): number => {
 				const s = this.#served.get(id);
 				if (!s) return ESTALE; // a restored snapshot's
@@ -153,24 +162,26 @@ export class ProgServer {
 				if (Atomics.load(s.ctl, STATE >> 2) === EXITED) s.refused = true;
 				Atomics.store(s.ctl, REP >> 2, Atomics.load(s.ctl, REQ >> 2));
 				Atomics.notify(s.ctl, REP >> 2);
-				if (s.words) {
-					const n = Number(new BigInt64Array(s.ctl.buffer, CALL, 8)[7]);
-					if (s.speaks) s.words = s.words.subarray(n > 0 ? n : s.words.length);
-					this.#speak(s);
-				}
+				this.#speak(id, s);
 			},
-			wasm_prog_end: (id: number): void => {
+			wasm_prog_end: (id: number): number => {
 				const s = this.#served.get(id);
-				if (!s) return;
+				if (!s) return 0;
+				// From here on the worker is not inside, or it is dead.
+				const was = s.gate && !s.gone ? Atomics.compareExchange(s.gate, 0, OUT, SHUT) : SHUT;
+				if (was === IN) return EAGAIN;
 				this.#served.delete(id);
 				const state = Atomics.load(s.ctl, STATE >> 2);
-				if (state < 0) {
-					const why = this.#bytes(s).slice(WINDOW, WINDOW + new Uint32Array(s.ctl.buffer, RANGES, 8)[1]!);
+				if (state < 0 && !s.gone) {
+					const why = this.#bytes(s).slice(s.at, s.at + new Uint32Array(s.ctl.buffer, s.channel + RANGES, 8)[1]!);
 					this.#opts.log(`[prog] cannot instantiate the program: ${new TextDecoder().decode(why)}`);
 				}
 				// Else it computes, or waits for an answer that does not come, or is about to post its last call.
-				const done = state < 0 || (state === EXITED && (s.refused || this.#called(s)));
+				const done = s.gate ? was === SHUT : state < 0 || (state === EXITED && (s.refused || this.#called(s)));
+				// The kernel's memory: a wait of #speak()'s would stay for as long as nobody uses that address.
+				if (s.gate && s.words) Atomics.notify(s.ctl, REP >> 2);
 				this.#pool!.release(s.worker, done);
+				return 0;
 			},
 		};
 	}
@@ -204,20 +215,34 @@ export class ProgServer {
 	 * a trap's worker does itself (runDirect()), a call at a time, once the
 	 * one under way is out of the way.
 	 */
-	#speak(s: Served): void {
-		if (!s.words || this.#called(s)) return;
+	#speak(id: number, s: Served): void {
+		if (!s.words || this.#served.get(id) !== s) return;
+		const rep = Atomics.load(s.ctl, REP >> 2);
+		if (Atomics.load(s.ctl, REQ >> 2) !== rep) {
+			if (!s.gate) return; // wasm_prog_answer() comes back here
+			const r = Atomics.waitAsync(s.ctl, REP >> 2, rep);
+			void Promise.resolve(r.value).then(() => this.#speak(id, s));
+			return;
+		}
+		if (s.speaks) {
+			const n = result(s.ctl.buffer, s.channel);
+			s.words = s.words.subarray(n > 0 ? n : s.words.length);
+			s.speaks = false;
+		}
 		if (s.words.length) {
 			s.words = s.words.subarray(0, s.len);
 			this.#bytes(s).set(s.words, s.at);
-			writeCall(s.ctl.buffer, NR_write, 2n, s.va, s.words.length);
+			writeCall(s.ctl.buffer, s.channel, NR_write, 2n, s.va, s.words.length);
 			s.speaks = true;
+			Atomics.store(s.ctl, STATE >> 2, LINKED);
 		} else {
-			writeCall(s.ctl.buffer, NR_exit_group, BigInt(TRAP_STATUS));
+			writeCall(s.ctl.buffer, s.channel, NR_exit_group, BigInt(TRAP_STATUS));
 			s.words = undefined;
 			Atomics.store(s.ctl, STATE >> 2, EXITED);
 		}
 		Atomics.add(s.ctl, REQ >> 2, 1);
 		this.#opts.raise();
+		this.#speak(id, s);
 	}
 
 	/** Range `i` of the call (prog-worker.ts, RANGES), never beyond the window. */
@@ -232,7 +257,8 @@ export class ProgServer {
 		return off >= s.len ? [0, 0] : [off, Math.min(len, s.len - off)];
 	}
 
-	#start(id: number, pa: number, va: bigint, len: number, call: number): number {
+	/** `call`: struct kw_prog_call_regs, or with the kernel's memory shared struct kw_prog_chan. */
+	#start(id: number, pa: number, va: bigint, len: number, call: number, shared: boolean): number {
 		const compiled = this.#opts.compiled(id), { spawn } = this.#opts;
 		if (!compiled) return ENOENT; // a restored snapshot's
 		if (!spawn || this.#closed) return ENODEV;
@@ -246,21 +272,27 @@ export class ProgServer {
 		if (args + SCRATCH_MIN > len) return EFAULT;
 		const strings = window.subarray(ARGS_HEADER, ARGS_HEADER + argvLen), end = strings.indexOf(0);
 
-		this.bell ??= new Int32Array(new SharedArrayBuffer(4));
+		if (!shared) this.bell ??= new Int32Array(new SharedArrayBuffer(4));
 		this.#pool ??= new WorkerPool(spawn, IDLE_WORKERS, this.#counts);
 		let worker: ProgramWorker | undefined;
 		try {
 			worker = this.#pool.take();
-			let memory = this.#memories.get(worker);
-			if (!memory || memory.buffer.byteLength < WINDOW + len) {
+			let memory = shared ? this.#opts.memory() : this.#memories.get(worker);
+			if (!memory || (!shared && memory.buffer.byteLength < WINDOW + len)) {
 				const pages = Math.ceil((WINDOW + len) / 65536);
 				memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true });
 				this.#memories.set(worker, memory);
 			}
-			const bytes = new Uint8Array(memory.buffer);
-			bytes.fill(0);
-			bytes.set(window.subarray(0, ARGS_HEADER + argvLen + envLen), WINDOW);
-			const s: Served = { worker, memory, ctl: new Int32Array(memory.buffer), at: WINDOW + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, name: new TextDecoder().decode(end < 0 ? strings : strings.subarray(0, end)) };
+			const bytes = new Uint8Array(memory.buffer), channel = shared ? call : 0, at = shared ? pa : WINDOW;
+			if (shared) bytes.fill(0, channel, channel + WINDOW); // a start before this one failed, perhaps
+			else {
+				bytes.fill(0);
+				bytes.set(window.subarray(0, ARGS_HEADER + argvLen + envLen), WINDOW);
+			}
+			const s: Served = {
+				worker, ctl: new Int32Array(memory.buffer, channel, WINDOW >> 2), channel, ...(shared && { gate: new Int32Array(new SharedArrayBuffer(4)) }),
+				at: at + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, name: new TextDecoder().decode(end < 0 ? strings : strings.subarray(0, end)),
+			};
 			worker.on = {
 				message: () => {},
 				gone: (err) => {
@@ -270,9 +302,10 @@ export class ProgServer {
 					const state = Atomics.load(s.ctl, STATE >> 2);
 					if (state === LINKED || (state === EXITED && !s.refused && !this.#called(s))) {
 						s.words = lastWords(s.name, why);
-						Atomics.store(s.ctl, STATE >> 2, LINKED);
-						this.#speak(s);
-					}
+						// One CPU: wasm_prog_ready() tells it from the words.
+						Atomics.store(s.ctl, STATE >> 2, s.gate ? DEAD : LINKED);
+						this.#speak(id, s);
+					} else if (s.gate && !state) Atomics.store(s.ctl, STATE >> 2, ESTALE);
 					this.#opts.raise();
 				},
 			};
@@ -280,9 +313,9 @@ export class ProgServer {
 				t: "start-direct", module: compiled.module,
 				...(compiled.memory && { memoryType: { initial: compiled.memory.initial, ...(compiled.memory.maximum === undefined ? {} : { maximum: compiled.memory.maximum }) } }),
 				name: s.name,
-				memory, bell: this.bell.buffer as SharedArrayBuffer,
+				memory, channel, ...(shared ? { gate: s.gate!.buffer as SharedArrayBuffer } : { bell: this.bell!.buffer as SharedArrayBuffer }),
 				window: { pa: s.at, va: s.va, len: s.len },
-				args: { pa: WINDOW + ARGS_HEADER, argc, argvLen, envc, envLen, cwd: cwd <= 4 ? cwd : 0 },
+				args: { pa: at + ARGS_HEADER, argc, argvLen, envc, envLen, cwd: cwd <= 4 ? cwd : 0 },
 			};
 			worker.ep.post(start);
 			this.#served.set(id, s);

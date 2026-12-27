@@ -674,12 +674,13 @@ export class Kernel {
 	}
 
 	/**
-	 * With other CPUs running, an idle wait also ends when wasm_host_irqs
-	 * changes from 0 (an IPI: the sender notifies). Calls `done` once that
-	 * happens, at once if it already did, or after `timeoutMs`.
+	 * With other CPUs running, or on an SMP kernel programs in workers
+	 * (prog-serve.ts), an idle wait also ends when wasm_host_irqs changes
+	 * from 0 (an IPI, a program's call: who raises it notifies). Calls `done`
+	 * once that happens, at once if it already did, or after `timeoutMs`.
 	 */
 	watchIrqWord(done: () => void, timeoutMs: number): void {
-		if (!this.secondaries.length || this.irqAddr === undefined) return;
+		if ((!this.secondaries.length && !(this.sharedMemory && this.prog.server.serving)) || this.irqAddr === undefined) return;
 		const r = Atomics.waitAsync(new Int32Array(this.memory.buffer), this.irqAddr >> 2, 0, timeoutMs);
 		if (r.async) void r.value.then(done);
 		else if (r.value === "not-equal") queueMicrotask(done);
