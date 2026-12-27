@@ -129,11 +129,23 @@ try {
 	// T5: signals. T6: processes.
 	if (!messages) await pass("loops", unwinds ? "" : "nofork");
 	await pass("siginfo");
+	await pass("process");
 	await check("a signal's default action", "/root/w/siginfo.wasm die; echo $?", { stdout: /143\n$/ }, ["siginfo.wasm"]);
 	await pass("more", [messages && "nothread", !unwinds && "nofork nojmp"].filter(Boolean).join(" "));
 	await check("an unknown call is logged", "/root/w/more.wasm nofork nojmp", { log: /SYS_io_uring_setup is not implemented/ }, ["more.wasm"]);
 	if (unwinds) {
 		for (const t of ["signals", "setjmp", "fork"]) await pass(t);
+		await pass("child", messages ? "nothread" : "");
+		if (!messages) {
+			// Its child goes on for 3 s.
+			for (const how of ["fifo", "wait"]) await check(`a thread ends the program: ${how}`, `s=$(date +%s%N); /root/w/child.wasm end ${how}; r=$?; [ $(($(date +%s%N) - s)) -lt 2000000000 ] && exit $r`, { stdout: "", code: 5 }, ["child.wasm"]);
+			// Each child has a copy of 8 MiB, which is used again: 400 of them would be more than 3 GiB.
+			const rss = process.memoryUsage.rss();
+			await pass("child", "many 400");
+			const grew = Math.round((process.memoryUsage.rss() - rss) / (1 << 20));
+			if (grew < 1024) console.log("ok   forked programs' memory is used again");
+			else (failed++, console.log(`FAIL forked programs' memory is used again: ${grew} MiB more`));
+		}
 		await check("fork and execve", "cd /root/w && ./forkexec.wasm self ./forkexec.wasm", { stdout: /^(?![^]*FAIL)[^]*itself ok\nPASS forkexec\n$/ }, ["forkexec.wasm"]);
 	}
 
