@@ -46,6 +46,8 @@ const IDENTITY = 40, MORE = 1, LAST_SAME = 2;
 const MESSAGE_MAX = 4096;
 /** At most this much of modules that the guest sent and that are not compiled yet: any user can send them (bytes). */
 const PENDING_MAX = 128 << 20;
+/** A module up to this size does not wait for the compilation of a larger one (bytes). */
+const SMALL_MODULE = 1 << 20;
 
 /** A task's wasm stack in this thread, from its start to its end (Kernel.stacks, runCpu()). */
 export interface TaskStack {
@@ -355,8 +357,11 @@ export class ProgHost {
 	#counts = { cached: 0 };
 	/** Compiled code takes several times its module's size. */
 	#cache = new ModuleCache(16, 128 << 20, this.#counts, compileProgram);
-	/** The compilations, one after another: each needs several times its module's size meanwhile. */
-	#queue = Promise.resolve();
+	/**
+	 * The compilations, those of modules up to SMALL_MODULE and the others, each kind one after another:
+	 * one needs several times its module's size meanwhile, and 128 at once had turns of 0.8 s.
+	 */
+	#queues = { small: Promise.resolve(), large: Promise.resolve() };
 	/** Bytes of modules not compiled yet (PENDING_MAX). */
 	#pending = 0;
 	#received = 0;
@@ -393,7 +398,7 @@ export class ProgHost {
 				const p = this.#progs.get(id);
 				if (!p) return;
 				this.#pending -= p.bytes;
-				p.chunks.length = 0; // #queue may hold `p` for long yet
+				p.chunks.length = 0; // #queues may hold `p` for long yet
 				this.#progs.delete(id);
 				// After every "prog" of it: those come from here too, and none follows.
 				for (const cpu of p.sentTo) this.#opts.send(cpu, { t: "prog-free", id });
@@ -465,7 +470,7 @@ export class ProgHost {
 		if (more === MORE) return 0;
 		p.sent = true;
 		this.#received++;
-		this.#queue = this.#queue.then(async () => {
+		const build = async () => {
 			if (this.#progs.get(id) !== p) return; // freed meanwhile, and its bytes with it
 			const { bytes } = p;
 			p.bytes = 0; // no longer wasm_prog_free()'s to count
@@ -477,7 +482,10 @@ export class ProgHost {
 				this.#pending -= bytes;
 				this.#opts.raise();
 			}
-		}).catch(() => {}); // the embedder's log may throw, and the next module is built all the same
+		};
+		// Caught: the embedder's log may throw, and the next module is built all the same.
+		const kind = p.bytes <= SMALL_MODULE ? "small" : "large";
+		this.#queues[kind] = this.#queues[kind].then(build).catch(() => {});
 		return 0;
 	}
 
