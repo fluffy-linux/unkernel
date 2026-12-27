@@ -121,6 +121,13 @@ export const R_SIGMASK = 50;
 export const R_SIGINFO = 51;
 export const R_FORK = 52;
 export const R_EXEC = 53;
+export const R_MMAP = 54;
+export const R_MREMAP = 55;
+export const R_MUNMAP = 56;
+export const R_MREAD = 57;
+export const R_MWRITE = 58;
+export const R_MSYNC = 59;
+export const R_SIGWAIT = 60;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];

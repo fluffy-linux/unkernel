@@ -1131,7 +1131,7 @@ class Program {
 			ctx.stats.running++;
 		}
 		const channel = ctx.shared ? link.channel() : undefined;
-		if (this.#start.linux && !thread) link.watch();
+		if (this.#start.linux && (!thread || this.#start.wali)) link.watch();
 		if (channel && this.#cpu) {
 			// Counted before its worker starts (CPU_LIVE), from its start on (CH_CPU0, the worker writes it).
 			part.cpu0 = new BigInt64Array(channel, 0, CH_DATA / 8);
@@ -1185,7 +1185,11 @@ class Program {
 		if (this.#memory) start.memory = this.#memory;
 		else if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
 		const go = () => {
-			if (thread) start.thread = { ...thread, fn: this.#threadFns.get(thread.tid) };
+			if (thread) {
+				start.thread = { ...thread, fn: this.#threadFns.get(thread.tid) };
+				// The fork that this program began as is its own thread's, not this one's.
+				if (start.wali) start.wali = { ...start.wali, fork: undefined };
+			}
 			worker.ep.post(start);
 			link.busyStart();
 		};

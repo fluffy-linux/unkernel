@@ -198,7 +198,15 @@
  *   siginfo. EV_SIGNAL comes before the REPLY of the call during which a
  *   signal came, so that the host runs the handler before that call returns.
  *   SIGCHLD can be ignored (SA_NOCLDWAIT), and a write to a socket whose peer
- *   is gone raises SIGPIPE.
+ *   is gone raises SIGPIPE. A signal belongs to the thread in which the
+ *   kernel ran the handler (t_pending), whose calls it ends, too.
+ * - A blocking send on a stream socket sends all, and openat (of a FIFO) and
+ *   sendfile, which wait in the kernel, are ended by a signal (sys_intr()).
+ * - A mapping of a file, or a shared anonymous one, is a mapping of this
+ *   process too (R_MMAP...): the host copies between it and the program's
+ *   memory. So it needs no descriptor, which the program could close or
+ *   replace, and a forked child has it. An address here is one that R_MMAP
+ *   gave the host; the program never sees it.
  * - R_FORK forks this process. The child closes its parent's connections,
  *   connects anew and sends FORK, and the host runs a copy of the program
  *   for it. R_EXEC is execve() of this process: descriptors, mask, limits and pid
@@ -312,6 +320,7 @@
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -322,6 +331,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
 
@@ -398,6 +408,13 @@ enum {
 	R_SIGINFO = 51,   /* u64 mask -> as R_SIGTAKE, then the siginfo (128 bytes) of each signal taken, lowest first */
 	R_FORK = 52,      /* -> u32 pid (its FORK came on a connection of its own) */
 	R_EXEC = 53,      /* string path, u32 argc, strings, u32 envc, strings (as R_SPAWN_PROC's); a REPLY only if it failed */
+	R_MMAP = 54,      /* u32 fd, u32 PROT_*, u32 MAP_SHARED, _PRIVATE, _ANONYMOUS, u64 off, u64 len -> u64 address, u32 writable (shared, and through this descriptor) */
+	R_MREMAP = 55,    /* u64 address, u64 old, u64 new len, u32 MREMAP_MAYMOVE, _DONTUNMAP -> u64 address */
+	R_MUNMAP = 56,    /* u64 address, u64 len */
+	R_MREAD = 57,     /* u64 address, u32 len -> bytes, up to the file's last page */
+	R_MWRITE = 58,    /* u32 n, n x (u64 address, u32 len), their bytes; what is past the file's last page is left out */
+	R_MSYNC = 59,     /* u64 address, u64 len, u32 MS_* */
+	R_SIGWAIT = 60,   /* u64 signals, i64 timeout ns (-1: none) -> u32 signal, its siginfo (128 bytes) */
 };
 
 /*
@@ -449,6 +466,12 @@ static _Atomic uint64_t sig_new;
 /* WALI: those of sig_pending that an EV_SIGNAL before a REPLY told of; and the last siginfo of each. */
 static _Atomic uint64_t sig_told;
 static siginfo_t sig_info[65];
+/* WALI: as sig_pending, sig_new, sig_told and sig_info, of the signals that a wasm thread's pthread took itself. */
+static __thread _Atomic uint64_t t_pending, t_new, t_told;
+static __thread siginfo_t *t_info;
+/* Set by on_signal() in this thread, for sys_intr(); the thread waits for a request: on_signal() announces; what do_sigwait() waits for. */
+static __thread volatile int t_intr, t_idle;
+static __thread uint64_t t_want;
 /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
 static int sig_ev = -1;
 /* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
@@ -537,6 +560,11 @@ static void lost(int err)
 {
 	/* A wasm thread's connection ends this thread only: the host closes it when that thread returned, and the program's decides the rest. */
 	if (thread_conn) {
+		if (t_info) {
+			syscall(SYS_rt_sigprocmask, SIG_SETMASK, &(uint64_t){ ~0ull }, NULL, 8);
+			free(t_info);
+			t_info = NULL;
+		}
 		own[sock] = 0;
 		close(sock);
 		free(rx.p);
@@ -589,6 +617,7 @@ static void host_exit(const uint8_t *payload, uint32_t len)
 
 /* The next frame from the host: op and payload length in h, and its payload (valid until the next call). */
 static void idle(void);
+static void announce_before_reply(void);
 
 static uint8_t *recv_frame(uint32_t h[2])
 {
@@ -602,8 +631,15 @@ static uint8_t *recv_frame(uint32_t h[2])
 	}
 	if (rx.len < HDR && !thread_conn && (threaded || sig_on))
 		idle();
+	/* A wasm thread's signals (WALI): on_signal() tells of those that come from here on. */
+	if (t_info) {
+		t_idle = 1;
+		if (t_pending & ~soft_mask & ~t_told)
+			announce_before_reply();
+	}
 	if (rx_fill(HDR))
 		lost(errno);
+	t_idle = 0;
 	memcpy(h, rx.p, HDR);
 	if (h[1] > MAX_FRAME) {
 		fprintf(stderr, "kwwasi: oversized frame from the host\n");
@@ -653,19 +689,69 @@ static __thread int host_spoke;
 
 static void send_all(const void *p, size_t n);
 
+/*
+ * A system call that a signal ends with -EINTR also when it comes just
+ * before the call, once *flag was cleared: on_signal() sets the flag, and
+ * moves a thread that it finds between the look at it and the call's end
+ * (also one the kernel would restart) to sys_intr_out. As libc does for
+ * its cancellation points.
+ */
+long sys_intr(volatile int *flag, long nr, long a, long b, long c, long d, long e, long f);
+extern const char sys_intr_look[], sys_intr_end[], sys_intr_out[];
+__asm__(
+	".text\n"
+	".globl sys_intr, sys_intr_look, sys_intr_end, sys_intr_out\n"
+	".type sys_intr, %function\n"
+	"sys_intr:\n"
+	"	mov x9, x0\n"
+	"	mov x8, x1\n"
+	"	mov x0, x2\n"
+	"	mov x1, x3\n"
+	"	mov x2, x4\n"
+	"	mov x3, x5\n"
+	"	mov x4, x6\n"
+	"	mov x5, x7\n"
+	"sys_intr_look:\n"
+	"	ldr w10, [x9]\n"
+	"	cbnz w10, sys_intr_out\n"
+	"	svc #0\n"
+	"sys_intr_end:\n"
+	"	ret\n"
+	"sys_intr_out:\n"
+	"	mov x0, #-4\n"
+	"	ret\n"
+	".size sys_intr, . - sys_intr\n");
+
 /* A signal the program catches, or a child's end (linux_enter()): note it, and wake whichever poll() waits. */
 static void on_signal(int sig, siginfo_t *info, void *context)
 {
 	int e = errno;
 	uint64_t one = 1, bit = 1ull << (sig - 1);
 
-	(void)context;
+	uintptr_t pc = ((ucontext_t *)context)->uc_mcontext.pc;
+
 	/* WALI: a fault of this process itself, which its handler cannot mend (do_sigaction()). */
 	if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS) && info->si_code > 0) {
 		signal(sig, SIG_DFL);
 		return;
 	}
-	if (sig_caught & bit) {
+	t_intr = 1;
+	if (pc >= (uintptr_t)sys_intr_look && pc < (uintptr_t)sys_intr_end)
+		((ucontext_t *)context)->uc_mcontext.pc = (uintptr_t)sys_intr_out;
+	if (t_info) {
+		if (sig_caught & bit) {
+			t_info[sig] = *info;
+			t_told &= ~bit;
+			t_pending |= bit;
+			t_new |= bit;
+			if (t_idle)
+				(void)!send(sock, (uint32_t[2]){ EV_SIGNAL, 0 }, HDR, MSG_NOSIGNAL);
+		}
+		errno = e;
+		return;
+	}
+	/* WALI: a blocked SIGCHLD waits whatever its action is, for do_sigwait(). */
+	if ((sig_caught & bit) || (wali_mode && sig == SIGCHLD && (soft_mask & bit) && !chld_ignored)) {
 		sig_info[sig] = *info;
 		sig_told &= ~bit;
 		sig_pending |= bit;
@@ -708,11 +794,12 @@ static void announce(void)
 /* WALI: before a REPLY, tell the host of signals that came and are not blocked (once each). */
 static void announce_before_reply(void)
 {
-	uint64_t now = sig_pending & ~soft_mask & ~sig_told;
+	uint64_t now = sig_pending & ~soft_mask & ~sig_told, own_now = t_pending & ~soft_mask & ~t_told;
 
-	if (!now)
+	if (!now && !own_now)
 		return;
 	sig_told |= now;
+	t_told |= own_now;
 	send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
 }
 
@@ -730,6 +817,15 @@ static void idle(void)
 	} while (!p[0].revents);
 }
 
+/* sys_intr()'s result as libc gives one. */
+static long raw_errno(long r)
+{
+	if (r >= 0)
+		return r;
+	errno = -r;
+	return -1;
+}
+
 static int64_t mono_ns(void)
 {
 	struct timespec ts;
@@ -741,7 +837,7 @@ static int64_t mono_ns(void)
 /*
  * poll() p[0, n) for `ns` (-1: for ever) together with the connection, so
  * that a program whose host went away does not keep this process waiting,
- * and on the program's own thread with sig_ev. p has room for two more.
+ * and on the program's own thread with sig_ev (another of WALI's: sys_intr()). p has room for two more.
  * The host sends nothing while a request is in flight, except EXIT for a
  * program that ended there. Returns how many are ready (0: the time is up),
  * or -errno: -EINTR, once, when a signal the program catches has come, is
@@ -750,7 +846,7 @@ static int64_t mono_ns(void)
  */
 static int wait_fds(struct pollfd *p, int n, int64_t ns)
 {
-	int sig = linux_mode && !thread_conn;
+	int sig = linux_mode && !thread_conn, th = t_info != NULL;
 	int64_t end = ns > 0 ? mono_ns() + ns : 0;
 
 	p[n] = (struct pollfd){ .fd = sock, .events = POLLIN };
@@ -762,7 +858,13 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		return -ECANCELED;
 	}
 	for (;;) {
-		int pending = sig && (sig_new & sig_pending & ~soft_mask), ms = pending || !ns ? 0 : -1, last = !ns, k;
+		int pending, ms, last = !ns, k;
+
+		t_intr = 0;
+		pending = (sig && (sig_new & sig_pending & ~soft_mask)) || (th && (t_new & t_pending & ~soft_mask));
+		if (t_want & (sig_pending | t_pending))
+			return -EINTR;
+		ms = pending || !ns ? 0 : -1;
 
 		if (!pending && ns > 0) {
 			int64_t left = end - mono_ns();
@@ -771,7 +873,14 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 			last = left <= INT32_MAX;
 			ms = last ? left : INT32_MAX;
 		}
-		k = poll(p, n + 1 + sig, ms);
+		if (th) {
+			struct timespec ts = { ms / 1000, ms % 1000 * 1000000l };
+
+			/* A look (ms 0) is not to be ended by the signal that is known. */
+			k = raw_errno(sys_intr(&t_intr, SYS_ppoll, (long)p, n + 1, (long)(ms < 0 ? NULL : &ts), 0, 8, 0));
+		} else {
+			k = poll(p, n + 1 + sig, ms);
+		}
 		if (k < 0 && errno == EINTR)
 			continue;
 		if (k < 0)
@@ -797,7 +906,9 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		if (k > 0)
 			return k;
 		if (pending) {
-			sig_new &= soft_mask;
+			if (sig)
+				sig_new &= soft_mask;
+			t_new &= soft_mask;
 			return -EINTR;
 		}
 	}
@@ -1638,6 +1749,51 @@ static long do_epoll_pwait(int ep, void *events, int max, int ms)
 	}
 }
 
+/* WALI: a call that waits in the kernel (sys_intr()): -EINTR, once, for a signal as wait_fds() has it, also one that came before the call. */
+static long wait_call(long nr, long a, long b, long c, long d)
+{
+	for (;;) {
+		long r;
+
+		t_intr = 0;
+		if ((!t_info && (sig_new & sig_pending & ~soft_mask)) || (t_new & t_pending & ~soft_mask)) {
+			if (!t_info)
+				sig_new &= soft_mask;
+			t_new &= soft_mask;
+			return -EINTR;
+		}
+		r = sys_intr(&t_intr, nr, a, b, c, d, 0, 0);
+		if (r != -EINTR)
+			return r;
+	}
+}
+
+/* WALI's openat(): that of a FIFO waits for its other end, and is ended by a signal; that of another file is done in spite of one. */
+static long do_openat(int dir, const char *path, int flags, int mode)
+{
+	struct stat st;
+	long r;
+
+	t_intr = 0;
+	if (!sig_new && !t_new) {
+		r = sys_intr(&t_intr, SYS_openat, dir, (long)path, flags, mode, 0, 0);
+		if (r != -EINTR)
+			return r;
+	}
+	if (fstatat(dir, path, &st, 0) < 0 || !S_ISFIFO(st.st_mode))
+		return raw(syscall(SYS_openat, dir, path, flags, mode));
+	return wait_call(SYS_openat, dir, (long)path, flags, mode);
+}
+
+/* WALI: did a blocking send of `n` bytes that did `r` leave some for another? Linux's sends all on a stream socket. */
+static int send_more(int fd, long r, size_t n)
+{
+	int type = 0;
+	socklen_t tl = sizeof(type);
+
+	return wali_mode && r > 0 && (size_t)r < n && !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) && type == SOCK_STREAM;
+}
+
 /* flock() or fcntl()'s locks, `cmd` one that does not wait: with `wait`, tried until it is had (the top). */
 static long do_lock(long nr, int fd, int cmd, void *arg, int wait)
 {
@@ -1732,7 +1888,7 @@ static long do_msg(int fd, uint8_t *const p[], uint32_t n[], uint8_t *res, unsig
 	struct msghdr m;
 	int proto = 0;
 	socklen_t pl = sizeof(proto);
-	long r, cn = 0;
+	long r, cn = 0, done = 0;
 
 	if (send) {
 		if (!p[3] && n[3])
@@ -1750,6 +1906,14 @@ static long do_msg(int fd, uint8_t *const p[], uint32_t n[], uint8_t *res, unsig
 		m = (struct msghdr){ .msg_name = p[1], .msg_namelen = p[1] ? n[1] : 0, .msg_iov = &iov, .msg_iovlen = 1,
 			.msg_control = cn ? control : NULL, .msg_controllen = cn };
 		r = raw(syscall(send ? SYS_sendmsg : SYS_recvmsg, fd, &m, flags | MSG_DONTWAIT));
+		if (send && !once && send_more(fd, r, iov.iov_len)) {
+			done += r;
+			iov.iov_base = (uint8_t *)iov.iov_base + r;
+			iov.iov_len -= r;
+			cn = 0; /* the control went with the first */
+			flags |= MSG_NOSIGNAL; /* what was sent is the result, also when the peer goes now */
+			continue;
+		}
 		if (r != -EAGAIN || once)
 			break;
 		if (first)
@@ -1758,6 +1922,8 @@ static long do_msg(int fd, uint8_t *const p[], uint32_t n[], uint8_t *res, unsig
 		if (r)
 			break;
 	}
+	if (send && done)
+		return done + (r > 0 ? r : 0);
 	if (r < 0 || send)
 		return r;
 	cn = copy_control(control, control, m.msg_controllen, 0, &m.msg_flags);
@@ -1976,6 +2142,12 @@ static int do_syscall(struct req *r, struct buf *out)
 		ret = do_lock(nr, fd, cmd == F_SETLKW ? F_SETLK : cmd == F_OFD_SETLKW ? F_OFD_SETLK : cmd, (void *)(uintptr_t)v[2], wait);
 		break;
 	}
+	case SYS_openat:
+		ret = wali_mode ? do_openat(fd, (char *)p[1], (int)v[2], (int)v[3]) : raw(syscall(nr, v[0], v[1], v[2], v[3]));
+		break;
+	case SYS_sendfile:
+		ret = wait_call(nr, v[0], v[1], v[2], v[3]);
+		break;
 	case SYS_setuid:
 	case SYS_setgid:
 	case SYS_setreuid:
@@ -2016,9 +2188,17 @@ static int do_syscall(struct req *r, struct buf *out)
 		/* The error queue and urgent data are not waited for, on a blocking socket either. */
 		int once = (v[3] & (send ? MSG_DONTWAIT : MSG_DONTWAIT | MSG_ERRQUEUE | MSG_OOB)) || !blocking(fd);
 		int64_t end = 0;
+		long done = 0;
 
 		for (int first = 1;; first = 0) {
 			ret = raw(syscall(nr, fd, v[1], v[2], v[3] | MSG_DONTWAIT, v[4], v[5]));
+			if (send && !once && send_more(fd, ret, v[2])) {
+				done += ret;
+				v[1] += ret;
+				v[2] -= ret;
+				v[3] |= MSG_NOSIGNAL; /* as do_msg() */
+				continue;
+			}
 			if (ret != -EAGAIN || once)
 				break;
 			if (first)
@@ -2027,6 +2207,8 @@ static int do_syscall(struct req *r, struct buf *out)
 			if (ret)
 				break;
 		}
+		if (done)
+			ret = done + (ret > 0 ? ret : 0);
 		/* TCP drops the bytes that MSG_TRUNC counts, and writes none. */
 		if (!send && (v[3] & MSG_TRUNC) && is_tcp(fd))
 			v[2] = 0;
@@ -2373,13 +2555,13 @@ static int do_sigmask(int set, uint64_t mask, struct buf *out)
 		mask &= ~(1ull << (SIGKILL - 1) | 1ull << (SIGSTOP - 1));
 		soft_mask = mask;
 		mask = kernel_mask(mask);
-		sig_told = 0;
+		sig_told = t_told = 0;
 		if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, 8) < 0)
 			return errno;
 	}
 	if (syscall(SYS_rt_sigpending, &waiting, 8) < 0)
 		return errno;
-	bu64(out, waiting | (sig_pending & soft_mask));
+	bu64(out, waiting | ((sig_pending | t_pending) & soft_mask));
 	return 0;
 }
 
@@ -2435,7 +2617,9 @@ static int do_fork(struct buf *out)
 	thread_conn = threaded = 0;
 	rx.len = rx_at = 0;
 	mod_gone();
-	sig_pending = sig_new = sig_told = 0;
+	sig_pending = sig_new = sig_told = t_pending = t_new = t_told = 0;
+	free(t_info);
+	t_info = NULL;
 	sig_fd = -1;
 	sig_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 	if (sig_ev >= 0)
@@ -2499,6 +2683,162 @@ static int do_exec(struct req *r)
 	free(vec[0]);
 	free(vec[1]);
 	return e;
+}
+
+/*
+ * R_MMAP and the others: mappings of this process for the program's
+ * MAP_SHARED ones and those of files (the top). Their bytes are copied by
+ * process_vm_readv() and _writev() on this process itself, which stop at a
+ * page that is not there (past the file's end), where a memcpy() would be a SIGBUS.
+ */
+static int do_mmap(struct req *r, struct buf *out)
+{
+	int fd = ru32(r), prot = ru32(r), flags = ru32(r), writable = 0;
+	uint64_t off = ru64(r), len = ru64(r);
+	void *p = MAP_FAILED;
+
+	if (r->bad || (flags & ~(MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS)))
+		return EINVAL;
+	if (!(flags & MAP_ANONYMOUS) && own_fd(fd))
+		return EBADF;
+	/* Written here through the mapping if the descriptor allows it, as a later mprotect() of the program's may ask for it. */
+	if (flags & MAP_SHARED) {
+		p = mmap(NULL, len, PROT_READ | PROT_WRITE, flags, fd, off);
+		writable = p != MAP_FAILED;
+	}
+	if (p == MAP_FAILED)
+		p = mmap(NULL, len, flags & MAP_SHARED ? PROT_READ | (prot & PROT_WRITE) : PROT_READ, flags, fd, off);
+	if (p == MAP_FAILED)
+		return errno;
+	bu64(out, (uintptr_t)p);
+	bu32(out, writable);
+	return 0;
+}
+
+/* The most pages one process_vm_readv() or _writev() is given. */
+#define VM_IOVS 256
+
+/* Copy [at, at + n) of a mapping to `to`: how many bytes, up to the first page that is not there. */
+static size_t map_read(uint8_t *to, uintptr_t at, size_t n)
+{
+	size_t done = 0;
+
+	while (done < n) {
+		struct iovec l = { to + done, 0 }, v[VM_IOVS];
+		int k = 0;
+		ssize_t got;
+
+		for (uintptr_t p = at + done; k < VM_IOVS && p < at + n; k++) {
+			size_t m = 4096 - p % 4096;
+
+			v[k] = (struct iovec){ (void *)p, m < at + n - p ? m : at + n - p };
+			p += v[k].iov_len;
+			l.iov_len += v[k].iov_len;
+		}
+		got = process_vm_readv(getpid(), &l, 1, v, k, 0);
+		if (got > 0)
+			done += got;
+		if (got < (ssize_t)l.iov_len)
+			break;
+	}
+	return done;
+}
+
+/* R_MWRITE. */
+static int do_mwrite(struct req *r)
+{
+	uint32_t n = ru32(r);
+	struct req runs = *r;
+	const uint8_t *data;
+
+	if (r->bad || n > (size_t)(r->end - r->p) / 12)
+		return EINVAL;
+	data = r->p + n * 12ull;
+	while (n) {
+		struct iovec l = { (void *)data, 0 }, v[VM_IOVS];
+		int k = 0, i = 0;
+		ssize_t got;
+
+		for (; k < VM_IOVS && n; k++, n--) {
+			v[k].iov_base = (void *)(uintptr_t)ru64(&runs);
+			v[k].iov_len = ru32(&runs);
+			l.iov_len += v[k].iov_len;
+		}
+		if (l.iov_len > (size_t)(r->end - data))
+			return EINVAL;
+		data += l.iov_len;
+		/* A run that is not there (each is in one page) is left out, as Linux loses what is written there. */
+		while (i < k) {
+			got = process_vm_writev(getpid(), &l, 1, v + i, k - i, 0);
+			if (got < 0 && errno != EFAULT)
+				return errno;
+			if (got < 0)
+				got = 0;
+			for (l.iov_base = (uint8_t *)l.iov_base + got; i < k && (size_t)got >= v[i].iov_len; i++) {
+				got -= v[i].iov_len;
+				l.iov_len -= v[i].iov_len;
+			}
+			if (i < k) {
+				l.iov_base = (uint8_t *)l.iov_base - got + v[i].iov_len;
+				l.iov_len -= v[i++].iov_len;
+			}
+		}
+	}
+	return 0;
+}
+
+/*
+ * R_SIGWAIT (rt_sigtimedwait()): one of `set`, which the program blocks: the
+ * kernel holds it, or this process a SIGCHLD.
+ */
+static int do_sigwait(uint64_t set, int64_t ns, struct buf *out)
+{
+	int64_t end = ns > 0 ? mono_ns() + ns : 0;
+	uint64_t ours, held = kernel_mask(set);
+	struct pollfd p[3] = { { .events = POLLIN } };
+	_Alignas(8) uint8_t info[128];
+	int sig = 0, e = 0;
+
+	p[0].fd = syscall(SYS_signalfd4, -1, &held, 8, O_CLOEXEC | O_NONBLOCK);
+	if (p[0].fd < 0)
+		return errno;
+	for (;;) {
+		int64_t left = -1;
+		long k;
+
+		ours = (sig_pending | t_pending) & set;
+		if (ours) {
+			sig = __builtin_ctzll(ours) + 1;
+			ours = 1ull << (sig - 1);
+			memcpy(info, t_pending & ours ? &t_info[sig] : &sig_info[sig], sizeof(info));
+			t_new &= ~ours;
+			if (atomic_fetch_and(&t_pending, ~ours) & ours)
+				break;
+			do_sigtake(ours, &ours);
+			break;
+		}
+		sig = syscall(SYS_rt_sigtimedwait, &held, info, &(struct timespec){ 0 }, 8);
+		if (sig > 0)
+			break;
+		if (ns >= 0 && (left = ns ? end - mono_ns() : 0) <= 0) {
+			e = EAGAIN;
+			break;
+		}
+		t_want = set;
+		k = wait_fds(p, 1, left);
+		t_want = 0;
+		/* Ended by a signal of the set, or by another that has a handler. */
+		if (k < 0 && !(k == -EINTR && ((sig_pending | t_pending) & set))) {
+			e = -k;
+			break;
+		}
+	}
+	close(p[0].fd);
+	if (e)
+		return e;
+	bu32(out, sig);
+	bput(out, info, sizeof(info));
+	return 0;
 }
 
 /* Does a WASI request name a descriptor of kwwasi's own? It is the first word of all but some, the second too of those with two. R_POLL has a list (poll_fd()). */
@@ -2907,16 +3247,19 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		break;
 	}
 	case R_SIGINFO: {
-		uint64_t mask = ru64(r), left, took;
+		uint64_t mask = ru64(r), left, took, mine;
 
 		if (r->bad)
 			break;
-		took = do_sigtake(mask, &left);
-		bu64(out, took);
-		bu64(out, left);
+		/* This thread's first; one that came to both stays, in `left`. */
+		t_new &= ~mask;
+		mine = atomic_fetch_and(&t_pending, ~mask) & mask;
+		took = do_sigtake(mask & ~mine, &left);
+		bu64(out, took | mine);
+		bu64(out, left | t_pending);
 		for (int i = 1; i <= 64; i++)
-			if (took & (1ull << (i - 1)))
-				bput(out, &sig_info[i], 128);
+			if ((took | mine) & (1ull << (i - 1)))
+				bput(out, mine & (1ull << (i - 1)) ? &t_info[i] : &sig_info[i], 128);
 		break;
 	}
 	case R_FORK:
@@ -2925,6 +3268,56 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	case R_EXEC:
 		e = do_exec(r);
 		break;
+	case R_MMAP:
+		e = do_mmap(r, out);
+		break;
+	case R_MREMAP: {
+		uint64_t at = ru64(r), old = ru64(r), len = ru64(r);
+		uint32_t flags = ru32(r);
+		void *p;
+
+		if (r->bad || (flags & ~(MREMAP_MAYMOVE | MREMAP_DONTUNMAP)))
+			return EINVAL;
+		p = mremap((void *)(uintptr_t)at, old, len, flags);
+		if (p == MAP_FAILED)
+			return errno;
+		bu64(out, (uintptr_t)p);
+		break;
+	}
+	case R_MUNMAP: {
+		uint64_t at = ru64(r), len = ru64(r);
+
+		if (!r->bad)
+			SYS(munmap((void *)(uintptr_t)at, len));
+		break;
+	}
+	case R_MREAD: {
+		uint64_t at = ru64(r);
+		uint32_t len = ru32(r);
+
+		if (r->bad || len > MAX_FRAME / 2)
+			return EINVAL;
+		void *p = bspace(out, len);
+		out->len -= len - map_read(p, at, len);
+		break;
+	}
+	case R_MWRITE:
+		return do_mwrite(r);
+	case R_MSYNC: {
+		uint64_t at = ru64(r), len = ru64(r);
+		uint32_t flags = ru32(r);
+
+		if (!r->bad)
+			SYS(msync((void *)(uintptr_t)at, len, flags));
+		break;
+	}
+	case R_SIGWAIT: {
+		uint64_t set = ru64(r);
+		int64_t ns = ru64(r);
+
+		e = r->bad ? EINVAL : do_sigwait(set, ns, out);
+		break;
+	}
 	case R_SIGFD: {
 		int fd;
 
@@ -3203,6 +3596,7 @@ static _Noreturn void serve_requests(void)
 /* R_SPAWN's handover to the new thread: its start argument, then its tid or why it failed. */
 struct spawn {
 	uint32_t arg;
+	uint64_t mask; /* the spawner's soft_mask, inherited as the kernel's is */
 	int tid, err;
 	sem_t done;
 };
@@ -3212,9 +3606,16 @@ static void *wasm_thread(void *p)
 {
 	struct spawn *sp = p;
 	struct buf f = { 0 };
-	int s = connect_host();
+	int s;
 
 	thread_conn = 1;
+	soft_mask = sp->mask;
+	if (wali_mode && !(t_info = calloc(65, sizeof(*t_info)))) {
+		sp->err = ENOMEM;
+		sem_post(&sp->done);
+		return NULL;
+	}
+	s = connect_host();
 	if (s < 0) {
 		sp->err = errno;
 		sem_post(&sp->done);
@@ -3252,7 +3653,7 @@ static void *wasm_thread(void *p)
 /* thread-spawn (R_SPAWN): a pthread for the new wasm thread, once it has connected; its Linux tid is the wasm thread's id. */
 static int spawn_thread(uint32_t arg, int *tid)
 {
-	struct spawn sp = { .arg = arg };
+	struct spawn sp = { .arg = arg, .mask = soft_mask };
 	pthread_attr_t a;
 	pthread_t t;
 	int e;

@@ -25,12 +25,20 @@
 // Memory. mmap() is an arena of 4 KiB pages above the module's initial
 // memory, one state byte per page (Arena), in a buffer that the program's
 // threads share. There is no page protection: PROT_* counts only where this
-// side reads or writes for the program (EFAULT). A file mapping is a copy:
-// a private one is right (but it sees no later change of the file), a
-// MAP_SHARED one is written back (the pages that differ from what was
-// read, kept in a second copy) at msync, munmap, exit and execve, and never
-// shows what others write. A shared anonymous one is shared by the
-// program's threads, not with a forked child.
+// side reads or writes for the program (EFAULT). A mapping of a file is a
+// copy: a private one is right (but it sees no later change of the file). A
+// shared one, also an anonymous one, is a copy of a real mapping that the
+// stand-in process has (R_MMAP), which a forked child's inherits. The two are
+// brought together (#sync()) by copying: the bytes that the program changed
+// since the last time (a second copy, `shadow`, tells which) go there, then
+// those that others changed come here. That happens at msync and around the
+// calls by which processes and descriptors take turns (SYNCS), while the
+// shared mappings together are small (SYNC_PAGES); the program's own changes
+// also go at munmap, fork, execve and exit. So those who take turns by locks, pipes, signals
+// or wait4 see each other's writes, but not two who spin on the memory, and an
+// atomic operation is one between the program's threads only: a mutex or
+// semaphore that two processes contend for does not hold. What a killed
+// program had not brought there is lost.
 //
 // Signals. kwwasi catches them and tells the owner (EV_SIGNAL), here a flag
 // (WaliHost.signalled()). Handlers run on the program's stack inside the import that finds the
@@ -53,7 +61,7 @@
 // Universal: no node: imports, no DOM.
 
 import {
-	Enc, type Maybe, R_EXEC, R_FORK, R_FSTAT, R_FSYNC, R_FTRUNCATE, R_PREAD, R_PWRITE, R_READ, R_SEEK, R_SIGACTION, R_SIGINFO, R_SIGMASK, R_SYSCALL, R_WRITE, type Reply, then,
+	Enc, type Maybe, R_EXEC, R_FORK, R_FSYNC, R_FTRUNCATE, R_MMAP, R_MREAD, R_MREMAP, R_MSYNC, R_MUNMAP, R_MWRITE, R_PREAD, R_PWRITE, R_READ, R_SEEK, R_SIGACTION, R_SIGINFO, R_SIGMASK, R_SIGWAIT, R_SYSCALL, R_WRITE, type Reply, then,
 } from "./wasi-program.ts";
 
 /** @internal The import module. */
@@ -269,7 +277,7 @@ function hasExport(b: Uint8Array, want: string): boolean {
 // ---- What the owner and the workers pass on ----
 
 /** @internal A program's state that its threads share (Arena, the signal actions): its size. */
-export const WALI_STATE_BYTES = 0x90000;
+export const WALI_STATE_BYTES = 0x108000;
 
 /** One setjmp() that longjmp() can return to: the unwound stack, the globals and (sigsetjmp) the signal mask. */
 interface Jump {
@@ -331,8 +339,8 @@ export interface WaliHost {
 
 // ---- Linux, as WALI's programs and the guest have it ----
 
-const EPERM = 1, EINTR = 4, EBADF = 9, EAGAIN = 11, ENOMEM = 12, EACCES = 13, EFAULT = 14, ENODEV = 19, EINVAL = 22, ENOTTY = 25, ENAMETOOLONG = 36, ENOSYS = 38,
-	EMSGSIZE = 90, ENOPROTOOPT = 92, EOPNOTSUPP = 95, ETIMEDOUT = 110, ESPIPE = 29, EISDIR = 21, E2BIG = 7, EIO = 5;
+const EPERM = 1, EINTR = 4, EBADF = 9, EAGAIN = 11, ENOMEM = 12, EACCES = 13, EFAULT = 14, EINVAL = 22, ENOTTY = 25, ENAMETOOLONG = 36, ENOSYS = 38,
+	EMSGSIZE = 90, ENOPROTOOPT = 92, EOPNOTSUPP = 95, ETIMEDOUT = 110, E2BIG = 7;
 const AT_FDCWD = -100;
 
 /** The arm64 numbers of the calls that go to kwwasi (R_SYSCALL). */
@@ -397,15 +405,24 @@ const IOCTL: Record<number, string> = {
 const IOCTL_NUMBER = new Set([0x5409, 0x540a, 0x540b, 0x540c, 0x540d, 0x540e, 0x5422, 0x5450, 0x5451]);
 /** fcntl commands whose argument is a pointer. */
 const FCNTL: Record<number, string> = { 5: "=32", 6: "<32", 7: "<32", 15: "<8", 16: ">8", 36: "=32", 37: "<32", 38: "<32" };
-const F_GETFL = 3, F_SETFL = 4, F_DUPFD_CLOEXEC = 1030;
+const F_GETFL = 3, F_SETFL = 4;
 /** The calls that a handler with SA_RESTART lets go on (signal(7)); others that wait end with EINTR. */
-const RESTARTS = new Set(["read", "readv", "write", "writev", "open", "openat", "ioctl", "wait4", "flock", "fcntl", "futex", "connect", "accept", "accept4", "sendto", "sendmsg", "recvfrom", "recvmsg"]);
+const RESTARTS = new Set(["read", "readv", "write", "writev", "open", "openat", "ioctl", "wait4", "flock", "fcntl", "futex", "connect", "accept", "accept4", "sendto", "sendmsg", "sendfile", "recvfrom", "recvmsg"]);
+/** The calls around which shared mappings are synchronized (#sync()): those that wait for another process, wake one, or change a file. */
+const SYNCS = new Set(["wait4", "flock", "fcntl", "futex", "kill", "read", "readv", "write", "writev", "pwrite64", "pwritev", "ftruncate", "sendto", "sendmsg", "recvfrom", "recvmsg",
+	"poll", "ppoll", "select", "pselect6", "epoll_wait", "epoll_pwait", "pause", "rt_sigsuspend", "rt_sigtimedwait", "nanosleep", "clock_nanosleep", "sched_yield"]);
+/** Is it one of those, by its second argument: of fcntl's commands the locks', and no futex that is private to the program. */
+const takesTurns = (name: string, op: number) => name === "fcntl" ? (op >= 5 && op <= 7) || (op >= 36 && op <= 38) : name !== "futex" || !(op & 128);
 
 /** Open flags between x86-64's (WALI's) and arm64's: O_DIRECT with O_DIRECTORY, O_LARGEFILE with O_NOFOLLOW (their own inverse). */
 const swapFlags = (f: number) => (f & ~0x3c000) | ((f & 0xc000) << 2) | ((f & 0x30000) >> 2);
 const O_LARGEFILE = 0x8000;
 
 const PAGE = 4096;
+/** The most pages of shared mappings that are synchronized around SYNCS (all are at msync, fork, execve and exit). */
+const SYNC_PAGES = 256;
+/** The largest shared anonymous mapping (pages) that a forked child shares: it costs its size twice more. */
+const SHARED_PAGES = 16384;
 const SIG_IGN = 0xfffffffe;
 const SA_NODEFER = 0x40000000n, SA_RESETHAND = 0x80000000n, SA_RESTART = 0x10000000n;
 const SIGKILL = 9, SIGSTOP = 19;
@@ -449,17 +466,18 @@ class ThreadExit {}
 /** A page's state (one byte each): mapped, written since it was last zero, and its protection. */
 const P_USED = 1, P_DIRTY = 2, P_PROT = 2 /* the shift of PROT_READ 1, WRITE 2, EXEC 4 */;
 /** The state buffer: Int32 words, then the file mappings, the signal actions and the pages. */
-const S_LOCK = 0, S_BASE = 1, S_HINT = 2, S_CAUGHT = 3, S_LIVE = 4, S_MAIN_GONE = 5;
+const S_LOCK = 0, S_BASE = 1, S_HINT = 2, S_CAUGHT = 3, S_LIVE = 4, S_MAIN_GONE = 5, S_MM = 6, S_SHARED = 7;
 const MAPS_AT = 256, MAPS = 512, MAP_WORDS = 8, ACTIONS_AT = MAPS_AT + MAPS * MAP_WORDS * 4, ACTION_WORDS = 8, PAGES_AT = 0x8000;
-const PAGES = 1 << 19;
+const PAGES = 1 << 20;
 
-/** A mapping of a file. `shadow`: the page of the copy of what was read, for a shared one that is written back. */
+/** A mapping of a file, or a shared anonymous one. */
 interface FileMap {
 	slot: number;
 	page: number;
 	n: number;
-	fd: number;
-	off: number;
+	/** The address of the stand-in process's mapping (R_MMAP). */
+	at: number;
+	/** A shared one that is written: the page of the copy of what was last the same there. */
 	shadow: number;
 	shared: boolean;
 	/** The file can be written through the descriptor. */
@@ -493,6 +511,14 @@ class Arena {
 			if (this.#blocks) Atomics.notify(this.words, S_LOCK, 1);
 		}
 	}
+	/** Held by a thread that changes mappings, across its requests to kwwasi. */
+	lockMaps(): void {
+		while (Atomics.compareExchange(this.words, S_MM, 0, 1)) if (this.#blocks) Atomics.wait(this.words, S_MM, 1, 1);
+	}
+	unlockMaps(): void {
+		Atomics.store(this.words, S_MM, 0);
+		if (this.#blocks) Atomics.notify(this.words, S_MM, 1);
+	}
 	#u8(): Uint8Array {
 		return new Uint8Array(this.#memory.buffer);
 	}
@@ -510,8 +536,8 @@ class Arena {
 			return false;
 		}
 	}
-	/** Take `n` pages (at page `at`: exactly there), zeroed; the first, or -1. */
-	take(n: number, prot: number, at?: number): number {
+	/** Take `n` pages (at page `at`: exactly there, with `free` only if they are), zeroed; the first, or -1. */
+	take(n: number, prot: number, at?: number, free = false): number {
 		return this.lock(() => {
 			const pages = this.#pages;
 			if (at === undefined) {
@@ -528,7 +554,7 @@ class Arena {
 				at = p - n;
 				if (!this.#reach(p)) return -1;
 				if (at === first) this.words[S_HINT] = p;
-			} else if (at < this.base || !this.#reach(at + n)) return -1;
+			} else if (at < this.base || (free && !this.isFree(at, n)) || !this.#reach(at + n)) return -1;
 			const u8 = this.#u8();
 			for (let p = at; p < at + n; p++) {
 				if (pages[p]! & P_DIRTY) {
@@ -585,7 +611,7 @@ class Arena {
 		for (let slot = 0; slot < MAPS; slot++) {
 			const i = MAPS_AT / 4 + slot * MAP_WORDS;
 			if (w[i + 1]! && w[i]! < page + n && w[i]! + w[i + 1]! > page)
-				out.push({ slot, page: w[i]!, n: w[i + 1]!, fd: w[i + 2]!, off: w[i + 3]!, shadow: w[i + 4]!, shared: !!(w[i + 5]! & 1), writable: !!(w[i + 5]! & 2) });
+				out.push({ slot, page: w[i]!, n: w[i + 1]!, at: (w[i + 3]! * 2 ** 32 + (w[i + 2]! >>> 0)) * PAGE, shadow: w[i + 4]!, shared: !!(w[i + 5]! & 1), writable: !!(w[i + 5]! & 2) });
 		}
 		return out;
 	}
@@ -596,7 +622,9 @@ class Arena {
 			let slot = m.slot ?? 0;
 			if (m.slot === undefined) while (slot < MAPS && w[MAPS_AT / 4 + slot * MAP_WORDS + 1]!) slot++;
 			if (slot >= MAPS) return false;
-			w.set([m.page, m.n, m.fd, m.off, m.shadow, (m.shared ? 1 : 0) | (m.writable ? 2 : 0)], MAPS_AT / 4 + slot * MAP_WORDS);
+			const i = MAPS_AT / 4 + slot * MAP_WORDS, at = m.at / PAGE;
+			Atomics.add(w, S_SHARED, (m.shared && m.n ? 1 : 0) - (w[i + 1]! ? w[i + 5]! & 1 : 0));
+			w.set([m.page, m.n, at | 0, Math.floor(at / 2 ** 32), m.shadow, (m.shared ? 1 : 0) | (m.writable ? 2 : 0)], i);
 			return true;
 		});
 	}
@@ -676,8 +704,8 @@ class Wali {
 		});
 	}
 	/** A request of kwwasi's own: 0 or -errno. */
-	#simple(op: number, req: Enc): Maybe<number> {
-		return then(this.#h.call(op, req), (r) => -r.linux);
+	#simple(op: number, req: Enc, data?: Uint8Array[]): Maybe<number> {
+		return then(this.#h.call(op, req, data), (r) => -r.linux);
 	}
 	#reply(r: Reply): DataView {
 		return new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
@@ -850,7 +878,10 @@ class Wali {
 			const r: Reply = yield this.#h.call(R_SIGINFO, new Enc().u64(~mask));
 			if (r.linux) break;
 			const v = this.#reply(r), took = v.getBigUint64(0, true);
-			this.#held = v.getBigUint64(8, true) !== 0n;
+			const left = v.getBigUint64(8, true);
+			this.#held = left !== 0n;
+			// One that came to the process and to this thread: the second time.
+			if (left & ~mask) this.#again = true;
 			const infos = r.data.slice(16);
 			for (let sig = 1, i = 0; sig <= 64; sig++) {
 				if (!(took & sigBit(sig))) continue;
@@ -953,6 +984,21 @@ class Wali {
 		if (before !== undefined) yield* this.#setMask(before);
 		return r;
 	}
+	#sigwait(set: number, info: number, ts: number, size: number): Maybe<number> {
+		if (size !== 8) return -EINVAL;
+		if (!this.#arena.ok(set, 8, false) || !set || (info && !this.#arena.ok(info, 128, true))) return -EFAULT;
+		if (ts && this.#deadline === undefined) {
+			const t = this.#time(ts);
+			if (typeof t === "number") return t;
+			this.#until(t);
+		}
+		const left = this.#deadline === undefined ? -1n : this.#deadline - this.#h.now(1);
+		return then(this.#h.call(R_SIGWAIT, new Enc().u64(this.#dv.getBigUint64(set, true)).u64(this.#deadline === undefined ? -1n : left > 0n ? left : 0n)), (r) => {
+			if (r.linux) return -r.linux;
+			if (info) this.#u8.set(r.data.subarray(4, 132), info);
+			return this.#reply(r).getUint32(0, true);
+		});
+	}
 	#sigaltstack(ss: number, old: number): number {
 		if ((ss && !this.#arena.ok(ss, 12, false)) || (old && !this.#arena.ok(old, 12, true))) return -EFAULT;
 		const dv = this.#dv, was = this.#altStack;
@@ -1018,7 +1064,7 @@ class Wali {
 		this.#until(ns);
 		const left = () => this.#deadline! - this.#h.now(1);
 		// Where no handler can want to run, no request is needed.
-		if (this.#other || !Atomics.load(this.#arena.words, S_CAUGHT)) {
+		if (!Atomics.load(this.#arena.words, S_CAUGHT)) {
 			const ms = Number(left()) / 1e6;
 			return ms > 0 ? then(this.#h.sleep(ms), () => 0) : 0;
 		}
@@ -1089,7 +1135,11 @@ class Wali {
 			}
 		} }, max, left, 0, 8]);
 	}
-	/** Futexes on the program's own memory (a wait in no other process sees it). Signals are looked for now and then. */
+	/**
+	 * Futexes on the program's own memory. Signals are looked for now and
+	 * then. A wait in a shared mapping also looks whether another process
+	 * changed the word; a wake there reaches one by that only.
+	 */
 	*#futex(addr: number, op: number, val: number, timeout: number, val3: number): Task<number> {
 		const cmd = op & 127;
 		if (addr & 3) return -EINVAL;
@@ -1109,18 +1159,24 @@ class Wali {
 			// WAIT_BITSET's is a point in time, on the realtime clock with FUTEX_CLOCK_REALTIME.
 			this.#deadline = cmd === 0 ? this.#h.now(1) + t : t - (op & 256 ? this.#h.now(0) - this.#h.now(1) : 0n);
 		}
-		const signals = !this.#other && Atomics.load(this.#arena.words, S_CAUGHT) !== 0;
-		for (;;) {
+		const signals = Atomics.load(this.#arena.words, S_CAUGHT) !== 0;
+		const shared = !(op & 128) && !!this.#arena.words[S_SHARED] && this.#arena.maps(Math.floor(addr / PAGE), 1).some((m) => m.shared);
+		for (let first = true;; first = false) {
+			if (shared && !first) yield* this.#syncAll();
 			if (Atomics.load(words(), addr >> 2) !== (val | 0)) return -EAGAIN;
 			let ms = this.#deadline === undefined ? Infinity : Number(this.#deadline - this.#h.now(1)) / 1e6;
 			if (ms <= 0) return -ETIMEDOUT;
 			if (!this.#h.sync) {
 				// No other thread can change it: until the time is up, or a signal.
+				const until: bigint | undefined = this.#deadline;
+				if (shared) this.#deadline = this.#h.now(1) + BigInt(Math.floor(Math.min(ms, 5) * 1e6));
 				yield this.#ppoll(new Uint8Array(), () => {});
+				this.#deadline = until;
 				if (this.#due()) return -EINTR;
 				continue;
 			}
 			if (signals) ms = Math.min(ms, 20);
+			if (shared) ms = Math.min(ms, 5);
 			if (Atomics.wait(words(), addr >> 2, val | 0, ms) !== "timed-out") return 0;
 			if (signals && this.#due()) return -EINTR;
 		}
@@ -1296,15 +1352,21 @@ class Wali {
 		const m = this.#msghdr(ptr, false);
 		if (typeof m === "number") return m;
 		if (m.controllen > 65536) return -EINVAL;
-		const u8 = this.#u8, data: Uint8Array[] = [];
-		let size = 0;
-		for (const [p, l] of m.iovs) {
-			const take = Math.min(l, MESSAGE - size);
-			data.push(u8.subarray(p, p + take));
-			size += take;
-		}
-		return this.#sys(NR.sendmsg, [fd, m.name ? { len: m.namelen, in: [u8.subarray(m.name, m.name + m.namelen)] } : { len: 0 }, { len: size, in: data },
-			m.control ? { len: m.controllen, in: [u8.subarray(m.control, m.control + m.controllen)] } : { len: 0 }, flags]);
+		const send = (at: number): Maybe<number> => {
+			const u8 = this.#u8, data: Uint8Array[] = [];
+			let size = 0, skip = at;
+			for (const [p, l] of m.iovs) {
+				const from = Math.min(l, skip), take = Math.min(l - from, MESSAGE - size);
+				skip -= from;
+				if (take) data.push(u8.subarray(p + from, p + from + take));
+				size += take;
+			}
+			// The control goes with the first part.
+			return then(this.#sys(NR.sendmsg, [fd, m.name ? { len: m.namelen, in: [u8.subarray(m.name, m.name + m.namelen)] } : { len: 0 }, { len: size, in: data },
+				m.control && !at ? { len: m.controllen, in: [u8.subarray(m.control, m.control + m.controllen)] } : { len: 0 }, flags]), (r) =>
+				r < 0 ? at || r : r === size && at + size < m.size ? send(at + size) : at + r);
+		};
+		return send(0);
 	}
 	#recvmsg(fd: number, ptr: number, flags: number): Maybe<number> {
 		const m = this.#msghdr(ptr, true);
@@ -1326,157 +1388,224 @@ class Wali {
 
 	// ---- mmap ----
 
-	/** A copy of the descriptor out of the program's way: from 400, or where RLIMIT_NOFILE is lower, anywhere. */
-	#dupHigh(fd: number): Maybe<number> {
-		return then(this.#sys(NR.fcntl, [fd, F_DUPFD_CLOEXEC, 400]), (r) => r === -EINVAL ? this.#sys(NR.fcntl, [fd, F_DUPFD_CLOEXEC, 3]) : r);
+	/** One thread at a time changes mappings: `f` with the lock. */
+	*#mm<T>(f: () => Task<T>): Task<T> {
+		this.#arena.lockMaps();
+		try {
+			return yield* f();
+		} finally {
+			this.#arena.unlockMaps();
+		}
 	}
-	/** Fill [ptr, ptr + len) from the file; what is past its end stays zero. */
-	*#fill(fd: number, off: number, ptr: number, len: number): Task<number> {
-		for (let at = 0; at < len;) {
-			const r: Reply = yield this.#h.call(R_PREAD, new Enc().u32(fd).u32(Math.min(CHUNK, len - at)).u64(BigInt(off + at)));
+	/** Fill [ptr, ptr + len) from the stand-in process's mapping at `at`; what is past the file's end stays as it is. */
+	*#fill(at: number, ptr: number, len: number): Task<number> {
+		for (let done = 0; done < len;) {
+			const r: Reply = yield this.#h.call(R_MREAD, new Enc().u64(BigInt(at + done)).u32(Math.min(CHUNK, len - done)));
 			if (r.linux) return -r.linux;
 			if (!r.data.length) break;
-			this.#u8.set(r.data, ptr + at);
-			at += r.data.length;
+			this.#u8.set(r.data, ptr + done);
+			done += r.data.length;
 		}
 		return 0;
 	}
-	*#mmap(addr: number, len: number, prot: number, flags: number, fd: number, off64: bigint): Task<number> {
-		const n = Math.ceil(len / PAGE), shared = (flags & 15) === 1 || (flags & 15) === 3, anon = !!(flags & 0x20), off = Number(off64);
-		if (!len || (!shared && (flags & 15) !== 2) || off % PAGE || off < 0) return -EINVAL;
-		if (off / PAGE > 0x7fffffff) return -EINVAL;
-		const env = !anon && fd === ENV_FD ? this.#envFile() : undefined;
-		let writable = false;
-		if (!anon && !env) {
-			const fl: number = yield this.#sys(NR.fcntl, [fd, F_GETFL, 0]);
-			if (fl < 0) return fl;
-			if ((fl & 3) === 1 || (shared && prot & 2 && (fl & 3) !== 2) || fl & 0x200000) return fl & 0x200000 ? -EBADF : -EACCES;
-			writable = (fl & 3) === 2;
-		}
-		let at: number | undefined;
+	#unmapThere(at: number, len: number): Maybe<number> {
+		return this.#simple(R_MUNMAP, new Enc().u64(BigInt(at)).u64(BigInt(len)));
+	}
+	*#mmap(addr: number, len: number, prot: number, flags: number, fd: number, off: bigint): Task<number> {
+		const n = Math.ceil(len / PAGE), shared = (flags & 15) === 1 || (flags & 15) === 3, anon = !!(flags & 0x20);
+		if (!len || (!shared && (flags & 15) !== 2) || off % BigInt(PAGE) || off < 0n) return -EINVAL;
+		let page: number | undefined;
 		if (flags & 0x100010) {
 			// MAP_FIXED (NOREPLACE): within the arena only; below are the program's own data and stack.
 			if (addr % PAGE) return -EINVAL;
-			at = addr / PAGE;
-			if (at < this.#arena.base) return (this.#debug("mmap with MAP_FIXED below the arena"), -ENOMEM);
-			if (!(flags & 0x10) && !this.#arena.isFree(at, n)) return -17; // EEXIST
-			yield* this.#munmap(addr, len);
+			page = addr / PAGE;
+			if (page < this.#arena.base) return (this.#debug("mmap with MAP_FIXED below the arena"), -ENOMEM);
+			if (!(flags & 0x10) && !this.#arena.isFree(page, n)) return -17; // EEXIST
 		}
-		const page = this.#arena.take(n, anon ? prot : prot | 2, at);
-		if (page < 0) return -ENOMEM;
+		const env = !anon && fd === ENV_FD ? this.#envFile() : undefined;
+		// The stand-in process's: also whether the kernel would do it.
+		let at = 0, writable = false;
+		const there = !env && (!anon || (shared && n <= SHARED_PAGES));
+		if (there) {
+			const r: Reply = yield this.#h.call(R_MMAP, new Enc().u32(fd).u32(prot).u32((shared ? 1 : 2) | (flags & 0x20)).u64(off).u64(BigInt(n * PAGE)));
+			if (r.linux) return -r.linux;
+			at = Number(this.#reply(r).getBigUint64(0, true));
+			writable = this.#reply(r).getUint32(8, true) !== 0;
+		} else if (shared) this.#debug("a large shared anonymous mapping: not shared with forked children");
+		// What a fixed one replaces stays taken: another thread's mapping cannot come between.
+		if (page !== undefined && flags & 0x10) yield* this.#munmap(addr, len, { keep: true });
+		page = this.#arena.take(n, prot, page, !(flags & 0x10));
 		const ptr = page * PAGE;
-		if (env) this.#u8.set(env.subarray(off, off + len), ptr);
-		else if (!anon) {
-			const r = yield* this.#fill(fd, off, ptr, n * PAGE);
-			if (r < 0) {
-				this.#arena.free(page, n);
-				return r === -EISDIR || r === -ESPIPE || r === -EINVAL ? -ENODEV : r;
-			}
-			this.#arena.protect(page, n, prot);
-			// The mapping outlives the program's descriptor, so it has one of its own (for mremap, and what is written back).
-			const own: number = yield this.#dupHigh(fd);
-			let shadow = 0;
-			if (shared && writable) {
-				this.#debug("a writable shared file mapping: written back at msync, munmap and exit, and never shows what others write");
-				shadow = this.#arena.take(n, 0);
-				if (shadow > 0) this.#u8.copyWithin(shadow * PAGE, ptr, ptr + n * PAGE);
-			}
-			const ok = own >= 0 && shadow >= 0 && this.#arena.putMap({ page, n, fd: own, off: off / PAGE, shadow, shared, writable });
-			if (!ok) {
-				if (own >= 0) yield this.#sys(NR.close, [own]);
-				if (shadow > 0) this.#arena.free(shadow, n);
-				if (shared) {
-					this.#arena.free(page, n);
-					return -ENOMEM;
-				}
-			}
-		} else if (shared) this.#debug("a shared anonymous mapping: not shared with forked children");
-		return ptr;
+		let shadow = 0, err = page < 0 ? -ENOMEM : 0;
+		if (err && flags & 0x10) this.#arena.free(addr / PAGE, n);
+		if (env) this.#u8.set(env.subarray(Number(off), Number(off) + len), ptr);
+		if (!there) return err || ptr;
+		if (!err && !anon) err = yield* this.#fill(at, ptr, n * PAGE);
+		if (!err && shared && writable && prot & 2 && (shadow = this.#shadow(page, n)) < 0) err = -ENOMEM;
+		if (!err && !this.#arena.putMap({ page, n, at, shadow, shared, writable })) err = -ENOMEM;
+		if (err) {
+			if (page >= 0) this.#arena.free(page, n);
+			if (shadow > 0) this.#arena.free(shadow, n);
+			yield this.#unmapThere(at, n * PAGE);
+		}
+		return err || ptr;
 	}
-	/** Write back what the program changed of a shared mapping's pages [page, page + n). */
+	/** Pages with a copy of [page, page + n), or -1. */
+	#shadow(page: number, n: number): number {
+		const p = this.#arena.take(n, 0);
+		if (p > 0) this.#u8.copyWithin(p * PAGE, page * PAGE, (page + n) * PAGE);
+		return p;
+	}
+	/** Send the bytes that the program changed in a shared mapping's pages [page, page + n). */
 	*#writeBack(m: FileMap, page: number, n: number): Task<number> {
-		if (!m.shared || !m.shadow) return 0;
+		if (!m.shadow) return 0;
 		const from = Math.max(page, m.page), end = Math.min(page + n, m.page + m.n);
-		let size = -1, err = 0;
+		let runs: Array<[number, number]> = [], data: Uint8Array[] = [], bytes = 0;
+		const send = (): Maybe<number> => {
+			const req = new Enc(8 + runs.length * 12).u32(runs.length);
+			for (const [at, len] of runs) req.u64(BigInt(at)).u32(len);
+			const r = this.#simple(R_MWRITE, req, data);
+			runs = [];
+			data = [];
+			bytes = 0;
+			return r;
+		};
+		let err = 0;
 		for (let p = from; p < end; p++) {
-			const at = p * PAGE, copy = (m.shadow + p - m.page) * PAGE;
-			const now = new BigInt64Array(this.#h.memory.buffer as ArrayBuffer, at, PAGE / 8), was = new BigInt64Array(this.#h.memory.buffer as ArrayBuffer, copy, PAGE / 8);
-			if (now.every((v, i) => v === was[i])) continue;
-			if (size < 0) {
-				const r: Reply = yield this.#h.call(R_FSTAT, new Enc().u32(m.fd));
-				if (r.linux) return -r.linux;
-				size = Number(this.#reply(r).getBigUint64(24, true));
+			const copy = (m.shadow + p - m.page) * PAGE;
+			if (this.#same(p * PAGE, copy)) continue;
+			// As it is now: another thread may go on changing it.
+			const now = this.#u8.slice(p * PAGE, (p + 1) * PAGE), was = this.#u8.subarray(copy, copy + PAGE);
+			for (let i = 0; i < PAGE; i++) {
+				if (now[i] === was[i]) continue;
+				const start = i;
+				while (i < PAGE && now[i] !== was[i]) i++;
+				runs.push([m.at + (p - m.page) * PAGE + start, i - start]);
+				data.push(now.subarray(start, i));
+				bytes += i - start;
 			}
-			const off = (m.off + p - m.page) * PAGE, len = Math.min(PAGE, size - off);
-			if (len <= 0) continue;
-			const data = this.#u8.slice(at, at + PAGE);
-			const r: Reply = yield this.#h.call(R_PWRITE, new Enc().u32(m.fd).u64(BigInt(off)), [data.subarray(0, len)]);
-			if (r.linux) err = -EIO;
-			else this.#u8.set(data, copy);
+			was.set(now);
+			if (bytes > CHUNK / 2 || runs.length > 16384) err = (yield send()) || err;
+		}
+		return runs.length ? (yield send()) || err : err;
+	}
+	/** Are the pages at `a` and `b` the same? */
+	#same(a: number, b: number): boolean {
+		const x = new Int32Array(this.#h.memory.buffer as ArrayBuffer, a, PAGE / 4), y = new Int32Array(this.#h.memory.buffer as ArrayBuffer, b, PAGE / 4);
+		for (let i = 0; i < PAGE / 4; i++) if (x[i] !== y[i]) return false;
+		return true;
+	}
+	/** Bring a shared mapping's pages [page, page + n) together with the stand-in process's: the program's changes there, then others' here. */
+	*#sync(m: FileMap, page: number, n: number): Task<number> {
+		if (!m.shared) return 0;
+		const err = yield* this.#writeBack(m, page, n);
+		const from = Math.max(page, m.page), len = (Math.min(page + n, m.page + m.n) - from) * PAGE;
+		for (let done = 0; done < len;) {
+			const r: Reply = yield this.#h.call(R_MREAD, new Enc().u64(BigInt(m.at + (from - m.page) * PAGE + done)).u32(Math.min(CHUNK, len - done)));
+			if (r.linux || !r.data.length) return err || -r.linux;
+			const there = r.data, u8 = this.#u8, mem = from * PAGE + done, was = m.shadow ? (m.shadow + from - m.page) * PAGE + done : mem;
+			const words = there.byteOffset % 4 ? undefined : new Int32Array(there.buffer, there.byteOffset, there.length >> 2), old = new Int32Array(u8.buffer, was, there.length >> 2);
+			for (let i = 0; i < there.length; i++) {
+				if (words && i % 4 === 0) while (i >> 2 < words.length && words[i >> 2] === old[i >> 2]) i += 4;
+				if (i >= there.length || there[i] === u8[was + i]) continue;
+				// What the program changed since it was sent goes there next time.
+				if (u8[mem + i] === u8[was + i]) u8[mem + i] = there[i]!;
+				u8[was + i] = there[i]!;
+			}
+			done += there.length;
 		}
 		return err;
 	}
-	/** Every shared mapping, before the program ends or is replaced. */
+	/** The shared mappings, around a call of SYNCS. */
+	#syncAll(): Task<void> {
+		return this.#mm(function* (this: Wali) {
+			let pages = SYNC_PAGES;
+			for (const m of this.#arena.maps()) if (m.shared && (pages -= m.n) >= 0) yield* this.#sync(m, m.page, m.n);
+			if (pages < 0) this.#debug("large shared mappings: what other processes write there is seen at msync only");
+		}.bind(this));
+	}
+	/** Every shared mapping, before the program ends, forks or is replaced. */
 	*#writeBackAll(): Task<void> {
 		for (const m of this.#arena.maps()) yield* this.#writeBack(m, m.page, m.n);
 	}
-	*#munmap(addr: number, len: number): Task<number> {
+	/** `keep`: the pages stay taken, for what replaces them. `moved`: the stand-in process's mapping of them is gone already. */
+	*#munmap(addr: number, len: number, how: { keep?: boolean; moved?: boolean } = {}): Task<number> {
 		if (addr % PAGE || !len) return -EINVAL;
 		const page = addr / PAGE, n = Math.ceil(len / PAGE), end = page + n;
 		for (const m of this.#arena.maps(page, n)) {
-			yield* this.#writeBack(m, page, n);
 			const from = Math.max(page, m.page), to = Math.min(end, m.page + m.n);
+			if (!how.moved) {
+				yield* this.#writeBack(m, page, n);
+				yield this.#unmapThere(m.at + (from - m.page) * PAGE, (to - from) * PAGE);
+			}
 			if (m.shadow) this.#arena.free(m.shadow + from - m.page, to - from);
 			// What stays: the pages before, those after, or none.
 			const after = m.page + m.n - to;
-			const cut = (p: number, k: number) => ({ ...m, page: p, n: k, off: m.off + p - m.page, shadow: m.shadow && m.shadow + p - m.page });
-			if (from > m.page) {
-				this.#arena.putMap(cut(m.page, from - m.page));
-				if (after) {
-					const own: number = yield this.#dupHigh(m.fd);
-					if (own < 0 || !this.#arena.putMap({ ...cut(to, after), slot: undefined, fd: own })) this.#debug("a file mapping cut in two lost its second part's file");
-				}
-			} else if (after) this.#arena.putMap(cut(to, after));
-			else {
-				this.#arena.putMap({ ...m, n: 0 });
-				yield this.#sys(NR.close, [m.fd]);
-			}
+			const cut = (p: number, k: number) => ({ ...m, page: p, n: k, at: m.at + (p - m.page) * PAGE, shadow: m.shadow && m.shadow + p - m.page });
+			this.#arena.putMap(from > m.page ? cut(m.page, from - m.page) : after ? cut(to, after) : { ...m, n: 0 });
+			if (from > m.page && after && !this.#arena.putMap({ ...cut(to, after), slot: undefined })) this.#debug("too many mappings: the second part of one cut in two is no longer written back");
 		}
-		this.#arena.free(page, n);
+		if (!how.keep) this.#arena.free(page, n);
 		return 0;
 	}
 	*#mremap(addr: number, oldLen: number, newLen: number, flags: number, to: number): Task<number> {
 		if (addr % PAGE || !newLen || flags & ~7 || (flags & 6 && !(flags & 1)) || (flags & 2 && to % PAGE)) return -EINVAL;
 		const page = addr / PAGE, n = Math.ceil(oldLen / PAGE), want = Math.ceil(newLen / PAGE);
+		if (flags & 4 && want !== n) return -EINVAL;
 		if (page < this.#arena.base || !n || !this.#arena.mapped(page, n)) return -EFAULT;
-		const file = this.#arena.maps(page, n)[0], prot = this.#arena.prot(page);
-		if (want <= n && !(flags & 2)) {
+		const maps = this.#arena.maps(page, n), file = maps[0], prot = this.#arena.prot(page);
+		if (file && (maps.length > 1 || file.page > page || file.page + file.n < page + n)) return -EFAULT;
+		if (want <= n && !(flags & 6)) {
 			if (want < n) yield* this.#munmap(addr + want * PAGE, (n - want) * PAGE);
 			return addr;
 		}
-		if (!file && !(flags & 6) && this.#arena.isFree(page + n, want - n) && this.#arena.take(want - n, prot, page + n) >= 0) return addr;
+		if (!file && !(flags & 6) && this.#arena.take(want - n, prot, page + n, true) >= 0) return addr;
 		if (!(flags & 1)) return -ENOMEM;
-		let ptr: number;
-		if (file) {
-			// Another mapping of the file, as this one is, with its contents.
-			yield* this.#writeBack(file, page, n);
-			ptr = yield* this.#mmap(to, want * PAGE, prot, (file.shared ? 1 : 2) | (flags & 2 ? 0x10 : 0), file.fd, BigInt((file.off + page - file.page) * PAGE));
-		} else {
-			if (flags & 2) yield* this.#munmap(to, want * PAGE);
-			ptr = this.#arena.take(want, prot, flags & 2 ? to / PAGE : undefined) * PAGE;
+		const same = Math.min(n, want);
+		if (flags & 2) {
+			if (to / PAGE < this.#arena.base || (to < addr + n * PAGE && addr < to + want * PAGE)) return -EINVAL;
+			yield* this.#munmap(to, want * PAGE, { keep: true });
 		}
-		if (ptr < 0) return -ENOMEM;
-		this.#u8.copyWithin(ptr, addr, addr + Math.min(n, want) * PAGE);
-		if (flags & 4) this.#u8.fill(0, addr, addr + n * PAGE); // MREMAP_DONTUNMAP
+		const dest = this.#arena.take(want, prot, flags & 2 ? to / PAGE : undefined);
+		if (dest < 0) {
+			if (flags & 2) this.#arena.free(to / PAGE, want);
+			return -ENOMEM;
+		}
+		this.#u8.copyWithin(dest * PAGE, addr, addr + same * PAGE);
+		if (file) {
+			yield* this.#writeBack(file, page, n);
+			const from = file.at + (page - file.page) * PAGE;
+			const r: Reply = yield this.#h.call(R_MREMAP, new Enc().u64(BigInt(from)).u64(BigInt(n * PAGE)).u64(BigInt(want * PAGE)).u32(flags & 5));
+			if (r.linux) {
+				this.#arena.free(dest, want);
+				return -r.linux;
+			}
+			const at = Number(this.#reply(r).getBigUint64(0, true));
+			if (want > n) yield* this.#fill(at + n * PAGE, (dest + n) * PAGE, (want - n) * PAGE);
+			const shadow = file.shadow ? this.#shadow(dest, want) : 0;
+			if (flags & 4) yield* this.#fill(from, addr, n * PAGE);
+			else yield* this.#munmap(addr, n * PAGE, { moved: true });
+			if (shadow < 0 || !this.#arena.putMap({ page: dest, n: want, at, shadow, shared: file.shared, writable: file.writable })) this.#debug("no room to keep a moved mapping: it is no longer written back");
+		} else if (flags & 4) this.#u8.fill(0, addr, addr + n * PAGE); // MREMAP_DONTUNMAP
 		else yield* this.#munmap(addr, n * PAGE);
-		return ptr;
+		return dest * PAGE;
 	}
-	#mprotect(addr: number, len: number, prot: number): number {
+	*#mprotect(addr: number, len: number, prot: number): Task<number> {
 		if (addr % PAGE) return -EINVAL;
 		if (!len) return 0;
 		const page = addr / PAGE, n = Math.ceil(len / PAGE);
 		if (!addr || !this.#arena.mapped(page, n)) return -ENOMEM;
-		if (prot & 2 && this.#arena.maps(page, n).some((m) => m.shared && !m.writable)) return -EACCES;
+		if (prot & 2) {
+			const maps = this.#arena.maps(page, n).filter((m) => m.shared);
+			if (maps.some((m) => !m.writable)) return -EACCES;
+			// It will be written: from here on there is something to compare with.
+			for (const m of maps) {
+				if (m.shadow) continue;
+				const shadow = this.#shadow(m.page, m.n);
+				if (shadow < 0) return -ENOMEM;
+				this.#arena.putMap({ ...m, shadow });
+			}
+		}
 		this.#arena.protect(page, n, prot);
 		return 0;
 	}
@@ -1485,8 +1614,9 @@ class Wali {
 		const page = addr / PAGE, n = Math.ceil(len / PAGE);
 		let r = 0;
 		for (const m of this.#arena.maps(page, n)) {
-			r = (yield* this.#writeBack(m, page, n)) || r;
-			if (flags & 4 && m.shared && m.writable && !r) r = yield this.#simple(R_FSYNC, new Enc().u32(m.fd).u32(1));
+			r = (yield* this.#sync(m, page, n)) || r;
+			const from = Math.max(page, m.page), to = Math.min(page + n, m.page + m.n);
+			if (flags & 4 && m.shared && !r) r = yield this.#simple(R_MSYNC, new Enc().u64(BigInt(m.at + (from - m.page) * PAGE)).u64(BigInt((to - from) * PAGE)).u32(4));
 		}
 		return r || (this.#arena.mapped(page, n) ? 0 : -ENOMEM);
 	}
@@ -1496,9 +1626,16 @@ class Wali {
 		if (!this.#arena.mapped(page, n)) return -ENOMEM;
 		// MADV_DONTNEED: private pages are as new (the program's own data below the arena, which came from its file, stays).
 		if (advice === 4 && page >= this.#arena.base) {
-			const maps = this.#arena.maps(page, n);
-			if (!maps.length) this.#u8.fill(0, addr, addr + n * PAGE);
-			for (const m of maps) if (!m.shared && m.page >= page && m.page + m.n <= page + n) yield* this.#fill(m.fd, m.off * PAGE, m.page * PAGE, m.n * PAGE);
+			let at = page;
+			for (const m of this.#arena.maps(page, n).sort((a, b) => a.page - b.page)) {
+				const from = Math.max(page, m.page), to = Math.min(page + n, m.page + m.n);
+				this.#u8.fill(0, at * PAGE, from * PAGE);
+				at = to;
+				if (m.shared) continue;
+				this.#u8.fill(0, from * PAGE, to * PAGE);
+				yield* this.#fill(m.at + (from - m.page) * PAGE, from * PAGE, (to - from) * PAGE);
+			}
+			this.#u8.fill(0, at * PAGE, addr + n * PAGE);
 		}
 		return 0;
 	}
@@ -1577,7 +1714,7 @@ class Wali {
 				if (!op) return;
 				this.#unwinding = undefined;
 				ex.asyncify_stop_unwind();
-				if ("fork" in op) this.#rewound = BigInt(yield* this.#fork());
+				if ("fork" in op) this.#rewound = BigInt(yield* this.#mm(() => this.#fork()));
 				else {
 					yield* this.#saveJump(id, op.jump, op.mask);
 					this.#rewound = 0;
@@ -1642,13 +1779,19 @@ class Wali {
 	}
 	*#fork(): Task<number> {
 		const root = this.#roots[0]!, h = this.#h;
+		yield* this.#writeBackAll();
 		const r: Reply = yield h.call(R_FORK, new Enc());
 		if (r.linux) return -r.linux;
 		const pid = this.#reply(r).getUint32(0, true);
 		// The unwound stack is in the memory that is copied now. The arena's lock is free: this thread does not hold it, and no other goes on in the child.
 		try {
 			const from = this.#u8, state = new Uint8Array(this.#start.state as ArrayBuffer).slice();
-			new Int32Array(state.buffer)[S_LOCK] = 0;
+			const words = new Int32Array(state.buffer);
+			words[S_LOCK] = words[S_MM] = 0;
+			/** What another thread changed since is this program's to write back, not the child's. */
+			const clean = (u8: Uint8Array) => {
+				for (const m of this.#arena.maps()) if (m.shadow) u8.copyWithin(m.shadow * PAGE, m.page * PAGE, (m.page + m.n) * PAGE);
+			};
 			const fork: WaliFork = {
 				globals: this.#globals(), unwound: this.#buf, mask: this.#mask, altStack: this.#altStack, thread: this.#thread,
 				jumps: [...this.#jumps.values()].filter((j) => j.root === root).map((j) => ({ ...j, root: 1 })),
@@ -1656,11 +1799,13 @@ class Wali {
 			if (h.sync) {
 				const memory = new WebAssembly.Memory({ initial: from.length / 65536, maximum: this.#start.max, shared: true } as WebAssembly.MemoryDescriptor);
 				new Uint8Array(memory.buffer).set(from);
+				clean(new Uint8Array(memory.buffer));
 				const shared = new SharedArrayBuffer(state.length);
 				new Uint8Array(shared).set(state);
 				h.forked(pid, shared, fork, memory);
 			} else {
 				fork.image = from.slice();
+				clean(fork.image);
 				h.forked(pid, state.buffer, fork);
 			}
 		} catch (e) {
@@ -1688,12 +1833,12 @@ class Wali {
 			req.u32(strs.length);
 			for (const x of strs) req.str(x);
 		}
-		yield* this.#writeBackAll();
+		yield* this.#mm(() => this.#writeBackAll());
 		// No reply when it works: the stand-in process is another program then, and its connection closed.
 		return yield this.#simple(R_EXEC, req);
 	}
 	*#exit(code: number): Task<number> {
-		yield* this.#writeBackAll();
+		yield* this.#mm(() => this.#writeBackAll());
 		return this.#h.exit(code);
 	}
 	/** SYS_exit: this thread only. */
@@ -1850,12 +1995,12 @@ class Wali {
 				return p ? this.#sys(NR.setsockopt, [fd, level, name, p, len]) : -EFAULT;
 			},
 			// Memory.
-			mmap: (addr: number, len: number, prot: number, flags: number, fd: number, off: bigint) => drive(this.#mmap(u(addr), u(len), prot, flags, fd, off)),
-			munmap: (addr: number, len: number) => drive(this.#munmap(u(addr), u(len))),
-			mremap: (addr: number, old: number, len: number, flags: number, to: number) => drive(this.#mremap(u(addr), u(old), u(len), flags, u(to))),
-			mprotect: (addr: number, len: number, prot: number) => this.#mprotect(u(addr), u(len), prot),
-			msync: (addr: number, len: number, flags: number) => drive(this.#msync(u(addr), u(len), flags)),
-			madvise: (addr: number, len: number, advice: number) => drive(this.#madvise(u(addr), u(len), advice)),
+			mmap: (addr: number, len: number, prot: number, flags: number, fd: number, off: bigint) => drive(this.#mm(() => this.#mmap(u(addr), u(len), prot, flags, fd, off))),
+			munmap: (addr: number, len: number) => drive(this.#mm(() => this.#munmap(u(addr), u(len)))),
+			mremap: (addr: number, old: number, len: number, flags: number, to: number) => drive(this.#mm(() => this.#mremap(u(addr), u(old), u(len), flags, u(to)))),
+			mprotect: (addr: number, len: number, prot: number) => drive(this.#mm(() => this.#mprotect(u(addr), u(len), prot))),
+			msync: (addr: number, len: number, flags: number) => drive(this.#mm(() => this.#msync(u(addr), u(len), flags))),
+			madvise: (addr: number, len: number, advice: number) => drive(this.#mm(() => this.#madvise(u(addr), u(len), advice))),
 			brk: () => 0,
 			mlock: () => 0, munlock: () => 0, mlockall: () => 0, munlockall: () => 0,
 			// The process.
@@ -1896,6 +2041,7 @@ class Wali {
 				});
 			},
 			rt_sigreturn: () => -EPERM,
+			rt_sigtimedwait: (set: number, info: number, ts: number, size: number) => this.#sigwait(u(set), u(info), u(ts), size),
 			sigaltstack: (ss: number, old: number) => this.#sigaltstack(u(ss), u(old)),
 		});
 	}
@@ -1939,9 +2085,16 @@ class Wali {
 
 	/** An import's function around a call: signals before it returns, EINTR or the call again, and an i64. */
 	#wrap(name: string, f: (...a: any[]) => Maybe<Num>, own: boolean): (...a: any[]) => Maybe<bigint> {
-		const restarts = RESTARTS.has(name), self = this;
+		const restarts = RESTARTS.has(name), syncs = SYNCS.has(name), self = this;
+		const synced = function* (a: any[]): Task<Num> {
+			yield* self.#syncAll();
+			const r: Num = yield f(...a);
+			yield* self.#syncAll();
+			return r;
+		};
 		const guarded = (a: any[]): Maybe<Num> => {
 			try {
+				if (syncs && self.#arena.words[S_SHARED] && takesTurns(name, a[1])) return drive(synced(a));
 				return f(...a);
 			} catch (e) {
 				if (e instanceof RangeError) return -EFAULT;
@@ -2041,7 +2194,7 @@ class Wali {
 			if (e instanceof ThreadExit) return "done";
 			throw e;
 		}
-		yield* this.#writeBackAll();
+		yield* this.#mm(() => this.#writeBackAll());
 		return this.#other ? "done" : "exit";
 	}
 }
