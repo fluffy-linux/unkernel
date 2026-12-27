@@ -179,7 +179,8 @@ PF_IMPORT("open") int32_t pf_open(int32_t dirfd, const char *path, uint32_t flag
  * and a child has none of them. They end with PF_UNLCK, with the process, and
  * all of the process's on a file as soon as it closes any descriptor of that
  * file, also one that was not used to lock. So pp_exec() drops them, unless
- * the only descriptors of the file are at 0, 1 or 2.
+ * the only descriptors of the file are at 0, 1 or 2; with file actions it
+ * may drop those too.
  */
 enum {
 	/*
