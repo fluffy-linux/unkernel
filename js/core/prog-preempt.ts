@@ -1064,7 +1064,7 @@ class Rewriter {
 				default:
 					if (op >= 0x28 && op <= 0x3e) { // loads and stores
 						weight += ACCESS_WEIGHT;
-						if (b[p]! >= 0x40) p = this.#memarg(p);
+						if (b[p]! > 4) p = this.#memarg(p);
 						else {
 							p++;
 							while (b[p++]! & 128);
@@ -1195,9 +1195,9 @@ class Rewriter {
 	#memarg(p: number): number {
 		const flags = this.#number(p);
 		p = this.skip(p);
-		// Alignments are at most 4 (v128): more is the memory index's bit, or not known.
-		if (flags & 0x40 && flags < 0x80) p = this.skip(p);
-		else if (flags >= 0x40) refuse(`unknown memory argument flags 0x${flags.toString(16)}`, p);
+		// Alignments are at most 4 (v128); 0x40 says that a memory's index follows. Another bit could announce more.
+		if (flags >= 0x40 && flags <= 0x44) p = this.skip(p);
+		else if (flags > 4) refuse(`unknown memory argument flags 0x${flags.toString(16)}`, p);
 		return this.skip(p);
 	}
 

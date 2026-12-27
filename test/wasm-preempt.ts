@@ -160,6 +160,14 @@ check("every opcode has the engine's length, or is refused", () => {
 	assert.deepEqual(onlyOwn, [], "taken by the rewriter, not by the engine");
 	return `${known.length} known to both; ${types} about structs and arrays; only to the engine: ${onlyEngine.join(", ") || "none"}`;
 });
+check("memory arguments with bits that say something unknown are refused", () => {
+	// i32.load, v128.load, i32.atomic.load, with the flags as one byte and as two.
+	for (const op of [[0x28], [0xfd, 0], [0xfe, 0x10]]) for (let flags = 0; flags < 0x100; flags++) for (const as of flags < 0x80 ? [[flags], [flags | 0x80, 0]] : [[flags & 127 | 0x80, 1]]) {
+		const known = (flags & 0x3f) <= 4 && flags < 0x80, [, own] = meets(around([...num(0), ...op, ...as, ...(flags & 0x40 ? [1] : []), 0, 0xff, 0, 0, 0x0b]));
+		if (known) assert.equal(typeof own, "number", `${op} ${as}: ${own}`);
+		else assert.match(String(own), /^unknown memory argument flags/, `${op} ${as}`);
+	}
+});
 const tmp = mkdtempSync(path.join(tmpdir(), "kwprog-"));
 const assemble = (wat: string): Uint8Array<ArrayBuffer> => {
 	writeFileSync(path.join(tmp, "in.wat"), wat);
