@@ -34,6 +34,17 @@ const PROGRAM = "AGFzbQEAAAABDAJgBH9/f38Bf2AAAAIjARZ3YXNpX3NuYXBzaG90X3ByZXZpZXc
 
 const NR_WRITE = 64n, WINDOW = 128 << 10;
 
+const fit = new Map<boolean, Promise<string | undefined>>();
+/** checkPrograms(), once in this thread for each `shared` if all is well: that does not change. */
+export function checkProgramsOnce(shared: boolean): Promise<string | undefined> {
+	let check = fit.get(shared);
+	if (!check) {
+		fit.set(shared, (check = checkPrograms(shared)));
+		void check.then((why) => why && fit.delete(shared));
+	}
+	return check;
+}
+
 /**
  * Runs that program, on a memory like the kernel's (`shared`: the SMP
  * kernel's). Resolves with why it cannot run, or undefined.

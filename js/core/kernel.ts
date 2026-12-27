@@ -290,7 +290,7 @@ export interface KernelConfig {
 }
 
 /** Whether the linker's "target_features" section lists `feature`; undefined in a module without the section. */
-function moduleFeature(module: WebAssembly.Module, feature: string): boolean | undefined {
+export function moduleFeature(module: WebAssembly.Module, feature: string): boolean | undefined {
 	const secs = WebAssembly.Module.customSections(module, "target_features");
 	if (!secs.length) return undefined;
 	const b = new Uint8Array(secs[0]!);

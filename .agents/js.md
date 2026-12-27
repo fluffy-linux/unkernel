@@ -1323,9 +1323,9 @@ parts that are easy to get wrong.
   WASI module and becomes that program, which runs in the kernel's thread on
   the task's own JSPI stack (the design is at the top of
   `arch/wasm/kernel/kwprog.c`). Inline and in worker mode, with one CPU or
-  several; a memory64 kernel has no device. `bootLocalKernel()` first runs a
-  tiny program through the real `ProgRunner` and shim (`prog-check.ts`, a few
-  ms): an engine that cannot (no multi-memory, a stack that does not suspend
+  several; a memory64 kernel has no device. While the kernel loads,
+  `bootLocalKernel()` runs a tiny program through the real `ProgRunner` and
+  shim (`prog-check.ts`, a few ms, once in a thread): an engine that cannot (no multi-memory, a stack that does not suspend
   across instances) gets no device and a line in the log, and kwwasi takes every program.
 - Two halves (`prog.ts`): `ProgHost`, with CPU 0's kernel, receives, compiles
   and keeps the modules, and each CPU's thread has a `ProgRunner`, which

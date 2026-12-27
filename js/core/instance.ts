@@ -15,7 +15,7 @@ import { VsockHost, type Vsock, type VsockStats } from "./vsock.ts";
 import { inlineShm, type Shm, type ShmClient, type ShmStats } from "./shm.ts";
 import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialStats } from "./serial.ts";
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
-import { checkPrograms } from "./prog-check.ts";
+import { checkProgramsOnce } from "./prog-check.ts";
 import type { ProgStats } from "./prog.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
@@ -26,7 +26,7 @@ import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mou
 import type { GlHost, GlModuleSource, GlOption } from "./gl.ts";
 import type { VkHost, VkOption, VkPlatform } from "./vk.ts";
 import type { VaHost, VaOption } from "./va.ts";
-import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
+import { Kernel, bundledBoot, moduleFeature, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
@@ -1339,6 +1339,9 @@ export async function bootLocalKernel(
 	const t0 = performance.now();
 	const kernelSource = opts.kernel ?? platform.defaultKernel();
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
+	// Can the engine run programs on their task's stack? Meanwhile the kernel loads. A memory64 kernel has no device for them.
+	const offered = opts.wasmPrograms ?? true, only64 = (m: WebAssembly.Module) => moduleFeature(m, "memory64") === true;
+	const checked = offered && !(kernelSource instanceof WebAssembly.Module && only64(kernelSource)) ? checkProgramsOnce((opts.cpus ?? 1) > 1) : undefined;
 	const [module, initrdBytes] = await Promise.all([
 		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1, fetch: kernelFetchOf(opts) }),
 		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
@@ -1404,8 +1407,7 @@ export async function bootLocalKernel(
 	}) : undefined;
 
 	// What the engine cannot run on a task's stack must not be offered: kwwasi then takes every program.
-	const offered = opts.wasmPrograms ?? true;
-	const unfit = offered ? await checkPrograms((opts.cpus ?? 1) > 1) : undefined;
+	const unfit = only64(module) ? undefined : await checked;
 	if (unfit) log(`[prog] this engine cannot run programs on their task's stack (${unfit}); not offered`);
 	const wasmPrograms = offered && !unfit;
 
