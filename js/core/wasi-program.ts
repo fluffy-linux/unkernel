@@ -492,7 +492,7 @@ export function serveWasiProgram(port: WasiProgramPort): void {
 				if (prog === p) prog = undefined;
 			});
 		} else if (msg.t === "start-direct" && !prog) {
-			runDirect(msg, (m) => port.post({ t: "log", msg: m }));
+			runDirect(msg);
 		} else if (msg.t === "reply") {
 			prog?.reply(msg.body);
 		}

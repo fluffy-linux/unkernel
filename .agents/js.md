@@ -1357,7 +1357,8 @@ parts that are easy to get wrong.
   so kwwasi's own descriptors are gone in the program; descriptor 3 and
   KWWASI_TCPLISTEN's, close-on-exec for a spawned child's sake, are not so
   during RUN (`keep_open()`).
-- `KWWASI_RUN=serve` (for tests; on Node, inline, with one CPU) runs the
+- `KWWASI_RUN=serve` (for tests; on Node, inline, with one CPU; `serve-only`:
+  as `direct-only`) runs the
   program, compiled as it is, in a worker of the host, while its guest
   process does its system calls in the kernel (KWPROG_IOC_SERVE). The worker
   has a copy of the shim, `prog-hop-shim.wat`, that posts each call in a
@@ -1365,7 +1366,18 @@ parts that are easy to get wrong.
   thread hears a bell, a shared word, when the kernel reads its clock or is
   idle, and copies what the call names of the window (`prog-serve.ts`). A
   new call in that shim must name what the kernel reads and writes (`$in0`,
-  `$out0`, ...) right before `$sys`.
+  `$out0`, ...) right before `$sys`. The guest process is as any other
+  between two calls and in them (signals, stops, a tracer, restarts); its
+  end terminates the worker. What differs: SIGSTOP does not stop the
+  program from computing, only from having its calls done (`ps` shows it
+  stopped, or asleep while it computes); its CPU-time clocks are the
+  worker thread's time and the task's, which is that of its calls, so a
+  program's waits for the answers are not in them (through kwwasi: the
+  worker's alone; without `process.threadCpuUsage()` both have the time
+  since the start). A worker that dies ends its program as a trap does, with 134:
+  `ProgServer` then makes the last calls (`KW_PROG_DIED`, kwprog.c).
+  Beside a process that computes, a call waits for the end of that one's
+  slice, where the kernel reads its clock.
 - No JavaScript frame may lie between the kernel and the program, or JSPI
   could not suspend them. So the program's imports are the exports of a
   wasm module, the shim (`prog-shim.wat`), which has the program's memory

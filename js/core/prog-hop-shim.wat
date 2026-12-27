@@ -45,8 +45,8 @@
   (import "prog" "memory" (memory $p 0))
   ;; Post the call in the channel and wait for its answer; or (1) do not wait: it is the last one.
   (import "hop" "hop" (func $hop (param i32)))
-  ;; The program's CPU time (ns).
-  (import "hop" "cpu" (func $cpu (result f64)))
+  ;; The program's CPU time (ns), given its task's.
+  (import "hop" "cpu" (func $cpu (param f64) (result f64)))
   (import "tramp" "table" (table $t @SLOTS@ funcref))
   ;; The channel's call: s64 nr, s64 args[6], s64 ret, then the ranges, u32 offset in the
   ;; window and u32 length each: in[2], out[2] (prog-worker.ts, CALL).
@@ -75,6 +75,8 @@
   ;; What descriptors 0 to 31 and 32 to 63 are, 2 bits each: 0 not known, 1 a regular file, 2 a socket, 3 else.
   (global $kinds (mut i64) (i64.const 0))
   (global $kinds32 (mut i64) (i64.const 0))
+  ;; 1: the engine's stack ended in $hop.
+  (global $broken (export "broken") (mut i32) (i32.const 0))
   ;; $at's second result: the directory and the path for the system call.
   (global $dir (mut i64) (i64.const 0))
   (global $dirpath (mut i64) (i64.const 0))
@@ -106,7 +108,7 @@
     (i64.store $k offset=24 (global.get $call) (local.get $a2))
     (i64.store $k offset=32 (global.get $call) (local.get $a3))
     (i64.store $k offset=40 (global.get $call) (local.get $a4))
-    (try (do (call $hop (i64.eq (local.get $nr) (i64.const 94)))) (catch_all (unreachable)))
+    (try (do (call $hop (i64.eq (local.get $nr) (i64.const 94)))) (catch_all (global.set $broken (i32.const 1)) (unreachable)))
     (call $in0 (i32.const 0) (i32.const 0))
     (call $in1 (i32.const 0) (i32.const 0))
     (call $out0 (i32.const 0) (i32.const 0))
@@ -814,14 +816,13 @@
 
   ;; ---- clocks, waiting, random
 
-  ;; WASI's clock ids 0 to 3 are Linux's; 2 and 3 are CPU time, which the program uses here and not in
-  ;; the guest. clock_gettime() (113) to 0 in the window: 0 or an errno; and its result.
+  ;; WASI's clock ids 0 to 3 are Linux's; 2 and 3 are CPU time, which the program uses here and, for its
+  ;; system calls, in its task. clock_gettime() (113) to 0 in the window: 0 or an errno; and its result.
   (func $gettime (param $id i32) (result i32)
-    (if (i32.ge_u (local.get $id) (i32.const 2)) (then (return (i32.const 0))))
     (call $out0 (i32.const 0) (i32.const 16))
     (call $do (i64.const 113) (i64.extend_i32_u (local.get $id)) (global.get $va) (i64.const 0) (i64.const 0)))
   (func $now (param $id i32) (result i64)
-    (if (result i64) (i32.ge_u (local.get $id) (i32.const 2)) (then (i64.trunc_f64_u (call $cpu))) (else (call $ns (global.get $pa)))))
+    (if (result i64) (i32.ge_u (local.get $id) (i32.const 2)) (then (i64.trunc_f64_u (call $cpu (f64.convert_i64_u (call $ns (global.get $pa)))))) (else (call $ns (global.get $pa)))))
   (func $clock_time_get (param $id i32) (param $precision i64) (param $out i32) (result i32)
     (local $e i32)
     (if (i32.gt_u (local.get $id) (i32.const 3)) (then (return (i32.const 28))))
