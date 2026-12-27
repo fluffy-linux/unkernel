@@ -375,14 +375,14 @@ export class ProgsHost {
 				this.#collect();
 			},
 			wasm_prog_memory_grow: (id: number, pages: bigint): number => answer(() => {
-				// (grow(0) tells its size now; `buffer` may be from before another thread made it grow.)
-				const { memory } = this.#places.get(id)!, more = Number(pages) - memory.grow(0);
+				const { memory, keeper } = this.#places.get(id)!, more = Number(pages) - (keeper.size as Size)();
 				if (more > 0) memory.grow(more);
 			}),
 			// The engine's other threads hear of it when they get to it; one that asks has.
 			wasm_prog_memory_grown: (id: number): void => {
 				this.#places.get(id)!.memory.grow(0);
 			},
+			wasm_prog_memory_size: (id: number): number => (this.#places.get(id)!.keeper.size as Size)(),
 			wasm_prog_memory_wipe: (id: number, from: bigint, to: bigint): void => {
 				(this.#places.get(id)!.keeper.wipe as Copy)(Number(from), Number(to));
 			},
@@ -556,6 +556,7 @@ export class ProgsHost {
 }
 
 type Copy = (from: number, to: number) => void;
+type Size = () => number;
 
 /**
  * A program that is so many calls deep doesn't leave its stack to move: built

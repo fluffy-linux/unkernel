@@ -57,6 +57,11 @@
     (if (i64.ne (call $has (local.get $at) (i64.const 4)) (i64.const 4)) (then (return (i64.const -1))))
     (i64.extend_i32_u (i32.atomic.rmw.cmpxchg $p (i32.and (i32.wrap_i64 (local.get $at)) (i32.const -4)) (local.get $old) (local.get $new))))
 
+  ;; What it has, in pages of 64 KiB, also by another CPU's doing. (JavaScript would have to ask by a grow(0), and V8 then
+  ;; has every thread look through all memories.)
+  (func (export "size") (result i32)
+    (memory.size $p))
+
   ;; Zeros from $at to $end, both multiples of 4096, for the next process. By pages: one that is zero already
   ;; is only read, so what nobody touched, as most of the C stack, takes no real memory.
   (func (export "wipe") (param $at i32) (param $to i32)

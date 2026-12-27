@@ -105,8 +105,15 @@ interface Shell extends Code {
 	parent?: WebAssembly.Memory;
 	/** The first so many parts are the process's that has it now. The others are from the last one, for the case that this one wants the same. */
 	used: number;
-	/** The memory's size as the kernel knows it. What is behind that nobody has touched, and is zero. */
+	/** The memory's size as the kernel knows it. */
 	pages: number;
+	/**
+	 * A program can write to all that the memory has, also behind that end. So
+	 * what earlier ones could reach, `old` pages, is not zero for certain: from
+	 * page `clean` on nobody has looked. That is done when a process gets it.
+	 */
+	clean: number;
+	old: number;
 }
 
 export interface ProgHostOptions {
@@ -166,16 +173,15 @@ export class ProgHost {
 	#files = new Map<number, { key: string; file?: File; pieces: Uint8Array[] }>();
 	/** By what tells the file, the last used at the end. The engine keeps the machine code that it made of a module as long as that. */
 	#modules = new Map<string, File>();
-	/** What all shells' memories have, in bytes, */
-	#taken = 0;
 	/**
-	 * and what was given up since the last collect(): the engine has it still,
-	 * for all we know. A browser's tab may have so much memory, touched or not
-	 * (Chrome: RLIMIT_DATA, 8 GiB on a PC with 16), and when the engine itself
-	 * gets none any more, for code or a stack, that is the tab's end. So both
-	 * count (programsMiB). But collect() has to stay rare: it stops everything
-	 * for 100 ms and more, and V8 then also throws away the code of its first
-	 * compiler, so that every function is compiled once more.
+	 * What was given up since the last collect(), in bytes: the engine has it
+	 * still, for all we know. A browser's tab may have so much memory, touched or
+	 * not (Chrome: RLIMIT_DATA, 8 GiB on a PC with 16), and when the engine itself
+	 * gets none any more, for code or a stack, that is the tab's end. So this
+	 * counts, too, besides what the shells have (programsMiB). But collect() has
+	 * to stay rare: it stops everything for 100 ms and more, and V8 then also
+	 * throws away the code of its first compiler, so that every function is
+	 * compiled once more.
 	 */
 	#garbage = 0;
 	/** So many shells were given up. */
@@ -291,9 +297,9 @@ export class ProgHost {
 		return f.file;
 	}
 
-	/** So large is a shell's memory, whoever has it. */
-	#size(id: number): number {
-		return this.#shells.get(id)!.memory.buffer.byteLength / PAGE;
+	/** So large are these shells' memories, in pages. (A program can make its one grow itself.) */
+	#size(...ids: number[]): number {
+		return ids.reduce((n, id) => n + this.#shells.get(id)!.memory.buffer.byteLength / PAGE, 0);
 	}
 
 	/**
@@ -318,20 +324,21 @@ export class ProgHost {
 
 	/** Nobody has shell `id` any more. */
 	#free(id: number, foreign: boolean): void {
-		if (this.#size(id) * PAGE > LARGE) return this.#drop(id);
 		const s = this.#shells.get(id)!;
+		s.clean = s.pages;
+		s.old = this.#size(id);
+		if (s.old * PAGE > LARGE) return this.#drop(id);
 		if (foreign) Object.assign(s, this.#code(id, s.memory));
 		this.#spare.add(id);
-		while (this.#spare.size > SPARE || [...this.#spare].reduce((n, id) => n + this.#size(id), 0) * PAGE > SPARE_BYTES) this.#drop(this.#spare.values().next().value!);
+		while (this.#spare.size > SPARE || this.#size(...this.#spare) * PAGE > SPARE_BYTES) this.#drop(this.#spare.values().next().value!);
 	}
 
 	/** `get` takes so many bytes more; or an error. Before anybody has to do without, what was given up is collected, and then spare shells go; that takes a moment. */
 	#take<T>(bytes: number, get: () => T): T {
 		const limit = (this.#opts.programsMiB ?? 4096) * 2 ** 20;
 		const once = () => {
-			if (this.#taken + this.#garbage + bytes > limit) throw new RangeError("the programs' memory is used up");
+			if (this.#size(...this.#shells.keys()) * PAGE + this.#garbage + bytes > limit) throw new RangeError("the programs' memory is used up");
 			const got = get();
-			this.#taken += bytes;
 			this.#hope = 0;
 			return got;
 		};
@@ -361,7 +368,7 @@ export class ProgHost {
 			}
 		});
 		const id = free(this.#shells);
-		this.#shells.set(id, { memory, ...this.#code(id, memory), cleaner: this.#cleaner(memory, memory), used: 0, pages: 0 });
+		this.#shells.set(id, { memory, ...this.#code(id, memory), cleaner: this.#cleaner(memory, memory), used: 0, pages: 0, clean: 0, old: 0 });
 		this.#clock!.set(id, memory);
 		return id;
 	}
@@ -384,9 +391,8 @@ export class ProgHost {
 	}
 
 	#drop(id: number): void {
-		const { memory } = this.#shells.get(id)!, bytes = memory.buffer.byteLength;
-		this.#taken -= bytes;
-		this.#garbage += bytes;
+		const { memory } = this.#shells.get(id)!;
+		this.#garbage += memory.buffer.byteLength;
 		for (const s of this.#shells.values()) {
 			if (s.parent !== memory) continue;
 			s.parent = undefined;
@@ -423,6 +429,10 @@ export class ProgHost {
 				if (more === needs) throw e;
 				grow(needs);
 			}
+		}
+		if (pages > s.clean) {
+			if (s.clean < s.old) s.cleaner.wipe(s.clean * PAGE, Math.min(pages, s.old) * PAGE);
+			s.clean = pages;
 		}
 		s.pages = pages;
 		(s.shim.end as WebAssembly.Global).value = BigInt(pages) * BigInt(PAGE);
