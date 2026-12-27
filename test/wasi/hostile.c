@@ -10,6 +10,9 @@
 //                              valid: ends by itself, whatever they answer
 //   hostile.wasm max           memory.grow to the maximum, each page written,
 //                              and calls with buffers at its end
+//   hostile.wasm loop WHAT     for ever, a call whose work grows with its
+//                              input and that ends without a system call:
+//                              env, iov, path, name2, link1, link2 or clock
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -361,14 +364,56 @@ static int max(void)
 	return !!bad;
 }
 
+static u32 subs[4096][12], events[4096][8];
+static int loop(const char *what)
+{
+	u32 n, size;
+
+	/* The fuel (js/core/prog-preempt.ts) is what lasts for code as fast as this. */
+	for (u32 i = 0; i < 100000000; i++)
+		__asm__ volatile("" : "+r"(i));
+	environ_sizes_get(P(&n), P(&size));
+	u32 ptrs = P(malloc(n * 4 + 4)), strings = P(malloc(size + 1));
+	memset(name, 'a', sizeof(name));
+	for (u32 i = 0; i < 1024; i++)
+		iov[2 * i] = P(buf), iov[2 * i + 1] = i == 1023 ? 0xffffffffu : 0;
+	for (u32 i = 0; i < 4096; i++)
+		subs[i][4] = 99; /* no such clock */
+	if (!strcmp(what, "env"))
+		for (;;)
+			environ_get(ptrs, strings);
+	if (!strcmp(what, "iov"))
+		for (;;)
+			fd_write(1, P(iov), 1024, P(out));
+	if (!strcmp(what, "name2"))
+		for (;;)
+			path_rename(3, P(name), 4095, -1, P(name), 1);
+	if (!strcmp(what, "link2"))
+		for (;;)
+			path_symlink(P(name), 4095, 3, P(name), 5000);
+	if (!strcmp(what, "clock"))
+		for (;;)
+			poll_oneoff(P(subs), P(events), 4096, P(out));
+	name[4094] = 0;
+	if (!strcmp(what, "path"))
+		for (;;)
+			path_unlink_file(3, P(name), 4095);
+	if (!strcmp(what, "link1"))
+		for (;;)
+			path_symlink(P(name), 4095, 3, P(name), 1);
+	return 2;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 3 && !strcmp(argv[1], "loop"))
+		return loop(argv[2]);
 	if (argc == 2 && !strcmp(argv[1], "edge"))
 		return edge();
 	if (argc == 4 && !strcmp(argv[1], "fuzz"))
 		return fuzz(strtoull(argv[2], 0, 10), strtol(argv[3], 0, 10));
 	if (argc == 2 && !strcmp(argv[1], "max"))
 		return max();
-	fprintf(stderr, "usage: hostile.wasm edge | fuzz SEED N | max\n");
+	fprintf(stderr, "usage: hostile.wasm edge | fuzz SEED N | max | loop WHAT\n");
 	return 2;
 }

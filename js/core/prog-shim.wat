@@ -22,6 +22,11 @@
 ;; which ends the program. Kernel addresses never reach a system call: those
 ;; take $va's.
 ;;
+;; Calling a function costs a program the same whatever that has to do
+;; (prog-preempt.ts), so one whose work grows with its input makes a system call
+;; or polls each time, also when it fails, and at least every 64 KiB that it
+;; walks: otherwise a loop of such calls keeps the CPU. $fail is for the errors.
+;;
 ;; Every call into the kernel goes through $sys or $poll:
 ;;  - $room first: the kernel must not run out of the engine's stack, which it
 ;;    shares with the program. Its frames are as large as what the kernel may
@@ -102,6 +107,11 @@
     (global.set $in_kernel (i32.const 1))
     (try (do (call $kw_prog_poll)) (catch_all (unreachable)))
     (global.set $in_kernel (i32.const 0)))
+
+  ;; An errno found without a system call, after work that grew with the input.
+  (func $fail (param $e i32) (result i32)
+    (call $poll)
+    (local.get $e))
 
   ;; A system call's result as a WASI errno: EIO for one beyond the table, such as the kernel's own from 512 on.
   (func $errno (param $r i64) (result i32)
@@ -249,9 +259,9 @@
   ;; call takes for it. 0 or an errno.
   (func $at (param $base i32) (param $fd i32) (param $ptr i32) (param $n i32) (param $creating i32) (result i32)
     (local $e i32) (local $root i32)
-    ;; Linux's AT_FDCWD is no descriptor of the program's.
-    (if (i32.lt_s (local.get $fd) (i32.const 0)) (then (return (i32.const 8))))
-    (if (local.tee $e (call $path (local.get $base) (local.get $ptr) (local.get $n))) (then (return (local.get $e))))
+    ;; Linux's AT_FDCWD is no descriptor of the program's. $fail: this may be the second path.
+    (if (i32.lt_s (local.get $fd) (i32.const 0)) (then (return (call $fail (i32.const 8)))))
+    (if (local.tee $e (call $path (local.get $base) (local.get $ptr) (local.get $n))) (then (return (call $fail (local.get $e)))))
     (global.set $dir (call $fd64 (local.get $fd)))
     (if (i32.and (i32.eq (local.get $fd) (global.get $preopen)) (i32.ne (global.get $cwd) (i32.const 0)))
       (then
@@ -262,12 +272,13 @@
 
   ;; ---- arguments and environment
 
-  ;; Copy $slen bytes of strings to $buf and the address of each of $n to $ptrs.
+  ;; Copy $slen bytes of strings to $buf and the address of each of $n to $ptrs. It makes no system call.
   (func $strings (param $ptrs i32) (param $buf i32) (param $src i32) (param $n i32) (param $slen i32) (result i32)
     (local $end i32)
     (if (i32.or (call $bad (local.get $ptrs) (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 2)))
         (call $bad (local.get $buf) (i64.extend_i32_u (local.get $slen))))
       (then (return (i32.const 21))))
+    (call $poll)
     (memory.copy $p $k (local.get $buf) (local.get $src) (local.get $slen))
     (local.set $end (i32.add (local.get $buf) (local.get $slen)))
     (block $done
@@ -280,6 +291,7 @@
         (loop $skip
           (br_if $done (i32.ge_u (local.get $buf) (local.get $end)))
           (local.set $buf (i32.add (local.get $buf) (i32.const 1)))
+          (if (i32.eqz (i32.and (local.get $buf) (i32.const 0xffff))) (then (call $poll)))
           (br_if $skip (i32.load8_u $p (i32.sub (local.get $buf) (i32.const 1)))))
         (br $next)))
     (i32.const 0))
@@ -372,7 +384,7 @@
       (loop $next
         (br_if $done (i32.eqz (local.get $n)))
         (local.set $l (i64.load32_u $p offset=4 align=1 (local.get $iov)))
-        (if (call $bad (i32.load $p align=1 (local.get $iov)) (local.get $l)) (then (return (i32.const 21))))
+        (if (call $bad (i32.load $p align=1 (local.get $iov)) (local.get $l)) (then (return (call $fail (i32.const 21)))))
         (local.set $sum (i64.add (local.get $sum) (local.get $l)))
         (local.set $iov (i32.add (local.get $iov) (i32.const 8)))
         (local.set $n (i32.sub (local.get $n) (i32.const 1)))
@@ -701,7 +713,7 @@
   ;; The target is only text.
   (func $path_symlink (param $ptr i32) (param $n i32) (param $fd i32) (param $ptr2 i32) (param $n2 i32) (result i32)
     (local $e i32)
-    (if (local.tee $e (call $path (i32.const 0) (local.get $ptr) (local.get $n))) (then (return (local.get $e))))
+    (if (local.tee $e (call $path (i32.const 0) (local.get $ptr) (local.get $n))) (then (return (call $fail (local.get $e)))))
     (if (local.tee $e (call $at (i32.const 8192) (local.get $fd) (local.get $ptr2) (local.get $n2) (i32.const 1))) (then (return (local.get $e))))
     (call $do (i64.const 36) (call $at_va (i32.const 1)) (global.get $dir) (global.get $dirpath) (i64.const 0)))
   (func $path_readlink (param $fd i32) (param $ptr i32) (param $n i32) (param $buf i32) (param $size i32) (param $used i32) (result i32)
@@ -839,7 +851,7 @@
           (local.set $nfds (i32.add (local.get $nfds) (i32.const 1)))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br_if $next (i32.lt_u (local.get $i) (local.get $n))))
-    (if (local.get $ev) (then (i32.store $p align=1 (local.get $nevents) (local.get $ev)) (return (i32.const 0))))
+    (if (local.get $ev) (then (i32.store $p align=1 (local.get $nevents) (local.get $ev)) (return (call $fail (i32.const 0)))))
     (i64.store $k (global.get $pa) (i64.div_u (local.get $min) (i64.const 1000000000)))
     (i64.store $k offset=8 (global.get $pa) (i64.rem_u (local.get $min) (i64.const 1000000000)))
     (local.set $r (call $sys (i64.const 73) (call $at_va (i32.const 16)) (i64.extend_i32_u (local.get $nfds))

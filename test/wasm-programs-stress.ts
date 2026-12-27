@@ -229,6 +229,11 @@ try {
 				if (/no answer|kernel ended/.test(`${e}`)) throw e;
 			}
 		}
+		// The shim's own work (js/core/prog-shim.wat), with an environment of 1 MB.
+		for (const what of ["env", "iov", "path", "name2", "link1", "link2", "clock"]) {
+			const { n: [p99, max, n, status], said } = await late(`sh -c 'e=$(head -c 120000 /dev/zero | tr "\\0" a); for i in 1 2 3 4 5 6 7 8; do export E$i=$e; done; KWWASI_RUN=direct-only exec $0 loop ${what}' $W/hostile.wasm`);
+			report(`calls that do much without a system call (${what}): ${ms(p99!)} ms late (99 %), ${ms(max!)} at most, of ${n}`, (!(max! / 1000 < limit) && "too late") || (status !== 137 && `ends with ${status}: ${said}`));
+		}
 		await check("... the guest is well", "pidof -x nothing; $W/hello.wasm | head -1", /hello\.wasm\n$/);
 	}
 
