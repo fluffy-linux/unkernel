@@ -35,10 +35,10 @@ kernel/progs.c has the details.
  arch/wasm/kernel/Makefile         |    3 +
  arch/wasm/kernel/irq.c            |    7 +-
  arch/wasm/kernel/process.c        |   92 ++-
- arch/wasm/kernel/progs.c          | 1227 +++++++++++++++++++++++++++++
+ arch/wasm/kernel/progs.c          | 1228 +++++++++++++++++++++++++++++
  arch/wasm/kernel/smp.c            |    2 +
  arch/wasm/mm/tlb.c                |    3 +
- 10 files changed, 1351 insertions(+), 6 deletions(-)
+ 10 files changed, 1352 insertions(+), 6 deletions(-)
  create mode 100644 arch/wasm/kernel/progs.c
 
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
@@ -308,7 +308,7 @@ diff --git a/arch/wasm/kernel/progs.c b/arch/wasm/kernel/progs.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/progs.c
-@@ -0,0 +1,1227 @@
+@@ -0,0 +1,1228 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * WebAssembly programs on several CPUs (prog.c tells the whole story, for one).
@@ -531,7 +531,8 @@ new file mode 100644
 +		f->known = true;
 +		hash_add(kw_files, &f->hash, key);
 +	}
-+	source = real_mount(file->f_path.mnt)->mnt_devname;
++	/* (Of other mounts a user may have said what they are mounted from.) */
++	source = kw_prog_installed(file) ? real_mount(file->f_path.mnt)->mnt_devname : NULL;
 +	kept = source ? wasm_prog_kept(f->number, source, strlen(source), file_inode(file)->i_ino) : 0;
 +	if (kept) {
 +		f->second = kept;

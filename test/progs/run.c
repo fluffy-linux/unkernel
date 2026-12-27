@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Guest side of test/progs.test.ts: init (PID 1), static aarch64 musl, built by the test. Each argument
 // is a line to run: a number, the user and group that runs it, and a program with its arguments. It
-// says for each "run: NUMBER: WHAT IT WROTE (its status)", then powers off.
+// says for each "run: NUMBER: WHAT IT WROTE (its status)", then powers off. "SOURCE:PROGRAM" is the
+// program from a file system of its own that was mounted from SOURCE (mounted()).
 //
 // All run on CPU 0, one after the other, so that the memory of one is there for the next. The root
 // file system is made read-only first, as a distribution's packages are; /tmp stays writable, with
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -30,9 +32,42 @@ static void copy(const char *from, const char *to)
 	close(out);
 }
 
+static void put(const char *file, const char *text)
+{
+	int fd = open(file, O_WRONLY);
+
+	if (write(fd, text, strlen(text)) < 0)
+		perror(file);
+	close(fd);
+}
+
+// Root's is of a kind that nobody else can mount, and read-only, as a distribution's images are; a user
+// makes namespaces first, in which they can mount a tmpfs, and say what they like of its source.
+static const char *mounted(const char *source, const char *program)
+{
+	int user = getuid();
+	char map[32];
+
+	if (user) {
+		snprintf(map, sizeof map, "0 %d 1", user);
+		prctl(PR_SET_DUMPABLE, 1); // after setuid() its files in /proc are root's
+		if (unshare(CLONE_NEWUSER | CLONE_NEWNS))
+			perror("unshare");
+		put("/proc/self/uid_map", map);
+		put("/proc/self/setgroups", "deny");
+		put("/proc/self/gid_map", map);
+	}
+	if (mount(source, "/mnt", user ? "tmpfs" : "devtmpfs", 0, NULL))
+		perror("mount");
+	copy(program, "/mnt/program");
+	if (!user && mount(NULL, "/mnt", NULL, MS_REMOUNT | MS_RDONLY, NULL))
+		perror("read-only");
+	return "/mnt/program";
+}
+
 static void run(int number, char *line)
 {
-	char *argv[16], said[512];
+	char *argv[16], said[512], *file;
 	int ends[2], status, n = 0;
 	size_t have = 0;
 	ssize_t got;
@@ -50,6 +85,11 @@ static void run(int number, char *line)
 		close(ends[1]);
 		if (setgid(atoi(argv[0])) || setuid(atoi(argv[0])))
 			_exit(99);
+		file = strchr(argv[1], ':');
+		if (file) {
+			*file = 0;
+			argv[1] = (char *)mounted(argv[1], file + 1);
+		}
 		execv(argv[1], argv + 1);
 		perror(argv[1]);
 		_exit(98);
@@ -75,6 +115,7 @@ int main(int argc, char **argv)
 	CPU_ZERO(&one);
 	CPU_SET(0, &one);
 	sched_setaffinity(0, sizeof one, &one);
+	mount("proc", "/proc", "proc", 0, NULL);
 	mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
 	copy("/home/thief", "/tmp/thief");
 	copy("/home/forks", "/tmp/forks");

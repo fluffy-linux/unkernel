@@ -16,7 +16,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { bundledKernelUrl, createKernel, type CreateKernelOptions } from "../js/node.ts";
+import { createKernelOn } from "../js/core/create-kernel.ts";
+import type { Platform } from "../js/core/instance.ts";
+import { bundledKernelUrl, type CreateKernelOptions } from "../js/node.ts";
+import { nodePlatform } from "../js/node/platform.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : fileURLToPath(bundledKernelUrl);
@@ -134,7 +137,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		const cc = spawnSync(process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", path.join(dir, "run"), path.join(root, "test/progs/run.c")], { encoding: "utf8" });
 		assert.equal(cc.status, 0, `building run: ${cc.error ?? cc.stderr}`);
 		initrd = cpio([
-			["dev", 0o40755], ["dev/console", 0o20600, undefined, [5, 1]], ["tmp", 0o41777], ["home", 0o40755],
+			["dev", 0o40755], ["dev/console", 0o20600, undefined, [5, 1]], ["home", 0o40755], ["mnt", 0o40755], ["proc", 0o40755], ["tmp", 0o41777],
 			["run", 0o100755, readFileSync(path.join(dir, "run"))], ...["thief", "forks"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
 			...["plugins", "limit", "past", "start"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
 			["late", 0o100755, program("late", dir, assemble("late.resume", dir)[0])],
@@ -143,8 +146,8 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	after(() => rmSync(dir, { recursive: true, force: true }));
 
 	/** What each line's program said (test/progs/run.c), and its status. */
-	async function run(lines: string[], opts: Partial<CreateKernelOptions> = {}): Promise<string[]> {
-		const vm = await createKernel({
+	async function run(lines: string[], { platform, ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform> } = {}): Promise<string[]> {
+		const vm = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, {
 			kernel, cpus, initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, ...opts,
 		});
 		let text = "";
@@ -191,5 +194,13 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		const [said, next] = await run(["1000 /late", "0 /plugins"]);
 		assert.match(said!, /^ \(signal \d+\)$/);
 		assert.equal(next, "its own function (0)");
+	});
+
+	// (js/web/prog-store.ts. Its names are what a mount's source says: the sha256 of the image.)
+	test("only files of the system's own are kept for the next visit", { skip: cpus === 1 && "the kernel for one CPU keeps none" }, async () => {
+		const kept: string[] = [], [root, user] = ["a", "b"].map((c) => c.repeat(64));
+		assert.deepEqual(await run([`0 ${root}:/plugins`, `1000 ${user}:/plugins`], { programsStore: "http://a.page/", platform: { openPrograms: async () => ({ used() {}, keep: (name) => void kept.push(name) }) } }),
+			["its own function (0)", "its own function (0)"]);
+		assert.deepEqual(kept.map((name) => name.replace(/-.*/, "")), [root]);
 	});
 });
