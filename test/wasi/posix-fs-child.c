@@ -87,7 +87,7 @@ static int do_exec(const char *prog, int std)
 	// The shell goes on (`:`), as the lock's process; the program is another.
 	snprintf(cmd, sizeof(cmd), "%s lock " FILE_ "; :", prog);
 	fflush(stdout);
-	want("exec", pp_exec("sh", argv, 0, 0, PP_SPAWN_SEARCH), 0);
+	want("exec", pp_exec(&(struct pp_spawn){ .path = "sh", .argv = argv, .flags = PP_SPAWN_SEARCH }), 0);
 	return 1;
 }
 static int do_holder(void)
@@ -107,7 +107,7 @@ static int do_wait(const char *me)
 	char c;
 
 	want("sigaction", pp_sigaction(USR1, PP_SIG_CATCH), 0);
-	want("pipes", pp_pipe(in) || pp_pipe(out), 0);
+	want("pipes", pp_pipe(in, 0) || pp_pipe(out, 0), 0);
 	const struct pp_action a[] = { { .op = PP_DUP2, .fd = 0, .arg = in[0] }, { .op = PP_DUP2, .fd = 1, .arg = out[1] } };
 	want("spawn", pp_spawn(&(struct pp_spawn){ .path = me, .argv = argv, .actions = a, .n_actions = 2 }, &pid), 0);
 	want("it has the lock", read(out[0], &c, 1), 1);

@@ -1232,14 +1232,18 @@ parts that are easy to get wrong.
   version, as preview 1's; `v0` may still change without another name.
   - `posix_proc_v0` (`test/wasi/posix-proc.h` is its specification,
     `Program`'s `#posixCalls()` this side): `start_info` (pid, ppid, uid,
-    euid, gid, egid; new fields go at the end) and `start_cwd`, as they were
-    at START, `getgroups`, `uname`, `setsid`, `setpgid`, `getpgid`, `getsid`,
-    `spawn` (kwwasi's posix_spawn: argv, environment, cwd, file
-    actions, session, process group, uid, gid, groups, signal mask, $PATH
-    or the new environment's), `exec` (below), `wait`,
-    `kill`, `sigaction` and `sigtake` (a caught signal is a bit taken, by
-    mask, at a poll point), `sigfd` (a descriptor that is readable while one
-    is not taken), `pipe`, `dup` and `dup2`. The rule for it: a function
+    euid, gid, egid, the signals blocked and ignored, the preopen's
+    descriptor; new fields go at the end), `start_cwd` and `start_exe`, as they
+    were at START, `getids`, `setuid`, `setgid`, `setresuid`, `setresgid`,
+    `getgroups`, `setgroups`, `uname`, `setsid`, `setpgid`, `getpgid`, `getsid`,
+    `spawn` (argv, environment, cwd, file actions, session, process group,
+    uid, gid, groups, umask, signal mask, $PATH or the new environment's) and
+    `exec` (below), which take the same struct (`#launch()`), `wait`,
+    `kill`, `sigaction`, `sigmask` (the calling thread's) and `sigtake` (a
+    caught signal is a bit taken, by mask, at a poll point), `sigfd` (a
+    descriptor that is readable while one is not taken), `pipe`, `dup` and
+    `dup2`. Errors have one order: bad pointers (EFAULT), undefined flags and
+    values (EINVAL), then the call's own. The rule for it: a function
     belongs here only if it can be specified without citing Linux. So it
     has preview 1's conventions (a WASI errno as the result, results
     through pointers, which are checked before the request), flags and a wait
@@ -1282,7 +1286,9 @@ parts that are easy to get wrong.
     and `has_syscall` (is a number, for ioctl and fcntl with its command,
     in `rules[]`). Errors are negative Linux errnos.
   - Importing any of them sends OP_EXTEND, which turns on one mode in kwwasi:
-    paths from "/", its requests, SIGCHLD's handler for wait4. Only the
+    paths from "/", "/" at the lowest descriptor from 3 on that was not
+    inherited (START's last word; `fd_prestat_get` answers tag 1 for those
+    below), its requests, SIGCHLD's handler for wait4. Only the
     process module can catch a signal, so only with it is the connection
     read ahead and a sleep a request (below), and only it gets START's ids
     and cwd.
@@ -1301,17 +1307,20 @@ parts that are easy to get wrong.
     (`cmsg_ok()`), and a descriptor of kwwasi's in SCM_RIGHTS is EBADF.
   - A wait for a file lock tries again every 20 ms at most (no poll()
     reports a free lock), and F_SETLKW reports no deadlock.
-  - A spawned process's groups, gid and uid are set in posix_spawn's child
-    right before the exec, through musl's private `__fn` of the attribute
-    (`exec_as()`, which also does the $PATH search): check it when the libc
-    kwwasi is built with changes.
-  - `exec` (R_EXEC, `do_exec()`) is kwwasi's own execve(): there is no REPLY
+  - A spawned process is a vfork()-like child of kwwasi's (`do_spawn_proc()`)
+    that turns itself into the new program (`become()`: umask, cwd, file
+    actions, ids, signal mask, the $PATH search and the exec). It shares
+    kwwasi's memory until then, so it makes system calls where libc's function
+    would act on all threads or take a lock.
+  - `exec` (R_EXEC, `do_exec()`) is kwwasi's own execve(), by the same
+    `become()` in a thread whose cwd, umask and descriptors are unshared, so
+    that one that fails changed nothing: there is no REPLY
     when it succeeds, its close-on-exec connections just close, and the owner
     (`Link.execing`) ends the program and terminates its workers as for a
     kill, without the log line. The new program, if it is WASI too, comes as
     a new START with the same pid. `rules[]` still refuses execve.
   - Descriptors are WASI's, number for number, in all of them; kwwasi's own are EBADF.
-    `KWWASI_CWD` does not apply: descriptor 3 is "/" and paths on it are from
+    `KWWASI_CWD` does not apply: the preopen is "/" and paths on it are from
     "/"; the program makes relative ones absolute (`chdir()` in wasi-libc to
     start_cwd's first), or in system calls uses AT_FDCWD (-100), the
     process's cwd. What the program opens is close-on-exec, but for a

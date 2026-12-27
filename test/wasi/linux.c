@@ -96,18 +96,32 @@ static int do_both(void)
 	want("ppid", info.ppid, ul_syscall(NR_getppid, 0, 0));
 	want("uid", info.uid, ul_syscall(NR_getuid, 0, 0));
 	want("gid", info.gid, ul_syscall(NR_getgid, 0, 0));
-	want("pipe", pp_pipe(p), 0);
+	want("pipe", pp_pipe(p, 0), 0);
 	want("sendto a pipe", ul_call(NR_sendto, ul_imm(p[1]), ul_in("x", 1), ul_imm(1), ul_imm(0), ul_imm(0), ul_imm(0)), -88 /* ENOTSOCK */);
 	want("close-on-exec", ul_call(NR_fcntl, ul_imm(p[0]), ul_imm(1 /* F_GETFD */), ul_imm(0)), 1);
-	want("dup", pp_dup(p[0], &fd), 0);
+	want("dup", pp_dup(p[0], 0, &fd), 0);
 	want("a copy, too", ul_call(NR_fcntl, ul_imm(fd), ul_imm(1), ul_imm(0)), 1);
 	want("close", sys_close(p[0]), 0);
-	want("closed", pp_dup(p[0], &fd), EBADF);
+	want("closed", pp_dup(p[0], 0, &fd), EBADF);
+	// What this module opens is a child's, and an exec's, unless it is close-on-exec.
+	int kept = ul_call(NR_openat, ul_imm(L_AT_FDCWD), ul_str("/etc/hostname"), ul_imm(0), ul_imm(0)), ours = ul_call(NR_openat, ul_imm(L_AT_FDCWD), ul_str("/etc/hostname"), ul_imm(0x80000 /* O_CLOEXEC */), ul_imm(0));
+	char cmd[128];
+	snprintf(cmd, sizeof(cmd), "[ -e /proc/$$/fd/%d ] && [ ! -e /proc/$$/fd/%d ] && echo both ok", kept, ours);
+	const char *sh[] = { "sh", "-c", cmd, 0 };
+	struct pp_spawn sp = { .path = "/bin/sh", .argv = sh };
+	struct pp_status st;
+	int32_t pid;
+	want("open", kept > 3 && ours > 3, 1);
+	want("spawn", pp_spawn(&sp, &pid), 0);
+	want("the child", pp_wait(pid, 0, &st) || st.value, 0);
 	want("catch SIGUSR1", pp_sigaction(L_SIGUSR1, PP_SIG_CATCH), 0);
 	want("kill", ul_call(NR_kill, ul_imm(info.pid), ul_imm(L_SIGUSR1)), 0);
 	want("a wait", ul_call(NR_ppoll, ul_imm(0), ul_imm(0), ul_imm(0), ul_imm(0), ul_imm(8)), -L_EINTR);
 	take_usr1();
-	return done("both");
+	if (fails)
+		return done("both");
+	fflush(stdout);
+	return pp_exec(&sp);
 }
 
 struct sockaddr4 {

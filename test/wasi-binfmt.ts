@@ -21,7 +21,8 @@
 // ones inherited from busybox nc), wasi-threads (file I/O in several
 // threads, one blocked on stdin beside them, proc_exit and a trap in a
 // thread, kills; on --messages a clean refusal), the process module (posix.c:
-// identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, what is refused;
+// identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, inherited
+// descriptors, what is refused;
 // posix-threads.zig), the file module (posix-fs.c: modes, owners, paths, the
 // umask, file systems, FIFOs, open, record locks; posix-fs-child.c: what children and signals do to those), the terminal module (posix-tty.c, posix-tty-jobs.c, on
 // pty.c's terminals and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
@@ -665,12 +666,12 @@ async function fakeGuestChecks() {
 	let connect!: (conn: VsockConnection) => void;
 	const vsock = { listen: (_port: number, f: typeof connect) => ((connect = f), { accept: () => new Promise<null>(() => {}), close() {} }) };
 	const server = serveWasiPrograms(vsock as unknown as Parameters<typeof serveWasiPrograms>[0], { sharedMemory: !messages });
-	const start = new Enc().u32(5).u32(3).u32(0).u32(1);
+	const start = new Enc().u32(6).u32(3).u32(0).u32(1);
 	const identity = () => new Enc().u64(BigInt(module.length)).u64(1n).u64(1n).u64(1n).u64(1n).u64(0n).frame(0).slice(8);
 	start.bytes(identity()).u64(0n).u64(0n);
 	for (let i = 0; i < 6; i++) start.u32(0);
 	for (const a of ["calls.wasm", "write", "100000000"]) start.str(text.encode(a));
-	const first = start.u32(3).str(text.encode("/")).str(text.encode("/")).frame(1).slice();
+	const first = start.u32(3).str(text.encode("/")).str(text.encode("/")).str(text.encode("/calls.wasm")).u32(3).frame(1).slice();
 	const run = (ticks: number) => new Promise<void>((resolve) => {
 		let up!: ReadableStreamDefaultController<Uint8Array>, gone!: (how: "reset") => void, requests = 0, have = new Uint8Array(0);
 		const readable = new ReadableStream<Uint8Array>({ start: (c) => void (up = c) }), closed = new Promise<"reset">((r) => (gone = r));
@@ -732,7 +733,7 @@ async function posixChecks() {
 	const host = (await sh("cat /etc/hostname")).stdout;
 	await check("posix: uname -m through a pipe; env, cwd, descriptors, file actions, a session, a group, a WASI child, failures",
 		`rm -f /tmp/w/spawn.out; cd / && KW_INHERITED=yes ${posix} spawn`, {
-			stdout: `aarch64\n1,two words,\n/usr/lib\nyes\n0 1 2 3\nthrough cat\nto a file\nmore\n${host}own session\nown group\nargv[0]=/root/work/hello.wasm\nargv[1]=child\nKW_GREETING=(unset)\ngetcwd=/\nspawn ok\n`,
+			stdout: `aarch64\n1,two words,\n/usr/lib\nyes\n0 1 2 3\nthrough cat\nto a file\nmore\n${host}0027\n640\naarch64\naarch64\nown session\nown group\nargv[0]=/root/work/hello.wasm\nargv[1]=child\nKW_GREETING=(unset)\ngetcwd=/\nspawn ok\n`,
 			code: 0,
 		});
 	await check("posix: what wait tells of a child: running, stopped, continued, killed, its exit code", `${posix} waits`, { stdout: "waits ok\n", code: 0 });
@@ -761,14 +762,24 @@ async function posixChecks() {
 		{ stdout: /^65534 .*\nids ok\n$/, code: 0 });
 	await check("posix: its own session and process group", `${posix} session; echo $?`, { stdout: "session ok\n0\n", code: 0 });
 	await check("posix: supplementary groups", `${posix} setgroups`, { stdout: "groups ok\ngroups ok\nsetgroups ok\n", code: 0 });
+	await check("posix: its own uid, gid and groups, set by root", `${posix} setids root`, { stdout: "Gid:\t1001\t1001\t1001\t1001\nGroups:\t100 200 \nsetids ok\n", code: 0 });
+	await check("posix: ... refused to another user", `su nobody -s /bin/sh -c "/tmp/w/posix.wasm setids user"`, { stdout: "setids ok\n", code: 0 });
+	// By a path, relative ones, a symlink's own name, from $PATH.
+	await check("posix: the program's own file", `mkdir -p /tmp/w/bin && ln -sf ${posix} /tmp/w/bin/link.wasm && cd /tmp && ${posix} exe && w/posix.wasm exe && cd w && ./posix.wasm exe && .//bin/../posix.wasm exe && PATH=/tmp/w/bin link.wasm exe && cd / && tmp/w/posix.wasm exe`,
+		{ stdout: `${posix}\n/tmp/w/posix.wasm\n/tmp/w/posix.wasm\n/tmp/w/bin/../posix.wasm\n/tmp/w/bin/link.wasm\n/tmp/w/posix.wasm\n`, code: 0 });
+	await check("posix: descriptors inherited at 3 and 4 stay, \"/\" comes after them", `echo three > /tmp/w/three; echo four > /tmp/w/four; cd / && ${posix} inherit 3< /tmp/w/three 4< /tmp/w/four`, { stdout: "four\ninherit ok\n", code: 0 });
+	await check("... and for a program without these modules, \"/\" takes 3", `cd / && /root/work/cat.wasm /etc/hostname 3< /tmp/w/three`, { stdout: host, code: 0 });
+	await check("posix: signals blocked and ignored at the start, and its own mask", `timeout -s KILL 15 ${posix} sigmask`, { stdout: "started ok\nsigmask ok\n", code: 0 });
+	await check("posix: SIGCHLD ignored: children end by themselves", `timeout -s KILL 30 ${posix} nochld`, { stdout: "started ok\nnochld ok\n", code: 0 });
 	await check("posix: uname", `${posix} uname > /tmp/w/uname && uname -snrvm | cmp - /tmp/w/uname`, { stdout: "", code: 0 });
 	await check("posix: spawn and exec look in envp's $PATH",
-		`mkdir -p /tmp/w/bin && printf '#!/bin/sh\necho tool $A; exit 9\n' > /tmp/w/bin/kw-tool && chmod 755 /tmp/w/bin /tmp/w/bin/kw-tool && ${posix} search`,
-		{ stdout: "tool 1\ntool 1\ntool\ntool 1\nsearch ok\ntool 1\n", code: 9 });
+		`mkdir -p /tmp/w/bin /tmp/w/bin2 && printf '#!/bin/sh\necho tool $A; exit 9\n' > /tmp/w/bin/kw-tool && cp /tmp/w/bin/kw-tool /tmp/w/bin2/kw-mine && printf 'echo "$0 $# $2"; exit 5\n' > /tmp/w/bin/kw-plain &&
+		chmod 755 /tmp/w/bin /tmp/w/bin/kw-* /tmp/w/bin2/kw-mine && PATH=$PATH:/tmp/w/bin2 ${posix} search`,
+		{ stdout: "tool 1\ntool 1\ntool\ntool\n/tmp/w/bin/kw-plain 2 two words\n/tmp/w/bin/kw-plain 0 \n/tmp/w/bin/kw-plain 2 two words\ntool\ntool 1\nsearch ok\ntool 1\n", code: 9 });
 	await execChecks(posix);
 	if (!messages) {
 		const logged = hostLogged.length;
-		await check("posix: with threads: files and a terminal asked for at once, one waiting for a child, the main one for a signal, then a thread for one; exec in a thread", "/root/work/posix-threads.wasm < /dev/console", { stdout: "posix threads ok\n", code: 3 });
+		await check("posix: with threads: files and a terminal asked for at once, one waiting for a child, the main one for a signal, then a thread for one; exec in a thread", "echo five > /tmp/w/five; /root/work/posix-threads.wasm < /dev/console", { stdout: "posix threads ok\n", code: 3 });
 		await execQuiet("a threaded program", logged);
 	}
 }
@@ -783,7 +794,11 @@ async function execQuiet(what: string, logged: number) {
 /** pp_exec(): what the new program is and has, seen from outside. */
 async function execChecks(posix: string) {
 	const logged = hostLogged.length, { failed: failures } = wasi.stats;
-	await check("posix: exec that fails leaves the program as it was", `cd /usr/lib && ${posix} noexec`, { stdout: "/usr/lib\nnoexec ok\n", code: 0 });
+	const host = (await sh("cat /etc/hostname")).stdout;
+	await check("posix: exec that fails leaves the program as it was", `cd /usr/lib && ${posix} noexec`, { stdout: "/usr/lib\n/usr/lib\n0022\nnoexec ok\n", code: 0 });
+	await check("posix: exec with actions, a umask, signals and as another user", `rm -f /tmp/w/execed; umask 022; ${posix} execall; rc=$?; rm -f /tmp/w/execed; exit $rc`, {
+		stdout: new RegExp(`^${host}x\n0027\n/etc\n0 1 2 3 5 6 \n65534 1001 1001 100 200\n640 0\nUid:(\t65534){4}\nSigBlk:\t0{12}4000\nSigIgn:\t0{13}200\n$`), code: 8,
+	});
 	// $! is the process that the shell started; an inherited descriptor (5) stays, those opened (a file, pipes, "/") do not.
 	await check("posix: exec of a native program: its pid, exit code, stdin, descriptors, environment",
 		`cd /usr/lib && KW_X=kept ${posix} exec sh -c 'echo "pid $$ $KW_X"; cat; pwd; cd /proc/self/fd && echo *; exit 7' 5< /etc/hostname > /tmp/w/x & p=$!; wait $p; rc=$?; sed "s/pid $p/pid P/" /tmp/w/x; exit $rc`,
@@ -933,7 +948,7 @@ async function linuxChecks() {
 	// Its child is the shell's that exec makes it.
 	await check("linux: without the process module: a child, a pipe, a message, paths from /",
 		"cd /tmp/w/col && sh -c '(sleep 0.3; exit 7) & exec /root/work/linux-alone.wasm'", { stdout: `${host}fake-hostname\nalone ok\n`, stderr: /^$/, code: 0 });
-	await check("linux: one process, set of descriptors and state of signals with the process module", `cd /usr/lib && ${linux} both`, { stdout: "both ok\n", code: 0 });
+	await check("linux: one process, set of descriptors and state of signals with the process module", `cd /usr/lib && ${linux} both`, { stdout: "both ok\nboth ok\n", code: 0 });
 	await check("linux: another user's program has that user's rights", `cp ${linux} /tmp/w/ && su nobody -s /bin/sh -c "/tmp/w/linux.wasm cred"`, { stdout: "cred ok\n", code: 0 });
 	await check("linux: a listener of its own, which a guest process connects to",
 		`rm -f /tmp/w/l.ready; ${linux} serve /tmp/w/l.ready 7011 > /tmp/w/l.out & p=$!; for i in $(seq 200); do [ -e /tmp/w/l.ready ] && break; sleep 0.05; done
@@ -1032,8 +1047,8 @@ async function kwwasiLinuxChecks() {
 		await ask("a million arguments", frame(SYSCALL, getcwd, 1000000), 22);
 		await ask("an unknown kind", frame(SYSCALL, chdir, 1, 7, 4, 0, 0, 0), 22);
 		await ask("an empty spawn", frame(SPAWN), 22);
-		await ask("a spawn with a string beyond its end", frame(SPAWN, 0, 0, 0, 0, 0, 0, 0xffffffff), 22);
-		await ask("a spawn with 2^32-1 arguments", frame(SPAWN, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0xffffffff), 22);
+		await ask("a spawn with a string beyond its end", frame(SPAWN, 0, 0, 0, 0, 0, 0, 0, 0xffffffff), 22);
+		await ask("a spawn with 2^32-1 arguments", frame(SPAWN, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0xffffffff), 22);
 		// Messages: a control message's length is 64 bits, and own descriptors (512, the connection) are nobody's to send.
 		const INOUT = 3, sendmsg = 211, recvmsg = 212;
 		const send = (...control: number[]) => frame(SYSCALL, sendmsg, 5, 0, 0, 1, 0, 0, 0, 0, 0, IN, 4, 0, 0, IN, control.length * 4, 0, 0, 0, 0, 0, 0, 0x61616161, ...control);
@@ -1051,10 +1066,10 @@ async function kwwasiLinuxChecks() {
 		await ask("epoll_ctl on kwwasi's connection", frame(SYSCALL, 21, 4, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 512, 0, IN, 16, 0, 0, 1, 0, 0, 0), 9);
 		await ask("an F_OFD_SETLK of 16 bytes", frame(SYSCALL, 25, 3, 0, 0, 1, 0, 0, 0, 37, 0, IN, 16, 0, 0, 0, 0, 0, 0), 14);
 		await ask("an F_OFD_GETLK whose bytes are not there", frame(SYSCALL, 25, 3, 0, 0, 1, 0, 0, 0, 36, 0, INOUT, 32, 0, 0, 0), 22);
-		// A spawn of "x" as others: flags, pgroup, mask, defaults, path, cwd, no argv, no envp, no actions, then uid, gid, n, groups.
+		// A spawn of "x" as others: flags, pgroup, umask, mask, defaults, path, cwd, no argv, no envp, no actions, then uid, gid, n, groups.
 		const spawnAs = (flags: number, ...ids: number[]) => {
-			const f = frame(SPAWN, flags, 0, 0, 0, 0, 0, 4, 0x0078782f, 1, 0, 0, 0, 0, ...ids); // path "/xx", cwd "" (its NUL below)
-			const at = 8 + 9 * 4 + 1; // the cwd's one byte: the words after it move up
+			const f = frame(SPAWN, flags, 0, 0, 0, 0, 0, 0, 4, 0x0078782f, 1, 0, 0, 0, 0, ...ids); // path "/xx", cwd "" (its NUL below)
+			const at = 8 + 10 * 4 + 1; // the cwd's one byte: the words after it move up
 			const b = new Uint8Array(f.length - 3);
 			b.set(f.subarray(0, at));
 			b.set(f.subarray(at + 3), at);
@@ -1064,10 +1079,20 @@ async function kwwasiLinuxChecks() {
 		await ask("a spawn with no ids where its flags promise them", spawnAs(32), 22);
 		await ask("a spawn with 2^30 groups and none there", spawnAs(32, 0, 0, 0x40000000), 22);
 		await ask("a spawn with more groups than its bytes", spawnAs(32, 0, 0, 3, 1, 2), 22);
-		await ask("a spawn with an unknown flag", spawnAs(256, 0, 0, 0), 22);
+		await ask("a spawn with an unknown flag", spawnAs(512, 0, 0, 0), 22);
 		await ask("an exec with nothing but its flags", frame(51, 1), 22);
-		await ask("an exec with more arguments than its bytes", frame(51, 0, 1, 0x00000100, 0x00000000, 9), 22);
+		await ask("an exec with more arguments than its bytes", frame(51, 0, 0, 0, 0, 0, 0, 0, 1, 0x00000100, 0x00000000, 9), 22);
 		await ask("a spawn as another, of no program", spawnAs(56, 1, 1, 1, 1), 2);
+		await ask("an exec with a session", (() => {
+			const f = spawnAs(2);
+			f[0] = 51;
+			return f;
+		})(), 22);
+		await ask("setids of nothing", frame(52), 22);
+		await ask("setgroups with more than its bytes", frame(52, 4, 3, 1, 2), 22);
+		await ask("... of 2^30", frame(52, 4, 0x40000000), 22);
+		await ask("an id that is none", frame(52, 5, 0, 0, 0), 22);
+		await ask("a signal mask cut short", frame(53, 0, 1), 22);
 		await ask("getpid after them", frame(SYSCALL, getpid, 0), 0);
 		void w.write(frame(3, 5)); // EXIT
 		const r = await run;

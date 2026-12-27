@@ -27,8 +27,8 @@
  *
  * WASI descriptors are this process's: 0, 1 and 2 are inherited, and the
  * one preopened directory, "/", is descriptor 3 (an inherited descriptor 3
- * is replaced; 4 and up stay). The connections and kwwasi's own
- * descriptors sit at 512 or above.
+ * is replaced, but not for a program with one of the modules below; 4 and up
+ * stay). The connections and kwwasi's own descriptors sit at 512 or above.
  *
  * Sockets are this process's too: one the program inherited (a listening
  * one, or a connection, as `nc -l -e` gives its program on 0 and 1) works
@@ -84,8 +84,8 @@
  * signal, change a mode, set a terminal or make a socket, and tells neither
  * the cwd nor a pid. A program can import modules for that, any of them:
  *
- *   posix_proc_v0 (test/wasi/posix-proc.h): processes, signals, pipes, dup
- *   and who the program is, with WASI's errnos and results through pointers.
+ *   posix_proc_v0 (test/wasi/posix-proc.h): processes, signals, pipes, dup,
+ *   and who the program is and becomes, with WASI's errnos and results through pointers.
  *   Nothing in it is Linux's: the host (wasi-program.ts) makes it from the
  *   requests here, and turns errnos and wait statuses into its own.
  *   posix_fs_v0 (test/wasi/posix-fs.h): file modes, owners, access, the
@@ -97,8 +97,7 @@
  *   calls, with arm64's numbers and structs and negative errnos.
  *
  * For a program that imports any of them the host sends EXTEND, and then
- * takes R_SYSCALL, R_HAS_SYSCALL, R_SPAWN_PROC, R_EXEC, R_SIGACTION, R_SIGTAKE
- * and R_SIGFD for it: one mode here, one set of descriptors and one state of
+ * takes the requests from R_SYSCALL on, but R_SPAWN and R_ALLOCATE, for it: one mode here, one set of descriptors and one state of
  * signals. None of this is there for a program that imports none. One
  * without the process module cannot catch a signal, so none of what is
  * said of those below happens to it.
@@ -113,7 +112,7 @@
  *   would hang or fail later, somewhere else. Not on the list: what would
  *   act on this process instead of the program (fork, clone, execve, exit,
  *   mmap, brk, rt_sigaction, prctl, seccomp, setrlimit, and set*id, which
- *   as a bare system call changes one thread), and what WASI has (read,
+ *   as a bare system call changes one thread: below), and what WASI has (read,
  *   write, lseek...: a descriptor works in both). An ioctl or fcntl is
  *   listed by its command.
  * - An argument is a number, or a buffer that the kernel reads (in),
@@ -146,8 +145,15 @@
  *   fd_read, fd_write and poll_oneoff, and a WASI one in a system call. This
  *   process's own (own[]) are EBADF there, for WASI's calls (with or without
  *   these modules), and as a child's. Descriptors that WASI makes are close-on-exec,
- *   and so are the process module's, but one put at 0, 1 or 2.
- * - Paths: descriptor 3 is "/", every path on it is from "/", and KWWASI_CWD
+ *   and so are the process module's, but one put at 0, 1 or 2. Those of a
+ *   system call are if it asked, so without O_CLOEXEC a child has them too.
+ * - "/" is the lowest descriptor from 3 on that was not inherited (preopen_fd),
+ *   so 3 as well if it was open: a shell's `prog 3< file` works. START says
+ *   which, extend() does it, and the host answers fd_prestat_get for
+ *   those below with a type that is no directory, which wasi-libc goes past in
+ *   its search from 3 on (BADF would end it). A program without these modules
+ *   cannot know the number, so it has "/" at 3.
+ * - Paths: every path on that descriptor is from "/", and KWWASI_CWD
  *   does not apply: no guess, as the program can learn its cwd (START told
  *   the process module's start_cwd, and there is getcwd()), against which it
  *   makes a relative path absolute (wasi-libc: chdir(cwd) first).
@@ -194,39 +200,60 @@
  *   with EINTR every time (tty_signal()). A program with an event loop, or a thread that waits for
  *   signals, polls the descriptor R_SIGFD gives instead: an eventfd that is
  *   readable while a caught signal is not taken (sig_sync()). That holds for the program's own thread; other wasm
- *   threads are not interrupted. SIGCHLD always has a handler (for wait4),
- *   so it can be caught, not ignored; the signals of a fault (SIGSEGV...)
- *   can be neither.
- * - A child (do_spawn_proc()) is posix_spawn()'s: a program cannot fork, as
- *   its memory is not here. It has this process's credentials, or the
- *   groups, gid and uid asked for, set in the child just before the exec
- *   (exec_as()): the kernel refuses there what it refuses this user, and the
- *   spawn fails with that. The cwd and the file actions come before them, so
- *   with this process's rights; the $PATH search and the exec after.
+ *   threads are not interrupted. SIGCHLD has a handler (for wait4) unless it
+ *   is ignored, by the program or from its start: then the kernel reaps the
+ *   children, and wait4 looks every 20 ms whether any are left. So it does
+ *   while SIGCHLD is blocked. The signals of a fault (SIGSEGV...) can be
+ *   neither caught nor ignored.
+ * - The signal mask (R_SIGMASK) is the kernel's of the thread that serves the
+ *   calling wasm thread, which starts with its creator's: what
+ *   pthread_sigmask() is to a native program. It means something although no
+ *   handler runs: a blocked SIGTERM does not kill, and a program could not
+ *   lift a mask it inherited otherwise. Signals 32 to 34 are libc's here and
+ *   stay unblocked.
+ * - Ids (R_SETIDS) are set with libc's functions, not system calls: the
+ *   kernel's change one thread, and the wasm threads' pthreads would stay
+ *   who they were. musl has each of them do the call, in a signal handler;
+ *   what they wait in goes on after it.
+ * - A child (do_spawn_proc()) is made as posix_spawn() does, with vfork's
+ *   clone: a program cannot fork, as its memory is not here. It has this
+ *   process's credentials, or the groups, gid and uid asked for, set in the
+ *   child just before the exec (become()): the kernel refuses there what it
+ *   refuses this user, and the spawn fails with that. The umask, the cwd and
+ *   the file actions come before them, so with this process's rights; the
+ *   $PATH search and the exec after. Not posix_spawn() itself, which has no
+ *   umask, no way to clear O_NONBLOCK, and a child that failed is one that
+ *   another thread's wait4 and SIGCHLD see.
  * - An exec (do_exec()) is this process's own execve(), so the new program has
- *   its pid, parent, children, group, session and credentials, and what is
- *   not close-on-exec: 0, 1, 2 and the descriptors it inherited. The kernel
- *   ends its other threads and closes every connection to the host, which
- *   ends the program there; there is no REPLY. One that fails is answered,
- *   and nothing has changed. SIGCHLD, blocked at the start, is blocked again
- *   for the new program; one that was ignored has its default there.
+ *   its pid, parent, children, group and session, and what is not
+ *   close-on-exec: 0, 1, 2 and the descriptors it inherited. A thread made for
+ *   it does what a child would (become()), after an unshare() of its cwd,
+ *   umask and, if there are file actions, descriptors: so one that fails
+ *   leaves nothing to undo, not even ids, and no other thread sees anything
+ *   meanwhile. The kernel ends the other threads and closes every connection
+ *   to the host, which ends the program there; there is no REPLY. A session or
+ *   process group would be the process's at once: refused. The process's
+ *   F_SETLK locks belong to the descriptor table that was left, so the new
+ *   program has them after an exec without file actions only.
  * - This gives the program nothing that its user lacks: this process has
  *   the caller's credentials (binfmt_misc runs it without its C flag), the
  *   guest's kernel checks each call as it would the user's own program's,
  *   and no call here is made by the host. What a guest process can reach on
  *   the host (its vsock ports, its network), this one can.
  *
- * Protocol (version 5): frames both ways, u32 op, u32 payload length, then
+ * Protocol (version 6): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (5), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (6), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
  *                             just before START is sent), u32 pid, ppid,
  *                             uid, euid, gid, egid, then argc strings, envc
  *                             strings, preopens x (u32 fd, string name),
- *                             string cwd ("" when it cannot be told)
+ *                             string cwd ("" when it cannot be told),
+ *                             string the program's file (absolute, or ""),
+ *                             u32 the preopen's fd after EXTEND
  *                  7 THREAD   the first frame of a wasm thread's
  *                             connection: u32 version, the program's
  *                             token (TOKEN bytes), u32 tid, u32 start
@@ -303,9 +330,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -329,7 +356,7 @@
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 5
+#define KWWASI_VERSION 6
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
@@ -349,6 +376,11 @@
 #define GROUPS_MAX 65536
 /* How long a wait for a file lock sleeps between two tries, at most. */
 #define LOCK_NS 20000000
+
+/* A signal's bit in a mask, and those of the signals that libc keeps for itself (32 to 34), which must not be blocked: setuid() signals each thread with one. */
+#define BIT(sig) (1ull << ((sig) - 1))
+#define LIBC_SIGS (BIT(32) | BIT(33) | BIT(34))
+#define SIGSYNCCALL 34
 
 enum {
 	OP_START = 1,
@@ -391,12 +423,15 @@ enum {
 	R_ALLOCATE = 44,  /* u32 fd, u64 offset, u64 len (posix_fallocate: fallocate mode 0) */
 	/* Only after OP_EXTEND (the process, terminal and Linux modules), else ENOSYS. */
 	R_SYSCALL = 45,   /* u32 nr, u32 n, n x (u32 kind, u32 len, u64 value; kind 0 with a len: a NULL buffer), the in and inout bytes -> i64 result, per out and inout u32 len, bytes */
-	R_SPAWN_PROC = 46, /* a process (not R_SPAWN's thread): do_spawn_proc() -> u32 pid */
+	R_SPAWN_PROC = 46, /* a process (not R_SPAWN's thread): read_plan(), do_spawn_proc() -> u32 pid */
 	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
 	R_SIGTAKE = 48,   /* u64 mask -> u64 the caught signals in it that were not taken (bit n-1: signal n), u64 those left */
 	R_SIGFD = 49,     /* -> u32 fd, readable while a caught signal is not taken */
 	R_HAS_SYSCALL = 50, /* u32 nr, u32 cmd (an ioctl's or fcntl's) -> nothing, or ENOSYS: R_SYSCALL does not do it */
-	R_EXEC = 51,      /* another program in this process: do_exec() -> no REPLY but for one that failed */
+	R_EXEC = 51,      /* another program in this process: read_plan(), do_exec() -> no REPLY but for one that failed */
+	R_SETIDS = 52,    /* u32 what, u32 a, b, c (0 setuid(a), 1 setgid(a), 2 setresuid(a, b, c), 3 setresgid(a, b, c)), or u32 4, u32 n, n x u32 group (setgroups) */
+	R_SIGMASK = 53,   /* u32 how (0 block, 1 unblock, 2 set), u64 mask -> u64 this thread's mask before */
+	R_START_SIGNALS = 54, /* -> u64 the signals that were blocked at the start, u64 those that were ignored */
 };
 
 /*
@@ -436,8 +471,13 @@ static int poll_fd(int fd)
 static int extended;
 /* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
 static _Atomic int threaded, sig_on;
-/* This process started with SIGCHLD blocked (extend()), as a program it execs is to (do_exec()). */
-static int chld_blocked;
+/* SIGCHLD has no handler to wake do_wait4(): it is ignored (then the kernel reaps the children), or blocked in this thread. */
+static _Atomic int chld_ignored;
+static __thread int chld_blocked;
+/* The signals that were blocked when this process started (extend()). */
+static uint64_t mask0;
+/* This thread is do_exec()'s, whose descriptors may be the new program's already: on_signal() writes to none. */
+static __thread int in_exec;
 /* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
 static _Atomic uint64_t sig_caught, sig_pending;
 /* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()). */
@@ -655,10 +695,11 @@ static void on_signal(int sig)
 	if (sig_caught & bit) {
 		sig_pending |= bit;
 		sig_new |= bit;
-		if (sig_fd >= 0)
+		if (sig_fd >= 0 && !in_exec)
 			(void)!write(sig_fd, &one, sizeof(one));
 	}
-	(void)!write(sig_ev, &one, sizeof(one));
+	if (!in_exec)
+		(void)!write(sig_ev, &one, sizeof(one));
 	errno = e;
 }
 
@@ -1222,7 +1263,7 @@ static int resolve(int dirfd, const char *path, int creating)
 
 static int spawn_thread(uint32_t arg, int *tid);
 static int high(int fd, int at);
-static void mask_chld(int how);
+static uint64_t kmask(int how, uint64_t set);
 
 /*
  * R_SYSCALL's system calls (the top), by arm64 number. An argument is a
@@ -1281,6 +1322,8 @@ static const struct syscall_rule {
 	{ SYS_geteuid, 0, 0, ANY, { I } },
 	{ SYS_getgid, 0, 0, ANY, { I } },
 	{ SYS_getegid, 0, 0, ANY, { I } },
+	{ SYS_getresuid, 3, 0, ANY, { OUT(4), OUT(4), OUT(4) } },
+	{ SYS_getresgid, 3, 0, ANY, { OUT(4), OUT(4), OUT(4) } },
 	{ SYS_getgroups, 2, 1, ANY, { I, OUTN(0, 4) } },
 	{ SYS_setpgid, 2, 0, ANY, { I, I } },
 	{ SYS_getpgid, 1, 0, ANY, { I } },
@@ -1515,7 +1558,8 @@ static long do_connect(int fd, const void *addr, socklen_t n)
 
 /*
  * wait4() that waits in wait_fds(): a child's end writes sig_ev (SIGCHLD),
- * which the program's own thread watches; others look again every 20 ms.
+ * which the program's own thread watches; others, and that one while SIGCHLD
+ * is ignored or blocked, look again every 20 ms.
  */
 static long do_wait4(pid_t pid, int *status, int options, void *usage)
 {
@@ -1529,7 +1573,7 @@ static long do_wait4(pid_t pid, int *status, int options, void *usage)
 
 		if (r || (options & WNOHANG))
 			return r;
-		k = thread_conn ? wait_fds(p, 0, 20000000) : wait_fds(p, 1, -1);
+		k = thread_conn || chld_ignored || chld_blocked ? wait_fds(p, 0, 20000000) : wait_fds(p, 1, -1);
 		if (k < 0)
 			return k;
 	}
@@ -1892,13 +1936,12 @@ static int do_syscall(struct req *r, struct buf *out)
 	}
 	case SYS_ioctl: {
 		/* A child's end would end TCSBRK's wait with EINTR, for the handler that SIGCHLD always has, though the program does not catch it. */
-		int hold = v[1] == TCSBRK && !(sig_caught & 1ull << (SIGCHLD - 1));
+		int hold = v[1] == TCSBRK && !(sig_caught & BIT(SIGCHLD));
+		uint64_t old = hold ? kmask(SIG_BLOCK, BIT(SIGCHLD)) : 0;
 
-		if (hold)
-			mask_chld(SIG_BLOCK);
 		ret = raw(syscall(nr, v[0], v[1], v[2]));
 		if (hold)
-			mask_chld(SIG_UNBLOCK);
+			kmask(SIG_SETMASK, old);
 		break;
 	}
 	case SYS_setsockopt:
@@ -1978,249 +2021,451 @@ static char *rcstr(struct req *r)
 	return s;
 }
 
-/* R_SPAWN_PROC's flags, and R_EXEC's (SP_PATH, SP_INHERIT_ENV, SP_ENVPATH). */
-enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 16, SP_SETGROUPS = 32, SP_INHERIT_ENV = 64, SP_ENVPATH = 128, SP_ALL = 255 };
+/* R_SPAWN_PROC's and R_EXEC's flags: struct pp_spawn's (wasi-program.ts), and SP_INHERIT_ENV, for this process's environment. */
+enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 16, SP_SETGROUPS = 32, SP_ENVPATH = 64, SP_UMASK = 128, SP_INHERIT_ENV = 256, SP_ALL = 511 };
 #define SP_IDS (SP_SETUID | SP_SETGID | SP_SETGROUPS)
-/* How to exec (exec_as()): with which ids, by the flags, and where to look for the program. */
-struct how {
-	uint32_t flags, uid, gid, n;
+
+/* A file action: 1 `arg` at `fd`, 2 close `fd`, 3 open `path` there with the flags `arg` and `mode`, 4 clear O_NONBLOCK of `fd`. */
+struct action {
+	uint32_t op, fd, arg, mode;
+	const char *path;
+	int undo; /* 4: a descriptor of the file whose O_NONBLOCK was cleared, or -1 */
+};
+
+/* What R_SPAWN_PROC and R_EXEC ask for (read_plan()). */
+struct plan {
+	uint32_t flags, pgroup, umask, uid, gid, n_groups, n_actions;
+	uint64_t mask, dfl;
+	const char *path, *cwd;
+	char **vec[2], **envp; /* argv and the environment sent, and the one to use */
+	struct action *actions;
 	const uint8_t *groups;
 	const char *dirs; /* a $PATH, or NULL: the path is used as it is */
 	char *file;       /* room for the path in any of them */
+	char **shell;     /* sh's argv for a file that is no program, or NULL: that is an error */
+	int err;          /* why it failed */
 };
-static __thread const struct how *child_how;
 
-/* Where the flags say to look for `path` (execvp()'s rules: not with a slash in it): h->dirs and h->file; an errno. */
-static int find_dirs(struct how *h, uint32_t flags, const char *path, char *const envp[])
+/* A signal's disposition by the system call: libc's sigaction() refuses its own signals, and keeps state that a child which shares this memory must not touch. */
+struct ksigaction {
+	void *handler;
+	unsigned long flags;
+	void *restorer;
+	uint64_t mask;
+};
+
+static long ksigaction(int sig, const struct ksigaction *to, struct ksigaction *old)
 {
-	const char *dirs = NULL;
-
-	if (!(flags & (SP_PATH | SP_ENVPATH)) || !*path || strchr(path, '/'))
-		return 0;
-	for (; (flags & SP_ENVPATH) && !dirs && *envp; envp++)
-		if (!strncmp(*envp, "PATH=", 5))
-			dirs = *envp + 5;
-	if (!dirs)
-		dirs = getenv("PATH");
-	h->dirs = dirs ? dirs : "/usr/local/bin:/bin:/usr/bin"; /* musl's */
-	h->file = malloc(strlen(h->dirs) + strlen(path) + 2);
-	return h->file ? 0 : ENOMEM;
+	return syscall(SYS_rt_sigaction, sig, to, old, 8);
 }
 
-/* execve(), of the first program in h->dirs if there are any, as execvp() (an empty one is the cwd). */
-static int exec_found(const struct how *h, const char *path, char *const argv[], char *const envp[])
+/* This thread's signal mask, all 64 bits of it: changed, and as it was. */
+static uint64_t kmask(int how, uint64_t set)
+{
+	uint64_t old = 0;
+
+	syscall(SYS_rt_sigprocmask, how, &set, &old, 8);
+	return old;
+}
+
+/* Where to look for the program, by execvp()'s rules (not with a slash in its name): p->dirs, file and shell; an errno. */
+static int find_dirs(struct plan *p)
+{
+	size_t n = 0;
+
+	if (!(p->flags & (SP_PATH | SP_ENVPATH)))
+		return 0;
+	while (p->vec[0][n])
+		n++;
+	p->shell = calloc(n + 3, sizeof(char *));
+	if (!p->shell)
+		return ENOMEM;
+	p->shell[0] = "/bin/sh";
+	if (n > 1)
+		memcpy(p->shell + 2, p->vec[0] + 1, (n - 1) * sizeof(char *));
+	if (!*p->path || strchr(p->path, '/'))
+		return 0;
+	if (p->flags & SP_ENVPATH) {
+		for (char **e = p->envp; !p->dirs && *e; e++)
+			if (!strncmp(*e, "PATH=", 5))
+				p->dirs = *e + 5;
+	} else {
+		p->dirs = getenv("PATH");
+	}
+	if (!p->dirs)
+		p->dirs = "/usr/local/bin:/bin:/usr/bin"; /* musl's execvp()'s */
+	p->file = malloc(strlen(p->dirs) + strlen(p->path) + 2);
+	return p->file ? 0 : ENOMEM;
+}
+
+/* execve(); a file that is no program is run by sh, if the program was to be looked for (as execvp()). */
+static void exec_file(const struct plan *p, const char *file)
+{
+	execve(file, p->vec[0], p->envp);
+	if (errno != ENOEXEC || !p->shell)
+		return;
+	p->shell[1] = (char *)file;
+	execve(p->shell[0], p->shell, p->envp);
+	errno = ENOEXEC;
+}
+
+/* exec_file() of the program, the first in p->dirs if there are any (an empty one is the cwd): why it failed. */
+static int exec_found(const struct plan *p)
 {
 	int denied = 0;
 
-	if (!h->dirs)
-		return execve(path, argv, envp);
-	for (const char *p = h->dirs;; p++) {
-		size_t n = strcspn(p, ":");
+	if (!p->dirs) {
+		exec_file(p, p->path);
+		return errno;
+	}
+	for (const char *d = p->dirs;; d++) {
+		size_t n = strcspn(d, ":");
 
-		memcpy(h->file, p, n);
-		h->file[n] = '/';
-		strcpy(h->file + n + (n > 0), path);
-		execve(h->file, argv, envp);
+		memcpy(p->file, d, n);
+		p->file[n] = '/';
+		strcpy(p->file + n + (n > 0), p->path);
+		exec_file(p, p->file);
 		if (errno == EACCES)
 			denied = 1;
 		else if (errno != ENOENT && errno != ENOTDIR)
-			return -1;
-		p += n;
-		if (!*p)
+			return errno;
+		d += n;
+		if (!*d)
 			break;
 	}
-	errno = denied ? EACCES : ENOENT;
-	return -1;
+	return denied ? EACCES : ENOENT;
+}
+
+/* One file action, in become(): an errno. */
+static int act(struct action *a)
+{
+	int fd, fl;
+
+	switch (a->op) {
+	case 1:
+		/* Onto itself: it is only no longer close-on-exec. */
+		return (a->arg == a->fd ? fcntl(a->fd, F_SETFD, 0) : dup3(a->arg, a->fd, 0)) < 0 ? errno : 0;
+	case 2:
+		close(a->fd);
+		return 0;
+	case 3:
+		fd = open(a->path, a->arg, a->mode);
+		if (fd < 0)
+			return errno;
+		if (fd != (int)a->fd) {
+			int e = dup3(fd, a->fd, 0) < 0 ? errno : 0;
+
+			close(fd);
+			return e;
+		}
+		return 0;
+	default:
+		fl = fcntl(a->fd, F_GETFL);
+		if (fl < 0)
+			return errno;
+		if (fl & O_NONBLOCK) {
+			a->undo = fcntl(a->fd, F_DUPFD_CLOEXEC, 512);
+			if (a->undo < 0 || fcntl(a->fd, F_SETFL, fl & ~O_NONBLOCK) < 0)
+				return errno;
+		}
+		return 0;
+	}
 }
 
 /*
- * The exec of posix_spawn()'s child, for one that gets other ids or is looked
- * up in a $PATH: musl calls the attribute's __fn in execve()'s place (its
- * posix_spawnp() is made so), last in the child, and reports the error it
- * returns as an exec's.
- * The child shares this memory (CLONE_VM) while this thread waits, thread-local
- * variables too; hence system calls, as libc's setuid() would have every
- * thread of this process do it. The kernel marks this memory undumpable at
- * the change of ids, so that nobody with the new ones can ptrace the child
- * while it shares it; that stays with this process.
+ * Turn into the program of `p`, in a child or do_exec()'s thread, whose
+ * descriptors, cwd, umask and credentials are its own (the memory is this
+ * process's: so system calls for the ids, as libc's setuid() would have every
+ * thread do it). Every signal is blocked. Returns only when it failed, with
+ * why. The kernel marks this memory undumpable at a change of ids, so that
+ * nobody with the new ones can ptrace who shares it; that stays with this
+ * process.
  */
-static int exec_as(const char *path, char *const argv[], char *const envp[])
+static int become(struct plan *p)
 {
-	const struct how *c = child_how;
+	int e = 0;
 
-	if ((c->flags & SP_SETGROUPS) && syscall(SYS_setgroups, c->n, c->groups))
-		return -1;
-	if ((c->flags & SP_SETGID) && syscall(SYS_setgid, c->gid))
-		return -1;
-	if ((c->flags & SP_SETUID) && syscall(SYS_setuid, c->uid))
-		return -1;
-	return exec_found(c, path, argv, envp);
+	if (p->flags & SP_UMASK)
+		umask(p->umask);
+	if (*p->cwd && chdir(p->cwd) < 0)
+		return errno;
+	/* kwwasi's own descriptors are close-on-exec, but no action is to find them. */
+	for (const uint8_t *o = (const uint8_t *)own; p->n_actions && (o = memchr(o, 1, (const uint8_t *)own + OWN_MAX - o)); o++)
+		close(o - (const uint8_t *)own);
+	for (uint32_t i = 0; !e && i < p->n_actions; i++)
+		e = act(&p->actions[i]);
+	if (!e && (((p->flags & SP_SETGROUPS) && syscall(SYS_setgroups, p->n_groups, p->groups)) ||
+			((p->flags & SP_SETGID) && syscall(SYS_setgid, p->gid)) ||
+			((p->flags & SP_SETUID) && syscall(SYS_setuid, p->uid))))
+		e = errno;
+	if (!e) {
+		kmask(SIG_SETMASK, p->mask);
+		e = exec_found(p);
+		kmask(SIG_SETMASK, ~LIBC_SIGS);
+	}
+	/* O_NONBLOCK is the open file's, which the program has too. */
+	for (uint32_t i = p->n_actions; i--;)
+		if (p->actions[i].undo >= 0)
+			fcntl(p->actions[i].undo, F_SETFL, fcntl(p->actions[i].undo, F_GETFL) | O_NONBLOCK);
+	return e;
 }
 
-/* argv and the environment, vec[0] and vec[1], each u32 n and strings used in place; the arrays are the caller's to free. An errno. */
-static int rvectors(struct req *r, char **vec[2])
+/*
+ * R_SPAWN_PROC and R_EXEC: u32 flags (SP_*), u32 pgroup, u32 umask, u64
+ * signal mask, u64 signals set to their default, string path, string cwd ("":
+ * this process's), u32 argc, strings, u32 envc, strings, u32 n, then n file
+ * actions (struct action), each u32 op, fd, arg, mode, string path, and with
+ * any of SP_IDS u32 uid, u32 gid, u32 n, n x u32 group. A string has its
+ * length and its NUL, and is used in place. An errno; free_plan() in any case.
+ */
+static int read_plan(struct req *r, struct plan *p)
 {
+	extern char **environ;
+
+	*p = (struct plan){ .flags = ru32(r), .n_actions = 0 };
+	p->pgroup = ru32(r);
+	p->umask = ru32(r);
+	p->mask = ru64(r);
+	p->dfl = ru64(r);
+	p->path = rcstr(r);
+	p->cwd = rcstr(r);
+	if (r->bad || (p->flags & ~SP_ALL))
+		return EINVAL;
+	if (r->end - r->p > LINUX_MAX)
+		return E2BIG;
 	for (int i = 0; i < 2; i++) {
 		uint32_t n = ru32(r);
 
 		if (r->bad || n > (size_t)(r->end - r->p) / 4)
 			return EINVAL;
-		vec[i] = calloc(n + 1, sizeof(char *));
-		if (!vec[i])
+		p->vec[i] = calloc(n + 1, sizeof(char *));
+		if (!p->vec[i])
 			return ENOMEM;
 		for (uint32_t j = 0; j < n; j++)
-			vec[i][j] = rcstr(r);
+			p->vec[i][j] = rcstr(r);
 	}
-	return r->bad ? EINVAL : 0;
+	p->envp = p->flags & SP_INHERIT_ENV ? environ : p->vec[1];
+	uint32_t n = ru32(r);
+	if (r->bad || n > (size_t)(r->end - r->p) / 16)
+		return EINVAL;
+	p->actions = calloc(n + 1, sizeof(*p->actions));
+	if (!p->actions)
+		return ENOMEM;
+	for (uint32_t i = 0; i < n; i++) {
+		struct action *a = &p->actions[i];
+
+		*a = (struct action){ .op = ru32(r), .undo = -1 };
+		a->fd = ru32(r);
+		a->arg = ru32(r);
+		a->mode = ru32(r);
+		a->path = rcstr(r);
+		if (r->bad || a->op < 1 || a->op > 4)
+			return EINVAL;
+		if (a->fd > INT32_MAX)
+			return EBADF;
+	}
+	p->n_actions = n;
+	if (p->flags & SP_IDS) {
+		p->uid = ru32(r);
+		p->gid = ru32(r);
+		p->n_groups = ru32(r);
+		p->groups = r->p;
+		if (r->bad || p->n_groups > GROUPS_MAX || p->n_groups * 4ull > (size_t)(r->end - r->p))
+			return EINVAL;
+	}
+	return find_dirs(p);
+}
+
+static void free_plan(struct plan *p)
+{
+	free(p->vec[0]);
+	free(p->vec[1]);
+	free(p->actions);
+	free(p->file);
+	free(p->shell);
+}
+
+/* The child of do_spawn_proc(), every signal blocked, until its exec or its end. */
+static int child(void *arg)
+{
+	struct plan *p = arg;
+	/* No handler of this process may run in it. What is ignored stays so unless `dfl` has it. */
+	const uint64_t handled = sig_caught | BIT(SIGCHLD) | BIT(SIGSYNCCALL);
+
+	for (int sig = 1; sig <= 64; sig++) {
+		struct ksigaction sa = { 0 };
+
+		if (!(p->dfl & BIT(sig)) && (!(handled & BIT(sig)) || ksigaction(sig, NULL, &sa) || sa.handler == SIG_IGN))
+			continue;
+		sa = (struct ksigaction){ 0 };
+		ksigaction(sig, &sa, NULL);
+	}
+	if (((p->flags & SP_SETSID) && setsid() < 0) || ((p->flags & SP_SETPGROUP) && setpgid(0, p->pgroup) < 0))
+		p->err = errno;
+	else
+		p->err = become(p);
+	_exit(127);
 }
 
 /*
- * R_SPAWN_PROC: u32 flags (1: look the path up in $PATH, 2: a session of
- * its own, 4: set its process group, 8, 16, 32: set its uid, gid,
- * supplementary groups, 64: this process's environment, 128: look the path up
- * in the $PATH of the new environment, or without one there in $PATH), u32 pgroup, u64
- * signal mask, u64 signals set to their default, string path, string cwd ("": this process's), u32 argc, strings, u32 envc, strings,
- * u32 n, then n file actions in order, each u32 op, u32 fd, u32 arg, u32
- * mode, string path (1 dup2: `arg` onto fd, 2 close fd, 3 open path at fd
- * with the flags `arg`), and with any of the flags 8, 16 and 32 u32 uid,
- * u32 gid, u32 n, n x u32 group. The cwd comes first, so an action's path is
- * relative to it; the ids last (exec_as()). -> u32 pid; an exec that failed is the errno here, and
- * leaves no child.
+ * R_SPAWN_PROC -> u32 pid; an exec that failed is the errno here, and leaves no
+ * child. The child is vfork()'s: it shares this memory while this thread
+ * waits, thread-local variables too. Until its exec it is none to wait4() and
+ * SIGCHLD, which other threads may use meanwhile (no exit signal: the kernel
+ * sets SIGCHLD at the exec, and only __WCLONE finds it before).
  */
 static int do_spawn_proc(struct req *r, struct buf *out)
 {
-	extern char **environ;
-	uint32_t flags = ru32(r), pgroup = ru32(r), n;
-	uint64_t mask = ru64(r), dfl = ru64(r);
-	char *path = rcstr(r), *cwd = rcstr(r), **vec[2] = { 0 };
-	posix_spawn_file_actions_t fa;
-	posix_spawnattr_t at;
-	char **envp;
-	struct how how = { 0 };
-	sigset_t set;
-	short fl = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
-	pid_t pid = 0;
-	int e = 0;
+	struct plan p;
+	_Alignas(16) char stack[16384];
+	int e = read_plan(r, &p);
 
-	if (r->bad || r->end - r->p > LINUX_MAX)
-		return r->bad ? EINVAL : E2BIG;
-	e = rvectors(r, vec);
-	if (e) {
-		free(vec[0]);
-		free(vec[1]);
-		return e;
-	}
-	envp = flags & SP_INHERIT_ENV ? environ : vec[1];
-	posix_spawn_file_actions_init(&fa);
-	posix_spawnattr_init(&at);
-	if (*cwd)
-		e = posix_spawn_file_actions_addchdir_np(&fa, cwd);
-	n = ru32(r);
-	for (uint32_t i = 0; !e && !r->bad && i < n; i++) {
-		uint32_t op = ru32(r), fd = ru32(r), arg = ru32(r), mode = ru32(r);
-		char *file = rcstr(r);
+	if (!e) {
+		uint64_t old = kmask(SIG_BLOCK, ~0ull);
+		pid_t pid = clone(child, stack + sizeof(stack), CLONE_VM | CLONE_VFORK, &p), dead;
 
-		if (r->bad)
-			break;
-		if (op == 1)
-			e = own_fd(arg) ? EBADF : posix_spawn_file_actions_adddup2(&fa, arg, fd);
-		else if (op == 2)
-			e = posix_spawn_file_actions_addclose(&fa, fd);
-		else if (op == 3)
-			e = posix_spawn_file_actions_addopen(&fa, fd, file, arg, mode);
-		else
-			e = EINVAL;
+		e = pid < 0 ? errno : p.err;
+		kmask(SIG_SETMASK, old);
+		if (pid > 0) {
+			while ((dead = waitpid(pid, NULL, __WCLONE | (e ? 0 : WNOHANG))) < 0 && errno == EINTR)
+				;
+			/* A signal killed it before its exec. */
+			if (!e && dead == pid)
+				e = EAGAIN;
+		}
+		if (!e)
+			bu32(out, pid);
 	}
-	if (flags & ~SP_ALL)
-		e = EINVAL;
-	if (!e && !r->bad && (flags & SP_IDS)) {
-		how.flags = flags;
-		how.uid = ru32(r);
-		how.gid = ru32(r);
-		how.n = ru32(r);
-		how.groups = r->p;
-		if (how.n > GROUPS_MAX || how.n * 4ull > (size_t)(r->end - r->p))
-			e = EINVAL;
-	}
-	if (!e && !r->bad)
-		e = find_dirs(&how, flags, path, envp);
-	if (how.flags || how.dirs) {
-		child_how = &how;
-		at.__fn = (void *)exec_as;
-	}
-	if (flags & SP_SETSID)
-		fl |= POSIX_SPAWN_SETSID;
-	if (flags & SP_SETPGROUP)
-		fl |= POSIX_SPAWN_SETPGROUP;
-	posix_spawnattr_setflags(&at, fl);
-	posix_spawnattr_setpgroup(&at, pgroup);
-	/* sigset_t's first word is the kernel's mask. Handlers are reset by the exec; what this process ignores stays so unless `dfl` has it. */
-	sigemptyset(&set);
-	memcpy(&set, &mask, sizeof(mask));
-	posix_spawnattr_setsigmask(&at, &set);
-	memcpy(&set, &dfl, sizeof(dfl));
-	posix_spawnattr_setsigdefault(&at, &set);
-	if (!e && !r->bad)
-		e = posix_spawn(&pid, path, &fa, &at, vec[0], envp);
-	if (!e && !r->bad)
-		bu32(out, pid);
-	posix_spawn_file_actions_destroy(&fa);
-	posix_spawnattr_destroy(&at);
-	free(how.file);
-	free(vec[0]);
-	free(vec[1]);
-	return r->bad ? EINVAL : e;
+	free_plan(&p);
+	return e;
 }
 
-/* Block or unblock SIGCHLD in this thread. */
-static void mask_chld(int how)
+/* Held by an exec and by a change of ids: libc's setuid() kills the process when its threads have different ones. */
+static pthread_mutex_t exec_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *exec_thread(void *arg)
 {
-	sigset_t chld;
+	struct plan *p = arg;
 
-	sigemptyset(&chld);
-	sigaddset(&chld, SIGCHLD);
-	pthread_sigmask(how, &chld, NULL);
+	in_exec = 1;
+	p->err = unshare(CLONE_FS | (p->n_actions ? CLONE_FILES : 0)) < 0 ? errno : become(p);
+	return NULL;
 }
+
+static void on_nothing(int sig)
+{
+	(void)sig;
+}
+
+static uint64_t started_ignored(void);
 
 /*
- * R_EXEC: u32 flags (1, 64 and 128 of R_SPAWN_PROC's), string path, string
- * cwd ("": this process's), u32 argc, strings, u32 envc, strings. Returns
- * only when it failed: the errno, with the cwd as it was.
+ * R_EXEC: returns only when it failed, with the errno, and nothing of this
+ * process has changed. For that a thread of its own does it, with a cwd, a
+ * umask, descriptors and credentials that it shares with no other (kwwasi's
+ * top): they become the process's if the exec succeeds, and else end with it.
  */
 static int do_exec(struct req *r)
 {
-	extern char **environ;
-	uint32_t flags = ru32(r);
-	char *path = rcstr(r), *cwd = rcstr(r), **vec[2] = { 0 }, **envp;
-	struct how how = { 0 };
-	int back = -1, e;
+	struct plan p;
+	pthread_attr_t a;
+	pthread_t t;
+	uint64_t old, ign = 0;
+	int e = read_plan(r, &p);
 
-	if (r->bad || r->end - r->p > LINUX_MAX)
-		return r->bad ? EINVAL : E2BIG;
-	e = rvectors(r, vec);
-	envp = flags & SP_INHERIT_ENV ? environ : vec[1];
-	if (!e && (flags & ~(SP_PATH | SP_INHERIT_ENV | SP_ENVPATH)))
+	if (!e && (p.flags & (SP_SETSID | SP_SETPGROUP)))
 		e = EINVAL;
-	if (!e)
-		e = find_dirs(&how, flags, path, envp);
-	if (!e && *cwd && ((back = open(".", O_PATH | O_CLOEXEC)) < 0 || chdir(cwd) < 0))
-		e = errno;
 	if (!e) {
-		if (chld_blocked)
-			mask_chld(SIG_BLOCK);
-		exec_found(&how, path, vec[0], envp);
-		e = errno;
-		if (chld_blocked)
-			mask_chld(SIG_UNBLOCK);
+		started_ignored();
+		pthread_mutex_lock(&exec_lock);
+		/* A handler becomes the default at the exec, and until then this one is as good as ignoring. */
+		for (int sig = 1; sig <= 64; sig++) {
+			struct ksigaction sa;
+
+			if ((p.dfl & BIT(sig)) && !ksigaction(sig, NULL, &sa) && sa.handler == SIG_IGN &&
+				!sigaction(sig, &(struct sigaction){ .sa_handler = on_nothing, .sa_flags = SA_RESTART }, NULL))
+				ign |= BIT(sig);
+		}
+		pthread_attr_init(&a);
+		pthread_attr_setstacksize(&a, 128 << 10);
+		old = kmask(SIG_BLOCK, ~LIBC_SIGS);
+		e = pthread_create(&t, &a, exec_thread, &p);
+		kmask(SIG_SETMASK, old);
+		pthread_attr_destroy(&a);
+		if (!e) {
+			pthread_join(t, NULL);
+			e = p.err;
+		}
+		for (int sig = 1; sig <= 64; sig++)
+			if (ign & BIT(sig))
+				signal(sig, SIG_IGN);
+		pthread_mutex_unlock(&exec_lock);
+		/* One that came to that thread. */
+		if (sig_pending) {
+			(void)!write(sig_ev, &(uint64_t){ 1 }, 8);
+			pthread_mutex_lock(&sig_lock);
+			sig_sync();
+			pthread_mutex_unlock(&sig_lock);
+		}
 	}
-	if (back >= 0) {
-		(void)!fchdir(back);
-		close(back);
-	}
-	free(how.file);
-	free(vec[0]);
-	free(vec[1]);
+	free_plan(&p);
 	return e;
+}
+
+/* R_SETIDS: by libc's functions, which change every thread's (the kernel's change the caller's alone). */
+static int do_setids(struct req *r)
+{
+	uint32_t what = ru32(r), n = ru32(r), b = 0, c = 0;
+	const uint8_t *groups = r->p;
+	struct ksigaction sa;
+	int e;
+
+	if (what < 4) {
+		b = ru32(r);
+		c = ru32(r);
+	}
+	if (r->bad || what > 4 || (what == 4 && (n > GROUPS_MAX || n * 4ull > (size_t)(r->end - r->p))))
+		return EINVAL;
+	pthread_mutex_lock(&exec_lock);
+	/* With threads, libc leaves its signal for this ignored, which a child or an exec would inherit. */
+	ksigaction(SIGSYNCCALL, NULL, &sa);
+	e = what == 0 ? setuid(n) : what == 1 ? setgid(n) : what == 2 ? setresuid(n, b, c) : what == 3 ? setresgid(n, b, c) : setgroups(n, (const gid_t *)groups);
+	e = e < 0 ? errno : 0;
+	ksigaction(SIGSYNCCALL, &sa, NULL);
+	pthread_mutex_unlock(&exec_lock);
+	return e;
+}
+
+/* The signals that were ignored when this process started: looked up before the first change of one (do_sigaction(), do_exec()), as few programs ask. */
+static uint64_t started_ignored(void)
+{
+	static uint64_t ign;
+	static int known;
+
+	pthread_mutex_lock(&sig_lock);
+	for (int sig = 1; !known && sig <= 64; sig++) {
+		struct ksigaction sa;
+
+		if (!ksigaction(sig, NULL, &sa) && sa.handler == SIG_IGN)
+			ign |= BIT(sig);
+	}
+	known = 1;
+	pthread_mutex_unlock(&sig_lock);
+	return ign;
+}
+
+/* R_SIGMASK: this thread's signal mask, as pthread_sigmask(). */
+static int do_sigmask(uint32_t how, uint64_t set, uint64_t *old)
+{
+	if (how > 2)
+		return EINVAL;
+	/* arm64's SIG_BLOCK, SIG_UNBLOCK and SIG_SETMASK are 0, 1 and 2. */
+	*old = kmask(how, how == SIG_UNBLOCK ? set : set & ~LIBC_SIGS);
+	chld_blocked = !!(kmask(SIG_BLOCK, 0) & BIT(SIGCHLD));
+	/* What was held back has come: the host knows before the reply. */
+	if (sig_pending && !thread_conn)
+		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
+	return 0;
 }
 
 /* R_SIGACTION: what a signal does: its default, nothing, or a bit that R_SIGTAKE gives. */
@@ -2234,22 +2479,20 @@ static int do_sigaction(uint32_t sig, uint32_t how)
 	/* A fault here is kwwasi's, not the program's, and returning from its handler would repeat it. */
 	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
 		return EINVAL;
+	started_ignored();
 	bit = 1ull << (sig - 1);
 	/* The kernel sends them for a terminal's read, write or ioctl from the background, which would send them again for ever: EINTR, as POSIX has it. */
 	if (sig == SIGTTIN || sig == SIGTTOU)
 		sa.sa_flags = 0;
-	if (sig == SIGCHLD) {
-		/* Its handler stays (wait4() needs it), so ignoring it, with children reaped by the kernel, cannot be had. */
-		if (how == 1)
-			return EINVAL;
-	} else {
-		sa.sa_handler = how == 2 ? on_signal : how == 1 ? SIG_IGN : SIG_DFL;
-	}
+	/* SIGCHLD's default is a handler here too (do_wait4()). Ignored, the kernel reaps the children, and wait4() ends with ECHILD. */
+	sa.sa_handler = how == 1 ? SIG_IGN : how == 2 || sig == SIGCHLD ? on_signal : SIG_DFL;
+	if (sig == SIGCHLD)
+		chld_ignored = how == 1;
 	if (how == 2) {
 		sig_caught |= bit;
 		sig_on = 1;
 	}
-	if (sig != SIGCHLD && sigaction(sig, &sa, NULL) < 0) {
+	if (sigaction(sig, &sa, NULL) < 0) {
 		sig_caught &= ~bit;
 		return errno;
 	}
@@ -2306,24 +2549,40 @@ static int do_sigfd(int *fd)
 	return e;
 }
 
-/* OP_EXTEND: the program imports the process, file, terminal or Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
+/* An inherited descriptor 3, kept while preopen() has "/" there, and the lowest number from 3 on that was not inherited. */
+static int kept_fd = -1, preopen_fd = 3;
+
+/*
+ * OP_EXTEND: the program imports the process, file, terminal or Linux module.
+ * Its "/" is the root, with no guess at what a path meant (KWWASI_CWD), and at
+ * preopen_fd: it has every descriptor that was inherited.
+ */
 static void extend(void)
 {
 	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
-	sigset_t old;
+	struct ksigaction chld = { 0 };
 
 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
 	own[sig_ev] = 1;
 	extended = 1;
 	virt_fd = -1;
-	if (dup3(root_fd, 3, O_CLOEXEC) < 0)
+	if (kept_fd >= 0) {
+		if (dup3(kept_fd, 3, 0) < 0)
+			die("dup3");
+		own[kept_fd] = 0;
+		close(kept_fd);
+		kept_fd = -1;
+	}
+	if (dup3(root_fd, preopen_fd, O_CLOEXEC) < 0)
 		die("dup3");
 	forget_kind(3);
-	sigaction(SIGCHLD, &sa, NULL);
-	/* It may have been started with SIGCHLD blocked, and do_wait4() waits for the handler. */
-	pthread_sigmask(SIG_SETMASK, NULL, &old);
-	chld_blocked = sigismember(&old, SIGCHLD) == 1;
-	mask_chld(SIG_UNBLOCK);
+	forget_kind(preopen_fd);
+	ksigaction(SIGCHLD, NULL, &chld);
+	chld_ignored = chld.handler == SIG_IGN;
+	if (!chld_ignored)
+		sigaction(SIGCHLD, &sa, NULL);
+	mask0 = kmask(SIG_UNBLOCK, LIBC_SIGS);
+	chld_blocked = !!(mask0 & BIT(SIGCHLD));
 }
 
 /* Does a WASI request name a descriptor of kwwasi's own? It is the first word of all but some, the second too of those with two. R_POLL has a list (poll_fd()). */
@@ -2711,6 +2970,22 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	case R_EXEC:
 		e = do_exec(r);
 		break;
+	case R_SETIDS:
+		e = do_setids(r);
+		break;
+	case R_SIGMASK: {
+		uint32_t how = ru32(r);
+		uint64_t set = ru64(r), old;
+
+		e = r->bad ? EINVAL : do_sigmask(how, set, &old);
+		if (!e)
+			bu64(out, old);
+		break;
+	}
+	case R_START_SIGNALS:
+		bu64(out, mask0);
+		bu64(out, started_ignored());
+		break;
 	case R_SIGACTION: {
 		uint32_t sig = ru32(r), how = ru32(r);
 
@@ -2765,7 +3040,7 @@ static int high(int fd, int at)
 	return hi;
 }
 
-/* Descriptor 3, the program's "/", and how its paths are resolved (the top, resolve()). */
+/* Descriptor 3, the program's "/" (extend() may move it), and how its paths are resolved (the top, resolve()). */
 static void preopen(void)
 {
 	const char *mode = getenv("KWWASI_CWD");
@@ -2792,6 +3067,13 @@ static void preopen(void)
 		virt_fd = 3;
 	}
 	fd = high(fd, 600);
+	kept_fd = fcntl(3, F_DUPFD_CLOEXEC, 610);
+	if (kept_fd >= 0) {
+		if (kept_fd < OWN_MAX)
+			own[kept_fd] = 1;
+		while (fcntl(++preopen_fd, F_GETFD) >= 0)
+			;
+	}
 	if (dup3(fd, 3, O_CLOEXEC) < 0)
 		die("dup3");
 	close(fd);
@@ -2953,6 +3235,12 @@ static _Noreturn void serve_requests(void)
 			extend();
 			continue;
 		}
+		if (kept_fd >= 0 && !thread_conn) {
+			/* No OP_EXTEND before the first request: the inherited 3 is replaced. */
+			own[kept_fd] = 0;
+			close(kept_fd);
+			kept_fd = -1;
+		}
 		r = (struct req){ payload, payload + h[1], 0 };
 		bframe(&out);
 		bu32(&out, 0);
@@ -3093,7 +3381,26 @@ int main(int argc, char **argv)
 		bstr(&start, environ[i]);
 	bu32(&start, 3);
 	bstr(&start, "/");
-	bstr(&start, getcwd(cwd, sizeof(cwd)) ? cwd : "");
+	if (!getcwd(cwd, sizeof(cwd)))
+		cwd[0] = 0;
+	bstr(&start, cwd);
+	{
+		/* PATH, made absolute as it is: a symlink's own name. */
+		const char *exe = argv[1], *slash = *exe != '/' && strcmp(cwd, "/") ? "/" : "";
+
+		while (!strncmp(exe, "./", 2))
+			for (exe += 2; *exe == '/'; exe++)
+				;
+		if (*exe == '/')
+			cwd[0] = 0, slash = "";
+		if (*exe != '/' && !cwd[0])
+			exe = slash = ""; /* it cannot be told */
+		bu32(&start, strlen(cwd) + strlen(slash) + strlen(exe));
+		bput(&start, cwd, strlen(cwd));
+		bput(&start, slash, strlen(slash));
+		bput(&start, exe, strlen(exe));
+	}
+	bu32(&start, preopen_fd);
 	{
 		/* As late as can be, so the host's offsets lag the guest's clocks only by the frame's delivery. */
 		struct timespec rt, mt;

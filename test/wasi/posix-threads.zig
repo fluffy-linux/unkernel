@@ -24,12 +24,19 @@ const Spawn = extern struct {
     gid: u32 = 0,
     groups: u32 = 0,
     n_groups: u32 = 0,
+    umask: u32 = 0,
+    pad: u32 = 0,
 };
+const Action = extern struct { op: u32, fd: u32, arg: u32, mode: u32 = 0, path: [*:0]const u8 };
 const Status = extern struct { pid: i32 = -1, state: u32 = 0, value: u32 = 0 };
 const posix = struct {
-    extern "posix_proc_v0" fn start_info(info: *[6]u32, size: u32, known: *u32) i32;
+    extern "posix_proc_v0" fn start_info(info: *[12]u32, size: u32, known: *u32) i32;
     extern "posix_proc_v0" fn spawn(sp: *const Spawn, pid: *i32) i32;
-    extern "posix_proc_v0" fn exec(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: u32, cwd: u32, flags: u32) i32;
+    extern "posix_proc_v0" fn exec(sp: *const Spawn) i32;
+    extern "posix_proc_v0" fn getids(ids: *[6]u32) i32;
+    extern "posix_proc_v0" fn setresuid(real: u32, effective: u32, saved: u32) i32;
+    extern "posix_proc_v0" fn setuid(uid: u32) i32;
+
     extern "posix_proc_v0" fn wait(pid: i32, flags: u32, status: *Status) i32;
     extern "posix_proc_v0" fn kill(pid: i32, sig: u32) i32;
     extern "posix_proc_v0" fn sigaction(sig: u32, how: u32) i32;
@@ -46,6 +53,7 @@ const tty = struct {
 };
 const wasi = std.os.wasi;
 const usr1 = 10;
+const keep: u32 = 0xffffffff;
 
 fn take(mask: u64) u64 {
     var got: u64 = 0;
@@ -87,10 +95,27 @@ var pid_text: [16]u8 = undefined;
 
 /// Another program from a thread, while the main one waits: in the process's place, with its pid.
 fn execer() void {
-    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "[ $$ = $0 ] && echo posix threads ok; exit 3", @ptrCast(&pid_text) };
-    if (posix.exec("/nope", &argv, 0, 0, 0) != 44) return write("exec of no program\n");
-    _ = posix.exec("sh", &argv, 0, 0, 1);
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "[ $$ = $0 ] && [ $(id -u) = 65534 ] && read x <&5 && [ $x = five ] && echo posix threads ok; exit 3", @ptrCast(&pid_text) };
+    const act = [_]Action{.{ .op = 3, .fd = 5, .arg = 1, .path = "/tmp/w/five" }};
+    var sp: Spawn = .{ .path = "/nope", .argv = &argv, .actions = @intFromPtr(&act), .n_actions = 1 };
+    if (posix.exec(&sp) != 44) return write("exec of no program\n");
+    if (wasi.fd_close(5) != .BADF) return write("a failed exec left a descriptor\n");
+    sp.path = "sh";
+    sp.flags = 1;
+    _ = posix.exec(&sp);
     write("exec failed\n");
+}
+
+/// Whether this thread may open a file of root's, once `go` says so: ids are the process's, not a thread's.
+var go = std.atomic.Value(u32).init(0);
+var opened = std.atomic.Value(u32).init(0);
+fn opener() void {
+    const clock: wasi.subscription_clock_t = .{ .id = .MONOTONIC, .timeout = 20 * std.time.ns_per_ms, .precision = 0, .flags = 0 };
+    while (go.load(.acquire) == 0) _ = poll(.{ .userdata = 0, .u = .{ .tag = .CLOCK, .u = .{ .clock = clock } } });
+    var fd: wasi.fd_t = -1;
+    var ids: [6]u32 = undefined;
+    const e = wasi.path_open(3, .{ .SYMLINK_FOLLOW = true }, "etc/shadow", 10, .{}, .{ .FD_READ = true }, .{}, .{}, &fd);
+    if (posix.getids(&ids) != 0 or ids[0] != 65534 or ids[1] != 65534 or ids[2] != 65534) opened.store(3, .release) else opened.store(if (e == .ACCES) 1 else 2, .release);
 }
 
 const paths = [_][*:0]const u8{ "/etc/hostname", "/bin/busybox", "/dev/null", "/tmp", "/none" };
@@ -128,14 +153,16 @@ pub fn main() void {
     for (askers) |a| a.join();
     if (wrong.load(.acquire) != 0) return write("threads that asked at once got wrong answers\n");
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", "sleep 0.5; kill -USR1 $PPID; sleep 0.5; exit 5" };
-    var info: [6]u32 = undefined;
+    var info: [12]u32 = undefined;
     var known: u32 = 0;
-    if (posix.start_info(&info, 24, &known) != 0 or known < 24) return write("start_info failed\n");
+    if (posix.start_info(&info, 48, &known) != 0 or known < 48 or info[10] != 3) return write("start_info failed\n");
     if (posix.sigaction(usr1, 2) != 0) return write("sigaction failed\n");
     if (posix.spawn(&.{ .path = "sh", .argv = &argv, .flags = 1 }, &pid) != 0) return write("spawn failed\n");
     const t = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, waiter, .{}) catch return write("no thread\n");
     // The main thread's calls go on beside it, and end with the signal.
     if (posix.kill(pid, 0) != 0) return write("kill 0 failed\n");
+    // Ids while another thread is blocked in wait(), and back.
+    for (0..20) |_| if (posix.setresuid(keep, 65534, keep) != 0 or posix.setresuid(keep, 0, keep) != 0) return write("setresuid failed\n");
     const clock: wasi.subscription_clock_t = .{ .id = .MONOTONIC, .timeout = 30 * std.time.ns_per_s, .precision = 0, .flags = 0 };
     if (poll(.{ .userdata = 0, .u = .{ .tag = .CLOCK, .u = .{ .clock = clock } } }) != .INTR) return write("the sleep was not interrupted\n");
     if (reaped.load(.acquire) != 0) return write("the thread did not wait\n");
@@ -157,6 +184,12 @@ pub fn main() void {
         digits -= 1;
         pid_text[digits] = @intCast('0' + rest % 10);
     }
+    // The user nobody, for every thread.
+    const o = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, opener, .{}) catch return write("no opening thread\n");
+    if (posix.setuid(65534) != 0 or posix.setuid(0) != 63) return write("setuid failed\n");
+    go.store(1, .release);
+    o.join();
+    if (opened.load(.acquire) != 1) return write("a thread kept root's rights\n");
     const x = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, execer, .{}) catch return write("no third thread\n");
     x.join();
 }

@@ -597,8 +597,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	};
 	let args: Uint8Array[], env: Uint8Array[], identity: Uint8Array, size: number, unsettled: boolean, clock: ProgramClock;
 	const preopens: Array<[number, Uint8Array]> = [];
-	/** pid, ppid, uid, euid, gid, egid and the cwd. */
-	let ids: number[], cwd: Uint8Array;
+	/** pid, ppid, uid, euid, gid, egid, the cwd, the program's file, and the preopen's descriptor after OP_EXTEND. */
+	let ids: number[], cwd: Uint8Array, exe: Uint8Array, extendedFd: number;
 	try {
 		const version = u32();
 		if (version !== WASI_PROTOCOL_VERSION)
@@ -618,6 +618,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			preopens.push([fd, str()]);
 		}
 		cwd = str();
+		exe = str();
+		extendedFd = u32();
 	} catch (e) {
 		ctx.log(`[wasi] bad START frame: ${(e as Error).message}`);
 		return conn.reset();
@@ -695,8 +697,11 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			return link.exit(126, `kwwasi: ${name}: cannot make its shared memory: ${(e as Error)?.message ?? e}`);
 		}
 	}
-	if (extended) link.send(new Enc().frame(OP_EXTEND));
-	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, posix: posix ? { ids, cwd } : undefined }, memory);
+	if (extended) {
+		link.send(new Enc().frame(OP_EXTEND));
+		preopens[0]![0] = extendedFd;
+	}
+	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, posix: posix ? { ids, cwd, exe } : undefined }, memory);
 	prog.run(link);
 }
 
