@@ -7,7 +7,7 @@
 // registers it with the guest's binfmt_misc (the kw layer does that at
 // boot), and runs the programs by path.
 //
-//   node test/wasi-binfmt.ts [--worker] [--messages] [--direct]
+//   node test/wasi-binfmt.ts [--worker] [--messages] [--direct | --serve]
 //   --messages                      requests as messages and JSPI (the fallback),
 //                                   not through a SharedArrayBuffer
 //   --direct                        the programs on their task's own stack
@@ -19,6 +19,9 @@
 //                                   module, an embedder's imports and bad
 //                                   modules are). What is about workers is
 //                                   printed as skipped.
+//   --serve                         as --direct, but the programs in workers
+//                                   whose calls the kernel does
+//                                   (KWWASI_RUN=serve, js/core/prog-serve.ts)
 //   UNKERNEL_TEST_KERNEL=path ...   another bundle instead of the bundled kernel
 //   UNKERNEL_TEST_DISTRO_DIR=dir    where alpine.erofs is (default vendor/build/distro)
 //   UNKERNEL_TEST_CPUS=n ...        CPUs for an SMP kernel (implies a worker)
@@ -42,7 +45,7 @@
 // module cached) and as aarch64 in the guest, how fast a small program
 // starts with and without idle workers, a 16 MiB copy through kwwasi and
 // what one small request costs.
-// Without --direct it also saves a snapshot with programs running (one
+// Without --direct and --serve it also saves a snapshot with programs running (one
 // computing, one waiting for its stdin, one blocked writing to a full pipe,
 // and on the shared path one with two threads computing),
 // stops, resumes it and checks that kwwasi tells them they are gone. A host
@@ -60,7 +63,11 @@ import { browser, TRAP } from "./wasi/engines.ts";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const worker = process.argv.includes("--worker");
 const messages = process.argv.includes("--messages");
-const direct = process.argv.includes("--direct");
+const serving = process.argv.includes("--serve");
+/** Not through kwwasi: on the programs' tasks' own stacks, or served by the kernel. */
+const direct = serving || process.argv.includes("--direct");
+/** KWWASI_RUN for that. */
+const own = serving ? "serve" : "direct";
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
 const distro = path.join(path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? path.join(root, "vendor/build/distro")), "alpine.erofs");
 if (!existsSync(distro)) {
@@ -108,7 +115,7 @@ let wasi = serve(vm);
 assert.equal(wasi.shared, !messages);
 console.log(`     requests ${wasi.shared ? "through a SharedArrayBuffer" : "as messages (JSPI)"}`);
 // As root: the distro images' exec user is uid 1000 (`user`).
-const sh = (cmd: string, input?: string) => vm.exec("sh", ["-c", cmd], { input, user: "root" });
+const sh = (cmd: string, input?: string) => vm.exec("sh", ["-c", cmd], { input, user: "root", ...(serving && { env: { KWWASI_RUN: own } }) });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Wait until `cond` holds (at most `ms`); the time it took, in ms. */
 async function until(cond: () => boolean, ms: number, what: string): Promise<number> {
@@ -260,7 +267,7 @@ try {
 	await until(quiet, 2000, "every worker to end");
 	console.log(`ok   no worker left (stats ${JSON.stringify(wasi.stats)})`);
 
-	if (direct) skip("snapshot with programs running", "refused (test/wasm-programs.ts checks that)");
+	if (direct) skip("snapshot with programs running", serving ? "a restored one's programs hang yet" : "refused (test/wasm-programs.ts checks that)");
 	else await snapshotCheck();
 } finally {
 	await vm.stop();
@@ -933,7 +940,7 @@ async function moduleChecks() {
 		const run = "/root/work/linux.wasm info";
 		const before = (await progStats()).received;
 		const r = await sh(`${run} && ${run}`), again = (await progStats()).received - before;
-		if (r.exitCode === 0 && !again) console.log("ok   a module that cannot run on its task's stack is refused by its imports, before all of it is sent");
+		if (r.exitCode === 0 && !again) console.log(`ok   a module that cannot run ${serving ? "in a worker that the kernel serves" : "on its task's stack"} is refused by its imports, before all of it is sent`);
 		else {
 			failed++;
 			console.log(`FAIL a refused module: exit ${r.exitCode}, received ${again} more`);
@@ -971,7 +978,7 @@ async function refusedAtRun() {
 		return r.stdout + r.stderr;
 	};
 	const n = refusals(), started = wasi.stats.started;
-	const after = await state("direct"), refused = refusals() - n, never = await state("worker");
+	const after = await state(own), refused = refusals() - n, never = await state("worker");
 	const cloexec = after.match(/^flags:\s+0?2\d{6}$/gm)?.length;
 	if (after === never && refused === 1 && cloexec === 3 && /^0\nexit 0\nready\n$/m.test(after) && wasi.stats.started === started + 2)
 		console.log("ok   a module refused only when it is instantiated runs in a worker, with kwwasi as if it had not tried");
@@ -979,7 +986,7 @@ async function refusedAtRun() {
 		failed++;
 		console.log(`FAIL a module refused only when it is instantiated: ${refused} refusals, ${wasi.stats.started - started} in a worker\n  after it: ${JSON.stringify(after)}\n  with KWWASI_RUN=worker: ${JSON.stringify(never)}`);
 	}
-	await check("... and with KWWASI_RUN=direct-only: 126", "KWWASI_RUN=direct-only /root/work/mistyped.wasm </dev/null",
+	await check(`... and with KWWASI_RUN=${own}-only: 126`, `KWWASI_RUN=${own}-only /root/work/mistyped.wasm </dev/null`,
 		{ stdout: "", stderr: /^kwwasi: \/root\/work\/mistyped\.wasm: Exec format error\n$/, code: 126 });
 }
 

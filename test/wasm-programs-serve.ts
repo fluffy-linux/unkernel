@@ -5,21 +5,29 @@
 // prog-worker.ts), on Alpine, with one CPU and the kernel in this thread.
 // Builds kwwasi and the test programs in test/wasi/ with zig.
 //
-//   node test/wasm-programs-serve.ts [--bench]
+//   node [--expose-gc] test/wasm-programs-serve.ts [--bench]
 //   --bench      instead: what a call costs, next to programs on their task's
 //                stack and in kwwasi's workers, by turns in one guest
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
 //
 // Exit 0 when every check passes: arguments, files, exit statuses and errors,
 // data larger than the window, waits beside which others run, programs one
-// after another and at once; that the workers come back.
+// after another and at once; that the workers come back. Signals, stops and a
+// tracer while a program waits in a call and while it computes, a terminal and
+// its job control, interrupted calls; every exit status; traps, a recursion
+// without end among them; a worker that dies; programs that cannot start,
+// which kwwasi takes; a call beside a process that computes; and that nothing is left
+// of any of them, on the host (threads, programs, file descriptors, with
+// --expose-gc memories) and in the guest (processes, memory).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus as hostCpus, loadavg, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createKernel, nodeFs, serveWasiPrograms } from "../js/node.ts";
+import type { Worker } from "node:worker_threads";
+import { createKernel, nodeFs, serveWasiPrograms, type Pty } from "../js/node.ts";
+import { TRAP } from "./wasi/engines.ts";
 import { STARTED } from "./wasi/guest.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -34,13 +42,26 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwserve-"));
 const cc = (target: string, src: string, out: string) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : ["-mcpu=generic+bulk_memory+bulk_memory_opt"]), "-o", path.join(dir, out), path.join(root, src)]);
 cc("aarch64-linux-musl", "guest/src/kwwasi.c", "kwwasi");
-for (const t of ["hello", "cat", "calls", "prog"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
+for (const t of ["tracer", "latency"]) cc("aarch64-linux-musl", `test/wasi/${t}.c`, t);
+for (const t of ["hello", "cat", "calls", "prog", "loop", "clock", "mistyped"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
 writeFileSync(path.join(dir, "bad.wasm"), "not a module");
+// An empty _start, a memory, and a start function that does not end.
+writeFileSync(path.join(dir, "start.wasm"), Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 3, 2, 0, 0, 5, 3, 1, 0, 1,
+	7, 19, 2, 6, 95, 115, 116, 97, 114, 116, 0, 0, 6, 109, 101, 109, 111, 114, 121, 2, 0, 8, 1, 1, 10, 12, 2, 2, 0, 11, 7, 0, 3, 64, 12, 0, 11, 11]));
 
+/** Every thread of this process, until it ended; `started`: all there were. */
+const threads = new Set<Worker>();
+let started = 0;
+process.on("worker", (w) => {
+	started++;
+	threads.add(w);
+	w.once("exit", () => threads.delete(w));
+});
 const hostLog: string[] = [];
 const vm = await createKernel({
 	kernel, distro, log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } },
 });
+let wasi = serveWasiPrograms(vm.vsock!);
 let failed = 0;
 const report = (name: string, e?: unknown) => {
 	if (e) failed++;
@@ -51,7 +72,7 @@ async function sh(cmd: string, input?: string) {
 	let timer: NodeJS.Timeout | undefined;
 	try {
 		return await Promise.race([
-			vm.exec("sh", ["-c", `${STARTED} W=/root/w; S() { f=$1; shift; KWWASI_RUN=serve exec $W/kwwasi $W/$f $f "$@"; }; ${cmd}`], { user: "root", input }),
+			vm.exec("sh", ["-c", `${STARTED} W=/root/w; S() { f=$1; shift; KWWASI_RUN=serve-only exec $W/kwwasi $W/$f $f "$@"; }; ${cmd}`], { user: "root", input }),
 			vm.exited.then((r) => { throw new Error(`the kernel ended: ${r.reason}\n${hostLog.slice(-12).join("\n")}`); }),
 			new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer in 60 s\n${hostLog.slice(-5).join("\n")}`)), 60000))),
 		]);
@@ -72,6 +93,32 @@ async function check(name: string, cmd: string, want: { stdout?: string | RegExp
 	}
 }
 const stats = () => vm.stats().wasmPrograms!;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** What `ok` tests, at most 5 s after it is first asked: threads end a moment after they are told to. */
+async function settles(name: string, ok: () => boolean, what: () => unknown) {
+	for (const t = performance.now(); !ok() && performance.now() - t < 5000;) await sleep(10);
+	report(name, ok() ? undefined : JSON.stringify(what()));
+}
+/** The threads that are not programs' (the kernel's disks); kwwasi's programs have their own. */
+let others = 0;
+const workersLeft = (after: string) => settles(`no program and no thread but idle ones after ${after}`,
+	() => stats().serving === 0 && stats().loaded === 0 && stats().workers === stats().idle && threads.size - others - wasi.stats.workers === stats().idle, () => [stats(), threads.size, others, wasi.stats.workers]);
+
+interface Left { fds: number; mappings: number; procs: number; memMiB: number }
+async function left(): Promise<Left> {
+	const g = (await sh("echo 3 > /proc/sys/vm/drop_caches; sleep 0.2; ls -d /proc/[0-9]* | wc -l; awk '/^MemAvailable/ { print $2 }' /proc/meminfo")).stdout.split("\n").map(Number);
+	for (let i = 0; i < 5; i++) {
+		(globalThis as { gc?: () => void }).gc?.();
+		await sleep(100);
+	}
+	return { fds: readdirSync("/proc/self/fd").length, mappings: readFileSync("/proc/self/maps", "utf8").split("\n").length, procs: g[0]!, memMiB: Math.round(g[1]! / 1024) };
+}
+/** V8 frees memories when it likes, unless it is told (--expose-gc). */
+function clean(after: string, a: Left, b: Left) {
+	const bad = b.fds > a.fds + 5 || b.procs > a.procs + 2 || b.memMiB < a.memMiB - 8 || ((globalThis as { gc?: unknown }).gc && b.mappings > a.mappings + 300);
+	console.log(`     ${JSON.stringify(a)}, then ${JSON.stringify(b)}`);
+	report(`nothing is left after ${after}`, bad ? "see above" : undefined);
+}
 
 async function checks() {
 	const HELLO = "argv[0]=/root/w/hello.wasm\nargv[1]=again\nKW_GREETING=(unset)\ngetcwd=/\n";
@@ -105,24 +152,273 @@ async function checks() {
 	await check("20 programs at once", "for i in $(seq 20); do (S cat.wasm /etc/hostname) > /tmp/o$i & done; wait; for i in $(seq 20); do cmp /tmp/o$i /etc/hostname || exit 1; done", {});
 	await check("50 programs one after another", "for i in $(seq 50); do (S hello.wasm again) > /tmp/h; [ $? = 42 ] || exit 1; done; cat /tmp/h", { stdout: HELLO });
 	await check("not a module: an error, without another way", "S bad.wasm", { stderr: /bad\.wasm/, code: 126 });
-	try {
-		const { serving, idle, workers } = stats();
-		assert.equal(serving, 0);
-		assert.ok(idle <= 2 && workers <= 20, `${workers} workers, ${idle} idle`);
-		report("no program is left");
-	} catch (e) {
-		report("no program is left", e);
-	}
+	others = threads.size - stats().workers;
+	await workersLeft("those");
+	await signals();
+	await terminal();
+	await tracing();
+	await ends();
+	await deaths();
+	await unfit();
+	await busy();
+	await many();
+	await sh("rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; (S cat.wasm) < /tmp/p > /dev/null 2>&1 & a=$!; (S loop.wasm 1000000000000) > /dev/null 2>&1 & b=$!; (S calls.wasm write 1000000000) > /dev/null 2>&1 & started $a $b $!");
 	const t = performance.now();
 	const { reason } = await vm.stop();
 	report("the kernel stops", performance.now() - t < 10000 && reason !== "panic" ? undefined : `${reason} after ${performance.now() - t} ms`);
+	await settles("... and with it the threads of the programs that ran", () => threads.size === 0, () => [stats(), threads.size]);
+}
+
+/** A program that waits in read(), or computes without a call; its pid in $p. */
+const WAITS = "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; S cat.wasm < /tmp/p & p=$!; started $p; sleep 0.05;";
+const COMPUTES = "S loop.wasm 1000000000000 & p=$!; started $p;";
+/** Its status, and that it was gone at once: within half a second, however long this host lets the shell wait. */
+const ENDED = "read a x < /proc/uptime; wait $p; s=$?; read b x < /proc/uptime; echo $s; [ $((${b%.*}${b#*.} - ${a%.*}${a#*.})) -lt 50 ] || echo late: $a $b; [ ! -e /proc/$p ] || echo still there";
+
+async function signals() {
+	for (const [what, start] of [["waits in read()", WAITS], ["computes", COMPUTES]] as const) {
+		for (const [sig, code] of [["KILL", 137], ["TERM", 143], ["HUP", 129], ["USR1", 138], ["ALRM", 142], ["SEGV", 139]] as const)
+			await check(`SIG${sig} while it ${what}`, `${start} kill -${sig} $p; ${ENDED}`, { stdout: `${code}\n` });
+		await workersLeft(`the signals while it ${what}`);
+	}
+	await check("SIGPIPE: its default action", "{ (S cat.wasm /dev/zero); echo $? >&2; } | head -c 10 | wc -c", { stdout: "10\n", stderr: /^(Broken pipe\n)?141\n$/ });
+	await check("... ignored by the caller: EPIPE", "trap '' PIPE; { (S cat.wasm /dev/zero); echo $? >&2; } | true", { stderr: /cat.wasm: .*Broken pipe\n1\n$/ });
+	await check("signals that are ignored change nothing", `trap '' USR1; ${WAITS} for i in 1 2 3; do kill -CHLD $p; kill -WINCH $p; kill -USR1 $p; done; echo data >&5; sleep 0.1; kill $p; wait $p; echo $?`, { stdout: "data\n143\n" });
+	await check("SIGSTOP and SIGCONT while it waits in read()", `${WAITS} kill -STOP $p; sleep 0.1; grep State /proc/$p/status; echo data >&5; sleep 0.2; echo stopped; kill -CONT $p; sleep 0.2; kill $p; wait $p; echo $?`,
+		{ stdout: "State:\tT (stopped)\nstopped\ndata\n143\n" });
+	await check("SIGKILL of a stopped one", `${WAITS} kill -STOP $p; sleep 0.05; kill -KILL $p; ${ENDED}; ${COMPUTES} kill -STOP $p; sleep 0.05; kill -KILL $p; ${ENDED}`, { stdout: "137\n137\n" });
+	try {
+		// Stopped before it is done, for longer than it needs: then it only has to be told that its last write() worked.
+		const { stdout, stderr } = await sh("up() { read u x < /proc/uptime; echo $((${u%.*}${u#*.})); }; a=$(up); (S loop.wasm 1000000000) > /tmp/want; b=$(up); (S loop.wasm 1000000000) > /tmp/got & p=$!; started $p; kill -STOP $p; " +
+			"n=$((b-a)); while [ $(up) -lt $((b+2*n+20)) ]; do sleep 0.05; done; grep -o 'T (stopped)' /proc/$p/status; wc -c < /tmp/got; c=$(up); kill -CONT $p; wait $p; echo $?; cmp /tmp/want /tmp/got; echo $n $(($(up)-c))");
+		const m = /^T \(stopped\)\n0\n0\n(\d+) (\d+)\n$/.exec(stdout);
+		assert.ok(m, stdout + stderr);
+		console.log(`     ${Number(m[1]) * 10} ms of computing; stopped meanwhile, ${Number(m[2]) * 10} ms after SIGCONT`);
+		assert.ok(Number(m[2]) <= Number(m[1]) / 2, "it did not go on computing");
+		report("SIGSTOP while it computes: that goes on, its next call waits for SIGCONT");
+	} catch (e) {
+		report("SIGSTOP while it computes: that goes on, its next call waits for SIGCONT", e);
+	}
+
+	// Calls that a stop interrupts: they start over, with what is left of a timeout. As for a program on its task's stack.
+	const waited = async (run: string, during: string) => {
+		const r = await sh(`KWWASI_RUN=${run} $W/kwwasi $W/clock.wasm clock.wasm abs 1000 > /tmp/took & p=$!; started $p; ${during} wait $p; echo $?; cat /tmp/took`);
+		const m = /^0\nrealtime ok (\d+)\nmonotonic ok (\d+)\n$/.exec(r.stdout);
+		assert.ok(m, r.stdout + r.stderr);
+		return m.slice(1).map(Number);
+	};
+	for (const [name, during] of [
+		["one stop", "sleep 0.3; kill -STOP $p; sleep 0.4; kill -CONT $p;"],
+		["a stop beyond its time", "sleep 0.3; kill -STOP $p; sleep 1.5; kill -CONT $p;"],
+		["40 stops", "for i in $(seq 40); do kill -STOP $p; sleep 0.01; kill -CONT $p; sleep 0.01; done;"],
+		["10 tracers", "for i in $(seq 10); do $W/tracer attach $p > /dev/null; sleep 0.02; done;"]] as const)
+		try {
+			const [own, want] = [await waited("serve-only", during), await waited("direct-only", during)];
+			console.log(`     1 s in ppoll(), ${name}: ${own} ms; on its task's stack: ${want} ms`);
+			assert.ok(own.every((ms, i) => ms >= 990 && Math.abs(ms - want[i]!) < 400), `${own}, not ${want}`);
+			report(`ppoll() with a timeout and ${name}`);
+		} catch (e) {
+			report(`ppoll() with a timeout and ${name}`, e);
+		}
+	await check("read() of a pipe, stopped 100 times: all of the data, once",
+		"rm -f /tmp/p; mkfifo /tmp/p; seq 200 > /tmp/want; (S cat.wasm) < /tmp/p > /tmp/got & p=$!; exec 6> /tmp/p; started $p; for i in $(seq 200); do echo $i >&6; case $i in *[05]|*[27]) kill -STOP $p; sleep 0.002; kill -CONT $p;; esac; done; exec 6>&-; wait $p; echo $?; cmp /tmp/want /tmp/got", { stdout: "0\n" });
+	await check("a program that calls without a pause, stopped and traced all the while",
+		"(S calls.wasm write 200000) > /tmp/got & p=$!; started $p; n=0; while kill -STOP $p 2> /dev/null; do kill -CONT $p; n=$((n+1)); [ $((n%10)) != 0 ] || $W/tracer attach $p > /dev/null 2>&1; [ $n -lt 300 ] || break; done; wait $p; echo $?; wc -c < /tmp/got; [ $n -gt 10 ] || echo only $n", { stdout: "0\n200000\n" });
+	await check("a write() to a full pipe, stopped", "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; (S calls.wasm copy 300000) < /dev/zero > /tmp/p & p=$!; started $p; sleep 0.1; for i in 1 2 3 4 5; do kill -STOP $p; sleep 0.01; kill -CONT $p; sleep 0.01; done; head -c 1000000 <&5 | tr -d '\\0' | wc -c; kill -9 $p; wait $p; echo $?", { stdout: "0\n137\n" });
+	await workersLeft("the stops");
+}
+
+/** A terminal, and a shell's job control on it. */
+async function terminal() {
+	const pty: Pty = await vm.spawn("sh", ["-i"], { user: "root", cwd: "/tmp", env: { KWWASI_RUN: "serve-only" } });
+	const screen = { text: "" };
+	void (async () => {
+		const d = new TextDecoder();
+		for await (const b of pty.output) screen.text += d.decode(b, { stream: true });
+	})().catch(() => {});
+	const type = async (name: string, keys: string, want: RegExp) => {
+		const at = screen.text.length;
+		await pty.write(keys);
+		for (let i = 0; i < 200 && !want.test(screen.text.slice(at)); i++) await sleep(50);
+		report(name, want.test(screen.text.slice(at)) ? undefined : `${JSON.stringify(screen.text.slice(at))} is not ${want}`);
+	};
+	const runs = (name: string) => sh(`until pidof ${name} > /dev/null; do sleep 0.01; done; started $(pidof ${name}); sleep 0.1`);
+	await type("a terminal: line by line, echoed", "/root/w/kwwasi /root/w/cat.wasm cat.wasm\n", /cat\.wasm cat\.wasm\r\n/);
+	await type("... input", "line\n", /line\r\nline\r\n/);
+	await type("... Ctrl-Z in its read()", "\x1a", /Stopped/);
+	await type("... fg", "fg\n", /fg\r\n[^\n]*cat\.wasm\r\n/);
+	await sleep(200);
+	await type("... the read() goes on", "again\n", /again\r\nagain\r\n/);
+	await type("... Ctrl-C ends it", "\x03", /\^C/);
+	await type("... its status", "echo status=$?\n", /status=130\r\n/);
+	await type("one that computes", "/root/w/kwwasi /root/w/loop.wasm loop.wasm 1000000000000\n", /000\r\n/);
+	await runs("kwwasi");
+	await type("... Ctrl-Z", "\x1a", /Stopped/);
+	await type("... bg", "bg\n", /loop\.wasm/);
+	await type("... fg, Ctrl-C", "fg\n", /fg\r\n[^\n]*loop\.wasm/);
+	await sleep(200);
+	await type("... ends it", "\x03", /\^C/);
+	await type("... its status", "echo status=$?\n", /status=130\r\n/);
+	await type("one that reads the terminal in the background is stopped (SIGTTIN)", "/root/w/kwwasi /root/w/cat.wasm cat.wasm &\n", /&\r\n[^\n]*# /);
+	await runs("kwwasi");
+	await type("... as jobs tells", "\njobs\n", /Stopped \(tty input\)/);
+	await type("... and reads it in the foreground", "fg\n", /fg\r\n[^\n]*cat\.wasm\r\n/);
+	await sleep(200);
+	await type("... what is typed then", "abc\n", /abc\r\nabc\r\n/);
+	await type("... to its end", "\x04", /# /);
+	await type("... with status 0", "echo eof=$?\n", /eof=0\r\n/);
+	await pty.close();
+	await workersLeft("the terminal");
+}
+
+async function tracing() {
+	await check("ptrace from the start: its system calls", "KWWASI_RUN=serve-only $W/tracer run $W/kwwasi $W/cat.wasm cat.wasm /etc/hostname | tail -4", { stdout: /^openat\(\/etc\/hostname\)\n\S+\nexit_group\(0\)\nexit 0\n$/ });
+	await check("... of a trap", "KWWASI_RUN=serve-only $W/tracer run $W/kwwasi $W/prog.wasm prog.wasm trap | tail -2", { stdout: "exit_group(134)\nexit 134\n" });
+	await check("attached while it waits in read(): it goes on after", `${WAITS} $W/tracer attach $p; echo data >&5; sleep 0.1; kill $p; wait $p; echo $?`, { stdout: "attached: stopped\nin system call 63\ndetached\ndata\n143\n" });
+	await check("attached while it computes: it goes on after", "(S loop.wasm 300000000) > /tmp/want; (S loop.wasm 300000000) > /tmp/got & p=$!; started $p; $W/tracer attach $p | head -1; wait $p; echo $?; cmp /tmp/want /tmp/got", { stdout: "attached: stopped\n0\n" });
+	// execve, rt_sigreturn, rt_sigaction, munmap: only that process may end. 1000: no such call.
+	for (const nr of [221, 139, 134, 215, 1000])
+		await check(`a tracer makes one of its calls number ${nr}`, `${WAITS} $W/tracer inject $p ${nr} | tail -1; echo x >&5; sleep 0.2; kill -9 $p 2> /dev/null; wait $p; (S hello.wasm) | head -1`, { stdout: /argv\[0\]=\/root\/w\/hello\.wasm\n$/ });
+	await check("a tracer makes its read() an execve() of a file with the same entry: it ends", `${WAITS} $W/tracer exec $p | tail -1; sleep 0.2; echo x >&5; wait $p; echo $?; rm /tmp/entry`, { stdout: "detached\n137\n" });
+	await workersLeft("the tracers");
+}
+
+async function ends() {
+	await check("every exit status", "for i in $(seq 0 255); do (S calls.wasm exit $i); s=$?; [ $s = $i ] || echo $i: $s; done", { stdout: "" });
+	await check("... and what is none, as through kwwasi", "for i in 256 259 65537 -1 -2147483648; do (S calls.wasm exit $i); a=$?; KWWASI_RUN=worker $W/kwwasi $W/calls.wasm calls.wasm exit $i; [ $a = $? ] || echo $i: $a; done", { stdout: "" });
+	await check("a return from _start: 0", "S calls.wasm write 0", {});
+	for (const [how, words] of [["trap", TRAP.unreachable], ["oob", TRAP.bounds], ["div", TRAP.division],
+		...["deep", "deep stat /etc/hostname", "deep write > /tmp/out"].map((how) => [how, TRAP.stack])] as [string, string][])
+		await check(`a trap: ${how}`, `S prog.wasm ${how}`, { code: 134, stderr: new RegExp(`^kwwasi: /root/w/prog.wasm: ${words}\n$`) });
+	await check("a trap whose message nobody reads: SIGPIPE", "rm -f /tmp/p /tmp/s; mkfifo /tmp/p; { (S prog.wasm trap) 2>&1; echo $? > /tmp/s; } | true; cat /tmp/s", { stdout: "141\n" });
+	// Where the stack ends is not at the same depth every time (the worker's code is compiled meanwhile): a trap there, never a program that hangs.
+	await check("an exit from any depth of the stack",
+		"lo=0; hi=1000000; while [ $((hi-lo)) -gt 1 ]; do m=$(((lo+hi)/2)); (S prog.wasm deep exit $m) 2>/dev/null; case $? in 7) lo=$m;; 134) hi=$m;; *) echo bad;; esac; done; " +
+		"n=$((lo-60)); while [ $n -lt $((lo+20)) ]; do (S prog.wasm deep exit $n); case $? in 7|134) ;; *) echo bad $n;; esac; n=$((n+1)); done 2> /dev/null; [ $lo -gt 100 ] || echo $lo; echo ok", { stdout: "ok\n" });
+	await workersLeft("the ends");
+}
+
+/** Threads that end by themselves: here because the test ends them. */
+async function deaths() {
+	const programs = () => [...threads].filter((w) => w.threadName === "unkernel-wasi");
+	const dies = async (name: string, cmd: string, want: { stdout: string; stderr: RegExp }, kill = (w: Worker) => void w.terminate()) => {
+		await sh("rm -f /tmp/on");
+		const r = sh(`${cmd} & p=$!; started $p; sleep 0.1; echo > /tmp/on; ${ENDED}`);
+		await sh("until [ -e /tmp/on ]; do sleep 0.01; done");
+		programs().forEach(kill);
+		try {
+			const { stdout, stderr } = await r;
+			assert.equal(stdout, want.stdout, stderr);
+			assert.match(stderr, want.stderr);
+			report(name);
+		} catch (e) {
+			report(name, e);
+		}
+	};
+	const gone = { stdout: "134\n", stderr: /^kwwasi: \/root\/w\/\w+\.wasm: its worker ended\n$/ };
+	await dies("the thread of a program that computes dies", "S loop.wasm 1000000000000", gone);
+	await dies("... of one in read()", "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; S cat.wasm < /tmp/p", gone);
+	await dies("... of one in ppoll()", "(S clock.wasm abs 100000)", gone);
+	await dies("... of one in write()", "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; (S cat.wasm /dev/zero) > /tmp/p", gone);
+	await workersLeft("the dead threads");
+	await check("a program runs then", "S hello.wasm again | head -1", { stdout: "argv[0]=/root/w/hello.wasm\n" });
+	{
+		// One that throws: a message it does not know what to do with, while it is idle. The next program may get it all the same.
+		for (const w of programs()) w.postMessage({ t: "start-direct" });
+		await check("... and after an idle thread threw", "KWWASI_RUN=serve $W/kwwasi $W/hello.wasm hello.wasm again | head -1", { stdout: "argv[0]=/root/w/hello.wasm\n" });
+	}
+	{
+		// At any moment, in a program that calls without a pause.
+		let bad = "";
+		for (let i = 0; i < 40; i++) {
+			const r = sh("(S calls.wasm write 100000000) > /dev/null");
+			await sleep(20 + Math.random() * 20);
+			for (const t = performance.now(); !programs().length && performance.now() - t < 5000;) await sleep(1);
+			let done = false;
+			void r.then(() => (done = true));
+			while (!done) { // again where it was not this program's yet
+				programs().forEach((w) => void w.terminate());
+				await sleep(50);
+			}
+			const { exitCode, stderr } = await r;
+			// Before it began: the device's error, as nothing was done yet.
+			if (!(exitCode === 134 && /its worker ended\n$/.test(stderr)) && !(exitCode === 126 && /I\/O error\n$/.test(stderr))) bad += `${exitCode} ${stderr}`;
+		}
+		report("40 threads that die at any moment", bad || undefined);
+	}
+	await workersLeft("those");
+}
+
+async function unfit() {
+	const before = started, wasi0 = wasi.stats.started;
+	await check("a program that cannot be instantiated: kwwasi's worker runs it", "for i in $(seq 20); do KWWASI_RUN=serve $W/kwwasi $W/mistyped.wasm mistyped.wasm < /dev/null || echo $?; done", { stdout: "ready\n".repeat(20) });
+	report("... 20 of them, one after another, in two threads", wasi.stats.started - wasi0 === 20 && started - before <= 2 ? undefined : `${wasi.stats.started - wasi0} programs, ${started - before} threads`);
+	await check("... and with serve-only: an error", "S mistyped.wasm < /dev/null", { stdout: "", stderr: /^kwwasi: \/root\/w\/mistyped\.wasm: Exec format error\n$/, code: 126 });
+	report("... the host's log says why", hostLog.filter((m) => /cannot instantiate the program: .*sched_yield/.test(m)).length === 21 ? undefined : hostLog.slice(-3).join("\n"));
+	await check("killed while it still starts", "S start.wasm & p=$!; sleep 0.3; kill -STOP $p; sleep 0.05; kill -CONT $p; sleep 0.05; kill -9 $p; " + ENDED, { stdout: "137\n" });
+	const wasi1 = wasi.stats.started;
+	await check("70 at a time: kwwasi's workers take those beyond 64", "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; w=; for i in $(seq 70); do KWWASI_RUN=serve $W/kwwasi $W/calls.wasm calls.wasm copy 1 < /tmp/p > /tmp/o.$i & w=\"$w $!\"; done; " +
+		"sleep 3; head -c 7000 /dev/zero | tr '\\0' x >&5; n=0; until [ $(cat /tmp/o.* | wc -c) = 7000 ] || [ $n = 100 ]; do n=$((n+1)); sleep 0.1; done; cat /tmp/o.* | wc -c; kill -9 $w; wait; rm /tmp/o.*", { stdout: "7000\n" });
+	report("... 6 of them", wasi.stats.started - wasi1 === 6 ? undefined : `${wasi.stats.started - wasi1}`);
+	await settles("kwwasi's programs are gone too", () => wasi.stats.running === 0 && wasi.stats.workers === wasi.stats.idle, () => wasi.stats);
+	wasi.close(); // its idle threads
+	await workersLeft("the ones that could not start");
+	wasi = serveWasiPrograms(vm.vsock!);
+}
+
+/** The program's own time for a call, in us; the rest of the guest does not hold it up. */
+async function busy() {
+	const per = async (beside: string) => {
+		const r = await sh(`${beside && `${beside} & h=$!; sleep 0.2;`} for i in 1 2 3; do (S prog.wasm bench write 3000) 2>&1 > /dev/null; done; ${beside && "kill -9 $h; wait $h;"} true`);
+		const best = Math.min(...[...r.stdout.matchAll(/^(\d+) ns$/gm)].map((m) => Number(m[1]) / 1000));
+		assert.ok(best < Infinity, r.stdout + r.stderr);
+		return best;
+	};
+	try {
+		const alone = await per("");
+		console.log(`     a write(): ${alone.toFixed(1)} us alone (load ${loadavg()[0]!.toFixed(0)})`);
+		for (const [name, beside] of [["aarch64 code that computes", "$W/latency hog"], ["three of them", "sh -c '$0/latency hog & $0/latency hog & exec $0/latency hog' $W"], ["a shell's loop", "sh -c 'while :; do :; done'"], ["large copies in the kernel", "dd if=/dev/zero of=/dev/null bs=4M"]] as const) {
+			const us = await per(beside);
+			console.log(`     ... ${us.toFixed(1)} us beside ${name}`);
+			// The kernel looks after its host every 20 ms.
+			report(`a call beside ${name}`, us < Math.max(1000, alone * 20) ? undefined : `${us} us, ${alone} alone`);
+			await sh("killall -9 latency");
+		}
+	} catch (e) {
+		report("a call beside a process that computes", e);
+	}
+}
+
+async function many() {
+	await sh("(S hello.wasm)"); // a first one of each
+	let before = await left();
+	await check("1000 programs, one after another", "i=0; while [ $i -lt 1000 ]; do (S hello.wasm) > /dev/null; [ $? = 41 ] || echo bad; i=$((i+1)); done", { stdout: "" });
+	await workersLeft("those");
+	clean("1000 programs", before, await left());
+	before = await left();
+	const kills = Array.from({ length: 200 }, (_, i) => {
+		const what = ["calls.wasm write 1000000000", "cat.wasm < /tmp/q", "calls.wasm copy 4000000 < /dev/zero", "calls.wasm stat 1000000000 /etc/hostname", "loop.wasm 1000000000000", "hello.wasm"][i % 6];
+		const ms = i % 6 === 5 ? 1 + Math.random() * 15 : Math.random() * 40;
+		return `(S ${what}) > /dev/null 2>&1 & p=$!; sleep ${(ms / 1000).toFixed(4)}; kill -${i % 4 ? 9 : 15} $p 2> /dev/null; wait $p; s=$?; case $s in ${i % 4 ? 137 : 143}${i % 6 === 5 ? "|41" : ""}) ;; *) echo ${i}: $s;; esac; ` +
+			`(S hello.wasm again) > /tmp/h; [ $? = 42 ] || echo ${i} bad; cmp /tmp/h /tmp/hello`;
+	}).join("\n");
+	await check("200 programs killed at random moments, each before another one", `rm -f /tmp/q; mkfifo /tmp/q; exec 5<> /tmp/q; (S hello.wasm again) > /tmp/hello\n${kills}`, { stdout: "" });
+	await workersLeft("the killed ones");
+	clean("the killed ones", before, await left());
+	before = await left();
+	const crowd = (times: number) => check(`60 at a time, ${times} times, killed in any order`,
+		`rm -f /tmp/q; mkfifo /tmp/q; exec 5<> /tmp/q; for r in $(seq ${times}); do w=; for i in $(seq 30); do S cat.wasm < /tmp/q & w="$w $!"; S loop.wasm 1000000000000 & w="$w $!"; done; started $w; for p in $(echo $w | tr ' ' '\\n' | shuf); do kill -9 $p; done; for p in $w; do wait $p; [ $? = 137 ] || echo $?; done; done`, { stdout: "" });
+	await crowd(1); // what the host's allocator keeps of so many threads
+	before = await left();
+	await crowd(5);
+	await workersLeft("those");
+	clean("those", before, await left());
 }
 
 async function bench() {
-	serveWasiPrograms(vm.vsock!);
 	const load = () => loadavg().map((l) => l.toFixed(1)).join(" ");
 	console.log(`${new Date().toISOString().slice(0, 10)}, ${hostCpus()[0]?.model.trim()}, Node ${process.version}, load ${load()}; best of 7`);
-	const runs = [["direct-only", 100000, "on its task's stack"], ["serve", 10000, "in a worker, served by its task"], ["worker", 3000, "in a worker, through kwwasi"]] as const;
+	const runs = [["direct-only", 100000, "on its task's stack"], ["serve-only", 10000, "in a worker, served by its task"], ["worker", 3000, "in a worker, through kwwasi"]] as const;
 	const calls: [string, (n: number) => string][] = [["stat()", (n) => `stat ${n} /etc/hostname`], ["pread() of 16 bytes", (n) => `pread ${n} /etc/hostname`], ["write() of 1 byte", (n) => `write ${n} > /dev/null`]];
 	for (const [name, args] of calls) {
 		const best = runs.map(() => [Infinity, Infinity]);

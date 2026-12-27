@@ -12,6 +12,7 @@
 //                             N-byte read()s: the best of 5, in MB/s
 //   calls.wasm nbread         one read() of a nonblocking stdin: prints
 //                             "EAGAIN" or "read N"
+//   calls.wasm exit N         proc_exit(N)
 //   calls.wasm own            every call that takes a descriptor, on those from
 //                             512 to 639, where kwwasi has its own: EBADF
 #include <errno.h>
@@ -168,6 +169,8 @@ int main(int argc, char **argv)
 				return 1;
 		return 0;
 	}
+	if (!strcmp(argv[1], "exit"))
+		_Exit(n);
 	if (!strcmp(argv[1], "copy")) {
 		char *big = malloc(n);
 		ssize_t got;
