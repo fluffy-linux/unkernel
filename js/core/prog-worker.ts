@@ -9,8 +9,9 @@
 // "start-direct" message and makes three instances: prog-tramp.wat, whose
 // exports the program imports; the program; and prog-shim.wat, which
 // implements them with arm64 system calls and has the program's memory and
-// one with the channel and the process's window. A call is one round trip: the
-// shim writes it to the channel (CALL) and its input to the window and calls
+// one with the channel and the process's window. A request is one round trip: the
+// shim writes a call to the channel (CALL), or a few, of which the next is done
+// if the one before went as it says, and their input to the window, and calls
 // hop(), which counts REQ up, says so and sleeps on REP.
 //
 // With one CPU the kernel's memory is not shared. The channel is at 0 of a
@@ -42,14 +43,19 @@ import { endedBy, threadCpuUs, WASI_MEMORY, WASI_MODULES } from "./wasi-common.t
  * its own: the calls made and answered. WORD: the address of the interrupt
  * word to raise, 0 while the task is awake (SMP). STATE: Int32, 0 at first, < 0 an
  * errno: the program cannot begin, and why is said at the window's start, in as
- * many bytes as the first range is long. CALL: the call and its answer, s64 nr, s64 args[6], s64 ret (kwprog.c, struct
- * kw_prog_call_regs), then its RANGES, in[2] and out[2], each a u32 offset
- * from the shim's window and a u32 length, UP_TO_RET: at most what the call
- * returns.
+ * many bytes as the first range is long. RANGES: of a request, in[2] and out[2],
+ * each a u32 offset from the shim's window and a u32 length, UP_TO_RET: at most
+ * what the last call returns. COUNT: u32, the calls of the request, CALLS_MAX at
+ * most; FAIL: u32, bit i: the next call is done if call i failed, else if it did
+ * not; DONE: u32, the last call that was done. CALL: the calls and their
+ * results, each s64 nr, s64 args[6], s64 ret (kwprog.c, struct kw_prog_calls).
+ * CLOCK: with one CPU, the kernel's struct kw_prog_clock.
  */
-export const REQ = 0, REP = 64, WORD = 68, STATE = 136, CALL = 144, RANGES = CALL + 64, UP_TO_RET = 0x80000000;
-/** @internal At CALL, before the answer (ret). */
-export const ANSWER_BYTES = 56;
+export const REQ = 0, REP = 64, WORD = 68, STATE = 136, RANGES = 144, COUNT = 176, FAIL = 180, DONE = 184, CALL = 192, CLOCK = 512, UP_TO_RET = 0x80000000;
+/** @internal A call's size, and in it the result. */
+export const CALL_BYTES = 64, CALL_RET = 56;
+/** @internal */
+export const CALLS_MAX = 5, CLOCK_BYTES = 24;
 /** @internal STATE: instantiated; its last call is posted, or about to be. */
 export const LINKED = 1, EXITED = 2;
 /** @internal ... its thread died; its last call may still be under way (SMP: the kernel's KW_PROG_DEAD). */
@@ -77,6 +83,10 @@ export interface DirectStart {
 	bell?: SharedArrayBuffer;
 	/** SMP: one Int32, this program's gate. */
 	gate?: SharedArrayBuffer;
+	/** Where struct kw_prog_clock is in `memory`, 0: the clocks are a call. */
+	clock: number;
+	/** What makes performance.now() the kernel's clocksource: its thread's timeOrigin, and a Float64 to add (ms). */
+	clocksource: { timeOrigin: number; offset: SharedArrayBuffer };
 	/** What of the window is the shim's, here and in the process. */
 	window: { pa: number; va: bigint; len: number };
 	/** struct kwprog_args (uapi/linux/kwprog.h); `pa`: its strings. */
@@ -98,7 +108,7 @@ export const lastWords = (name: string, why: string): Uint8Array<ArrayBuffer> =>
 /** @internal Write a call to the channel at `at`, one that reads at most `len` bytes at the window's start: to be posted yet. */
 export function writeCall(buffer: ArrayBufferLike, at: number, nr: 64n | 94n, a0: bigint, a1 = 0n, len = 0): void {
 	new BigInt64Array(buffer, at + CALL, 8).set([nr, a0, a1, BigInt(len), 0n, 0n, 0n, 0n]);
-	new Uint32Array(buffer, at + RANGES, 8).set([0, len, 0, 0, 0, 0, 0, 0]);
+	new Uint32Array(buffer, at + RANGES, 10).set([0, len, 0, 0, 0, 0, 0, 0, 1, 0]);
 }
 /** @internal The result of the call at `at`. */
 export const result = (buffer: ArrayBufferLike, at: number): number => Number(new BigInt64Array(buffer, at + CALL, 8)[7]!);
@@ -191,6 +201,8 @@ export function runDirect(start: DirectStart): void {
 		return ended ? 0 : result(buffer, channel);
 	};
 
+	// As the kernel's threads compute it (wasi.ts, cpu.ts), so that no clock is behind another.
+	const originDelta = performance.timeOrigin - start.clocksource.timeOrigin, offset = new Float64Array(start.clocksource.offset);
 	const cpu0 = threadCpuUs?.() ?? 0, time0 = performance.now();
 	let run: () => void, broken: WebAssembly.Global;
 	try {
@@ -211,7 +223,8 @@ export function runDirect(start: DirectStart): void {
 		} as WebAssembly.Imports).exports;
 		broken = new WebAssembly.Instance((shim ??= new WebAssembly.Module(shimBytes())), {
 			hop: {
-				memory, hop, call: constant(channel + CALL), enter, leave,
+				memory, hop, channel: constant(channel), enter, leave,
+				clock: constant(start.clock), cycles: () => Math.round((performance.now() + originDelta + offset[0]!) * 1e6),
 				// Its task's time is that of its system calls, as a process's system time is. Without threadCpuUs all time counts.
 				cpu: (task: number) => threadCpuUs ? (threadCpuUs() - cpu0) * 1000 + task : (performance.now() - time0) * 1e6,
 			},

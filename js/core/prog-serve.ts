@@ -19,7 +19,7 @@
 // too, so nothing here uses them later.
 // Universal: no node: imports, no DOM.
 
-import { ANSWER_BYTES, type DirectStart, CALL, DEAD, EXITED, IN, keepBytes, lastWords, LINKED, NR_exit_group, NR_write, OUT, RANGES, REP, REQ, result, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
+import { type DirectStart, CALL, CALL_BYTES, CALL_RET, CALLS_MAX, CLOCK, CLOCK_BYTES, COUNT, DEAD, DONE, EXITED, IN, keepBytes, lastWords, LINKED, NR_exit_group, NR_write, OUT, RANGES, REP, REQ, result, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
 import { type Compiled, type ProgramWorker, WorkerPool } from "./wasi-exec.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 
@@ -44,7 +44,7 @@ let kept: WebAssembly.Exports | undefined;
 function keep(): void {
 	if (kept) return;
 	// As many parameters as runDirect()'s: it is part of the type.
-	const hop = { hop: (_: number) => {}, enter: () => {}, leave: () => {}, cpu: (task: number) => task };
+	const hop = { hop: (_: number) => {}, enter: () => {}, leave: () => {}, cpu: (task: number) => task, cycles: () => 0 };
 	kept = new WebAssembly.Instance(new WebAssembly.Module(keepBytes()), { hop }).exports;
 	(kept.run as (n: number) => void)(2000);
 }
@@ -54,6 +54,8 @@ interface Served {
 	/** The channel, and where in its memory it is. */
 	ctl: Int32Array;
 	channel: number;
+	/** That memory. */
+	bytes: Uint8Array;
 	/** SMP: the worker's gate (prog-worker.ts, OUT). */
 	gate?: Int32Array;
 	/** The shim's part of the window: in the channel's memory, in the kernel, and its length. */
@@ -61,8 +63,9 @@ interface Served {
 	pa: number;
 	va: bigint;
 	len: number;
-	/** One CPU: struct kw_prog_call_regs in the kernel. */
+	/** One CPU: struct kw_prog_calls and struct kw_prog_clock (0: none) in the kernel. */
 	call: number;
+	clock: number;
 	/** argv[0], for messages. */
 	name: string;
 	/** The last call, exit_group(), was answered: it did not end the task (seccomp, a tracer). */
@@ -84,6 +87,8 @@ export interface ProgServerOptions {
 	compiled: (id: number) => Compiled | undefined;
 	/** Raise WASM_IRQ_PROG_CALL. */
 	raise: () => void;
+	/** What is added to performance.now() for the guest's monotonic clock (Kernel.sharedClock()). */
+	clockOffset: () => Float64Array;
 	/** Programs at a time; one more is an error, ENOMEM. Default RUNNING_MAX. Twice as many threads, with those of ended programs. */
 	max?: number;
 }
@@ -144,8 +149,9 @@ export class ProgServer {
 
 	imports(): Record<string, unknown> {
 		return {
-			wasm_prog_start: (id: number, pa: bigint, va: bigint, len: number, call: bigint): number => this.#start(id, Number(pa), va, len, Number(call), false),
-			wasm_prog_start_shared: (id: number, pa: bigint, va: bigint, len: number, channel: bigint): number => this.#start(id, Number(pa), va, len, Number(channel), true),
+			wasm_prog_start: (id: number, pa: bigint, va: bigint, len: number, call: bigint, clock: bigint): number => this.#start(id, Number(pa), va, len, Number(call), Number(clock), false),
+			wasm_prog_start_shared: (id: number, pa: bigint, va: bigint, len: number, channel: bigint, clock: bigint): number => this.#start(id, Number(pa), va, len, Number(channel), Number(clock), true),
+			wasm_prog_clock: (): void => this.#served.forEach((s) => this.#setClock(s)),
 			wasm_prog_ready: (id: number): number => {
 				const s = this.#served.get(id);
 				if (!s) return ESTALE; // a restored snapshot's
@@ -157,8 +163,8 @@ export class ProgServer {
 			wasm_prog_take: (id: number): void => {
 				const s = this.#served.get(id);
 				if (!s) return;
-				const kernel = this.#kernel(), own = this.#bytes(s);
-				kernel.set(own.subarray(CALL, CALL + ANSWER_BYTES), s.call);
+				const kernel = this.#kernel(), own = s.bytes, count = Math.min(s.ctl[COUNT >> 2]! >>> 0, CALLS_MAX);
+				kernel.set(own.subarray(COUNT, CALL + count * CALL_BYTES), s.call);
 				for (let i = 0; i < 2; i++) {
 					const [off, len] = this.#range(s, i);
 					if (len) kernel.set(own.subarray(s.at + off, s.at + off + len), s.pa + off);
@@ -167,10 +173,10 @@ export class ProgServer {
 			wasm_prog_answer: (id: number): void => {
 				const s = this.#served.get(id);
 				if (!s) return;
-				const kernel = this.#kernel(), own = this.#bytes(s);
-				const ret = s.call + ANSWER_BYTES;
-				own.set(kernel.subarray(ret, ret + 8), CALL + ANSWER_BYTES);
-				for (let i = 2; i < 4; i++) {
+				const kernel = this.#kernel(), own = s.bytes, count = Math.min(s.ctl[COUNT >> 2]! >>> 0, CALLS_MAX);
+				own.set(kernel.subarray(s.call, s.call + CALL - COUNT + count * CALL_BYTES), COUNT);
+				// What an earlier call wrote nobody reads.
+				if (s.ctl[DONE >> 2] === count - 1) for (let i = 2; i < 4; i++) {
 					const [off, len] = this.#range(s, i);
 					if (len) own.set(kernel.subarray(s.pa + off, s.pa + off + len), s.at + off);
 				}
@@ -188,7 +194,7 @@ export class ProgServer {
 				this.#served.delete(id);
 				const state = Atomics.load(s.ctl, STATE >> 2);
 				if (state < 0 && !s.gone) {
-					const why = this.#bytes(s).slice(s.at, s.at + new Uint32Array(s.ctl.buffer, s.channel + RANGES, 8)[1]!);
+					const why = s.bytes.slice(s.at, s.at + new Uint32Array(s.ctl.buffer, s.channel + RANGES, 8)[1]!);
 					this.#opts.log(`[prog] cannot instantiate the program: ${new TextDecoder().decode(why)}`);
 				}
 				// Else it computes, or waits for an answer that does not come, or is about to post its last call.
@@ -216,8 +222,15 @@ export class ProgServer {
 		if (this.#u8?.buffer !== buffer) this.#u8 = new Uint8Array(buffer);
 		return this.#u8!;
 	}
-	#bytes(s: Served): Uint8Array {
-		return new Uint8Array(s.ctl.buffer);
+	/** One CPU: the clocks as the kernel has them now. */
+	#setClock(s: Served): void {
+		if (s.gate || !s.clock) return;
+		const from = new BigInt64Array(this.#opts.memory().buffer, s.clock, CLOCK_BYTES >> 3), to = new BigInt64Array(s.ctl.buffer, CLOCK, CLOCK_BYTES >> 3);
+		const seq = CLOCK >> 2;
+		Atomics.add(s.ctl, seq, 1); // odd
+		for (let i = 1; i < from.length; i++) Atomics.store(to, i, from[i]!);
+		Atomics.store(s.ctl, seq + 1, Number(from[0]! >> 32n));
+		Atomics.add(s.ctl, seq, 1);
 	}
 
 	/** A call waits for its answer. */
@@ -246,7 +259,7 @@ export class ProgServer {
 		}
 		if (s.words.length) {
 			s.words = s.words.subarray(0, s.len);
-			this.#bytes(s).set(s.words, s.at);
+			s.bytes.set(s.words, s.at);
 			writeCall(s.ctl.buffer, s.channel, NR_write, 2n, s.va, s.words.length);
 			s.speaks = true;
 			Atomics.store(s.ctl, STATE >> 2, LINKED);
@@ -265,15 +278,15 @@ export class ProgServer {
 		const at = (RANGES >> 2) + i * 2, off = s.ctl[at]! >>> 0;
 		let len = s.ctl[at + 1]! >>> 0;
 		if (len >= UP_TO_RET) {
-			const r = (CALL + ANSWER_BYTES) >> 2, low = s.ctl[r]! >>> 0;
+			const r = (CALL + s.ctl[DONE >> 2]! * CALL_BYTES + CALL_RET) >> 2, low = s.ctl[r]! >>> 0;
 			// An errno is no length.
 			len = s.ctl[r + 1] ? 0 : Math.min(len - UP_TO_RET, low);
 		}
 		return off >= s.len ? [0, 0] : [off, Math.min(len, s.len - off)];
 	}
 
-	/** `call`: struct kw_prog_call_regs, or with the kernel's memory shared struct kw_prog_chan. */
-	#start(id: number, pa: number, va: bigint, len: number, call: number, shared: boolean): number {
+	/** `call`: struct kw_prog_calls, or with the kernel's memory shared struct kw_prog_chan. `clock`: struct kw_prog_clock or 0. */
+	#start(id: number, pa: number, va: bigint, len: number, call: number, clock: number, shared: boolean): number {
 		const compiled = this.#opts.compiled(id), { spawn } = this.#opts;
 		if (!compiled) return ENOENT; // a restored snapshot's
 		if (!spawn || this.#closed) return ENODEV;
@@ -310,8 +323,9 @@ export class ProgServer {
 			}
 			const s: Served = {
 				worker, ctl: new Int32Array(memory.buffer, channel, WINDOW >> 2), channel, ...(shared && { gate: new Int32Array(new SharedArrayBuffer(4)) }),
-				at: at + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, name: new TextDecoder().decode(end < 0 ? strings : strings.subarray(0, end)),
+				bytes, at: at + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, clock, name: new TextDecoder().decode(end < 0 ? strings : strings.subarray(0, end)),
 			};
+			this.#setClock(s);
 			worker.on = {
 				message: () => {},
 				gone: (err) => {
@@ -333,6 +347,7 @@ export class ProgServer {
 				...(compiled.memory && { memoryType: { initial: compiled.memory.initial, ...(compiled.memory.maximum === undefined ? {} : { maximum: compiled.memory.maximum }) } }),
 				name: s.name,
 				memory, channel, ...(shared ? { gate: s.gate!.buffer as SharedArrayBuffer } : { bell: this.bell!.buffer as SharedArrayBuffer }),
+				clock: shared || !clock ? clock : CLOCK, clocksource: { timeOrigin: performance.timeOrigin, offset: this.#opts.clockOffset().buffer as SharedArrayBuffer },
 				window: { pa: s.at, va: s.va, len: s.len },
 				args: { pa: at + ARGS_HEADER, argc, argvLen, envc, envLen, cwd: cwd <= 4 ? cwd : 0 },
 			};

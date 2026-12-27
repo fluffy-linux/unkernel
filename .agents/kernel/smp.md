@@ -524,7 +524,8 @@ orders each access is at the top of `arch/wasm/kernel/kwprog.c`. What to keep:
   or returns -EAGAIN; `kw_prog_end()` keeps the pages until it did. A new
   import of the shim that uses the window goes inside the gate
   (`UNGATED` in `prog-shim.build.mjs` has the others). Nothing outside it may
-  read or write the kernel's memory; the wait for an answer reads one word.
+  read or write the kernel's memory; the wait for an answer reads one word, and
+  the clocks a static struct (`kw_prog_clock`).
 - The program must never get that memory: `foreign()` (`prog.ts`) lets it
   import WASI's functions and a memory of its own, and nothing else.
 

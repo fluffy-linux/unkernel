@@ -40,10 +40,20 @@
 ;; closed) becomes a trap, which the program cannot catch: a call may be half
 ;; posted, and the gate open.
 ;;
+;; A request may be more than one call: $first puts one before the next $sys,
+;; which is done only if that one went as told. The probes that tell what a path
+;; means ($resolve) go with the call itself so, by a guess at what they say
+;; ($guess); when that was wrong the call was not done, and it is made again.
+;;
+;; The clocks need no call ($clock_now): the kernel's struct kw_prog_clock is at
+;; $clock in $k, on SMP its only one, which stays, so no gate is needed there.
+;;
 ;; The window's layout, as offsets from $pa and $va:
 ;;      0  a path: "/", the program's bytes and a NUL, so that at 0 it is taken
 ;;         from the root and at 1 as it was given; or a call's data, up to $len
+;;         (the path's first component may follow it, the same way: $guess)
 ;;   8192  a second path, the same way
+;;  14336  a struct stat that nobody reads ($exists, $guess)
 ;;  16384  a struct stat, or another small result ($ST)
 ;;  20480  a message, or readlink's result ($TX; the longest is under 17 KiB)
 (module
@@ -55,10 +65,13 @@
   (import "hop" "leave" (func $leave))
   ;; The program's CPU time (ns), given its task's.
   (import "hop" "cpu" (func $cpu (param f64) (result f64)))
+  ;; The kernel's clocksource (ns), and where its offsets for the clocks are, 0: nowhere.
+  (import "hop" "cycles" (func $cycles (result f64)))
+  (import "hop" "clock" (global $clock i32))
   (import "tramp" "table" (table $t @SLOTS@ funcref))
-  ;; The channel's call: s64 nr, s64 args[6], s64 ret, then the ranges, u32 offset in the
-  ;; window and u32 length each: in[2], out[2] (prog-worker.ts, CALL).
-  (import "hop" "call" (global $call i32))
+  ;; The channel (prog-worker.ts): at 144 the ranges, u32 offset in the window and u32 length each,
+  ;; in[2] and out[2]; at 176 u32 count, fail, done; from 192 on the calls, s64 nr, s64 args[6], s64 ret.
+  (import "hop" "channel" (global $chan i32))
   (import "window" "pa" (global $pa i32))
   (import "window" "va" (global $va i64))
   (import "window" "len" (global $len i32))
@@ -80,14 +93,37 @@
   (global $cwd (mut i32) (global.get $cwd0))
   ;; The preopened directory's descriptor ("/"), -1 once it is closed.
   (global $preopen (mut i32) (i32.const 3))
-  ;; What descriptors 0 to 31 and 32 to 63 are, 2 bits each: 0 not known, 1 a regular file, 2 a socket, 3 else.
+  ;; What fd_fdstat_get says of it, the first 16 bytes, 0: not known. A C library asks before each path_open.
+  ;; Only the program changes its flags: the carrier opened it for the program alone.
+  (global $prestat (mut i64) (i64.const 0))
+  (global $prerights (mut i64) (i64.const 0))
+  ;; What descriptors 0 to 31 and 32 to 63 are, 2 bits each: 0 not known, 1 a regular file, 2 a socket, 3 no socket.
   (global $kinds (mut i64) (i64.const 0))
   (global $kinds32 (mut i64) (i64.const 0))
+  ;; Those of 0 to 63 that are no regular file, a bit each.
+  (global $others (mut i64) (i64.const 0))
+  ;; The calls that $first put before the next one, and a bit for each that has to fail.
+  (global $firsts (mut i32) (i32.const 0))
+  (global $fails (mut i32) (i32.const 0))
+  ;; 1: the request ended with one of $first's, so $sys returned that one's result.
+  (global $missed (mut i32) (i32.const 0))
+  ;; $guess's: 1 bit for each value of a hash of a path's first component. Set: such paths were the cwd's,
+  ;; else the root's; and: both have it, so do not guess.
+  (global $cwds (mut i64) (i64.const 0))
+  (global $boths (mut i64) (i64.const 0))
+  ;; This call's paths, for $again: how often it was tried, the first one's and the last one's hash, and how
+  ;; many calls the first one's guess took.
+  (global $tries (mut i32) (i32.const 0))
+  (global $hash0 (mut i32) (i32.const 0))
+  (global $hash (mut i32) (i32.const 0))
+  (global $probes (mut i32) (i32.const 0))
   ;; 1: an exception came out of here.
   (global $broken (export "broken") (mut i32) (i32.const 0))
   ;; $at's second result: the directory and the path for the system call.
   (global $dir (mut i64) (i64.const 0))
   (global $dirpath (mut i64) (i64.const 0))
+  ;; ... and how much of the window from the path on they read.
+  (global $named (mut i32) (i32.const 0))
   ;; $iovs' second result: the bytes the iovecs hold.
   (global $total (mut i64) (i64.const 0))
 
@@ -95,27 +131,47 @@
 
   ;; What the next call reads at $off in the window, and what it writes.
   (func $in0 (param $off i32) (param $n i32)
-    (i32.store $k offset=64 (global.get $call) (local.get $off))
-    (i32.store $k offset=68 (global.get $call) (local.get $n)))
+    (i32.store $k offset=144 (global.get $chan) (local.get $off))
+    (i32.store $k offset=148 (global.get $chan) (local.get $n)))
   (func $in1 (param $off i32) (param $n i32)
-    (i32.store $k offset=72 (global.get $call) (local.get $off))
-    (i32.store $k offset=76 (global.get $call) (local.get $n)))
+    (i32.store $k offset=152 (global.get $chan) (local.get $off))
+    (i32.store $k offset=156 (global.get $chan) (local.get $n)))
   (func $out0 (param $off i32) (param $n i32)
-    (i32.store $k offset=80 (global.get $call) (local.get $off))
-    (i32.store $k offset=84 (global.get $call) (local.get $n)))
+    (i32.store $k offset=160 (global.get $chan) (local.get $off))
+    (i32.store $k offset=164 (global.get $chan) (local.get $n)))
   (func $out1 (param $off i32) (param $n i32)
-    (i32.store $k offset=88 (global.get $call) (local.get $off))
-    (i32.store $k offset=92 (global.get $call) (local.get $n)))
+    (i32.store $k offset=168 (global.get $chan) (local.get $off))
+    (i32.store $k offset=172 (global.get $chan) (local.get $n)))
   ;; A length for $out0 and $out1: as many bytes as the call returns, at most $n.
   (func $upto (param $n i32) (result i32) (i32.or (local.get $n) (i32.const 0x80000000)))
 
+  ;; Write a call to the channel after those before it: its address there.
+  (func $post (param $nr i64) (param $a0 i64) (param $a1 i64) (param $a2 i64) (param $a3 i64) (param $a4 i64) (result i32)
+    (local $at i32)
+    (local.set $at (i32.add (global.get $chan) (i32.shl (global.get $firsts) (i32.const 6))))
+    (i64.store $k offset=192 (local.get $at) (local.get $nr))
+    (i64.store $k offset=200 (local.get $at) (local.get $a0))
+    (i64.store $k offset=208 (local.get $at) (local.get $a1))
+    (i64.store $k offset=216 (local.get $at) (local.get $a2))
+    (i64.store $k offset=224 (local.get $at) (local.get $a3))
+    (i64.store $k offset=232 (local.get $at) (local.get $a4))
+    (local.get $at))
+  ;; Before the next $sys, four at most: a call that has to fail ($fail 1) or not (0), else that one is not done.
+  (func $first (param $fail i32) (param $nr i64) (param $a0 i64) (param $a1 i64) (param $a2 i64) (param $a3 i64)
+    (drop (call $post (local.get $nr) (local.get $a0) (local.get $a1) (local.get $a2) (local.get $a3) (i64.const 0)))
+    (global.set $fails (i32.or (global.get $fails) (i32.shl (local.get $fail) (global.get $firsts))))
+    (global.set $firsts (i32.add (global.get $firsts) (i32.const 1))))
+  ;; None, after all.
+  (func $drop
+    (global.set $firsts (i32.const 0))
+    (global.set $fails (i32.const 0)))
+  ;; The result of the request's first call.
+  (func $result0 (result i64) (i64.load $k offset=248 (global.get $chan)))
   (func $sys5 (param $nr i64) (param $a0 i64) (param $a1 i64) (param $a2 i64) (param $a3 i64) (param $a4 i64) (result i64)
-    (i64.store $k (global.get $call) (local.get $nr))
-    (i64.store $k offset=8 (global.get $call) (local.get $a0))
-    (i64.store $k offset=16 (global.get $call) (local.get $a1))
-    (i64.store $k offset=24 (global.get $call) (local.get $a2))
-    (i64.store $k offset=32 (global.get $call) (local.get $a3))
-    (i64.store $k offset=40 (global.get $call) (local.get $a4))
+    (local $at i32) (local $done i32)
+    (local.set $at (call $post (local.get $nr) (local.get $a0) (local.get $a1) (local.get $a2) (local.get $a3) (local.get $a4)))
+    (i32.store $k offset=176 (global.get $chan) (i32.add (global.get $firsts) (i32.const 1)))
+    (i32.store $k offset=180 (global.get $chan) (global.get $fails))
     (call $hop (i64.eq (local.get $nr) (i64.const 94)))
     ;; After the last call $k is not to be touched.
     (if (i64.eq (local.get $nr) (i64.const 94)) (then (unreachable)))
@@ -123,7 +179,16 @@
     (call $in1 (i32.const 0) (i32.const 0))
     (call $out0 (i32.const 0) (i32.const 0))
     (call $out1 (i32.const 0) (i32.const 0))
-    (i64.load $k offset=56 (global.get $call)))
+    (global.set $missed (i32.const 0))
+    (if (global.get $firsts)
+      (then
+        (local.set $done (i32.load $k offset=184 (global.get $chan)))
+        (if (i32.lt_u (local.get $done) (global.get $firsts))
+          (then
+            (global.set $missed (i32.const 1))
+            (local.set $at (i32.add (global.get $chan) (i32.shl (local.get $done) (i32.const 6))))))
+        (call $drop)))
+    (i64.load $k offset=248 (local.get $at)))
   (func $sys (param $nr i64) (param $a0 i64) (param $a1 i64) (param $a2 i64) (param $a3 i64) (result i64)
     (call $sys5 (local.get $nr) (local.get $a0) (local.get $a1) (local.get $a2) (local.get $a3) (i64.const 0)))
   ;; One whose result is only an errno.
@@ -169,6 +234,9 @@
   (func $byte (param $base i32) (param $i i32) (result i32)
     (i32.load8_u $k offset=1 (i32.add (i32.add (global.get $pa) (local.get $base)) (local.get $i))))
 
+  ;; A probe: is something at the path at $path in the process? lstat(), to where nobody reads it. The path is $in0's.
+  (func $probe (param $path i64) (result i64)
+    (call $sys (i64.const 79) (i64.const -100) (local.get $path) (call $at_va (i32.const 14336)) (i64.const 0x100)))
   ;; newfstatat() to $ST. The path is $in0's.
   (func $stat (param $dir i64) (param $path i64) (param $flags i64) (result i32)
     (call $out0 (i32.const 16384) (i32.const 128))
@@ -180,8 +248,7 @@
     (local.set $c (i32.load8_u $k offset=1 (local.get $end)))
     (i32.store8 $k offset=1 (local.get $end) (i32.const 0))
     (call $in0 (local.get $base) (i32.add (local.get $n) (i32.const 2)))
-    (local.set $r (i32.eqz (call $stat (i64.const -100)
-      (call $at_va (i32.add (local.get $base) (i32.eqz (local.get $root)))) (i64.const 0x100))))
+    (local.set $r (i64.ge_s (call $probe (call $at_va (i32.add (local.get $base) (i32.eqz (local.get $root))))) (i64.const 0)))
     (i32.store8 $k offset=1 (local.get $end) (local.get $c))
     (local.get $r))
 
@@ -229,10 +296,55 @@
         (then (local.set $n (i32.sub (local.get $n) (i32.const 1))) (br $next))))
     (local.get $n))
 
+  ;; What $resolve's probes will say of the path of $n bytes at $base, whose first component has $x bytes and
+  ;; the hash $h, as it was the last time: 1 or 0 as $resolve, with the probes put before the next call
+  ;; ($first), so that this is only done if it is so. -1: ask first.
+  (func $guess (param $base i32) (param $n i32) (param $creating i32) (param $x i32) (param $h i32) (result i32)
+    (local $bit i64) (local $name i64) (local $at i32)
+    (local.set $bit (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $h))))
+    ;; Two guesses were wrong, or none was right before; no name is that long; or $warn has something to say.
+    (if (i32.or (i32.or (i32.ge_u (global.get $tries) (i32.const 2)) (i64.ne (i64.and (global.get $boths) (local.get $bit)) (i64.const 0)))
+        (i32.gt_u (local.get $x) (i32.const 255)))
+      (then (return (i32.const -1))))
+    (if (i32.and (i32.and (local.get $creating) (i32.eq (global.get $cwd) (i32.const 1)))
+        (i32.eq (call $trim (local.get $base) (local.get $n) (local.get $x)) (local.get $x)))
+      (then (if (i64.eqz (i64.and (global.get $cwds) (local.get $bit))) (then (return (i32.const -1))))))
+    (local.set $name (call $at_va (local.get $base)))
+    (if (i32.lt_u (local.get $x) (local.get $n))
+      (then
+        ;; "/", the component and a NUL, behind the path's.
+        (local.set $at (i32.add (i32.add (local.get $base) (local.get $n)) (i32.const 2)))
+        (local.set $name (call $at_va (local.get $at)))
+        (local.set $at (i32.add (global.get $pa) (local.get $at)))
+        (memory.copy $k $k (local.get $at) (i32.add (global.get $pa) (local.get $base)) (i32.add (local.get $x) (i32.const 1)))
+        (i32.store8 $k offset=1 (i32.add (local.get $at) (local.get $x)) (i32.const 0))
+        (global.set $named (i32.add (global.get $named) (i32.add (local.get $x) (i32.const 2))))))
+    ;; The cwd's: "/" has none, whether the cwd has or not. The root's: only that has it.
+    (if (i64.ne (i64.and (global.get $cwds) (local.get $bit)) (i64.const 0))
+      (then
+        (call $first (i32.const 1) (i64.const 79) (i64.const -100) (local.get $name) (call $at_va (i32.const 14336)) (i64.const 0x100))
+        (return (i32.const 0))))
+    (call $first (i32.const 1) (i64.const 79) (i64.const -100) (i64.add (local.get $name) (i64.const 1)) (call $at_va (i32.const 14336)) (i64.const 0x100))
+    (call $first (i32.const 0) (i64.const 79) (i64.const -100) (local.get $name) (call $at_va (i32.const 14336)) (i64.const 0x100))
+    (i32.const 1))
+  (func $set_bit (param $bits i64) (param $h i32) (param $on i32) (result i64)
+    (i64.or (i64.and (local.get $bits) (i64.rotl (i64.const -2) (i64.extend_i32_u (local.get $h))))
+      (i64.shl (i64.extend_i32_u (local.get $on)) (i64.extend_i32_u (local.get $h)))))
+  ;; Before a call with paths, and after it: is it to be made again? Then a guess was wrong: the other one,
+  ;; and if that is wrong too, none.
+  (func $begin (global.set $tries (i32.const 0)))
+  (func $again (result i32)
+    (local $h i32)
+    (if (i32.eqz (global.get $missed)) (then (return (i32.const 0))))
+    (local.set $h (select (global.get $hash0) (global.get $hash) (i32.lt_u (i32.load $k offset=184 (global.get $chan)) (global.get $probes))))
+    (global.set $cwds (i64.xor (global.get $cwds) (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $h)))))
+    (global.set $tries (i32.add (global.get $tries) (i32.const 1)))
+    (i32.const 1))
+
   ;; kwwasi.c's resolve(), for a path of $n bytes at $base on the preopened
   ;; directory: is it the root's (1) or the cwd's (0)? $creating: it names a new entry.
   (func $resolve (param $base i32) (param $n i32) (param $creating i32) (result i32)
-    (local $x i32) (local $d i32) (local $c i32) (local $r i32) (local $root i32) (local $full i32) (local $b i32)
+    (local $x i32) (local $d i32) (local $c i32) (local $r i32) (local $root i32) (local $full i32) (local $b i32) (local $h i32)
     (local.set $full (local.get $n))
     (if (i32.eq (call $byte (local.get $base) (i32.const 0)) (i32.const 47)) (then (return (i32.const 1))))
     (if (i32.or (i32.eqz (local.get $n)) (i32.eq (global.get $cwd) (i32.const 4))) (then (return (i32.const 0))))
@@ -246,11 +358,24 @@
     (block $found
       (loop $next
         (br_if $found (i32.ge_u (local.get $x) (local.get $n)))
-        (br_if $found (i32.eq (call $byte (local.get $base) (local.get $x)) (i32.const 47)))
+        (br_if $found (i32.eq (local.tee $b (call $byte (local.get $base) (local.get $x))) (i32.const 47)))
+        (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 31)) (local.get $b)))
         (local.set $x (i32.add (local.get $x) (i32.const 1)))
         (br $next)))
+    (global.set $hash (local.tee $h (i32.and (local.get $h) (i32.const 63))))
+    (if (i32.ge_s (local.tee $c (call $guess (local.get $base) (local.get $n) (local.get $creating) (local.get $x) (local.get $h))) (i32.const 0))
+      (then (return (local.get $c))))
+    ;; The other path's guess is not to be mixed with these: neither.
+    (if (global.get $firsts)
+      (then
+        (global.set $tries (i32.const 2))
+        (call $drop)
+        (global.set $missed (i32.const 1))
+        (return (i32.const 0))))
     (local.set $c (call $exists (local.get $base) (local.get $x) (i32.const 0)))
     (local.set $r (call $exists (local.get $base) (local.get $x) (i32.const 1)))
+    (global.set $boths (call $set_bit (global.get $boths) (local.get $h) (i32.and (local.get $c) (local.get $r))))
+    (global.set $cwds (call $set_bit (global.get $cwds) (local.get $h) (i32.eqz (local.get $r))))
     (if (i32.eqz (i32.or (local.get $c) (local.get $r))) (then (return (i32.const 0))))
     (local.set $n (call $trim (local.get $base) (local.get $n) (local.get $x)))
     (if (i32.ne (local.get $c) (local.get $r))
@@ -283,21 +408,27 @@
 
   ;; The program's path relative to $fd, at $base in the window: $dir and $dirpath are what a system
   ;; call takes for it. 0 or an errno. The path is what the next call reads: the first one ($base 0)
-  ;; as $in0, whatever was named before is forgotten; the second one as $in1.
+  ;; as $in0, whatever was named before is forgotten; the second one as $in1. $again after the call.
   (func $at (param $base i32) (param $fd i32) (param $ptr i32) (param $n i32) (param $creating i32) (result i32)
     (local $e i32) (local $root i32)
     ;; Linux's AT_FDCWD is no descriptor of the program's.
     (if (i32.lt_s (local.get $fd) (i32.const 0)) (then (return (i32.const 8))))
     (if (local.tee $e (call $path (local.get $base) (local.get $ptr) (local.get $n))) (then (return (local.get $e))))
     (global.set $dir (call $fd64 (local.get $fd)))
+    (global.set $named (i32.add (local.get $n) (i32.const 2)))
+    (if (i32.eqz (local.get $base)) (then (call $drop)))
+    (global.set $missed (i32.const 0))
     (if (i32.and (i32.eq (local.get $fd) (global.get $preopen)) (i32.ne (global.get $cwd) (i32.const 0)))
       (then
         (global.set $dir (i64.const -100))
         (local.set $root (call $resolve (local.get $base) (local.get $n) (local.get $creating)))))
     (global.set $dirpath (call $at_va (i32.add (local.get $base) (i32.eqz (local.get $root)))))
     (if (local.get $base)
-      (then (call $in1 (local.get $base) (i32.add (local.get $n) (i32.const 2))))
-      (else (call $in0 (local.get $base) (i32.add (local.get $n) (i32.const 2)))))
+      (then (call $in1 (local.get $base) (global.get $named)))
+      (else
+        (global.set $hash0 (global.get $hash))
+        (global.set $probes (global.get $firsts))
+        (call $in0 (local.get $base) (global.get $named))))
     (i32.const 0))
 
   ;; ---- arguments and environment
@@ -359,31 +490,48 @@
   (func $forget (param $fd i32)
     (local $keep i64)
     (local.set $keep (i64.rotl (i64.const -4) (i64.shl (i64.extend_i32_u (local.get $fd)) (i64.const 1))))
+    (if (i32.lt_u (local.get $fd) (i32.const 64)) (then (global.set $others (call $set_bit (global.get $others) (local.get $fd) (i32.const 0)))))
     (if (i32.lt_u (local.get $fd) (i32.const 32))
       (then (global.set $kinds (i64.and (global.get $kinds) (local.get $keep))))
       (else (if (i32.lt_u (local.get $fd) (i32.const 64))
         (then (global.set $kinds32 (i64.and (global.get $kinds32) (local.get $keep))))))))
-  ;; What $fd is ($kinds; its file never changes, so it is known until the descriptor is). Shifts count modulo 64.
-  (func $kind (param $fd i32) (result i32)
-    (local $at i64) (local $v i32) (local $fmt i32)
-    (local.set $at (i64.shl (i64.extend_i32_u (local.get $fd)) (i64.const 1)))
-    (if (i32.lt_u (local.get $fd) (i32.const 64))
-      (then (if (local.tee $v (i32.and (i32.const 3) (i32.wrap_i64 (i64.shr_u
-          (select (global.get $kinds) (global.get $kinds32) (i32.lt_u (local.get $fd) (i32.const 32))) (local.get $at)))))
-        (then (return (local.get $v))))))
+  (func $learn (param $fd i32) (param $kind i32)
+    (local $v i64)
+    (call $forget (local.get $fd))
+    (local.set $v (i64.shl (i64.extend_i32_u (local.get $kind)) (i64.shl (i64.extend_i32_u (local.get $fd)) (i64.const 1))))
+    (if (i32.lt_u (local.get $fd) (i32.const 32))
+      (then (global.set $kinds (i64.or (global.get $kinds) (local.get $v))))
+      (else (if (i32.lt_u (local.get $fd) (i32.const 64))
+        (then (global.set $kinds32 (i64.or (global.get $kinds32) (local.get $v))))))))
+  ;; What $fd is as far as it is known ($kinds; its file never changes, so that is so until the descriptor
+  ;; is another). Shifts count modulo 64.
+  (func $known (param $fd i32) (result i32)
+    (if (i32.ge_u (local.get $fd) (i32.const 64)) (then (return (i32.const 0))))
+    (i32.and (i32.const 3) (i32.wrap_i64 (i64.shr_u
+      (select (global.get $kinds) (global.get $kinds32) (i32.lt_u (local.get $fd) (i32.const 32)))
+      (i64.shl (i64.extend_i32_u (local.get $fd)) (i64.const 1))))))
+  (func $ask (param $fd i32) (result i32)
+    (local $v i32) (local $fmt i32)
     (if (call $fstat (local.get $fd)) (then (return (i32.const 3))))
     (local.set $fmt (call $filetype))
     (local.set $v (select (i32.const 1) (select (i32.const 2) (i32.const 3) (i32.eq (local.get $fmt) (i32.const 6))) (i32.eq (local.get $fmt) (i32.const 4))))
-    (local.set $at (i64.shl (i64.extend_i32_u (local.get $v)) (local.get $at)))
-    (if (i32.lt_u (local.get $fd) (i32.const 32))
-      (then (global.set $kinds (i64.or (global.get $kinds) (local.get $at))))
-      (else (if (i32.lt_u (local.get $fd) (i32.const 64))
-        (then (global.set $kinds32 (i64.or (global.get $kinds32) (local.get $at)))))))
+    (call $learn (local.get $fd) (local.get $v))
+    (if (i32.and (i32.lt_u (local.get $fd) (i32.const 64)) (i32.ne (local.get $v) (i32.const 1)))
+      (then (global.set $others (call $set_bit (global.get $others) (local.get $fd) (i32.const 1)))))
     (local.get $v))
-  ;; A new descriptor, or an errno.
-  (func $new_fd (param $r i64) (param $out i32) (result i32)
+  (func $is_socket (param $fd i32) (result i32)
+    (local $v i32)
+    (if (i32.eqz (local.tee $v (call $known (local.get $fd)))) (then (local.set $v (call $ask (local.get $fd)))))
+    (i32.eq (local.get $v) (i32.const 2)))
+  (func $is_regular (param $fd i32) (result i32)
+    (if (i32.eq (call $known (local.get $fd)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (i32.lt_u (local.get $fd) (i32.const 64))
+      (then (if (i32.and (i32.wrap_i64 (i64.shr_u (global.get $others) (i64.extend_i32_u (local.get $fd)))) (i32.const 1)) (then (return (i32.const 0))))))
+    (i32.eq (call $ask (local.get $fd)) (i32.const 1)))
+  ;; A new descriptor, which is a socket (2) or none (3), or an errno.
+  (func $new_fd (param $r i64) (param $out i32) (param $kind i32) (result i32)
     (if (i64.lt_s (local.get $r) (i64.const 0)) (then (return (call $errno (local.get $r)))))
-    (call $forget (i32.wrap_i64 (local.get $r)))
+    (call $learn (i32.wrap_i64 (local.get $r)) (local.get $kind))
     (i32.store $p align=1 (local.get $out) (i32.wrap_i64 (local.get $r)))
     (i32.const 0))
 
@@ -391,21 +539,21 @@
     (local $e i32)
     (local.set $e (call $do (i64.const 57) (call $fd64 (local.get $fd)) (i64.const 0) (i64.const 0) (i64.const 0)))
     (call $forget (local.get $fd))
-    (if (i32.and (i32.eqz (local.get $e)) (i32.eq (local.get $fd) (global.get $preopen))) (then (global.set $preopen (i32.const -1))))
+    (if (i32.and (i32.eqz (local.get $e)) (i32.eq (local.get $fd) (global.get $preopen))) (then (global.set $preopen (i32.const -1)) (global.set $prestat (i64.const 0))))
     (local.get $e))
   ;; dup3() and close(); the preopened directory moves with its descriptor.
   (func $fd_renumber (param $from i32) (param $to i32) (result i32)
-    (local $e i32)
+    (local $r i64)
     (if (i32.eq (local.get $from) (local.get $to))
       (then (return (call $do (i64.const 25) (call $fd64 (local.get $from)) (i64.const 3) (i64.const 0) (i64.const 0)))))
-    (if (local.tee $e (call $do (i64.const 24) (call $fd64 (local.get $from)) (call $fd64 (local.get $to)) (i64.const 0) (i64.const 0)))
-      (then (return (local.get $e))))
-    (drop (call $sys (i64.const 57) (call $fd64 (local.get $from)) (i64.const 0) (i64.const 0) (i64.const 0)))
+    (call $first (i32.const 0) (i64.const 24) (call $fd64 (local.get $from)) (call $fd64 (local.get $to)) (i64.const 0) (i64.const 0))
+    (local.set $r (call $sys (i64.const 57) (call $fd64 (local.get $from)) (i64.const 0) (i64.const 0) (i64.const 0)))
+    (if (global.get $missed) (then (return (call $errno (local.get $r)))))
     (call $forget (local.get $from))
     (call $forget (local.get $to))
     (if (i32.eq (local.get $from) (global.get $preopen))
       (then (global.set $preopen (local.get $to)))
-      (else (if (i32.eq (local.get $to) (global.get $preopen)) (then (global.set $preopen (i32.const -1))))))
+      (else (if (i32.eq (local.get $to) (global.get $preopen)) (then (global.set $preopen (i32.const -1)) (global.set $prestat (i64.const 0))))))
     (i32.const 0))
 
   ;; ---- reads and writes
@@ -482,7 +630,7 @@
         (call $spread (local.get $iov) (local.get $n) (local.get $done) (i32.const 0) (i32.wrap_i64 (local.get $r)) (i32.const 0))
         (local.set $done (i64.add (local.get $done) (local.get $r)))
         (br_if $end (i32.or (i64.lt_u (local.get $r) (i64.extend_i32_u (local.get $take))) (i64.ge_u (local.get $done) (local.get $all))))
-        (br_if $more (i32.eq (call $kind (local.get $fd)) (i32.const 1)))))
+        (br_if $more (call $is_regular (local.get $fd)))))
     (i32.store $p align=1 (local.get $out) (i32.wrap_i64 (local.get $done)))
     (i32.const 0))
   (func $fd_read (param $fd i32) (param $iov i32) (param $n i32) (param $out i32) (result i32)
@@ -531,7 +679,7 @@
     (i32.const 0))
   ;; To a socket whose peer has gone: EPIPE, not SIGPIPE, which a WASI program cannot ignore. To a pipe, SIGPIPE.
   (func $fd_write (param $fd i32) (param $iov i32) (param $n i32) (param $out i32) (result i32)
-    (call $wr (select (i64.const 206) (i64.const 64) (i32.eq (call $kind (local.get $fd)) (i32.const 2)))
+    (call $wr (select (i64.const 206) (i64.const 64) (call $is_socket (local.get $fd)))
       (local.get $fd) (local.get $iov) (local.get $n) (i64.const 0) (local.get $out)))
   (func $fd_pwrite (param $fd i32) (param $iov i32) (param $n i32) (param $off i64) (param $out i32) (result i32)
     (call $wr (i64.const 68) (local.get $fd) (local.get $iov) (local.get $n) (local.get $off) (local.get $out)))
@@ -599,7 +747,8 @@
 
   ;; fstat() to $ST (AT_EMPTY_PATH, for which AT_FDCWD would be the cwd).
   (func $fstat (param $fd i32) (result i32)
-    (if (i32.lt_s (local.get $fd) (i32.const 0)) (then (return (i32.const 8))))
+    (if (i32.lt_s (local.get $fd) (i32.const 0))
+      (then (call $drop) (return (i32.const 8))))
     (i32.store8 $k offset=20480 (global.get $pa) (i32.const 0))
     (call $in0 (i32.const 20480) (i32.const 1))
     (call $stat (call $fd64 (local.get $fd)) (call $at_va (i32.const 20480)) (i64.const 0x1000)))
@@ -618,25 +767,33 @@
   (func $path_stat (param $fd i32) (param $lookup i32) (param $ptr i32) (param $n i32) (param $out i32) (param $p0 i32) (result i32)
     (local $e i32)
     (if (call $bad (local.get $out) (select (i64.const 56) (i64.const 64) (local.get $p0))) (then (return (i32.const 21))))
-    (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.const 0))) (then (return (local.get $e))))
-    (if (local.tee $e (call $stat (global.get $dir) (global.get $dirpath) (call $nofollow (local.get $lookup)))) (then (return (local.get $e))))
+    (call $begin)
+    (loop $more
+      (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.const 0))) (then (return (local.get $e))))
+      (local.set $e (call $stat (global.get $dir) (global.get $dirpath) (call $nofollow (local.get $lookup))))
+      (br_if $more (call $again)))
+    (if (local.get $e) (then (return (local.get $e))))
     (call $filestat (local.get $out) (local.get $p0)))
   (func $path_filestat_get (param $fd i32) (param $lookup i32) (param $ptr i32) (param $n i32) (param $out i32) (result i32)
     (call $path_stat (local.get $fd) (local.get $lookup) (local.get $ptr) (local.get $n) (local.get $out) (i32.const 0)))
   (func $path_filestat_get0 (param $fd i32) (param $lookup i32) (param $ptr i32) (param $n i32) (param $out i32) (result i32)
     (call $path_stat (local.get $fd) (local.get $lookup) (local.get $ptr) (local.get $n) (local.get $out) (i32.const 1)))
 
-  ;; F_GETFL
-  (func $getfl (param $fd i32) (result i64)
-    (call $sys (i64.const 25) (call $fd64 (local.get $fd)) (i64.const 3) (i64.const 0) (i64.const 0)))
   (func $fd_fdstat_get (param $fd i32) (param $out i32) (result i32)
     (local $e i32) (local $r i64) (local $fl i32) (local $type i32) (local $rights i64) (local $flags i32)
     (if (call $bad (local.get $out) (i64.const 24)) (then (return (i32.const 21))))
-    (local.set $r (call $getfl (local.get $fd)))
-    (if (i64.lt_s (local.get $r) (i64.const 0)) (then (return (call $errno (local.get $r)))))
-    (if (local.tee $e (call $fstat (local.get $fd))) (then (return (local.get $e))))
-    (local.set $type (call $filetype))
     (local.set $rights (i64.const 0x3fffffff))
+    (if (i32.and (i32.eq (local.get $fd) (global.get $preopen)) (i64.ne (global.get $prestat) (i64.const 0)))
+      (then
+        (i64.store $p align=1 (local.get $out) (global.get $prestat))
+        (i64.store $p offset=8 align=1 (local.get $out) (global.get $prerights))
+        (i64.store $p offset=16 align=1 (local.get $out) (local.get $rights))
+        (return (i32.const 0))))
+    ;; F_GETFL
+    (call $first (i32.const 0) (i64.const 25) (call $fd64 (local.get $fd)) (i64.const 3) (i64.const 0) (i64.const 0))
+    (if (local.tee $e (call $fstat (local.get $fd))) (then (return (local.get $e))))
+    (local.set $r (call $result0))
+    (local.set $type (call $filetype))
     (i64.store $p offset=16 align=1 (local.get $out) (local.get $rights))
     (if (i32.eq (local.get $type) (i32.const 6))
       (then
@@ -656,7 +813,12 @@
     (local.set $flags (i32.or (local.get $flags) (i32.and (i32.shr_u (local.get $fl) (i32.const 9)) (i32.const 4))))
     (if (i32.eq (i32.and (local.get $fl) (i32.const 0x101000)) (i32.const 0x101000))
       (then (local.set $flags (i32.or (local.get $flags) (i32.const 16)))))
-    (i64.store $p align=1 (local.get $out) (i64.or (i64.extend_i32_u (local.get $type)) (i64.shl (i64.extend_i32_u (local.get $flags)) (i64.const 16))))
+    (local.set $r (i64.or (i64.extend_i32_u (local.get $type)) (i64.shl (i64.extend_i32_u (local.get $flags)) (i64.const 16))))
+    (i64.store $p align=1 (local.get $out) (local.get $r))
+    (if (i32.eq (local.get $fd) (global.get $preopen))
+      (then
+        (global.set $prestat (local.get $r))
+        (global.set $prerights (local.get $rights))))
     (i32.const 0))
   ;; O_APPEND, O_DSYNC, O_NONBLOCK, O_SYNC for fdflags.
   (func $oflags (param $fdflags i32) (result i32)
@@ -671,11 +833,13 @@
   (func $fd_fdstat_set_flags (param $fd i32) (param $fdflags i32) (result i32)
     (local $r i64) (local $fl i32) (local $cur i32)
     (if (i32.gt_u (local.get $fdflags) (i32.const 31)) (then (return (i32.const 28))))
-    (local.set $r (call $getfl (local.get $fd)))
+    ;; F_GETFL
+    (local.set $r (call $sys (i64.const 25) (call $fd64 (local.get $fd)) (i64.const 3) (i64.const 0) (i64.const 0)))
     (if (i64.lt_s (local.get $r) (i64.const 0)) (then (return (call $errno (local.get $r)))))
     (local.set $cur (i32.wrap_i64 (local.get $r)))
     (local.set $fl (call $oflags (local.get $fdflags)))
     (if (i32.and (i32.xor (local.get $fl) (local.get $cur)) (i32.const 0x101000)) (then (return (i32.const 58))))
+    (if (i32.eq (local.get $fd) (global.get $preopen)) (then (global.set $prestat (i64.const 0))))
     (call $do (i64.const 25) (call $fd64 (local.get $fd)) (i64.const 4)
       (i64.extend_i32_u (i32.or (i32.and (local.get $cur) (i32.const -3073)) (i32.and (local.get $fl) (i32.const 0xc00)))) (i64.const 0)))
   (func $fd_fdstat_set_rights (param $fd i32) (param $base i64) (param $inheriting i64) (result i32) (i32.const 0))
@@ -697,17 +861,20 @@
     (call $do (i64.const 88) (call $fd64 (local.get $fd)) (i64.const 0) (call $at_va (i32.const 16384)) (i64.const 0)))
   (func $path_filestat_set_times (param $fd i32) (param $lookup i32) (param $ptr i32) (param $n i32) (param $atim i64) (param $mtim i64) (param $flags i32) (result i32)
     (local $e i32)
-    (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.const 0))) (then (return (local.get $e))))
-    (call $times (local.get $atim) (local.get $mtim) (local.get $flags))
-    (call $do (i64.const 88) (global.get $dir) (global.get $dirpath) (call $at_va (i32.const 16384)) (call $nofollow (local.get $lookup))))
+    (call $begin)
+    (loop $more
+      (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.const 0))) (then (return (local.get $e))))
+      (call $times (local.get $atim) (local.get $mtim) (local.get $flags))
+      (local.set $e (call $do (i64.const 88) (global.get $dir) (global.get $dirpath) (call $at_va (i32.const 16384)) (call $nofollow (local.get $lookup))))
+      (br_if $more (call $again)))
+    (local.get $e))
 
   ;; ---- directories and names
 
   (func $path_open (param $fd i32) (param $lookup i32) (param $ptr i32) (param $n i32) (param $oflags i32)
       (param $rights i64) (param $inheriting i64) (param $fdflags i32) (param $out i32) (result i32)
-    (local $fl i32) (local $e i32)
+    (local $fl i32) (local $e i32) (local $r i64)
     (if (call $bad (local.get $out) (i64.const 4)) (then (return (i32.const 21))))
-    (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.and (local.get $oflags) (i32.const 1)))) (then (return (local.get $e))))
     (if (i32.and (local.get $oflags) (i32.const 2))
       (then (local.set $fl (i32.const 0x4000))) ;; O_DIRECTORY, arm64's
       (else (if (i64.ne (i64.and (local.get $rights) (i64.const 64)) (i64.const 0))
@@ -720,14 +887,24 @@
     (local.set $fl (i32.or (local.get $fl) (call $oflags (local.get $fdflags))))
     ;; O_NOFOLLOW, arm64's
     (if (i32.eqz (i32.and (local.get $lookup) (i32.const 1))) (then (local.set $fl (i32.or (local.get $fl) (i32.const 0x8000)))))
-    ;; openat(), mode 0666
-    (call $new_fd (call $sys (i64.const 56) (global.get $dir) (global.get $dirpath) (i64.extend_i32_u (local.get $fl)) (i64.const 0x1b6)) (local.get $out)))
+    (call $begin)
+    (loop $more
+      (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.and (local.get $oflags) (i32.const 1)))) (then (return (local.get $e))))
+      ;; openat(), mode 0666
+      (local.set $r (call $sys (i64.const 56) (global.get $dir) (global.get $dirpath) (i64.extend_i32_u (local.get $fl)) (i64.const 0x1b6)))
+      (br_if $more (call $again)))
+    ;; Linux opens no socket by a name.
+    (call $new_fd (local.get $r) (local.get $out) (i32.const 3)))
 
   ;; mkdirat() with 0777 ($nr 34), unlinkat() with AT_REMOVEDIR or 0 (35).
   (func $name (param $nr i64) (param $fd i32) (param $ptr i32) (param $n i32) (param $arg i64) (param $creating i32) (result i32)
     (local $e i32)
-    (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (local.get $creating))) (then (return (local.get $e))))
-    (call $do (local.get $nr) (global.get $dir) (global.get $dirpath) (local.get $arg) (i64.const 0)))
+    (call $begin)
+    (loop $more
+      (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (local.get $creating))) (then (return (local.get $e))))
+      (local.set $e (call $do (local.get $nr) (global.get $dir) (global.get $dirpath) (local.get $arg) (i64.const 0)))
+      (br_if $more (call $again)))
+    (local.get $e))
   (func $path_create_directory (param $fd i32) (param $ptr i32) (param $n i32) (result i32)
     (call $name (i64.const 34) (local.get $fd) (local.get $ptr) (local.get $n) (i64.const 0x1ff) (i32.const 1)))
   (func $path_remove_directory (param $fd i32) (param $ptr i32) (param $n i32) (result i32)
@@ -737,14 +914,22 @@
 
   ;; renameat() ($nr 38), linkat() (37).
   (func $names (param $nr i64) (param $fd i32) (param $ptr i32) (param $n i32) (param $fd2 i32) (param $ptr2 i32) (param $n2 i32) (param $flags i64) (result i32)
-    (local $e i32) (local $dir i64) (local $path i64)
-    (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.const 0))) (then (return (local.get $e))))
-    (local.set $dir (global.get $dir))
-    (local.set $path (global.get $dirpath))
-    (if (local.tee $e (call $at (i32.const 8192) (local.get $fd2) (local.get $ptr2) (local.get $n2) (i32.const 1))) (then (return (local.get $e))))
-    ;; $resolve made calls since the first one was named.
-    (call $in0 (i32.const 0) (i32.add (local.get $n) (i32.const 2)))
-    (call $errno (call $sys5 (local.get $nr) (local.get $dir) (local.get $path) (global.get $dir) (global.get $dirpath) (local.get $flags))))
+    (local $e i32) (local $dir i64) (local $path i64) (local $named i32)
+    (call $begin)
+    (loop $more
+      (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.const 0))) (then (return (local.get $e))))
+      (local.set $dir (global.get $dir))
+      (local.set $path (global.get $dirpath))
+      (local.set $named (global.get $named))
+      (if (local.tee $e (call $at (i32.const 8192) (local.get $fd2) (local.get $ptr2) (local.get $n2) (i32.const 1)))
+        (then (call $drop) (return (local.get $e))))
+      ;; Only one could be guessed: $resolve set $tries.
+      (br_if $more (global.get $missed))
+      ;; $resolve made calls since the first one was named.
+      (call $in0 (i32.const 0) (local.get $named))
+      (local.set $e (call $errno (call $sys5 (local.get $nr) (local.get $dir) (local.get $path) (global.get $dir) (global.get $dirpath) (local.get $flags))))
+      (br_if $more (call $again)))
+    (local.get $e))
   (func $path_rename (param $fd i32) (param $ptr i32) (param $n i32) (param $fd2 i32) (param $ptr2 i32) (param $n2 i32) (result i32)
     (call $names (i64.const 38) (local.get $fd) (local.get $ptr) (local.get $n) (local.get $fd2) (local.get $ptr2) (local.get $n2) (i64.const 0)))
   (func $path_link (param $fd i32) (param $lookup i32) (param $ptr i32) (param $n i32) (param $fd2 i32) (param $ptr2 i32) (param $n2 i32) (result i32)
@@ -755,15 +940,23 @@
   (func $path_symlink (param $ptr i32) (param $n i32) (param $fd i32) (param $ptr2 i32) (param $n2 i32) (result i32)
     (local $e i32)
     (if (local.tee $e (call $path (i32.const 0) (local.get $ptr) (local.get $n))) (then (return (local.get $e))))
-    (if (local.tee $e (call $at (i32.const 8192) (local.get $fd) (local.get $ptr2) (local.get $n2) (i32.const 1))) (then (return (local.get $e))))
-    (call $in0 (i32.const 0) (i32.add (local.get $n) (i32.const 2)))
-    (call $do (i64.const 36) (call $at_va (i32.const 1)) (global.get $dir) (global.get $dirpath) (i64.const 0)))
+    (call $begin)
+    (global.set $probes (i32.const 0))
+    (loop $more
+      (if (local.tee $e (call $at (i32.const 8192) (local.get $fd) (local.get $ptr2) (local.get $n2) (i32.const 1))) (then (return (local.get $e))))
+      (call $in0 (i32.const 0) (i32.add (local.get $n) (i32.const 2)))
+      (local.set $e (call $do (i64.const 36) (call $at_va (i32.const 1)) (global.get $dir) (global.get $dirpath) (i64.const 0)))
+      (br_if $more (call $again)))
+    (local.get $e))
   (func $path_readlink (param $fd i32) (param $ptr i32) (param $n i32) (param $buf i32) (param $size i32) (param $used i32) (result i32)
     (local $e i32) (local $r i64)
     (if (i32.or (call $bad (local.get $buf) (i64.extend_i32_u (local.get $size))) (call $bad (local.get $used) (i64.const 4))) (then (return (i32.const 21))))
-    (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.const 0))) (then (return (local.get $e))))
-    (call $out0 (i32.const 20480) (call $upto (i32.const 4096)))
-    (local.set $r (call $sys (i64.const 78) (global.get $dir) (global.get $dirpath) (call $at_va (i32.const 20480)) (i64.const 4096)))
+    (call $begin)
+    (loop $more
+      (if (local.tee $e (call $at (i32.const 0) (local.get $fd) (local.get $ptr) (local.get $n) (i32.const 0))) (then (return (local.get $e))))
+      (call $out0 (i32.const 20480) (call $upto (i32.const 4096)))
+      (local.set $r (call $sys (i64.const 78) (global.get $dir) (global.get $dirpath) (call $at_va (i32.const 20480)) (i64.const 4096)))
+      (br_if $more (call $again)))
     (if (i64.lt_s (local.get $r) (i64.const 0)) (then (return (call $errno (local.get $r)))))
     (if (i64.gt_u (local.get $r) (i64.const 4096)) (then (unreachable)))
     (if (i64.lt_u (i64.extend_i32_u (local.get $size)) (local.get $r)) (then (local.set $r (i64.extend_i32_u (local.get $size)))))
@@ -776,8 +969,12 @@
   (func $fd_readdir (param $fd i32) (param $buf i32) (param $size i32) (param $cookie i64) (param $used i32) (result i32)
     (local $r i64) (local $want i32) (local $at i32) (local $end i32) (local $to i32) (local $left i32) (local $reclen i32) (local $n i32) (local $take i32)
     (if (i32.or (call $bad (local.get $buf) (i64.extend_i32_u (local.get $size))) (call $bad (local.get $used) (i64.const 4))) (then (return (i32.const 21))))
-    (local.set $r (call $sys (i64.const 62) (call $fd64 (local.get $fd)) (local.get $cookie) (i64.const 0) (i64.const 0)))
-    (if (i64.lt_s (local.get $r) (i64.const 0)) (then (return (call $errno (local.get $r)))))
+    ;; lseek(), with the first getdents64() if there is one.
+    (if (local.get $size)
+      (then (call $first (i32.const 0) (i64.const 62) (call $fd64 (local.get $fd)) (local.get $cookie) (i64.const 0) (i64.const 0)))
+      (else
+        (local.set $r (call $sys (i64.const 62) (call $fd64 (local.get $fd)) (local.get $cookie) (i64.const 0) (i64.const 0)))
+        (if (i64.lt_s (local.get $r) (i64.const 0)) (then (return (call $errno (local.get $r)))))))
     (local.set $to (local.get $buf))
     (local.set $left (local.get $size))
     ;; About as much as fits; at least two of the longest entries, at most 32 KiB.
@@ -827,18 +1024,38 @@
   ;; ---- clocks, waiting, random
 
   ;; WASI's clock ids 0 to 3 are Linux's; 2 and 3 are CPU time, which the program uses here and, for its
-  ;; system calls, in its task. clock_gettime() (113) to 0 in the window: 0 or an errno; and its result.
+  ;; system calls, in its task. The others are the clocksource and an offset, unless somebody adjusts them,
+  ;; or changes them right now: -1, as for 2 and 3. struct kw_prog_clock: u32 seq, valid, s64 mono, real.
+  (func $clock_now (param $id i32) (result i64)
+    (local $seq i32) (local $t i64)
+    (if (i32.or (i32.eqz (global.get $clock)) (i32.ge_u (local.get $id) (i32.const 2))) (then (return (i64.const -1))))
+    (local.set $seq (i32.atomic.load $k (global.get $clock)))
+    (if (i32.or (i32.and (local.get $seq) (i32.const 1)) (i32.eqz (i32.atomic.load $k offset=4 (global.get $clock)))) (then (return (i64.const -1))))
+    (local.set $t (i64.add (i64.trunc_f64_s (call $cycles))
+      (i64.atomic.load $k offset=8 (i32.add (global.get $clock) (i32.shl (i32.eqz (local.get $id)) (i32.const 3))))))
+    (select (local.get $t) (i64.const -1) (i32.eq (i32.atomic.load $k (global.get $clock)) (local.get $seq))))
+  ;; $now: clock_gettime() (113) to 0 in the window, or without it. 0 or an errno.
+  (global $now (mut i64) (i64.const 0))
   (func $gettime (param $id i32) (result i32)
-    (call $out0 (i32.const 0) (i32.const 16))
-    (call $do (i64.const 113) (i64.extend_i32_u (local.get $id)) (global.get $va) (i64.const 0) (i64.const 0)))
-  (func $now (param $id i32) (result i64)
-    (if (result i64) (i32.ge_u (local.get $id) (i32.const 2)) (then (i64.trunc_f64_u (call $cpu (f64.convert_i64_u (call $ns (global.get $pa)))))) (else (call $ns (global.get $pa)))))
-  (func $clock_time_get (param $id i32) (param $precision i64) (param $out i32) (result i32)
     (local $e i32)
+    (global.set $now (call $clock_now (local.get $id)))
+    (if (i64.ne (global.get $now) (i64.const -1)) (then (return (i32.const 0))))
+    (call $out0 (i32.const 0) (i32.const 16))
+    (if (local.tee $e (call $do (i64.const 113) (i64.extend_i32_u (local.get $id)) (global.get $va) (i64.const 0) (i64.const 0))) (then (return (local.get $e))))
+    (global.set $now (call $ns (global.get $pa)))
+    (if (i32.ge_u (local.get $id) (i32.const 2)) (then (global.set $now (i64.trunc_f64_u (call $cpu (f64.convert_i64_u (global.get $now)))))))
+    (i32.const 0))
+  ;; Outside the gate but for the call.
+  (func $clock_time_get (param $id i32) (param $precision i64) (param $out i32) (result i32)
+    (local $t i64) (local $e i32)
     (if (i32.gt_u (local.get $id) (i32.const 3)) (then (return (i32.const 28))))
     (if (call $bad (local.get $out) (i64.const 8)) (then (return (i32.const 21))))
-    (if (local.tee $e (call $gettime (local.get $id))) (then (return (local.get $e))))
-    (i64.store $p align=1 (local.get $out) (call $now (local.get $id)))
+    (local.set $t (call $clock_now (local.get $id)))
+    (if (i64.eq (local.get $t) (i64.const -1))
+      (then
+        (if (local.tee $e (call $gated_gettime (local.get $id))) (then (return (local.get $e))))
+        (local.set $t (global.get $now))))
+    (i64.store $p align=1 (local.get $out) (local.get $t))
     (i32.const 0))
   ;; clock_getres()
   (func $clock_res_get (param $id i32) (param $out i32) (result i32)
@@ -867,7 +1084,7 @@
     (if (i32.and (i32.load16_u $p offset=24 align=1 (local.get $c)) (i32.const 1))
       (then
         (if (call $gettime (local.get $id)) (then (return (i64.const -1))))
-        (local.set $now (call $now (local.get $id)))
+        (local.set $now (global.get $now))
         (local.set $t (select (i64.sub (local.get $t) (local.get $now)) (i64.const 0) (i64.gt_u (local.get $t) (local.get $now))))))
     ;; Beyond 200 years is for ever; -1 is taken.
     (select (local.get $t) (i64.const 0x5fffffffffffffff) (i64.lt_u (local.get $t) (i64.const 0x5fffffffffffffff))))
@@ -984,7 +1201,7 @@
   (func $sock_accept (param $fd i32) (param $fdflags i32) (param $out i32) (result i32)
     (if (i32.and (local.get $fdflags) (i32.const -5)) (then (return (i32.const 28))))
     (if (call $bad (local.get $out) (i64.const 4)) (then (return (i32.const 21))))
-    (call $new_fd (call $sys (i64.const 242) (call $fd64 (local.get $fd)) (i64.const 0) (i64.const 0) (i64.extend_i32_u (call $oflags (local.get $fdflags)))) (local.get $out)))
+    (call $new_fd (call $sys (i64.const 242) (call $fd64 (local.get $fd)) (i64.const 0) (i64.const 0) (i64.extend_i32_u (call $oflags (local.get $fdflags)))) (local.get $out) (i32.const 2)))
   ;; recvmsg(), whose msghdr (56 bytes) and iovec are at 0 and 64 in the window and the data from 4096
   ;; on. riflags 1 peek, 2 waitall (MSG_PEEK 2, MSG_WAITALL 0x100); roflags 1 truncated (MSG_TRUNC 0x20).
   ;; Only a waitall takes more than one call.

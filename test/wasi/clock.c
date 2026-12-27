@@ -7,6 +7,11 @@
 //   clock recv       (native) for each reading on stdin, its own
 //                    CLOCK_MONOTONIC minus the reading: prints the minimum
 //                    and the median (us) and how many were negative
+//   clock tick US    (native) adjtimex(): a tick of 10 ms takes so long (us)
+//   clock ahead S CMD...  (native) CMD in a time namespace whose monotonic
+//                    clock is S seconds ahead
+//   clock watch MS   reads both clocks for MS: by how much the realtime clock
+//                    was set against the monotonic one (s), each time
 // wasm32-wasi only:
 //   clock ids        each clock's resolution; clock_time_get, clock_res_get
 //                    and poll_oneoff on unknown clocks
@@ -20,6 +25,7 @@
 //                    CLOCK_MONOTONIC when kwwasi read it) between two of its
 //                    own readings t1 and t2; the lag is between now - t2 and
 //                    now - t1 (medians, us)
+#define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +35,13 @@
 #include <unistd.h>
 #ifdef __wasi__
 #include <wasi/api.h>
+#else
+#include <sched.h>
+#include <sys/timex.h>
+#include <sys/wait.h>
+#ifndef CLONE_NEWTIME
+#define CLONE_NEWTIME 0x80
+#endif
 #endif
 
 static uint64_t ns(clockid_t id)
@@ -100,6 +113,45 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	if (!strcmp(mode, "watch") && argc > 2) {
+		uint64_t m0 = ns(CLOCK_MONOTONIC), ms = strtoull(argv[2], NULL, 10);
+		int64_t was = ns(CLOCK_REALTIME) - ns(CLOCK_MONOTONIC), is;
+
+		printf("steps");
+		while (ns(CLOCK_MONOTONIC) - m0 < ms * 1000000) {
+			is = ns(CLOCK_REALTIME) - ns(CLOCK_MONOTONIC);
+			/* date sets whole seconds; the two readings are apart too. */
+			if (is - was > 10000000000 || was - is > 10000000000) {
+				printf(" %lld", (long long)((is - was + (is > was ? 2000000000 : -2000000000)) / 10000000000 * 10));
+				was = is;
+			}
+		}
+		printf("\n");
+		return 0;
+	}
+#ifndef __wasi__
+	if (!strcmp(mode, "tick") && argc > 2) {
+		struct timex t = { .modes = ADJ_TICK, .tick = atoi(argv[2]) };
+
+		return adjtimex(&t) < 0;
+	}
+	if (!strcmp(mode, "ahead") && argc > 3) {
+		int fd, n, status;
+		char b[64];
+
+		if (unshare(CLONE_NEWTIME) || (fd = open("/proc/self/timens_offsets", O_WRONLY)) < 0)
+			return 1;
+		n = snprintf(b, sizeof(b), "monotonic %s 0\n", argv[2]);
+		if (write(fd, b, n) != n || close(fd))
+			return 1;
+		/* Children are in it. */
+		if (!fork()) {
+			execv(argv[3], argv + 3);
+			_exit(127);
+		}
+		return wait(&status) < 0 || status;
+	}
+#endif
 	if (!strcmp(mode, "recv")) {
 		static int64_t d[100000];
 		char line[64];
@@ -196,6 +248,6 @@ int main(int argc, char **argv)
 		return 0;
 	}
 #endif
-	fprintf(stderr, "usage: clock now|pipe N|recv|ids|cpu|abs MS|lag N\n");
+	fprintf(stderr, "usage: clock now|pipe N|recv|tick US|ahead S CMD...|watch MS|ids|cpu|abs MS|lag N\n");
 	return 2;
 }

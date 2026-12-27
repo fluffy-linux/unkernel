@@ -67,7 +67,8 @@ const cc = (target: string, src: string, out: string) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : ["-mcpu=generic+bulk_memory+bulk_memory_opt"]), "-o", path.join(dir, out), path.join(root, src)]);
 for (const t of ["kwwasi", "kwprog"]) cc("aarch64-linux-musl", `guest/src/${t}.c`, t);
 for (const t of ["tracer", "latency"]) cc("aarch64-linux-musl", `test/wasi/${t}.c`, t);
-for (const t of ["hello", "cat", "calls", "prog", "loop", "clock", "mistyped"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
+cc("aarch64-linux-musl", "test/wasi/clock.c", "clock.a64");
+for (const t of ["hello", "cat", "calls", "prog", "loop", "clock", "mistyped", "paths"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
 execFileSync(wasmAs, [path.join(root, "test/wasi/catch.wat"), "--enable-exception-handling", "-o", path.join(dir, "catch.wasm")]);
 writeFileSync(path.join(dir, "bad.wasm"), "not a module");
 // An empty _start, a memory, and a start function that does not end.
@@ -75,7 +76,7 @@ writeFileSync(path.join(dir, "start.wasm"), Uint8Array.from([0, 97, 115, 109, 1,
 	7, 19, 2, 6, 95, 115, 116, 97, 114, 116, 0, 0, 6, 109, 101, 109, 111, 114, 121, 2, 0, 8, 1, 1, 10, 12, 2, 2, 0, 11, 7, 0, 3, 64, 12, 0, 11, 11]));
 /** What a program's worker has beside the program, and names near it: with more CPUs the shim's memory is the kernel's. */
 const OTHERS: [module: string, name: string, type: number[]][] = [
-	["hop", "memory", [2, 3, 1, 128, 128, 4]], ["hop", "memory", [2, 0, 1]], ["hop", "hop", [0, 0]], ["hop", "enter", [0, 0]], ["hop", "leave", [0, 0]], ["hop", "call", [3, 0x7f, 0]],
+	["hop", "memory", [2, 3, 1, 128, 128, 4]], ["hop", "memory", [2, 0, 1]], ["hop", "hop", [0, 0]], ["hop", "enter", [0, 0]], ["hop", "leave", [0, 0]], ["hop", "channel", [3, 0x7f, 0]], ["hop", "cycles", [0, 0]], ["hop", "clock", [3, 0x7f, 0]],
 	["prog", "memory", [2, 0, 1]], ["tramp", "table", [1, 0x70, 0, 1]], ["window", "pa", [3, 0x7f, 0]], ["args", "pa", [3, 0x7f, 0]], ["env", "table", [1, 0x70, 0, 1]],
 	["env", "memory", [2, 3, 1, 128, 128, 4]], ["env", "memory", [0, 0]], ["env", "tag", [4, 0, 0]], ["kw_prog", "constructor", [0, 0]], ["kw_prog", "memory", [2, 0, 1]],
 	["wasi_snapshot_preview1", "table", [1, 0x70, 0, 1]], ["wasi_snapshot_preview1", "memory", [2, 0, 1]], ["wasi_snapshot_preview1", "broken", [3, 0x7f, 1]],
@@ -177,7 +178,7 @@ function clean(after: string, a: Left, b: Left) {
 /** What the kernel sends the host is bounded: modules not compiled yet, and it takes more once they are freed. */
 function pendingCheck() {
 	const chunk = 8 << 20, memory = { buffer: new ArrayBuffer(chunk) } as WebAssembly.Memory;
-	const host = new ProgHost({ memory: () => memory, log: () => {}, enabled: true, supported: () => true, raise: () => {}, spawnWasi: () => { throw new Error("nothing is started here"); } });
+	const host = new ProgHost({ memory: () => memory, log: () => {}, enabled: true, supported: () => true, raise: () => {}, clockOffset: () => new Float64Array(1), spawnWasi: () => { throw new Error("nothing is started here"); } });
 	const { wasm_prog_compile: send, wasm_prog_free: free } = host.imports() as Record<string, (...a: unknown[]) => number>;
 	let taken = 0;
 	while (taken < 100 && !send!(1 + taken % 4, 0n, BigInt(chunk), 1)) taken++;
@@ -250,6 +251,8 @@ async function checks() {
 	await busy();
 	await many();
 	await snapshots();
+	await names();
+	await clocks();
 	await carrier();
 	await off();
 	await sh("rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; (S cat.wasm) < /tmp/p > /dev/null 2>&1 & a=$!; (S loop.wasm 1000000000000) > /dev/null 2>&1 & b=$!; (S calls.wasm write 1000000000) > /dev/null 2>&1 & started $a $b $!");
@@ -509,6 +512,31 @@ async function busy() {
 	} catch (e) {
 		report("other processes beside a program that computes", e);
 	}
+}
+
+/** What a path means, with the shim's guess at it (prog-shim.wat): as over the connection, where kwwasi looks each time. */
+async function names() {
+	const clean = "rm -rf /pq* /tmp/n; mkdir -p /tmp/n/c /tmp/n/out";
+	for (const mode of ["", "auto", "root", "cwd", "off"]) for (const seed of [1, 2]) {
+		// The same calls from the same start, twice; what they say, and what is there at the end.
+		const run = (how: string, out: string) => `${clean}; (cd /tmp/n/c && KWWASI_RUN=${how} KWWASI_CWD=${mode} exec $W/kwwasi $W/paths.wasm paths.wasm 3000 ${seed}) > /tmp/${out} 2>&1; echo $? >> /tmp/${out}; ` +
+			`(cd / && find pq* /tmp/n -exec stat -c '%N %F %s %h' {} + 2>&1 | sort) >> /tmp/${out}`;
+		await check(`3000 calls whose paths are the cwd's, the root's, both's or nobody's in turn, KWWASI_CWD=${mode}, seed ${seed}: as over the connection`,
+			`${run("direct-only", "nd")}; ${run("vsock", "nv")}; ${clean}; grep -c ': 0 ' /tmp/nd; cmp /tmp/nd /tmp/nv || { diff /tmp/nv /tmp/nd | head -20; false; }`, { stdout: /^\d{3,}\n$/ });
+	}
+}
+
+/** The clocks that the shim reads by itself are the guest's: also once that sets them, adjusts them, or gives a process others. */
+async function clocks() {
+	const reads = "(S clock.wasm pipe 100)", none = /^min \d+ us, median \d+ us, 0 negative of 100\n$/;
+	await check("clocks: a program's monotonic clock is not ahead of the guest's", `${reads} | $W/clock.a64 recv`, { stdout: none });
+	await check("clocks: date -s shows in a program that makes no call meanwhile",
+		"(S clock.wasm watch 1500) > /tmp/cw & p=$!; started $p; sleep 0.3; n=$(date +%s); date -s @$((n + 1000)) > /dev/null; sleep 0.3; date -s @$(($(date +%s) - 1000)) > /dev/null; wait $p; cat /tmp/cw", { stdout: "steps 1000 -1000\n" });
+	// 5 % slower: the offsets are none, so each reading is a call.
+	await check("clocks: ... and one that is slewed", `$W/clock.a64 tick 9500 && ${reads} | $W/clock.a64 recv; $W/clock.a64 tick 10000`, { stdout: none });
+	await check("clocks: ... and once it is not", `${reads} | $W/clock.a64 recv`, { stdout: none });
+	const both = "$W/clock.a64 now; KWWASI_RUN=direct-only $W/kwwasi $W/clock.wasm clock.wasm now; $W/clock.a64 now";
+	await check("clocks: a time namespace's", `export W; $W/clock.a64 ahead 100000 /bin/sh -c '${both}' | awk 'NR % 2 == 0 { s = substr($1, 1, length($1) - 9) + 0; if (s < 100000 || s < last) bad = 1; last = s } END { print NR, bad + 0 }'`, { stdout: "6 0\n" });
 }
 
 /** kwprog.c, which does little more than the device needs; and a program run by its name. */

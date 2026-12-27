@@ -42,10 +42,12 @@ const exportsText = EXPORTS.map((name, slot) => {
 	return `(func (export "${name}") ${type} (call_indirect $t ${type} ${args} (i32.const ${slot})))`;
 }).join("\n");
 
-// Those that do not use $k, and the others behind its gate.
-const UNGATED = "args_sizes_get environ_sizes_get fd_prestat_get fd_prestat_dir_name fd_advise fd_fdstat_set_rights proc_raise".split(" ");
+// Those that do not use $k (clock_time_get: only what is there for good), and the others behind its gate.
+const UNGATED = "args_sizes_get environ_sizes_get fd_prestat_get fd_prestat_dir_name fd_advise fd_fdstat_set_rights proc_raise clock_time_get".split(" ");
+// What one of them calls, only when it has to.
+const INNER = ["gettime"];
 const gated = (name) => !UNGATED.includes(name);
-const gatedText = EXPORTS.filter(gated).map((name) => {
+const gatedText = [...EXPORTS.filter(gated), ...INNER].map((name) => {
 	const { type, result, args } = signature(name), call = `(call $${name} ${args})`;
 	return `(func $gated_${name} ${type} ${result ? "(local $r i32)" : ""}
     (try (do (call $enter) ${result ? `(local.set $r ${call})` : call} (call $leave)) (catch_all (global.set $broken (i32.const 1)) (unreachable)))

@@ -1355,6 +1355,24 @@ parts that are easy to get wrong.
   in the shim must name what the kernel reads and writes (`$in0`, `$out0`,
   ...) right before `$sys`. Beside a process that computes, a call waits for
   the end of that one's slice, where the kernel reads its clock.
+- A request is up to 5 calls (`struct kw_prog_calls`): the task does the next
+  only if the one before failed, or did not, as the shim said (`$first`), each
+  through the normal entry and `kw_prog_allowed()`. So a path costs one round
+  trip: the shim guesses what `resolve()`'s lookups will say, as they did the
+  last time for a first component with that hash (`$guess`), and posts them with
+  the call; when they say something else the call is not done, and it is tried
+  the other way, then with a lookup at a time. Nothing is remembered but the
+  guess, so another process may make and remove names at any moment. A path whose
+  first component both the cwd and "/" have takes a round trip per lookup (five).
+  More that go together: F_GETFL and fstat(), lseek() and the first
+  getdents64(), dup3() and close(). The shim keeps descriptor 3's flags, which
+  only the program can change, and that what path_open gave is no socket.
+- The realtime and monotonic clocks need no call: the shim adds the kernel's
+  offsets (`struct kw_prog_clock`, which a timekeeping notifier keeps) to the
+  clocksource, which it computes as every CPU's thread does (`performance.now()`
+  and `Kernel.sharedClock()`). `date -s` shows at once. While the clock is
+  slewed, and in a time namespace, a reading is a call. CPU time always is:
+  only the task knows its own.
 - The guest process is as any other between two calls and in them (signals,
   stops, a tracer, restarts, moves between CPUs, park cycles); its end
   terminates the worker. What differs: SIGSTOP does not stop the program from

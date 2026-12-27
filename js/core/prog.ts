@@ -88,6 +88,8 @@ export interface ProgHostOptions {
 	spawnWasi?: () => WasiProgramEndpoint;
 	/** Raise WASM_IRQ_PROG_CALL. */
 	raiseCall?: () => void;
+	/** ProgServerOptions.clockOffset. */
+	clockOffset: () => Float64Array;
 }
 
 /** The device and the modules. */
@@ -112,7 +114,7 @@ export class ProgHost {
 		this.#opts = opts;
 		this.server = new ProgServer({
 			memory: opts.memory, log: opts.log, spawn: opts.spawnWasi, max: opts.max,
-			compiled: (id) => this.#progs.get(id)?.compiled, raise: () => opts.raiseCall?.(),
+			compiled: (id) => this.#progs.get(id)?.compiled, raise: () => opts.raiseCall?.(), clockOffset: opts.clockOffset,
 		});
 	}
 

@@ -601,7 +601,7 @@ export class Kernel {
 		this.prog = new ProgHost({
 			enabled: !!opts.wasmPrograms, max: typeof opts.wasmPrograms === "object" ? opts.wasmPrograms.max : undefined,
 			memory: () => this.memory, supported: () => !this.memory64, log: this.log, spawnWasi: opts.spawnWasi,
-			raise: () => this.raiseIrq(IRQ_PROG), raiseCall: () => this.raiseIrq(IRQ_PROG_CALL),
+			raise: () => this.raiseIrq(IRQ_PROG), raiseCall: () => this.raiseIrq(IRQ_PROG_CALL), clockOffset: () => this.sharedClock(),
 		});
 		this.virtio = new VirtioHost({ memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VIRTIO), log: this.log });
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });

@@ -33,16 +33,14 @@ device / over the connection):
 | worker, 4 CPUs | 6.6 / 23.7 | 2.4 / 24.0 | 2.7 / 23.6 | 7.1 / 0.8 | 6.3 / 1.0 | 0.8 / 0.9 |
 
 Where a call's time goes: two wake-ups of threads (the kernel's and the
-program's). A stat() is up to three calls, since the shim looks for the path
-first (`KWWASI_CWD=auto`). Beside a process that computes on the same CPU a
+program's). Beside a process that computes on the same CPU a
 call waits for the end of that one's slice: 10-20 µs beside a tight loop, about 200
 beside a shell's (2026-12-27).
 
 Open: threads, the Linux module and an embedder's imports, which only the
 connection has; browsers (the tests of web.md, Browser tests, have not been
 run since programs moved to workers, on any engine); whole programs (CPython,
-SQLite, QuickJS), not measured so yet; spinning before a sleep and clocks read
-in the worker (both would save wake-ups); a kill of a program in a loop of
+SQLite, QuickJS), not measured so yet; spinning before a sleep (it would save wake-ups); a kill of a program in a loop of
 `memory.grow` or `array.new`, whose thread V8 does not stop (js.md). A guest that runs out
 of memory may thrash for minutes before its OOM killer acts, whatever runs in
 it.
