@@ -1280,7 +1280,10 @@ parts that are easy to get wrong.
   (`WasiExecOptions.wali.asyncify`; no Binaryen in the SDK). A forked child's
   kwwasi is a real fork, whose connection starts with OP_FORK; the parent's
   worker posts "forked" with the copied memory, in either order
-  (`Program.fork()`). Check: `test/wali.ts` (its top: how to build the programs).
+  (`Program.fork()`). A mapping of a file, or a shared one, is a copy of a real
+  one that kwwasi has (`R_MMAP`), brought together in `#sync()` by the bytes that
+  differ from `shadow`; never by pages, or by a descriptor the program could
+  replace. Mapping changes hold `#mm()`'s lock across their requests. Check: `test/wali.ts` (its top: how to build the programs).
 - `serveWasiPrograms(vsock, { imports: { NAME: URL } })`: import modules of
   the embedder's own. The URL is of an ES module whose default export
   (`WasiImportFactory`) gets the program's name, tid and memory and returns

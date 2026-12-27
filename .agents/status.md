@@ -123,11 +123,12 @@ Open:
 - WALI programs (experimental; js.md): `test/wali.ts` passes on both paths, and
   WALI's own unit tests end as natively in 1184 of 1186 runs on each (2026-12-27, x86-64
   host, Alpine; by hand, not in the tree): one needs two shared mappings of a file to
-  be coherent, one ends unexpectedly natively too in that harness. WALI's
+  be coherent without a call between, one ends unexpectedly natively too in that harness. WALI's
   prebuilt lua, sqlite3, vim, memcached and bash scripts run; its bash traps
   after `-c` and in `$(...)`, in WALI's own engine too. A fork, exit and wait of a
   small program takes 1.9 ms (shared) or 2.1 ms (messages). Open: handlers in
-  a loop without system calls, MAP_SHARED between processes, robust and
+  a loop without system calls, atomic operations on memory shared between
+  processes (shared mappings are copies, synchronized around some calls), robust and
   priority-inheritance futexes, set*id with threads, browsers (not tried), and the
   bundle's kwwasi has to be rebuilt (protocol version 5).
 - The shared path's spin keeps the program's thread busy up to 200 µs per
