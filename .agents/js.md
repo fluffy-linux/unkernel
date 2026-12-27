@@ -1365,7 +1365,7 @@ parts that are easy to get wrong.
   program needs the shim's functions and the shim the program's memory:
   `prog-tramp.wat` breaks that cycle. The kernel enters every program
   through one slot of its function table: `prog-enter.wat`, whose own table
-  grows. `prog-shim.ts` holds the three as bytes: after a change to a
+  grows. `prog-shim.ts` holds them and `prog-fuel.wat` as bytes: after a change to a
   `.wat`, `node js/core/prog-shim.build.mjs`, which also makes the
   trampoline's exports from the shim's signatures (a new function: its name
   in `EXPORTS`).

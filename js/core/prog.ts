@@ -81,15 +81,13 @@ export interface ProgStats {
 	/** Modules sent by the guest, and compiled ones kept. */
 	received: number;
 	cached: number;
-	/** The size of the entries' tables, of all CPUs. */
-	entries: number;
 	/** Wasm stacks of the kernel's tasks, of all CPUs. */
 	stacks: number;
 }
 
 /** ProgRunner.counters: words, on a SharedArrayBuffer for a secondary CPU. */
-export const PROG_COUNTER_WORDS = 3;
-const ATTACHED = 0, ENTRIES = 1, STACKS = 2;
+export const PROG_COUNTER_WORDS = 2;
+const ATTACHED = 0, STACKS = 1;
 
 const unbase64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
@@ -98,7 +96,9 @@ const unbase64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s)
  * with a flag, which it looks at during the call. The flag is the process's,
  * but nothing else of this thread runs while it is set, and a module that
  * another thread compiles then has at most its own hints read, which change
- * the order of its code and no result (a malformed section is ignored).
+ * the order of its code and no result (a malformed section is ignored). Code
+ * caches are keyed by the flags too (v8.cachedDataVersionTag()): a script that
+ * another thread loads with one meanwhile is compiled anew.
  * Without the flag (browsers, other versions) programs are only slower.
  * @internal
  */
@@ -126,6 +126,8 @@ function shimBytes(shared: boolean): Uint8Array<ArrayBuffer> {
 export interface ProgRunnerOptions {
 	memory: () => WebAssembly.Memory;
 	log: (msg: string) => void;
+	/** The compiled module of a program, where ProgHost is (CPU 0); without it they come by give(). */
+	compiled?: (id: number) => Compiled | undefined;
 	/** PROG_COUNTER_WORDS. */
 	counters?: Int32Array;
 }
@@ -137,7 +139,8 @@ export class ProgRunner {
 	#fault: ((len: number) => Promise<unknown>) | undefined;
 	/** Modules sent here for the next wasm_prog_attach() of their program; the oldest go when nobody comes for them. */
 	#given = new Map<number, Compiled>();
-	static readonly GIVEN_LIMIT = 16;
+	/** About as many programs as a Chromium process has room for (125 memories): fewer would push each other's module out. */
+	static readonly GIVEN_LIMIT = 128;
 	/** By task. */
 	#running = new Map<bigint, Running>();
 	#tramp: WebAssembly.Module | undefined;
@@ -176,16 +179,16 @@ export class ProgRunner {
 	imports(): Record<string, unknown> {
 		return {
 			wasm_prog_attach: (id: number, slot: number, pa: bigint, va: bigint, len: number, task: bigint): number => {
-				const compiled = this.#given.get(id);
-				if (!compiled) return EAGAIN;
+				const { compiled: find } = this.#opts, compiled = find ? find(id) : this.#given.get(id);
+				if (!compiled) return find ? ENOENT : EAGAIN; // ENOENT: a restored snapshot's
 				this.#given.delete(id);
 				try {
 					return this.#attach(id, compiled, slot, Number(pa), va, len, task);
 				} catch (e) {
-					// No link or start error: ProgHost.#unfit() looked at the imports. V8's RangeError for a memory it cannot have.
-					const memory = e instanceof RangeError || /memory/i.test(String((e as Error)?.message));
+					// A LinkError: a WASI import of another type than the shim's. A RangeError: V8 has no room for the memory
+					// (what other engines throw then was not looked at; kwwasi takes either errno alike).
 					this.#opts.log(`[prog] cannot instantiate the program: ${(e as Error)?.message ?? e}`);
-					return memory ? ENOMEM : ENOEXEC;
+					return e instanceof RangeError ? ENOMEM : ENOEXEC;
 				}
 			},
 			wasm_prog_detach: (id: number, index: number): void => {
@@ -213,7 +216,6 @@ export class ProgRunner {
 		if (!this.#free.length) {
 			// Free entries, last first.
 			const had = table.grow(table.length), end = table.length;
-			this.counters[ENTRIES] = end;
 			for (let i = end - 1; i >= had; i--) this.#free.push(i);
 		}
 		const index = this.#free.pop()!;
@@ -328,7 +330,7 @@ export class ProgHost {
 
 	constructor(opts: ProgHostOptions) {
 		this.#opts = opts;
-		this.#runner = new ProgRunner(opts);
+		this.#runner = new ProgRunner({ ...opts, compiled: (id) => this.#progs.get(id)?.compiled });
 	}
 
 	/** ProgRunner's, for CPU 0. */
@@ -372,22 +374,18 @@ export class ProgHost {
 	get stats(): ProgStats {
 		const all = [this.#runner.counters, ...this.#opts.others()];
 		const sum = (word: number) => all.reduce((n, c) => n + Atomics.load(c, word), 0);
-		return { loaded: this.#progs.size, attached: sum(ATTACHED), received: this.#received, cached: this.#counts.cached, entries: sum(ENTRIES), stacks: sum(STACKS) };
+		return { loaded: this.#progs.size, attached: sum(ATTACHED), received: this.#received, cached: this.#counts.cached, stacks: sum(STACKS) };
 	}
 
 	#send(id: number, cpu: number): number {
 		const compiled = this.#progs.get(id)?.compiled;
 		if (!compiled) return ENOENT; // the module's host is gone: a restored snapshot
-		if (!cpu) this.#runner.give(id, compiled);
-		else {
-			try {
-				if (!this.#opts.send(cpu, id, compiled)) return ENODEV;
-			} catch (e) {
-				this.#opts.log(`[prog] cannot send the module to CPU ${cpu}: ${(e as Error)?.message ?? e}`);
-				return ENOEXEC;
-			}
+		try {
+			return !cpu || this.#opts.send(cpu, id, compiled) ? 0 : ENODEV; // CPU 0's ProgRunner looks here
+		} catch (e) {
+			this.#opts.log(`[prog] cannot send the module to CPU ${cpu}: ${(e as Error)?.message ?? e}`);
+			return ENOEXEC;
 		}
-		return 0;
 	}
 
 	#program(id: number): Loaded {
