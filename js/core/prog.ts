@@ -473,10 +473,11 @@ export class ProgHost {
 				await this.#build(p, bytes, more === LAST_SAME);
 			} catch (e) {
 				this.#refuse(p, (e as Error)?.message ?? e);
+			} finally {
+				this.#pending -= bytes;
+				this.#opts.raise();
 			}
-			this.#pending -= bytes;
-			this.#opts.raise();
-		});
+		}).catch(() => {}); // the embedder's log may throw, and the next module is built all the same
 		return 0;
 	}
 
