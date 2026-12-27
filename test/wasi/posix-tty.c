@@ -89,7 +89,7 @@ static int do_show(void)
 	return fails;
 }
 
-/* set WORD...: stty's flags, or a speed. */
+/* set WORD...: stty's flags, cs5 to cs8, a speed, or "o" and one of the output alone. */
 static int do_set(char **argv)
 {
 	struct pt_termios t = get(0);
@@ -101,6 +101,14 @@ static int do_set(char **argv)
 
 		if (**argv >= '0' && **argv <= '9') {
 			t.ispeed = t.ospeed = strtoul(*argv, 0, 10);
+			continue;
+		}
+		if (**argv == 'o' && (*argv)[1] >= '0' && (*argv)[1] <= '9') {
+			t.ospeed = strtoul(*argv + 1, 0, 10);
+			continue;
+		}
+		if (!strncmp(*argv, "cs", 2) && (*argv)[2] >= '5' && (*argv)[2] <= '8') {
+			t.cflag = (t.cflag & ~PT_CSIZE) | ((*argv)[2] - '5') * PT_CS6;
 			continue;
 		}
 		while (i < N(flags) && strcmp(flags[i].name, *argv + off))
@@ -197,6 +205,26 @@ static int do_settings(void)
 	}
 	same("as before", get(0), t0);
 	return done("settings");
+}
+
+/* A serial port: a terminal with a line, which keeps every size of a byte, parity and number of stop bits. */
+static int do_uart(void)
+{
+	const struct pt_termios t0 = get(0);
+	static const uint32_t parity[] = { 0, PT_PARENB, PT_PARENB | PT_PARODD };
+
+	for (uint32_t size = PT_CS5; size <= PT_CS8; size += PT_CS6)
+		for (int p = 0; p < 3; p++)
+			for (uint32_t stop = 0; stop <= PT_CSTOPB; stop += PT_CSTOPB) {
+				struct pt_termios t = t0;
+
+				t.cflag = (t.cflag & ~(PT_CSIZE | PT_PARENB | PT_PARODD | PT_CSTOPB)) | size | parity[p] | stop;
+				want("setattr", pt_setattr(0, PT_NOW, &t), 0);
+				same("the line", get(0), t);
+			}
+	want("back", pt_setattr(0, PT_NOW, &t0), 0);
+	same("as before", get(0), t0);
+	return done("uart");
 }
 
 /* A terminal that is no pseudoterminal (the guest's console), which keeps some flags of its line too. */
@@ -444,6 +472,7 @@ int main(int argc, char **argv)
 	if (!strcmp(m, "set")) return do_set(argv + 2);
 	if (!strcmp(m, "settings")) return do_settings();
 	if (!strcmp(m, "line")) return do_line();
+	if (!strcmp(m, "uart")) return do_uart();
 	if (!strcmp(m, "raw")) return do_raw();
 	if (!strcmp(m, "vtime")) return do_vtime();
 	if (!strcmp(m, "flush")) return do_flush();

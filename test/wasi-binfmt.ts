@@ -24,7 +24,7 @@
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, what is refused;
 // posix-threads.zig), the file module (posix-fs.c: modes, owners, paths, the
 // umask, file systems, FIFOs), the terminal module (posix-tty.c, posix-tty-jobs.c, on
-// pty.c's terminals, beside stty), the Linux module (linux.c: sockets, the cwd, what is
+// pty.c's terminals and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
 // file locks; linux-alone.c: without the process module) and an embedder's import
 // module (extra.c), and that a module is sent only
@@ -41,15 +41,15 @@
 // computing, one waiting for its stdin, one blocked writing to a full pipe,
 // and on the shared path one with two threads computing),
 // stops, resumes it and checks that kwwasi tells them they are gone. A host
-// of its own on kwwasi's port checks kwwasi's side of the protocol's ends.
+// of its own on kwwasi's port, and guests of its own, check kwwasi's side of the protocol's ends.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createKernel, nodeFs, serveWasiPrograms, type VsockConnection } from "../js/node.ts";
-import { wasiErrno } from "../js/core/wasi-program.ts";
+import { createKernel, FakeSerialBackend, nodeFs, serveWasiPrograms, type VsockConnection } from "../js/node.ts";
+import { Enc, wasiErrno } from "../js/core/wasi-program.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const worker = process.argv.includes("--worker");
@@ -82,7 +82,7 @@ for (const t of ["threads", "posix-threads"]) execFileSync(zig, ["build-exe", pa
 	`-femit-bin=${path.join(dir, `${t}.wasm`)}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
-for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-fs", "posix_fs_v0"], ["posix-threads", "posix_proc_v0"], ["posix-tty", "posix_tty_v0"], ["posix-tty-jobs", "posix_proc_v0 posix_tty_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
+for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-fs", "posix_fs_v0"], ["posix-threads", "posix_fs_v0 posix_proc_v0 posix_tty_v0"], ["posix-tty", "posix_tty_v0"], ["posix-tty-jobs", "posix_proc_v0 posix_tty_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
 	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, `${f}.wasm`)))).map((i) => i.module);
 	assert.equal([...new Set(mods)].filter((m) => /_v0$/.test(m)).sort().join(" "), want, `${f}.wasm's import modules`);
 }
@@ -105,7 +105,9 @@ const hostLog = (m: string) => {
 	hostLogged.push(m);
 	process.stderr.write(`${m}\n`);
 };
-const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: mounts() });
+/** The other end of the guest's /dev/ttyACM0, a terminal with a line and output that can be stopped (ttyChecks()). */
+const line = new FakeSerialBackend({ loopback: false });
+const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: mounts(), serial: { ports: 1, attach: [line] } });
 const serve = (v: typeof vm, opts: { idleWorkers?: number; imports?: Record<string, URL> } = {}) => serveWasiPrograms(v.vsock!, { log: hostLog, sharedMemory: !messages, ...opts });
 let wasi = serve(vm);
 assert.equal(wasi.shared, !messages);
@@ -210,6 +212,7 @@ try {
 	await until(quiet, 2000, "no program and no busy worker");
 	console.log(`ok   instances dropped (stats ${JSON.stringify(wasi.stats)})`);
 	await fakeHostChecks();
+	await fakeGuestChecks();
 
 	const secs = async (cmd: string, code = 0) => {
 		const t = performance.now();
@@ -651,6 +654,64 @@ async function fakeHostChecks() {
 	}
 }
 
+/**
+ * The server against a guest of this test's own, whose connection ends (kwwasi
+ * was killed) right after a reply: some microtasks later, another number for
+ * each program, so that the end comes at every point of the server's way from
+ * that reply to the wait for the next request. Nothing of a program may stay.
+ */
+async function fakeGuestChecks() {
+	const module = readFileSync(path.join(dir, "calls.wasm")), text = new TextEncoder(), programs = 60;
+	let connect!: (conn: VsockConnection) => void;
+	const vsock = { listen: (_port: number, f: typeof connect) => ((connect = f), { accept: () => new Promise<null>(() => {}), close() {} }) };
+	const server = serveWasiPrograms(vsock as unknown as Parameters<typeof serveWasiPrograms>[0], { sharedMemory: !messages });
+	const start = new Enc().u32(5).u32(3).u32(0).u32(1);
+	const identity = () => new Enc().u64(BigInt(module.length)).u64(1n).u64(1n).u64(1n).u64(1n).u64(0n).frame(0).slice(8);
+	start.bytes(identity()).u64(0n).u64(0n);
+	for (let i = 0; i < 6; i++) start.u32(0);
+	for (const a of ["calls.wasm", "write", "100000000"]) start.str(text.encode(a));
+	const first = start.u32(3).str(text.encode("/")).str(text.encode("/")).frame(1).slice();
+	const run = (ticks: number) => new Promise<void>((resolve) => {
+		let up!: ReadableStreamDefaultController<Uint8Array>, gone!: (how: "reset") => void, requests = 0, have = new Uint8Array(0);
+		const readable = new ReadableStream<Uint8Array>({ start: (c) => void (up = c) }), closed = new Promise<"reset">((r) => (gone = r));
+		const end = () => {
+			try { up.error(new Error("reset")); } catch {} // cancelled already
+			gone("reset");
+			resolve();
+		};
+		const writable = new WritableStream<Uint8Array | string>({
+			write(b) {
+				have = concat(have, b as Uint8Array);
+				for (let dv; have.length >= 8 && have.length >= 8 + (dv = new DataView(have.buffer)).getUint32(4, true); have = have.slice(8 + dv.getUint32(4, true))) {
+					const op = dv.getUint32(0, true);
+					if (op === 4) { // MODULE: DATA in pieces and END, if asked
+						if (!dv.getUint32(8, true)) continue;
+						for (let at = 0; at < module.length; at += 256 << 10) up.enqueue(new Enc().bytes(module.subarray(at, at + (256 << 10))).frame(5).slice());
+						up.enqueue(new Enc().bytes(identity()).frame(6).slice());
+					} else if (op === 18) { // R_WRITE: its u32 count
+						up.enqueue(frame(2, 0, dv.getUint32(4, true) - 4));
+						if (++requests < 3) continue;
+						let left = ticks;
+						const tick = () => (left-- > 0 ? queueMicrotask(tick) : end());
+						tick();
+					} else up.enqueue(frame(2, 8)); // EBADF
+				}
+			},
+		});
+		connect({ localPort: 1021, remotePort: 1, readable, writable, close: () => {}, reset: end, closed });
+		up.enqueue(first.slice());
+	});
+	for (let i = 0; i < programs; i += 6) await Promise.all(Array.from({ length: 6 }, (_, k) => run(i + k)));
+	const s = server.stats;
+	for (let i = 0; i < 1000 && (s.running || s.workers > s.idle || s.channels); i++) await sleep(5);
+	server.close();
+	if (s.started === programs && !s.running && !s.channels && s.workers === s.idle) console.log(`ok   ${programs} programs whose connection ended after a reply: nothing of them stays`);
+	else {
+		failed++;
+		console.log(`FAIL programs whose connection ended after a reply: ${JSON.stringify(s)}`);
+	}
+}
+
 /** Runs `cmd` until it says "ready" and sends it SIGUSR1: it must end with "MODE ok". */
 async function signalled(name: string, prog: string, mode: string) {
 	await check(name,
@@ -707,7 +768,7 @@ async function posixChecks() {
 	await execChecks(posix);
 	if (!messages) {
 		const logged = hostLogged.length;
-		await check("posix: with threads, one waiting for a child, the main one for a signal, then a thread for one; exec in a thread", "/root/work/posix-threads.wasm", { stdout: "posix threads ok\n", code: 3 });
+		await check("posix: with threads: files and a terminal asked for at once, one waiting for a child, the main one for a signal, then a thread for one; exec in a thread", "/root/work/posix-threads.wasm < /dev/console", { stdout: "posix threads ok\n", code: 3 });
 		await execQuiet("a threaded program", logged);
 	}
 }
@@ -752,12 +813,15 @@ async function execChecks(posix: string) {
  */
 async function posixFsChecks() {
 	const fs = "/root/work/posix-fs.wasm", d = "/tmp/w/pf";
-	await check("posix-fs: stat is what the guest's stat prints: files, a link, devices, a FIFO, modes, a 9p mount, proc", `set -e
-		mkdir ${d} && cd ${d} && echo data > f && chown 12:34 f && ln f hard && ln -s f l && mkfifo p && mkdir s && chmod 1777 s && cp f g && chmod 6711 g
+	await check("posix-fs: stat is what the guest's stat prints: files, a link, devices, a FIFO, a socket, modes, a 9p mount, proc", `set -e
+		mkdir ${d} && cd ${d} && echo data > f && chown 12:34 f && ln f hard && ln -s f l && mkfifo p && /root/work/sockclient sock unix - && mkdir s && chmod 1777 s && cp f g && chmod 6711 g
 		touch -d '2001-02-03 04:05:06' old
-		set -- f hard l p s g old / /etc/alpine-release /bin/busybox /dev/null /dev/console /proc/version /mnt/kw /mnt/kw/hello.wasm
+		set -- f hard l p sock s g old / /etc/alpine-release /bin/busybox /dev/null /dev/console /proc/version /mnt/kw /mnt/kw/hello.wasm
 		stat -c '%n %d %i %f %h %u %g %s %b %o %X %Y %Z' "$@" > ../pf.want; ${fs} stat "$@" > ../pf.got
-		diff ../pf.want ../pf.got; wc -l < ../pf.got; cd /; rm -r ${d}`, { stdout: "15\n", stderr: /^$/, code: 0 });
+		diff ../pf.want ../pf.got; wc -l < ../pf.got; cd /; rm -r ${d}`, { stdout: "16\n", stderr: /^$/, code: 0 });
+	await check("posix-fs: when a file was made, where its file system knows it (tmpfs, the overlay root, devtmpfs), else 0 (proc, devpts, 9p, erofs)",
+		`touch /tmp/w/born /root/born; ${fs} birth /tmp/w/born /root/born /dev/null /proc/version /dev/pts /mnt/kw/hello.wasm /etc/alpine-release | sed 's/ [1-9][0-9]*$/ known/'; rm /tmp/w/born /root/born`,
+		{ stdout: "/tmp/w/born known\n/root/born known\n/dev/null known\n/proc/version 0\n/dev/pts 0\n/mnt/kw/hello.wasm 0\n/etc/alpine-release 0\n", stderr: /^$/, code: 0 });
 	await check("posix-fs: paths from a descriptor, the preopen, the working directory and /; links", `set -e
 		mkdir -p ${d}/sub && cd ${d}/sub && echo x > f && ln -s f link && ln -s nowhere broken && ln -s loop loop && ln -s sub ../dirlink
 		KWWASI_CWD=cwd ${fs} paths; cd /; rm -r ${d}`, { stdout: "paths ok\n", stderr: /^$/, code: 0 });
@@ -815,6 +879,21 @@ async function ttyChecks() {
 	]) await check(`tty: ${what}`, `${pty(`${tty} ${mode}`)} | tail -n 1`, { stdout: `${mode} ok\n`, code: 0 });
 	await check("tty: a read with VTIME alone ends by itself", pty(`${tty} vtime`), { stdout: /^read ended after (2[5-9]\d|[3-9]\d\d|1\d\d\d) ms\nvtime ok\n$/, code: 0 });
 	await check("tty: the console", `${tty} line < /dev/console`, { stdout: "line ok\n", code: 0 });
+	// Speeds without a name: pt_getattr() gives PT_SPEED_OTHER, and what is set around them leaves them.
+	const other = "/root/work/pty baud";
+	await check("tty: a speed that has no name stays", pty(`for s in "12345 0" "12345 777"; do ${other} $s; ${tty} show | head -n 1; ${tty} set noflsh && ${other}; ${tty} set o9600 && ${other}; done`),
+		{ stdout: `speed ${0xffffffff} baud;\n12345 12345\n9600 12345\nspeed ${0xffffffff} baud;\n12345 777\n9600 777\n`, code: 0 });
+	// In a subshell, which is no session's leader: the port does not become a controlling terminal, hung up at its end.
+	await check("tty: a serial port: sizes of a byte, parity, stop bits; as stty has them",
+		`( ${tty} uart && ${tty} set cs7 parenb parodd cstopb && stty -a; ${tty} set cs5 -parodd -cstopb && stty -a; stty cs6 parodd; ${tty} show; ${tty} set cs7 cstopb; sleep 1 ) <> /dev/ttyACM0 2>/dev/null | grep -E 'parenb|parodd|^cs'`,
+		{ stdout: /^parenb parodd .*cs7 .* cstopb .*\nparenb -parodd .*cs5 .* -cstopb .*\nparenb\nparodd\ncs6\n$/, code: 0 });
+	const got = line.callsOf("open").at(-1)?.config;
+	if (got?.dataBits === 7 && got.parity === "odd" && got.stopBits === 2) console.log("ok   tty: ... and the other end of the line");
+	else {
+		failed++;
+		console.log(`FAIL tty: the other end of the line has ${JSON.stringify(got)}`);
+	}
+	await check("tty: what waits until the output is sent: it does, past a child's end; a caught signal", `( stty raw -echo; timeout -s KILL 60 ${jobs} drain ) <> /dev/ttyACM0`, { stdout: "drain ok\n", code: 0 });
 	await check("tty: no terminal is ENOTTY, no descriptor EBADF", `cd / && true | ${tty} notty | tail -n 1`, { stdout: "notty ok\n", code: 0 });
 	await check("tty: the window's size, as stty has it", pty(`${tty} size; stty rows 33 cols 99; ${tty} size; ${tty} size 50 132 800 600; stty size; ${tty} size`),
 		{ stdout: "24 80 0 0\n33 99 0 0\n50 132 800 600\n50 132\n50 132 800 600\n", code: 0 });
@@ -823,6 +902,7 @@ async function ttyChecks() {
 	await check("tty: ... of another session's terminal: ENOTTY", pty(`setsid ${tty} other > /tmp/w/other.out; cat /tmp/w/other.out`), { stdout: "other ok\n", code: 0 });
 	await check("tty: SIGWINCH for a size that this and another program sets", pty(`${jobs} winch`), { stdout: "winch ok\n", code: 0 });
 	await check("tty: job control: a job stopped, the terminal given and taken back", pty(`set -m; ${jobs} jobs; true`), { stdout: "jobs ok\n", code: 0 });
+	await check("tty: SIGTTIN caught ends a read from the background, SIGTTOU a write with tostop", `${pty(`set -m; ${jobs} background; true`)} | tail -n 1`, { stdout: "background ok\n", code: 0 });
 }
 
 /**

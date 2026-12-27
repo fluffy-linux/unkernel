@@ -910,6 +910,8 @@ class Link {
 		const serve = async () => {
 			let seen = 0;
 			for (;;) {
+				// Before the wait too: a stop() since the reply came (kwwasi killed right after it) woke nobody, and nothing will.
+				if (this.stopped) return;
 				const w = Atomics.waitAsync(ctl, CH_REQ, seen);
 				if (w.async) await w.value;
 				if (this.stopped) return;

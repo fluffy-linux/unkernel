@@ -21,7 +21,10 @@
  *   pt_flush() or pt_sendbreak() gets SIGTTOU, which stops it by default;
  *   once it goes on, so does the call. Where SIGTTOU is ignored the call is
  *   done, where it is caught (posix_proc_v0's pp_sigaction()) it is EINTR,
- *   and in an orphaned group EIO (pt_setpgrp(): ENOTTY).
+ *   and in an orphaned group EIO (pt_setpgrp(): ENOTTY). WASI's calls are
+ *   part of it: a write from the background is as these where the terminal
+ *   has PT_TOSTOP, else it is done; a read gets SIGTTIN in the same way, and
+ *   is EIO where that is ignored.
  * - A changed window size arrives as SIGWINCH (28 in wasi-libc's
  *   <signal.h>), ignored by default: catch it with posix_proc_v0's
  *   pp_sigaction(), then ask with pt_getwinsize().

@@ -10,6 +10,7 @@
 //                               a classic BPF filter of 64 instructions
 //   sockclient PROG realuid ARG run "PROG real ARG" with the real uid 1000 and
 //                               this one's effective uid (root's)
+//   sockclient PATH unix ARG    make the Unix socket PATH, and leave it there
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/filter.h>
@@ -51,6 +53,12 @@ int main(int argc, char **argv)
 		if (!setresuid(1000, -1, -1))
 			execl(argv[1], argv[1], "real", argv[3], NULL);
 		return 1;
+	}
+	if (!strcmp(argv[2], "unix")) {
+		struct sockaddr_un un = { .sun_family = AF_UNIX };
+
+		strncpy(un.sun_path, argv[1], sizeof(un.sun_path) - 1);
+		return bind(socket(AF_UNIX, SOCK_STREAM, 0), (struct sockaddr *)&un, sizeof(un)) != 0;
 	}
 	a.sin_port = htons(atoi(argv[1]));
 	if (!strcmp(argv[2], "udp")) {

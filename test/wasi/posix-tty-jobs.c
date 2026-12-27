@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The terminal module (posix-tty.h) with the process module's children and
-// signals (posix-proc.h): SIGWINCH and job control, one check per mode
+// signals (posix-proc.h): SIGWINCH, job control and what waits for output, one check per mode
 // (argv[1]), run and judged by test/wasi-binfmt.ts, on a terminal of
-// test/wasi/pty.c. posix-tty.c is without the process module.
+// test/wasi/pty.c, or for `drain` a serial port. posix-tty.c is without the process module.
 #include <errno.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #define _WASI_EMULATED_SIGNAL // its numbers only
 #include <signal.h>
@@ -120,11 +121,132 @@ static int do_jobs(void)
 	return done("jobs");
 }
 
+/* The line "x" as if typed, so that there is input; it is echoed. */
+static void type_line(void)
+{
+	printf("type x^J\n");
+	fflush(stdout);
+	want("typed", poll(&(struct pollfd){ .fd = 0, .events = POLLIN }, 1, 5000), 1);
+}
+static void interrupted(const char *what, ssize_t n, int sig)
+{
+	int e = errno;
+	uint64_t taken = 0;
+
+	want(what, n, -1);
+	want(what, e, EINTR);
+	want("sigtake", pp_sigtake(PP_SIG_ALL, &taken), 0);
+	want("taken", taken, PP_SIGBIT(sig));
+}
+
+/* A program in the background that reads the terminal, or writes to one with TOSTOP. */
+static int do_background(void)
+{
+	int32_t own = foreground(), pid = job("sleep 30");
+	struct pt_termios t0, t;
+	char c = 0;
+
+	want("getattr", pt_getattr(0, &t0), 0);
+	want("ignore SIGTTOU", pp_sigaction(SIGTTOU, PP_SIG_IGN), 0);
+	want("catch SIGTTIN", pp_sigaction(SIGTTIN, PP_SIG_CATCH), 0);
+	want("setpgrp to the job", pt_setpgrp(0, pid), 0);
+	for (int i = 0; i < 4; i++) { // without input, then with some
+		interrupted("read in the background", read(0, &c, 1), SIGTTIN);
+		if (i == 1)
+			type_line();
+	}
+	want("ignore SIGTTIN", pp_sigaction(SIGTTIN, PP_SIG_IGN), 0);
+	want("read, SIGTTIN ignored", read(0, &c, 1), -1);
+	want("read, SIGTTIN ignored", errno, EIO);
+	t = t0;
+	t.lflag |= PT_TOSTOP;
+	want("tostop", pt_setattr(0, PT_NOW, &t), 0);
+	want("catch SIGTTOU", pp_sigaction(SIGTTOU, PP_SIG_CATCH), 0);
+	for (int i = 0; i < 3; i++)
+		interrupted("write in the background", write(1, "nothing\n", 8), SIGTTOU);
+	want("ignore SIGTTOU", pp_sigaction(SIGTTOU, PP_SIG_IGN), 0);
+	want("write, SIGTTOU ignored", write(1, "", 0), 0);
+	want("setattr back", pt_setattr(0, PT_NOW, &t0), 0);
+	want("setpgrp back", pt_setpgrp(0, own), 0);
+	want("the input is still there", read(0, &c, 1), 1);
+	want("x", c, 'x');
+	want("kill", pp_kill(pid, SIGKILL), 0);
+	ends("the job", pid, PP_KILLED, SIGKILL);
+	return done("background");
+}
+
+/* sh -c CMD, in this group and with this stdin. */
+static int32_t helper(const char *cmd)
+{
+	const char *argv[] = { "sh", "-c", cmd, 0 };
+	int32_t pid = -1;
+
+	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .flags = PP_SPAWN_SEARCH }, &pid), 0);
+	return pid;
+}
+static int64_t now_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000ll + t.tv_nsec / 1000000;
+}
+
+/* A serial port whose output is stopped: what waits until it is sent does, and what ends that. */
+static int do_drain(void)
+{
+	static const char *const calls[] = { "drain", "sendbreak", "setattr, drain", "setattr, flush" };
+	struct pt_termios t;
+	uint64_t taken;
+
+	want("getattr", pt_getattr(0, &t), 0);
+	want("catch", pp_sigaction(SIGUSR1, PP_SIG_CATCH), 0);
+	for (int i = 0; i < 4; i++) {
+		int64_t at = now_ms();
+		int32_t off = helper("/root/work/pty flow off"), child, on, r;
+
+		ends("flow off", off, PP_EXITED, 0);
+		want("write", write(0, "x", 1), 1);
+		// Children that end meanwhile, whose SIGCHLD is not caught: nothing. A caught signal ends a drain, or is noted.
+		at = now_ms();
+		child = helper("sleep 0.2");
+		on = helper(i < 2 ? "sleep 0.6; exec /root/work/pty flow on" : "sleep 0.3; kill -USR1 $PPID; sleep 0.3; exec /root/work/pty flow on");
+		r = i == 0 ? pt_drain(0) : i == 1 ? pt_sendbreak(0, 0) : pt_setattr(0, i == 2 ? PT_DRAIN : PT_FLUSH, &t);
+		want(calls[i], r, 0);
+		want("... waited", now_ms() - at >= 550, 1);
+		ends("a child", child, PP_EXITED, 0);
+		ends("flow on", on, PP_EXITED, 0);
+		taken = 0;
+		want("sigtake", pp_sigtake(PP_SIG_ALL, &taken), 0);
+		want("taken", taken, i < 2 ? 0 : PP_SIGBIT(SIGUSR1));
+	}
+	for (int i = 0; i < 2; i++) {
+		int32_t off = helper("/root/work/pty flow off"), child;
+
+		ends("flow off", off, PP_EXITED, 0);
+		want("write", write(0, "x", 1), 1);
+		child = helper("while kill -USR1 $PPID; do sleep 0.1; done"); // one may come before the call
+		want(calls[i], i == 0 ? pt_drain(0) : pt_sendbreak(0, 0), EINTR);
+		want("kill", pp_kill(child, SIGKILL), 0);
+		struct pp_status st;
+		while (pp_wait(child, 0, &st) == EINTR)
+			;
+		taken = 0;
+		want("sigtake", pp_sigtake(PP_SIG_ALL, &taken), 0);
+		want("taken", taken, PP_SIGBIT(SIGUSR1));
+		ends("flow on", helper("/root/work/pty flow on"), PP_EXITED, 0);
+	}
+	want("drain", pt_drain(0), 0);
+	return done("drain");
+}
+
 int main(int argc, char **argv)
 {
 	const char *m = argc > 1 ? argv[1] : "";
 
 	if (!strcmp(m, "winch")) return do_winch();
 	if (!strcmp(m, "jobs")) return do_jobs();
+	if (!strcmp(m, "background")) return do_background();
+	if (!strcmp(m, "drain")) return do_drain();
 	return 2;
 }

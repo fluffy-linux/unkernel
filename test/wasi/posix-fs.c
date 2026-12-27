@@ -4,6 +4,7 @@
 // but WASI: one check per mode (argv[1]), run and judged by
 // test/wasi-binfmt.ts.
 //   posix-fs.wasm stat PATH...   what `stat -c "$FMT"` prints of each (the link itself)
+//   posix-fs.wasm birth PATH...  what `stat -c "%n %W"` prints of each
 //   posix-fs.wasm paths          started in /tmp/w/pf/sub, with the files the test made there
 //   posix-fs.wasm modes          as root, in /tmp/w/pf, a pipe on stdin
 //   posix-fs.wasm user           another user, with root's files in /tmp/w/pf
@@ -66,7 +67,7 @@ static int make(const char *path)
 	return fd;
 }
 
-static int do_stat(int n, char **paths)
+static int do_stat(int n, char **paths, int birth)
 {
 	for (int i = 0; i < n; i++) {
 		struct pf_stat st;
@@ -75,6 +76,10 @@ static int do_stat(int n, char **paths)
 		if (e) {
 			printf("%s: %s\n", paths[i], strerror(e));
 			return 1;
+		}
+		if (birth) {
+			printf("%s %lld\n", paths[i], st.birthtim / 1000000000);
+			continue;
 		}
 		printf("%s %llu %llu %x %llu %u %u %llu %llu %u %lld %lld %lld\n", paths[i], st.dev, st.ino, st.mode, st.nlink, st.uid, st.gid,
 			st.size, st.blocks, st.blksize, st.atim / 1000000000, st.mtim / 1000000000, st.ctim / 1000000000);
@@ -354,7 +359,9 @@ int main(int argc, char **argv)
 	const char *mode = argc > 1 ? argv[1] : "";
 
 	if (!strcmp(mode, "stat"))
-		return do_stat(argc - 2, argv + 2);
+		return do_stat(argc - 2, argv + 2, 0);
+	if (!strcmp(mode, "birth"))
+		return do_stat(argc - 2, argv + 2, 1);
 	if (!strcmp(mode, "paths"))
 		return do_paths();
 	if (!strcmp(mode, "modes"))

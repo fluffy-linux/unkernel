@@ -164,7 +164,9 @@
  *   only. Opening a FIFO does block in the kernel, as WASI's path_open does,
  *   and so do the terminal ioctls that wait until its output is sent
  *   (TCSBRK, TCSETSW, TCSETSF): a signal that kills ends them, one that is
- *   caught TCSBRK only, and a host that is gone is seen after them.
+ *   caught TCSBRK only, and a host that is gone is seen after them. A
+ *   pseudoterminal has nothing to wait for, a serial port whose output is
+ *   stopped has.
  * - File locks: no poll() reports a lock that became free, so one that
  *   waits is tried again, after 1 ms at first and every LOCK_NS (20 ms) in
  *   the end: it may come that late, and waiters are not served in order.
@@ -186,7 +188,9 @@
  *   a library that calls again after EINTR (Rust's read_exact()) goes on
  *   waiting, as on Linux, and does not spin; the bit stays until it is
  *   taken. Signals that come before that call end it together, a later one
- *   ends another. A program with an event loop, or a thread that waits for
+ *   ends another. SIGTTIN and SIGTTOU, caught, also end each read, write and
+ *   ioctl of a terminal that the kernel sent them for (from the background),
+ *   with EINTR every time (tty_signal()). A program with an event loop, or a thread that waits for
  *   signals, polls the descriptor R_SIGFD gives instead: an eventfd that is
  *   readable while a caught signal is not taken (sig_sync()). That holds for the program's own thread; other wasm
  *   threads are not interrupted. SIGCHLD always has a handler (for wait4),
@@ -773,12 +777,30 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 }
 
 /*
+ * Has a read or write of a terminal ended with EINTR for SIGTTIN or SIGTTOU,
+ * which the program catches? The kernel sends them for one from the
+ * background, and would again each time it is tried: so that EINTR is the
+ * program's. Any other EINTR is not, and the call is tried again.
+ */
+static int tty_signal(void)
+{
+	const uint64_t bits = 1ull << (SIGTTIN - 1) | 1ull << (SIGTTOU - 1);
+
+	if (!(sig_new & sig_pending & bits))
+		return 0;
+	sig_new &= ~bits; /* it has ended this call */
+	return 1;
+}
+
+/*
  * Before an operation that may block for long (a read or write of a
  * blocking pipe, tty or socket), wait until fd is ready (wait_fds()).
  * Returns 0 to go on with the operation, else the errno to answer. Or -1:
  * a read of a terminal that a program with one of the modules has in raw
  * mode with VMIN 0 (posix_tty_v0's setattr) has nothing after VTIME, which
- * poll() does not tell, and ends so.
+ * poll() does not tell, and ends so. Nor does poll() tell that such a
+ * program is in the background of its terminal, where a read is SIGTTIN (or
+ * EIO) at once, with input or without: a read of no bytes is that alone.
  */
 static int wait_ready(int fd, short events)
 {
@@ -789,8 +811,16 @@ static int wait_ready(int fd, short events)
 
 	if (fl < 0 || (fl & O_NONBLOCK))
 		return 0;
-	if (extended && events == POLLIN && !tcgetattr(fd, &t) && !(t.c_lflag & ICANON) && !t.c_cc[VMIN])
-		ns = t.c_cc[VTIME] * 100000000ll;
+	if (extended && events == POLLIN && !tcgetattr(fd, &t)) {
+		pid_t fg = tcgetpgrp(fd);
+
+		if (fg > 0 && fg != getpgrp())
+			while (read(fd, &t, 0) < 0)
+				if (errno != EINTR || tty_signal())
+					return errno;
+		if (!(t.c_lflag & ICANON) && !t.c_cc[VMIN])
+			ns = t.c_cc[VTIME] * 100000000ll;
+	}
 	k = wait_fds(p, 1, ns);
 	if (!k)
 		return -1;
@@ -1191,6 +1221,7 @@ static int resolve(int dirfd, const char *path, int creating)
 
 static int spawn_thread(uint32_t arg, int *tid);
 static int high(int fd, int at);
+static void mask_chld(int how);
 
 /*
  * R_SYSCALL's system calls (the top), by arm64 number. An argument is a
@@ -1857,6 +1888,17 @@ static int do_syscall(struct req *r, struct buf *out)
 			v[2] = 0;
 		break;
 	}
+	case SYS_ioctl: {
+		/* A child's end would end TCSBRK's wait with EINTR, for the handler that SIGCHLD always has, though the program does not catch it. */
+		int hold = v[1] == TCSBRK && !(sig_caught & 1ull << (SIGCHLD - 1));
+
+		if (hold)
+			mask_chld(SIG_BLOCK);
+		ret = raw(syscall(nr, v[0], v[1], v[2]));
+		if (hold)
+			mask_chld(SIG_UNBLOCK);
+		break;
+	}
 	case SYS_setsockopt:
 		/* The kernel would send from the request's buffer (rx) after this call, when it holds another request. */
 		if ((int)v[1] == SOL_SOCKET && (int)v[2] == SO_ZEROCOPY)
@@ -2191,8 +2233,8 @@ static int do_sigaction(uint32_t sig, uint32_t how)
 	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
 		return EINVAL;
 	bit = 1ull << (sig - 1);
-	/* The kernel sends it for a terminal's ioctl from the background, which would send it again for ever: EINTR, as POSIX has it. */
-	if (sig == SIGTTOU)
+	/* The kernel sends them for a terminal's read, write or ioctl from the background, which would send them again for ever: EINTR, as POSIX has it. */
+	if (sig == SIGTTIN || sig == SIGTTOU)
 		sa.sa_flags = 0;
 	if (sig == SIGCHLD) {
 		/* Its handler stays (wait4() needs it), so ignoring it, with children reaped by the kernel, cannot be had. */
@@ -2318,7 +2360,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		void *p = bspace(out, len);
 		do
 			n = op == R_PREAD ? pread(fd, p, len, off) : read(fd, p, len);
-		while (n < 0 && errno == EINTR);
+		while (n < 0 && errno == EINTR && !tty_signal());
 		out->len -= len - (n > 0 ? n : 0);
 		if (n < 0)
 			e = errno;
@@ -2339,7 +2381,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		do
 			n = op == R_PWRITE ? pwrite(fd, r->p, r->end - r->p, off) :
 				k == KIND_SOCK ? send(fd, r->p, r->end - r->p, MSG_NOSIGNAL) : write(fd, r->p, r->end - r->p);
-		while (n < 0 && errno == EINTR);
+		while (n < 0 && errno == EINTR && !tty_signal());
 		if (n < 0)
 			e = errno;
 		else

@@ -1264,8 +1264,11 @@ parts that are easy to get wrong.
     other bits, and its other `c_cc`, are not shown, and `setattr` reads
     them (TCGETS) to write them back: two requests, not atomic. A program
     can put a terminal in raw mode with it, so kwwasi ends a read with VMIN
-    0 itself (`wait_ready()`: poll() does not tell VTIME's end), and SIGTTOU
-    is caught without SA_RESTART (else a background ioctl never ends).
+    0 itself (`wait_ready()`: poll() does not tell VTIME's end), and SIGTTIN
+    and SIGTTOU are caught without SA_RESTART and end the call
+    (`tty_signal()`; else a background read, write or ioctl never ends).
+    A pty has no output to drain: the driver's serial port
+    (`FakeSerialBackend`) has, and keeps CS5 to CS8 and parity.
   - `unkernel_linux_v0` (`test/wasi/unkernel-linux.h`, `#linuxCalls()`; not
     `unkernel`, the module of the kernel's own host imports): `syscall`
     (arm64 numbers and structs; each argument a number, or an in, out or

@@ -118,8 +118,7 @@ Open:
   posix. No test in the tree does it, and other engines were not tried. A small
   request takes 15-24 µs there on the shared path, 25-36 µs as messages.
 - The process, file, terminal and Linux modules (js.md, WASI programs): no real
-  program has been built on them. The terminal one's waits for output
-  (`drain`) were tested only where there is nothing to wait for. The Linux one has no sendmmsg, recvmmsg or
+  program has been built on them. The Linux one has no sendmmsg, recvmmsg or
   epoll_pwait2, and a wait for a file lock polls.
 - The shared path's spin keeps the program's thread busy up to 200 µs per
   request it waits on; not measured on a phone or a host with few cores.

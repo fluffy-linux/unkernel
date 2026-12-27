@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The process module in a wasi-threads program: a thread blocked in wait()
+// The process module, and the file and terminal modules, in a wasi-threads
+// program, with a terminal on stdin: threads that ask for files and the
+// terminal's settings at once each get their own answers, a thread blocked in wait()
 // holds up no other, a signal is seen while threads run (it interrupts
 // the program's own thread only), and a thread's exec replaces them all. Built as threads.zig.
 const std = @import("std");
@@ -33,6 +35,14 @@ const posix = struct {
     extern "posix_proc_v0" fn sigaction(sig: u32, how: u32) i32;
     extern "posix_proc_v0" fn sigtake(mask: u64, taken: *u64) i32;
     extern "posix_proc_v0" fn sigfd(fd: *i32) i32;
+};
+const FileStat = extern struct { words: [12]u64 = @splat(0) };
+const Termios = extern struct { bytes: [36]u8 = @splat(0) };
+const files = struct {
+    extern "posix_fs_v0" fn stat(dirfd: i32, path: [*:0]const u8, flags: u32, st: *FileStat) i32;
+};
+const tty = struct {
+    extern "posix_tty_v0" fn getattr(fd: i32, t: *Termios) i32;
 };
 const wasi = std.os.wasi;
 const usr1 = 10;
@@ -83,11 +93,40 @@ fn execer() void {
     write("exec failed\n");
 }
 
+const paths = [_][*:0]const u8{ "/etc/hostname", "/bin/busybox", "/dev/null", "/tmp", "/none" };
+var first: [paths.len]FileStat = @splat(.{});
+var settings: Termios = .{};
+var going = std.atomic.Value(u32).init(0);
+var wrong = std.atomic.Value(u32).init(0);
+
+/// What the main thread was told alone, all threads are told at once.
+fn asker(own: usize) void {
+    _ = going.fetchAdd(1, .acq_rel);
+    while (going.load(.acquire) < paths.len) _ = wasi.sched_yield();
+    for (0..200) |i| {
+        var st: FileStat = .{};
+        var t: Termios = .{};
+        const none = own == paths.len - 1;
+        if (files.stat(-2, paths[own], 0, &st) != @as(i32, if (none) 44 else 0) or !std.meta.eql(st, first[own])) _ = wrong.fetchAdd(1, .acq_rel);
+        // One thread asks for a descriptor that is not open.
+        if (tty.getattr(if (none) 99 else 0, &t) != @as(i32, if (none) 8 else 0)) _ = wrong.fetchAdd(1, .acq_rel);
+        if (!none and !std.meta.eql(t, settings)) _ = wrong.fetchAdd(1, .acq_rel);
+        if (i % 16 == own) _ = wasi.sched_yield();
+    }
+}
+
 /// Page-aligned, as std.Thread needs (threads.zig).
-var stacks: [256 << 10]u8 align(64 << 10) = undefined;
+var stacks: [1 << 20]u8 align(64 << 10) = undefined;
 
 pub fn main() void {
     var fba = std.heap.FixedBufferAllocator.init(&stacks);
+    for (paths[0 .. paths.len - 1], first[0 .. paths.len - 1]) |p, *st| if (files.stat(-2, p, 0, st) != 0) return write("stat failed\n");
+    if (tty.getattr(0, &settings) != 0) return write("getattr failed\n");
+    var askers: [paths.len - 1]std.Thread = undefined;
+    for (&askers, 1..) |*a, own| a.* = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, asker, .{own}) catch return write("no asking thread\n");
+    asker(0);
+    for (askers) |a| a.join();
+    if (wrong.load(.acquire) != 0) return write("threads that asked at once got wrong answers\n");
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", "sleep 0.5; kill -USR1 $PPID; sleep 0.5; exit 5" };
     var info: [6]u32 = undefined;
     var known: u32 = 0;
