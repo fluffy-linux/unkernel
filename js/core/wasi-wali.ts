@@ -237,6 +237,8 @@ export async function prepareWali(bytes: Uint8Array, shared: boolean, opts: Wali
 	}
 	if (!names) return undefined;
 	const unwinds = UNWINDS.filter((n) => names.has(n)).map((n) => `${WALI_MODULE}.${n}`);
+	// Edited first: an optimizer that sees a table nobody else can call takes signal handlers for dead code.
+	bytes = editSections(bytes, shared);
 	if (opts.asyncify && unwinds.length && !hasExport(bytes, "asyncify_start_unwind")) {
 		try {
 			bytes = await opts.asyncify(bytes, unwinds);
@@ -244,7 +246,7 @@ export async function prepareWali(bytes: Uint8Array, shared: boolean, opts: Wali
 			log(`[wasi] wali: asyncify failed, no fork, setjmp or longjmp: ${(e as Error)?.message ?? e}`);
 		}
 	}
-	return editSections(bytes, shared);
+	return bytes;
 }
 
 function hasExport(b: Uint8Array, want: string): boolean {
