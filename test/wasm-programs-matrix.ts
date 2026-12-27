@@ -6,9 +6,9 @@
 //
 //   node test/wasm-programs-matrix.ts [--bench] [SUITE...]
 //   SUITE: programs (wasm-programs.ts), smp (wasm-programs-smp.ts), stress
-//     (wasm-programs-stress.ts), binfmt (wasi-binfmt.ts --direct), and with
-//     one CPU serve (wasm-programs-serve.ts) and binfmt-serve (wasi-binfmt.ts
-//     --serve); default all
+//     (wasm-programs-stress.ts), binfmt (wasi-binfmt.ts --direct), serve
+//     (wasm-programs-serve.ts), binfmt-serve (wasi-binfmt.ts --serve) and with
+//     several CPUs kill (wasm-programs-kill.ts); default all
 //   --bench      instead: what a call costs and what a file copies at in each
 //                mode, on the task's stack and through kwwasi
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
@@ -28,9 +28,10 @@ const suites: Record<string, string[]> = {
 	programs: ["test/wasm-programs.ts"], smp: ["test/wasm-programs-smp.ts"],
 	stress: ["--expose-gc", "test/wasm-programs-stress.ts"], binfmt: ["test/wasi-binfmt.ts", "--direct"],
 	serve: ["--expose-gc", "test/wasm-programs-serve.ts"], "binfmt-serve": ["test/wasi-binfmt.ts", "--serve"],
+	kill: ["--expose-gc", "test/wasm-programs-kill.ts"],
 };
 /** Whether a suite has anything to check with so many CPUs. */
-const fits = (suite: string, cpus: number) => suite === "smp" ? cpus > 1 : suite.endsWith("serve") ? cpus === 1 : true;
+const fits = (suite: string, cpus: number) => cpus > 1 || (suite !== "smp" && suite !== "kill");
 const table = (rows: string[][]) => rows.forEach((r) => console.log(`| ${r.join(" | ")} |`));
 const args = process.argv.slice(2);
 

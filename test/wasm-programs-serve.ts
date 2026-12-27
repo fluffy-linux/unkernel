@@ -2,14 +2,15 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // WebAssembly programs that run in a worker of the host while their guest
 // process does their system calls (KWWASI_RUN=serve; js/core/prog-serve.ts,
-// prog-worker.ts), on Alpine, with one CPU.
+// prog-worker.ts), on Alpine.
 // Builds kwwasi and the test programs in test/wasi/ with zig.
 //
 //   node [--expose-gc] test/wasm-programs-serve.ts [--worker] [--bench]
 //   --worker     the kernel in a worker, which starts the programs' (Node starts
 //                this again with test/wasi/threads.ts in every thread, to see them)
-//   --bench      instead: what a call costs, next to programs on their task's
+//   --bench      instead: what a call costs and what files copy at, next to programs on their task's
 //                stack and in kwwasi's workers, by turns in one guest
+//   UNKERNEL_TEST_CPUS=n ...   CPUs (default 1; with more, the SMP kernel)
 //   UNKERNEL_DIST=1 ...   the built package (pnpm build) instead of the sources
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
 //
@@ -19,7 +20,7 @@
 // tracer while a program waits in a call and while it computes, a terminal and
 // its job control, interrupted calls; every exit status; traps, a recursion
 // without end among them; a worker that dies; programs that cannot start,
-// which kwwasi takes; a call beside a process that computes; and that nothing is left
+// which kwwasi takes, and those that ask for more than WASI: refused; a call beside a process that computes; and that nothing is left
 // of any of them, on the host (threads, programs, file descriptors, with
 // --expose-gc memories) and in the guest (processes, memory).
 import assert from "node:assert/strict";
@@ -29,11 +30,12 @@ import { cpus as hostCpus, loadavg, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Pty } from "../js/node.ts";
+import { num } from "./wasi/attacks.ts";
 import { TRAP } from "./wasi/engines.ts";
 import { STARTED } from "./wasi/guest.ts";
 import { named, preload, Threads, type Thread } from "./wasi/threads.ts";
 
-const worker = process.argv.includes("--worker");
+const worker = process.argv.includes("--worker"), cpus = Number(process.env.UNKERNEL_TEST_CPUS) || 1;
 if (worker) preload();
 const { createKernel, nodeFs, serveWasiPrograms } = await import(process.env.UNKERNEL_DIST ? "unkernel" : "../js/node.ts") as typeof import("../js/node.ts");
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -54,11 +56,31 @@ writeFileSync(path.join(dir, "bad.wasm"), "not a module");
 // An empty _start, a memory, and a start function that does not end.
 writeFileSync(path.join(dir, "start.wasm"), Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 3, 2, 0, 0, 5, 3, 1, 0, 1,
 	7, 19, 2, 6, 95, 115, 116, 97, 114, 116, 0, 0, 6, 109, 101, 109, 111, 114, 121, 2, 0, 8, 1, 1, 10, 12, 2, 2, 0, 11, 7, 0, 3, 64, 12, 0, 11, 11]));
+/** What a program's worker has beside the program, and names near it: with more CPUs the shim's memory is the kernel's. */
+const OTHERS: [module: string, name: string, type: number[]][] = [
+	["hop", "memory", [2, 3, 1, 128, 128, 4]], ["hop", "memory", [2, 0, 1]], ["hop", "hop", [0, 0]], ["hop", "enter", [0, 0]], ["hop", "leave", [0, 0]], ["hop", "call", [3, 0x7f, 0]],
+	["prog", "memory", [2, 0, 1]], ["tramp", "table", [1, 0x70, 0, 1]], ["window", "pa", [3, 0x7f, 0]], ["args", "pa", [3, 0x7f, 0]], ["env", "table", [1, 0x70, 0, 1]],
+	["env", "memory", [2, 3, 1, 128, 128, 4]], ["env", "memory", [0, 0]], ["env", "tag", [4, 0, 0]], ["kw_prog", "constructor", [0, 0]], ["kw_prog", "memory", [2, 0, 1]],
+	["wasi_snapshot_preview1", "table", [1, 0x70, 0, 1]], ["wasi_snapshot_preview1", "memory", [2, 0, 1]], ["wasi_snapshot_preview1", "broken", [3, 0x7f, 1]],
+];
+const text = (s: string) => [s.length, ...Buffer.from(s)];
+/** Each imports one of those; _start is empty. */
+for (const [i, [module, name, type]] of OTHERS.entries()) {
+	const entry = [1, ...text(module), ...text(name), ...type], fn = type[0] === 0 ? 1 : 0, memory = type[0] === 2 ? [] : [5, 3, 1, 0, 1];
+	writeFileSync(path.join(dir, `other${i}.wasm`), Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 2, entry.length, ...entry, 3, 2, 1, 0, ...memory,
+		7, 19, 2, ...text("_start"), 0, fn, ...text("memory"), 2, 0, 10, 4, 1, 2, 0, 11]));
+}
+/** Its imported memory of 1 page, and 2 more grown: exits with 100 if those are its whole memory, and zero. */
+const own = [1, 1, 0x7f, ...num(2), 0x40, 0, 0x1a, 0x03, 0x40, 0x20, 0, 0x28, 2, 0, 0x04, 0x40, ...num(1), 0x10, 0, 0x0b,
+	0x20, 0, ...num(4), 0x6a, 0x22, 0, ...num(3 << 16), 0x49, 0x0d, 0, 0x0b, 0x3f, 0, ...num(97), 0x6a, 0x10, 0, 0x0b];
+writeFileSync(path.join(dir, "own.wasm"), Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, 8, 2, 96, 0, 0, 96, 1, 127, 0,
+	2, 51, 2, ...text("env"), ...text("memory"), 2, 1, 1, 3, ...text("wasi_snapshot_preview1"), ...text("proc_exit"), 0, 1, 3, 2, 1, 0, 7, 10, 1, ...text("_start"), 0, 1,
+	10, own.length + 2, 1, own.length, ...own]));
 
 const all = new Threads(worker), threads = all.live;
 const hostLog: string[] = [];
 const vm = await createKernel({
-	kernel, distro, worker, log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } },
+	kernel, distro, worker, cpus, log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } },
 });
 let wasi = serveWasiPrograms(vm.vsock!);
 let failed = 0;
@@ -358,8 +380,12 @@ async function unfit() {
 	await check("a program that cannot be instantiated: kwwasi's worker runs it", "for i in $(seq 20); do KWWASI_RUN=serve $W/kwwasi $W/mistyped.wasm mistyped.wasm < /dev/null || echo $?; done", { stdout: "ready\n".repeat(20) });
 	report("... 20 of them, one after another, in two threads", wasi.stats.started - wasi0 === 20 && all.started - before <= 2 ? undefined : `${wasi.stats.started - wasi0} programs, ${all.started - before} threads`);
 	await check("... and with serve-only: an error", "S mistyped.wasm < /dev/null", { stdout: "", stderr: /^kwwasi: \/root\/w\/mistyped\.wasm: Exec format error\n$/, code: 126 });
-	report("... the host's log says why", hostLog.filter((m) => /cannot instantiate the program: .*sched_yield/.test(m)).length === 21 ? undefined : hostLog.slice(-3).join("\n"));
+	const reasons = () => hostLog.filter((m) => /cannot instantiate the program: .*sched_yield/.test(m)).length;
+	await settles("... the host's log says why", () => reasons() === 21, reasons);
 	await check("killed while it still starts", "S start.wasm & p=$!; sleep 0.3; kill -STOP $p; sleep 0.05; kill -CONT $p; sleep 0.05; kill -9 $p; " + ENDED, { stdout: "137\n" });
+	await check("a program that imports what else its worker has, the kernel's memory for one: refused", `for i in $(seq 0 ${OTHERS.length - 1}); do (S other$i.wasm) 2>&1; echo $?; done`,
+		{ stdout: OTHERS.map((_, i) => `kwwasi: /root/w/other${i}.wasm: Exec format error\n126\n`).join("") });
+	await check("a memory that it imports is its own", "S own.wasm", { code: 100 });
 	const wasi1 = wasi.stats.started;
 	await check("70 at a time: kwwasi's workers take those beyond 64", "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; w=; for i in $(seq 70); do KWWASI_RUN=serve $W/kwwasi $W/calls.wasm calls.wasm copy 1 < /tmp/p > /tmp/o.$i & w=\"$w $!\"; done; " +
 		"sleep 3; head -c 7000 /dev/zero | tr '\\0' x >&5; n=0; until [ $(cat /tmp/o.* | wc -c) = 7000 ] || [ $n = 100 ]; do n=$((n+1)); sleep 0.1; done; cat /tmp/o.* | wc -c; kill -9 $w; wait; rm /tmp/o.*", { stdout: "7000\n" });
@@ -421,7 +447,7 @@ async function many() {
 
 async function bench() {
 	const load = () => loadavg().map((l) => l.toFixed(1)).join(" ");
-	console.log(`${new Date().toISOString().slice(0, 10)}, ${hostCpus()[0]?.model.trim()}, Node ${process.version}, the kernel ${worker ? "in a worker" : "inline"}, load ${load()}; best of 7`);
+	console.log(`${new Date().toISOString().slice(0, 10)}, ${hostCpus()[0]?.model.trim()}, Node ${process.version}, the kernel ${worker ? "in a worker" : "inline"} on ${cpus} CPU${cpus > 1 ? "s" : ""}, load ${load()}; best of 7`);
 	const runs = [["direct-only", 100000, "on its task's stack"], ["serve-only", 10000, "in a worker, served by its task"], ["worker", 3000, "in a worker, through kwwasi"]] as const;
 	const calls: [string, (n: number) => string][] = [["stat()", (n) => `stat ${n} /etc/hostname`], ["pread() of 16 bytes", (n) => `pread ${n} /etc/hostname`], ["write() of 1 byte", (n) => `write ${n} > /dev/null`]];
 	for (const [name, args] of calls) {
@@ -432,6 +458,16 @@ async function bench() {
 			best[i]![j] = Math.min(best[i]![j]!, performance.now() - t);
 		}
 		console.log(`${name}: ${runs.map(([, few, what], i) => `${((best[i]![1]! - best[i]![0]!) * 1000 / (4 * few)).toFixed(2)} us ${what}`).join(", ")}`);
+	}
+	await sh("mkdir -p /tmp/b; mount -t tmpfs b /tmp/b");
+	for (const size of [65536, 1 << 20, 4 << 20]) {
+		const best = runs.map(() => [0, 0]);
+		for (let round = 0; round < 3; round++) for (const [i, [run]] of runs.entries()) {
+			const r = await sh(`KWWASI_RUN=${run} exec $W/kwwasi $W/calls.wasm calls.wasm rate ${size} /tmp/b/f`), rate = /(\d+) MB\/s reading, (\d+) MB\/s/.exec(r.stdout);
+			if (!rate) throw new Error(`${run} ${size}: ${r.exitCode} ${r.stderr}`);
+			for (const j of [0, 1]) best[i]![j] = Math.max(best[i]![j]!, Number(rate[j + 1]));
+		}
+		console.log(`${size >> 10} KiB, tmpfs, MB/s read and written: ${runs.map(([, , what], i) => `${best[i]!.join(", ")} ${what}`).join("; ")}`);
 	}
 	console.log(`load at the end ${load()}`);
 	await vm.stop();
