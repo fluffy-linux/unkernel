@@ -31,7 +31,7 @@
 
 import { compilePreemptible, ENTRY_EXPORT, REFUEL_EXPORT } from "./prog-preempt.ts";
 import { progEnterWasm, progFuelWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
-import { type Compiled, ModuleCache } from "./wasi-exec.ts";
+import { type Compiled, importedMemory, ModuleCache } from "./wasi-exec.ts";
 import { endedBy, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-program.ts";
 import { yieldToEventLoop } from "./wasi.ts";
 
@@ -43,6 +43,8 @@ const ARGS_HEADER = 32, SCRATCH_MIN = 65536;
 const IDENTITY = 40, MORE = 1, LAST_SAME = 2;
 /** At most this much of a trap's message, name included (bytes). */
 const MESSAGE_MAX = 4096;
+/** At most this much of modules that the guest sent and that are not compiled yet: any user can send them (bytes). */
+const PENDING_MAX = 128 << 20;
 
 /** A task's wasm stack in this thread, from its start to its end (Kernel.stacks, runCpu()). */
 export interface TaskStack {
@@ -64,7 +66,9 @@ interface Running {
 }
 
 interface Loaded {
+	/** What came of the module, until it is compiled, and its size. */
 	chunks: Uint8Array<ArrayBuffer>[];
+	bytes: number;
 	/** Every chunk came, or none is needed. */
 	sent?: boolean;
 	compiled?: Compiled;
@@ -302,6 +306,27 @@ export class ProgRunner {
 	}
 }
 
+/** Why a program cannot have an import here (kwwasi's worker may have it), or undefined. */
+function foreign({ module, name, kind }: WebAssembly.ModuleImportDescriptor): string | undefined {
+	const known = kind === "function" ? WASI_MODULES.includes(module) || (module === "kw_prog" && name === "poll")
+		: kind === "memory" && module === WASI_MEMORY.module && name === WASI_MEMORY.name;
+	return known ? undefined : `it imports ${module}.${name}`;
+}
+
+const unfitMemory = (memory: Compiled["memory"]): string | undefined =>
+	memory?.memory64 ? "a 64-bit memory" : memory?.shared ? "a shared memory" : undefined;
+
+/** Why a module cannot run here, as far as its first bytes tell: before it is all taken from the guest and compiled. */
+function unfitStart(bytes: Uint8Array): string | undefined {
+	let why: string | undefined;
+	try {
+		const memory = importedMemory(bytes, (i) => (why ??= foreign(i)));
+		return why ?? unfitMemory(memory);
+	} catch {
+		return why; // they end within the imports
+	}
+}
+
 export interface ProgHostOptions extends ProgRunnerOptions {
 	enabled: boolean | undefined;
 	/** The kernel has a 32-bit memory, which the shim is made for. */
@@ -320,12 +345,12 @@ export class ProgHost {
 	#runner: ProgRunner;
 	#progs = new Map<number, Loaded>();
 	#counts = { cached: 0 };
-	/** As kwwasi's (WasiExecOptions.moduleCache). */
-	#cache = new ModuleCache(16, 512 << 20, this.#counts, compileProgram);
-	/** The key in #cache for a file's identity (as ModuleCache.acquire(), but lookup() must answer at once). */
-	#known = new Map<string, string>();
-	/** Files (identities) whose module imports what is not here, or is no command (#unfit()): refused at the first chunk, not sent at each start. */
-	#refused = new Set<string>();
+	/** Compiled code takes several times its module's size. */
+	#cache = new ModuleCache(16, 128 << 20, this.#counts, compileProgram);
+	/** The compilations, one after another: each needs several times its module's size meanwhile. */
+	#queue = Promise.resolve();
+	/** Bytes of modules not compiled yet (PENDING_MAX). */
+	#pending = 0;
 	#received = 0;
 
 	constructor(opts: ProgHostOptions) {
@@ -356,7 +381,10 @@ export class ProgHost {
 			wasm_prog_compile: (id: number, ptr: bigint, len: bigint, more: number): number => this.#compile(id, Number(ptr), Number(len), more),
 			wasm_prog_status: (id: number): number => this.#progs.get(id)?.status ?? ENOENT,
 			wasm_prog_send: (id: number, cpu: number): number => this.#send(id, cpu),
-			wasm_prog_free: (id: number): void => void this.#progs.delete(id),
+			wasm_prog_free: (id: number): void => {
+				this.#pending -= this.#progs.get(id)?.bytes ?? 0;
+				this.#progs.delete(id);
+			},
 			...this.#runner.imports(),
 		};
 	}
@@ -390,15 +418,14 @@ export class ProgHost {
 
 	#program(id: number): Loaded {
 		let p = this.#progs.get(id);
-		if (!p) this.#progs.set(id, (p = { chunks: [], status: EINPROGRESS }));
+		if (!p) this.#progs.set(id, (p = { chunks: [], bytes: 0, status: EINPROGRESS }));
 		return p;
 	}
 
 	#lookup(id: number, ptr: number): number {
 		const p = this.#program(id);
 		p.identity = new Uint8Array(this.#opts.memory().buffer, ptr, IDENTITY).join();
-		const key = this.#known.get(p.identity);
-		p.compiled = key === undefined ? undefined : this.#cache.compiled(key);
+		p.compiled = this.#cache.lookup(p.identity);
 		if (!p.compiled) return ENOENT;
 		p.sent = true;
 		p.status = 0;
@@ -409,45 +436,59 @@ export class ProgHost {
 		if (!this.enabled) return ENOEXEC; // a snapshot of a guest that was offered the device
 		const p = this.#program(id);
 		if (p.sent) return EINVAL;
-		if (p.identity !== undefined && this.#refused.has(p.identity)) return ENOEXEC;
-		p.chunks.push(new Uint8Array(this.#opts.memory().buffer, ptr, len).slice());
+		const bytes = new Uint8Array(this.#opts.memory().buffer, ptr, len).slice();
+		const unfit = p.bytes ? undefined : unfitStart(bytes);
+		if (unfit) {
+			this.#refuse(p, unfit);
+			return ENOEXEC;
+		}
+		if (this.#pending + len > PENDING_MAX) return ENOMEM;
+		this.#pending += len;
+		p.bytes += len;
+		p.chunks.push(bytes);
 		if (more === MORE) return 0;
 		p.sent = true;
 		this.#received++;
-		const chunks = p.chunks;
-		p.chunks = [];
-		const compile = async (): Promise<void> => {
-			const { key, module } = await this.#cache.compile(new Uint8Array(await new Blob(chunks).arrayBuffer()));
-			const compiled = await module;
-			const unfit = this.#unfit(compiled);
-			if (unfit) {
-				if (more === LAST_SAME && p.identity !== undefined) this.#refused.add(p.identity);
-				if (this.#refused.size > ModuleCache.ID_LIMIT) this.#refused.delete(this.#refused.values().next().value!);
-				throw new Error(unfit);
+		this.#queue = this.#queue.then(async () => {
+			if (this.#progs.get(id) !== p) return; // freed meanwhile, and its bytes with it
+			const { bytes } = p;
+			p.bytes = 0; // no longer wasm_prog_free()'s to count
+			try {
+				await this.#build(p, bytes, more === LAST_SAME);
+			} catch (e) {
+				this.#refuse(p, (e as Error)?.message ?? e);
 			}
-			p.compiled = compiled;
-			p.status = 0;
-			if (more !== LAST_SAME || p.identity === undefined) return;
-			this.#known.delete(p.identity);
-			this.#known.set(p.identity, key);
-			if (this.#known.size > ModuleCache.ID_LIMIT) this.#known.delete(this.#known.keys().next().value!);
-		};
-		compile().catch((e: unknown) => {
-			p.status = ENOEXEC;
-			this.#opts.log(`[prog] not a program for a task's stack: ${(e as Error)?.message ?? e}`);
-		}).then(() => this.#opts.raise());
+			this.#pending -= bytes;
+			this.#opts.raise();
+		});
 		return 0;
+	}
+
+	#refuse(p: Loaded, why: unknown): void {
+		p.status = ENOEXEC;
+		this.#opts.log(`[prog] not a program for a task's stack: ${why}`);
+	}
+
+	/** Compile what came for `p`, `size` bytes; `same`: they are its identity's. */
+	async #build(p: Loaded, size: number, same: boolean): Promise<void> {
+		const bytes = new Uint8Array(size);
+		let at = 0;
+		for (const chunk of p.chunks.splice(0)) {
+			bytes.set(chunk, at);
+			at += chunk.length;
+		}
+		const { key, module } = await this.#cache.compile(bytes);
+		const compiled = await module, unfit = this.#unfit(compiled);
+		if (unfit) throw new Error(unfit);
+		p.compiled = compiled;
+		p.status = 0;
+		if (same && p.identity !== undefined) this.#cache.remember(p.identity, key);
 	}
 
 	/** Why a module cannot run here (it may as one of kwwasi's), or undefined. */
 	#unfit({ module, memory }: Compiled): string | undefined {
-		if (memory?.memory64) return "a 64-bit memory";
-		if (memory?.shared) return "a shared memory";
-		for (const i of WebAssembly.Module.imports(module)) {
-			const known = i.kind === "function" ? WASI_MODULES.includes(i.module) || (i.module === "kw_prog" && i.name === "poll")
-				: i.kind === "memory" && memory && i.module === WASI_MEMORY.module && i.name === WASI_MEMORY.name;
-			if (!known) return `it imports ${i.module}.${i.name}`;
-		}
+		const why = unfitMemory(memory) ?? WebAssembly.Module.imports(module).map(foreign).find(Boolean);
+		if (why) return why;
 		const exports = WebAssembly.Module.exports(module);
 		if (!exports.some((e) => e.name === "_start" && e.kind === "function")) return "no _start export (not a WASI command)";
 		if (!memory && !exports.some((e) => e.name === "memory" && e.kind === "memory")) return "it exports no memory";

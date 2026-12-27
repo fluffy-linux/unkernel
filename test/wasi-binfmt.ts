@@ -927,12 +927,11 @@ async function moduleChecks() {
 		console.log(`FAIL a copy compiled again: ${cached} modules kept before, ${await kept()} after`);
 	}
 	if (direct) {
-		// Refused for its imports, a file is not taken from the guest again.
+		// What imports more than WASI is refused at its first chunk.
 		const run = "/root/work/linux.wasm info";
-		await sh(run);
 		const before = (await progStats()).received;
 		const r = await sh(`${run} && ${run}`), again = (await progStats()).received - before;
-		if (r.exitCode === 0 && !again) console.log("ok   a module that cannot run on its task's stack is refused by its file the next time");
+		if (r.exitCode === 0 && !again) console.log("ok   a module that cannot run on its task's stack is refused by its imports, before all of it is sent");
 		else {
 			failed++;
 			console.log(`FAIL a refused module: exit ${r.exitCode}, received ${again} more`);

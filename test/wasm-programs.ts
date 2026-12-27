@@ -28,6 +28,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WASI } from "node:wasi";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance } from "../js/node.ts";
+import { ProgHost } from "../js/core/prog.ts";
 import { TRAP, v8 } from "./wasi/engines.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -103,7 +104,26 @@ const HELLO = "argv[0]=/root/w/hello.wasm\nargv[1]=again\nKW_GREETING=(unset)\ng
 /** The kernel is well and runs another program. */
 const healthy = (after: string) => check(`a program runs after ${after}`, "$P $W/hello.wasm again", { stdout: HELLO, code: 42 });
 
+/** What the kernel sends the host is bounded: modules not compiled yet, and it takes more once they are freed. */
+function pendingCheck() {
+	const chunk = 8 << 20, memory = { buffer: new ArrayBuffer(chunk) } as WebAssembly.Memory;
+	const host = new ProgHost({ memory: () => memory, log: () => {}, enabled: true, supported: () => true, raise: () => {}, send: () => false, others: () => [] });
+	const { wasm_prog_compile: send, wasm_prog_free: free } = host.imports() as Record<string, (...a: unknown[]) => number>;
+	let taken = 0;
+	while (taken < 100 && !send!(1 + taken % 4, 0n, BigInt(chunk), 1)) taken++;
+	const full = send!(5, 0n, BigInt(chunk), 1);
+	for (let id = 1; id <= 5; id++) free!(id);
+	const after = send!(6, 0n, BigInt(chunk), 1);
+	assert.deepEqual([taken, full, after], [16, -12, 0]);
+}
+
 try {
+	try {
+		pendingCheck();
+		pass("at most 128 MiB of modules wait for their compilation");
+	} catch (e) {
+		fail("at most 128 MiB of modules wait for their compilation", e);
+	}
 	await check("setup", "cp -r /mnt/kw /root/w && ls /dev/kwprog", { stdout: "/dev/kwprog\n" });
 	await check("argv, env, exit status", "KW_GREETING=hola $P $W/hello.wasm one 'two words'",
 		{ stdout: "argv[0]=/root/w/hello.wasm\nargv[1]=one\nargv[2]=two words\nKW_GREETING=hola\ngetcwd=/\n", code: 43 });

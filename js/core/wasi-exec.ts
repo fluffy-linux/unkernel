@@ -344,11 +344,13 @@ interface MemoryImport {
 /**
  * The memory a module imports as env.memory (WASI_MEMORY), from its import
  * section: undefined when it imports none (but a 64-bit memory of its own is
- * reported, as `own`). Only needs to be right for a
- * module that compiles.
+ * reported, as `own`). `each` is told of every import on the way. Only
+ * needs to be right for a module that compiles. Of a module's first bytes
+ * it may throw, or return undefined, for what they leave out.
+ * @internal
  */
-function importedMemory(b: Uint8Array): MemoryImport | undefined {
-	let at = 8;
+export function importedMemory(b: Uint8Array, each?: (i: WebAssembly.ModuleImportDescriptor) => void): MemoryImport | undefined {
+	let at = 8, found: MemoryImport | undefined;
 	const byte = () => {
 		if (at >= b.length) throw new RangeError("truncated module");
 		return b[at++]!;
@@ -375,7 +377,7 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
 	while (at < b.length) {
 		const id = byte(), size = leb(), end = at + size;
 		// The import section (2) comes after the custom (0) and type (1) sections only; the memory section is 5.
-		if (id > 5) return undefined;
+		if (id > 5 || found) return found;
 		if (id === 5) {
 			// A memory of its own: only whether it is 64-bit (wasm64) matters, which no WASI preview 1 host runs.
 			if (leb() > 0 && byte() & 4) return { initial: 0, shared: false, memory64: true, own: true };
@@ -384,13 +386,14 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
 		if (id === 2) {
 			for (let n = leb(); n > 0; n--) {
 				const mod = name(), field = name(), kind = byte();
+				if (kind < IMPORT_KINDS.length) each?.({ module: mod, name: field, kind: IMPORT_KINDS[kind]! });
 				if (kind === 0) {
 					leb(); // a function: its type
 				} else if (kind === 1 || kind === 2) {
 					if (kind === 1) valtype(); // a table: its element type, then limits
 					const flags = byte(), initial = leb(), maximum = flags & 1 ? leb() : undefined;
 					if (kind === 2 && mod === WASI_MEMORY.module && field === WASI_MEMORY.name)
-						return { initial, maximum, shared: (flags & 2) !== 0, memory64: (flags & 4) !== 0 };
+						found ??= { initial, maximum, shared: (flags & 2) !== 0, memory64: (flags & 4) !== 0 };
 				} else if (kind === 3) {
 					valtype(); // a global: its type and mutability
 					byte();
@@ -404,8 +407,9 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
 		}
 		at = end;
 	}
-	return undefined;
+	return found;
 }
+const IMPORT_KINDS: WebAssembly.ImportExportKind[] = ["function", "table", "memory", "global", "tag" as WebAssembly.ImportExportKind];
 
 /**
  * Compiled modules, by the SHA-256 of their bytes (a counter where there is
@@ -423,7 +427,7 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
 export class ModuleCache {
 	#modules = new Map<string, { module: Promise<Compiled>; bytes: number; compiled?: Compiled }>();
 	#bytes = 0;
-	#ids = new Map<string, Promise<string | undefined>>();
+	#ids = new Map<string, Promise<string | undefined> | string>();
 	#count: number;
 	#limit: number;
 	#stats: Pick<WasiExecStats, "cached">;
@@ -483,9 +487,17 @@ export class ModuleCache {
 		return e;
 	}
 
-	/** compile()'s module `key`, if it is still here and done. */
-	compiled(key: string): Compiled | undefined {
-		return this.#touch(key)?.compiled;
+	/** acquire() for a caller that cannot wait (prog.ts): the module of the bytes that remember() named, if it is still here. */
+	lookup(id: string): Compiled | undefined {
+		const key = this.#ids.get(id);
+		return typeof key === "string" ? this.#touch(key)?.compiled : undefined;
+	}
+
+	/** The bytes of identity `id` are compile()'s `key`. */
+	remember(id: string, key: string): void {
+		this.#ids.delete(id);
+		this.#ids.set(id, key);
+		while (this.#ids.size > ModuleCache.ID_LIMIT) this.#ids.delete(this.#ids.keys().next().value!);
 	}
 
 	/** Compile `bytes`, or share the module compiled from the same bytes. */
