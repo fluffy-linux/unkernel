@@ -58,6 +58,10 @@ CPU where the task sleeps, which is free to move. That thread may outlive
 the program, so the pages are freed only after the host said that it does
 not use them any more (wasm_prog_end()).
 
+In a machine restored from a snapshot those threads are gone. A restore
+notifier marks their programs lost, and KWPROG_IOC_SERVE returns to the
+process, with ESTALE, or with ENOENT if no call was done yet.
+
 Without a host that offers it nothing is registered.
 ---
  .../userspace-api/ioctl/ioctl-number.rst      |    1 +
@@ -69,14 +73,14 @@ Without a host that offers it nothing is registered.
  arch/wasm/include/asm/tlbflush.h              |    3 +
  arch/wasm/kernel/Makefile                     |    1 +
  arch/wasm/kernel/entry.S                      |   26 +
- arch/wasm/kernel/kwprog.c                     | 1413 +++++++++++++++++
+ arch/wasm/kernel/kwprog.c                     | 1455 +++++++++++++++++
  arch/wasm/kernel/park.c                       |   40 +-
  arch/wasm/kernel/process.c                    |   25 +-
  arch/wasm/kernel/traps.c                      |   74 +-
  arch/wasm/mm/tlb.c                            |   36 +-
- include/uapi/linux/kwprog.h                   |   94 ++
+ include/uapi/linux/kwprog.h                   |   96 ++
  kernel/sched/core.c                           |    5 +-
- 16 files changed, 1792 insertions(+), 32 deletions(-)
+ 16 files changed, 1836 insertions(+), 32 deletions(-)
  create mode 100644 arch/wasm/include/asm/kwprog.h
  create mode 100644 arch/wasm/kernel/kwprog.c
  create mode 100644 include/uapi/linux/kwprog.h
@@ -321,7 +325,7 @@ diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -0,0 +1,1413 @@
+@@ -0,0 +1,1455 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwprog: WebAssembly programs on their task's own stack.
@@ -395,7 +399,9 @@ new file mode 100644
 + * calls kw_prog_serve() instead of kw_run(). All of its state is in its pt_regs
 + * and in struct kw_prog, so that it handles signals, stops and parks between
 + * two steps as any task does. The program computes beside the guest, and needs
-+ * no poll; a stopped task's goes on until its next call. What a tracer can do
++ * no poll; a stopped or parked task's goes on until its next call. In a machine
++ * restored from a snapshot there is no worker for it: it is lost, and its
++ * process goes on in its arm64 code, which is told so by the ioctl. What a tracer can do
 + * to the task is as above: an execve() ends it.
 + *  - UP: the kernel's memory is not shared. Calls come through a small shared
 + *    memory of the host's, with a copy of the window: wasm_prog_take() also
@@ -438,10 +444,12 @@ new file mode 100644
 +#include <linux/irq-entry-common.h>
 +#include <linux/kref.h>
 +#include <linux/ktime.h>
++#include <linux/kw_park.h>
 +#include <linux/miscdevice.h>
 +#include <linux/mm.h>
 +#include <linux/mman.h>
 +#include <linux/mutex.h>
++#include <linux/notifier.h>
 +#include <linux/sched/signal.h>
 +#include <linux/sched/task.h>
 +#include <linux/sizes.h>
@@ -636,6 +644,7 @@ new file mode 100644
 +	bool plain;		/* KWPROG_LOAD_SERVE */
 +	/* KWPROG_IOC_SERVE */
 +	bool begun;		/* the first step was made */
++	bool lost;		/* its host was that of the machine before a restore */
 +	enum kw_prog_phase phase;
 +	struct task_struct *task;	/* that serves it, from the first step on */
 +	int state;		/* what the task last knew of the program: KW_PROG_* */
@@ -1124,6 +1133,11 @@ new file mode 100644
 +		p->pc = regs->user.pc;
 +		p->task = current;
 +		memcpy(p->regs, &regs->user.x[1], sizeof(p->regs));
++		/* None of its calls was done: the ioctl fails, with nothing changed. */
++		if (unlikely(p->lost)) {
++			kw_prog_leave_serving(regs, p, -ENOENT);
++			return;
++		}
 +		/* As in kw_prog_run(): not in the ioctl. */
 +		local_irq_enable();
 +		close_cloexec_files(current->files);
@@ -1136,6 +1150,11 @@ new file mode 100644
 +	if (unlikely(regs->user.pc != p->pc))
 +		kw_prog_kill(regs, SIGKILL);
 +
++	/* A call that starts over as well: nobody waits for its answer. */
++	if (unlikely(p->lost)) {
++		kw_prog_leave_serving(regs, p, -ESTALE);
++		return;
++	}
 +	/* A call that starts over, or one that was not begun: nobody wants it. */
 +	p->state = kw_prog_ready(p);
 +	if (unlikely(p->state == KW_PROG_DIED)) {
@@ -1203,6 +1222,28 @@ new file mode 100644
 +	spin_unlock(&kw_prog_serving_lock);
 +	return IRQ_HANDLED;
 +}
++
++/*
++ * After a restore, before any task runs: the programs in threads of the host's
++ * stayed with the old host. Every task that serves one is parked, or on its way
++ * into its first step, and finds this when it goes on. A module that was loaded
++ * only is not there for this host's wasm_prog_start() either. What the pages
++ * hold, perhaps saved in the middle of a worker's copy, nobody looks at again.
++ */
++static int kw_prog_restored(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct kw_prog *p;
++
++	spin_lock_irq(&kw_prog_serving_lock);
++	list_for_each_entry(p, &kw_prog_serving_list, serving)
++		p->lost = true;
++	spin_unlock_irq(&kw_prog_serving_lock);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block kw_prog_restore_nb = {
++	.notifier_call = kw_prog_restored,
++};
 +
 +static int kw_prog_serve_init(void)
 +{
@@ -1560,6 +1601,10 @@ new file mode 100644
 +		list_add_tail(&p->serving, &kw_prog_serving_list);
 +		spin_unlock_irq(&kw_prog_serving_lock);
 +	}
++	if (p->lost) {
++		kw_prog_end(p);
++		return -ENOENT;		/* as if it had been loaded only */
++	}
 +	err = kw_prog_sleep(p);
 +	if (err)
 +		return err;
@@ -1725,6 +1770,7 @@ new file mode 100644
 +	err = misc_register(&kw_prog_misc);
 +	if (err)
 +		goto err_call_irq;
++	kw_park_register_restore_notifier(&kw_prog_restore_nb);
 +	pr_info("kwprog: WebAssembly programs on their task's stack, /dev/kwprog\n");
 +	return 0;
 +
@@ -2087,7 +2133,7 @@ diff --git a/include/uapi/linux/kwprog.h b/include/uapi/linux/kwprog.h
 new file mode 100644
 --- /dev/null
 +++ b/include/uapi/linux/kwprog.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,96 @@
 +/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 +/*
 + * kwprog: run a WebAssembly program of the guest on the stack of the task
@@ -2177,7 +2223,9 @@ new file mode 100644
 + * Become program @id, which runs in a thread of the host's, while this task
 + * does its system calls. For callers as KWPROG_IOC_RUN's. It returns if the
 + * program does not start, with nothing changed; and with ESTALE when the host
-+ * lost a program that ran: its close-on-exec descriptors are closed then.
++ * lost a program that ran: its close-on-exec descriptors are closed then. A
++ * machine restored from a snapshot has none of its programs: that is ESTALE, or
++ * ENOENT for one that had not done anything yet, which can be loaded again.
 + */
 +#define KWPROG_IOC_SERVE	_IOWR(KWPROG_IOC_MAGIC, 0x02, struct kwprog_run)
 +

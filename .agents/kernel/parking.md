@@ -29,7 +29,12 @@ kernel (SMP, below).
   kwprog program, from KWPROG_IOC_RUN on (an instance of the host's, then
   also a state on its wasm stack), the cycle ends so at once, before it
   disturbs anything (`kw_park_refused()`), and so does one in which a
-  program starts while user tasks park.
+  program starts while user tasks park. One in a worker of the host
+  (KWPROG_IOC_SERVE) is no reason: its task parks between two calls, or
+  leaves one that sleeps and does it again after the resume. The worker goes
+  on until its next call, which waits for that; one that posts a call or
+  copies to the window meanwhile is why a snapshot may have either half
+  written, which a restore does not read.
 - **User tasks**: kwparkd sets `TIF_NOTIFY_SIGNAL` (repeated every tick
   until the task parks), which ends interruptible sleeps. The task parks at
   the top of `user_mode_loop()`, after the exit work, where its state is
@@ -213,6 +218,9 @@ kernel (SMP, below).
   kwbt makes its hci_dev stale and leaves it to its work item to
   unregister and to register what the new machine attached (a detach and
   an attach: connected sockets fail).
+  kwprog marks the programs in workers lost: such a program's process goes
+  on in kwwasi, which says so and exits with 126, or starts it again if none
+  of its calls was done yet.
   kwusb gives every URB back with -ESHUTDOWN and disconnects every port
   that had a device; a work item on CPU 0 reads the ports from the new
   host.
