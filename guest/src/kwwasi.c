@@ -183,21 +183,47 @@
  *   and no call here is made by the host. What a guest process can reach on
  *   the host (its vsock ports, its network), this one can.
  *
- * Protocol (version 4): frames both ways, u32 op, u32 payload length, then
+ * WALI (experimental; a module that imports `wali`, WebAssembly Linux
+ * Interface: js/core/wasi-wali.ts): LINUX with the payload 1. The host does
+ * the layouts and the memory; here WALI is the Linux module with less held
+ * back (wali_mode), as such a program expects a process of its own:
+ * - Descriptor 3 is the inherited one again, or closed (there is no preopen).
+ * - More calls (wali_rules[]): those that WASI has in another form
+ *   (getdents64, the modes of mkdirat...), prctl's by its first argument,
+ *   set*id for every thread of this process, and setrlimit; a limit that
+ *   this process could not live with (LIMIT_LATER) is kept until an exec.
+ * - Signals: R_SIGMASK gives this thread the program's mask, which the
+ *   kernel then has too, but for SIGCHLD, which do_wait4() needs: a caught
+ *   one is held back here (soft_mask). R_SIGINFO takes signals with their
+ *   siginfo. EV_SIGNAL comes before the REPLY of the call during which a
+ *   signal came, so that the host runs the handler before that call returns.
+ *   SIGCHLD can be ignored (SA_NOCLDWAIT), and a write to a socket whose peer
+ *   is gone raises SIGPIPE.
+ * - R_FORK forks this process. The child closes its parent's connections,
+ *   connects anew and sends FORK, and the host runs a copy of the program
+ *   for it. R_EXEC is execve() of this process: descriptors, mask, limits and pid
+ *   stay, and the connection closes with it (close-on-exec).
+ *
+ * Protocol (version 5): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (4), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (5), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
  *                             just before START is sent), u32 pid, ppid,
  *                             uid, euid, gid, egid, then argc strings, envc
  *                             strings, preopens x (u32 fd, string name),
- *                             string cwd ("" when it cannot be told)
+ *                             string cwd ("" when it cannot be told),
+ *                             string ARGV0 as it was given
  *                  7 THREAD   the first frame of a wasm thread's
  *                             connection: u32 version, the program's
  *                             token (TOKEN bytes), u32 tid, u32 start
  *                             argument
+ *                 10 FORK     the first frame of a forked program's
+ *                             connection (R_FORK): u32 version, its
+ *                             parent's token, u32 pid, u32 ppid. MODULE
+ *                             then brings its own token
  *                  2 REPLY    i32 errno (Linux, 0 for success), then the
  *                             request's result
  *                  5 DATA     the next piece of the module (at most
@@ -207,14 +233,16 @@
  *                             the one START gave)
  *                  9 EV_SIGNAL (empty) a signal that the program catches has
  *                             come; between requests, or before a REPLY,
- *                             on the program's own connection only
+ *                             on the program's own connection only (WALI:
+ *                             before a REPLY on any)
  *   host -> guest  4 MODULE   u32 1: send the module (DATA until its size,
  *                             then END), 0: the host has it; then the
  *                             program's token (TOKEN bytes)
  *                  3 EXIT     u32 status, then a message for stderr
  *                             (may be empty); the guest exits with status
- *                  8 LINUX    (empty) the program imports the Linux module
- *                             (above); before its first request
+ *                  8 LINUX    the program imports the Linux module (empty)
+ *                             or WALI (u32 1), above; before its first
+ *                             request
  *                  16.. requests, one at a time, each answered by REPLY;
  *                             the ops and their layouts are the R_ values
  *                             below (wasi-program.ts has the same table)
@@ -266,6 +294,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -282,6 +312,8 @@
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -294,7 +326,7 @@
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 4
+#define KWWASI_VERSION 5
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
@@ -325,6 +357,7 @@ enum {
 	OP_THREAD = 7,
 	OP_LINUX = 8,
 	EV_SIGNAL = 9,
+	OP_FORK = 10,
 	R_READ = 16,      /* u32 fd, u32 len -> bytes */
 	R_PREAD = 17,     /* u32 fd, u32 len, u64 off -> bytes */
 	R_WRITE = 18,     /* u32 fd, bytes -> u32 n */
@@ -360,6 +393,11 @@ enum {
 	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
 	R_SIGTAKE = 48,   /* u64 mask -> u64 the caught signals in it that were not taken (bit n-1: signal n), u64 those left */
 	R_SIGFD = 49,     /* -> u32 fd, readable while a caught signal is not taken */
+	/* Only for WALI (OP_LINUX 1), else ENOSYS. */
+	R_SIGMASK = 50,   /* u32 set, u64 mask (if set) -> u64 the mask before, u64 the blocked signals that wait */
+	R_SIGINFO = 51,   /* u64 mask -> as R_SIGTAKE, then the siginfo (128 bytes) of each signal taken, lowest first */
+	R_FORK = 52,      /* -> u32 pid (its FORK came on a connection of its own) */
+	R_EXEC = 53,      /* string path, u32 argc, strings, u32 envc, strings (as R_SPAWN_PROC's); a REPLY only if it failed */
 };
 
 /*
@@ -395,14 +433,22 @@ static int poll_fd(int fd)
 	return own_fd(fd) ? INT32_MAX : fd;
 }
 
-/* The program imports the Linux module (OP_LINUX). */
-static int linux_mode;
+/* The program imports the Linux module (OP_LINUX), or WALI (then both are set). */
+static int linux_mode, wali_mode;
+/* WALI: the descriptor 3 this process was given, until the program's kind is known (-1: none). */
+static int saved3 = -1;
+/* WALI: the signals the program blocks in this thread (R_SIGMASK), and that it ignores SIGCHLD. */
+static __thread uint64_t soft_mask;
+static int chld_ignored;
 /* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
 static _Atomic int threaded, sig_on;
 /* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
 static _Atomic uint64_t sig_caught, sig_pending;
 /* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()). */
 static _Atomic uint64_t sig_new;
+/* WALI: those of sig_pending that an EV_SIGNAL before a REPLY told of; and the last siginfo of each. */
+static _Atomic uint64_t sig_told;
+static siginfo_t sig_info[65];
 /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
 static int sig_ev = -1;
 /* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
@@ -608,12 +654,20 @@ static __thread int host_spoke;
 static void send_all(const void *p, size_t n);
 
 /* A signal the program catches, or a child's end (linux_enter()): note it, and wake whichever poll() waits. */
-static void on_signal(int sig)
+static void on_signal(int sig, siginfo_t *info, void *context)
 {
 	int e = errno;
 	uint64_t one = 1, bit = 1ull << (sig - 1);
 
+	(void)context;
+	/* WALI: a fault of this process itself, which its handler cannot mend (do_sigaction()). */
+	if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS) && info->si_code > 0) {
+		signal(sig, SIG_DFL);
+		return;
+	}
 	if (sig_caught & bit) {
+		sig_info[sig] = *info;
+		sig_told &= ~bit;
 		sig_pending |= bit;
 		sig_new |= bit;
 		if (sig_fd >= 0)
@@ -649,6 +703,17 @@ static void announce(void)
 	(void)!read(sig_ev, &n, sizeof(n));
 	if (sig_pending)
 		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
+}
+
+/* WALI: before a REPLY, tell the host of signals that came and are not blocked (once each). */
+static void announce_before_reply(void)
+{
+	uint64_t now = sig_pending & ~soft_mask & ~sig_told;
+
+	if (!now)
+		return;
+	sig_told |= now;
+	send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
 }
 
 /* Wait for the next request, announcing the signals that come meanwhile. */
@@ -697,7 +762,7 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		return -ECANCELED;
 	}
 	for (;;) {
-		int pending = sig && (sig_new & sig_pending), ms = pending || !ns ? 0 : -1, last = !ns, k;
+		int pending = sig && (sig_new & sig_pending & ~soft_mask), ms = pending || !ns ? 0 : -1, last = !ns, k;
 
 		if (!pending && ns > 0) {
 			int64_t left = end - mono_ns();
@@ -732,7 +797,7 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		if (k > 0)
 			return k;
 		if (pending) {
-			sig_new = 0;
+			sig_new &= soft_mask;
 			return -EINTR;
 		}
 	}
@@ -1148,6 +1213,7 @@ static int resolve(int dirfd, const char *path, int creating)
 
 static int spawn_thread(uint32_t arg, int *tid);
 static int high(int fd, int at);
+static void mod_gone(void);
 
 /*
  * The Linux module (the top): R_SYSCALL's system calls, by arm64 number.
@@ -1311,6 +1377,88 @@ static const struct syscall_rule {
 	{ SYS_shutdown, 2, 0, ANY, { F, I } },
 };
 
+/*
+ * Those only WALI has (wali_mode), searched before rules[]. prctl's `cmd` is
+ * its first argument. The set*id ones, prlimit64 and prctl are done by
+ * do_syscall() itself.
+ */
+static const struct syscall_rule wali_rules[] = {
+	{ SYS_getdents64, 3, 1, ANY, { F, OUTN(2, 1), I } },
+	{ SYS_mkdirat, 3, 0, ANY, { F, S, I } },
+	{ SYS_unlinkat, 3, 0, ANY, { F, S, I } },
+	{ SYS_renameat2, 5, 0, ANY, { F, S, F, S, I } },
+	{ SYS_linkat, 5, 0, ANY, { F, S, F, S, I } },
+	{ SYS_symlinkat, 3, 0, ANY, { S, F, S } },
+	{ SYS_readlinkat, 4, 1, ANY, { F, S, OUTN(3, 1), I } },
+	{ SYS_utimensat, 4, 0, ANY, { F, S, IN(32), I } },
+	{ SYS_truncate, 2, 0, ANY, { S, I } },
+	{ SYS_fallocate, 4, 0, ANY, { F, I, I, I } },
+	{ SYS_fadvise64, 4, 0, ANY, { F, I, I, I } },
+	{ SYS_sync, 0, 0, ANY, { I } },
+	{ SYS_chroot, 1, 0, ANY, { S } },
+	{ SYS_memfd_create, 2, 0, ANY, { S, I } },
+	{ SYS_sendfile, 4, 0, ANY, { F, F, INOUT(8), I } },
+	{ SYS_signalfd4, 4, 0, ANY, { F, IN(8), I, I } },
+	{ SYS_getitimer, 2, 0, ANY, { I, OUT(32) } },
+	{ SYS_setitimer, 3, 0, ANY, { I, IN(32), OUT(32) } },
+	{ SYS_tkill, 2, 0, ANY, { I, I } },
+	{ SYS_tgkill, 3, 0, ANY, { I, I, I } },
+	{ SYS_prlimit64, 4, 0, ANY, { I, I, IN(16), OUT(16) } },
+	{ SYS_setuid, 1, 0, ANY, { I } },
+	{ SYS_setgid, 1, 0, ANY, { I } },
+	{ SYS_setreuid, 2, 0, ANY, { I, I } },
+	{ SYS_setregid, 2, 0, ANY, { I, I } },
+	{ SYS_setresuid, 3, 0, ANY, { I, I, I } },
+	{ SYS_setresgid, 3, 0, ANY, { I, I, I } },
+	{ SYS_setgroups, 2, 0, ANY, { I, INN(0, 4) } },
+	{ SYS_getxattr, 4, 1, ANY, { S, S, OUTN(3, 1), I } },
+	{ SYS_fgetxattr, 4, 1, ANY, { F, S, OUTN(3, 1), I } },
+	{ SYS_setxattr, 5, 0, ANY, { S, S, INN(3, 1), I, I } },
+	{ SYS_fsetxattr, 5, 0, ANY, { F, S, INN(3, 1), I, I } },
+	{ SYS_listxattr, 3, 1, ANY, { S, OUTN(2, 1), I } },
+	{ SYS_flistxattr, 3, 1, ANY, { F, OUTN(2, 1), I } },
+	{ SYS_prctl, 5, 0, PR_SET_NAME, { I, IN(16), I, I, I } },
+	{ SYS_prctl, 5, 0, PR_GET_NAME, { I, OUT(16), I, I, I } },
+	{ SYS_prctl, 5, 0, PR_SET_PDEATHSIG, { I, I, I, I, I } },
+	{ SYS_prctl, 5, 0, PR_GET_DUMPABLE, { I, I, I, I, I } },
+	{ SYS_prctl, 5, 0, PR_SET_DUMPABLE, { I, I, I, I, I } },
+	{ SYS_prctl, 5, 0, PR_GET_KEEPCAPS, { I, I, I, I, I } },
+	{ SYS_prctl, 5, 0, PR_SET_KEEPCAPS, { I, I, I, I, I } },
+	{ SYS_prctl, 5, 0, PR_CAPBSET_READ, { I, I, I, I, I } },
+	{ SYS_prctl, 5, 0, PR_SET_NO_NEW_PRIVS, { I, I, I, I, I } },
+	{ SYS_prctl, 5, 0, PR_GET_NO_NEW_PRIVS, { I, I, I, I, I } },
+	{ SYS_fcntl, 3, 0, F_GETOWN, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_SETOWN, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_GETSIG, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_SETSIG, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_GETOWN_EX, { F, I, OUT(8) } },
+	{ SYS_fcntl, 3, 0, F_SETOWN_EX, { F, I, IN(8) } },
+	{ SYS_fcntl, 3, 0, F_GETPIPE_SZ, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_SETPIPE_SZ, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_ADD_SEALS, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_GET_SEALS, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_GETLEASE, { F, I, I } },
+	{ SYS_fcntl, 3, 0, F_SETLEASE, { F, I, I } },
+	{ SYS_ioctl, 3, 0, TIOCNOTTY, { F, I, I } },
+	{ SYS_ioctl, 3, 0, TIOCGSID, { F, I, OUT(4) } },
+	{ SYS_ioctl, 3, 0, TIOCOUTQ, { F, I, OUT(4) } },
+	{ SYS_ioctl, 3, 0, TIOCEXCL, { F, I, I } },
+	{ SYS_ioctl, 3, 0, TIOCNXCL, { F, I, I } },
+	{ SYS_ioctl, 3, 0, TIOCSTI, { F, I, IN(1) } },
+	{ SYS_ioctl, 3, 0, TIOCPKT, { F, I, IN(4) } },
+	{ SYS_ioctl, 3, 0, TCXONC, { F, I, I } },
+	{ SYS_ioctl, 3, 0, FIOCLEX, { F, I, I } },
+	{ SYS_ioctl, 3, 0, FIONCLEX, { F, I, I } },
+	{ SYS_ioctl, 3, 0, FIOASYNC, { F, I, IN(4) } },
+	{ SYS_ioctl, 3, 0, SIOCGIFFLAGS, { F, I, INOUT(40) } },
+	{ SYS_ioctl, 3, 0, SIOCGIFADDR, { F, I, INOUT(40) } },
+	{ SYS_ioctl, 3, 0, SIOCGIFNETMASK, { F, I, INOUT(40) } },
+	{ SYS_ioctl, 3, 0, SIOCGIFBRDADDR, { F, I, INOUT(40) } },
+	{ SYS_ioctl, 3, 0, SIOCGIFHWADDR, { F, I, INOUT(40) } },
+	{ SYS_ioctl, 3, 0, SIOCGIFMTU, { F, I, INOUT(40) } },
+	{ SYS_ioctl, 3, 0, SIOCGIFNAME, { F, I, INOUT(40) } },
+};
+
 #undef I
 #undef F
 #undef NUL
@@ -1326,8 +1474,12 @@ static const struct syscall_rule {
 #undef INANY
 #undef OUTANY
 
-static const struct syscall_rule *rule_for(uint32_t nr, uint32_t cmd)
+static const struct syscall_rule *rule_for(uint32_t nr, uint32_t first, uint32_t cmd)
 {
+	if (wali_mode)
+		for (size_t i = 0; i < sizeof(wali_rules) / sizeof(*wali_rules); i++)
+			if (wali_rules[i].nr == nr && (wali_rules[i].cmd == ANY || wali_rules[i].cmd == (nr == SYS_prctl ? first : cmd)))
+				return &wali_rules[i];
 	for (size_t i = 0; i < sizeof(rules) / sizeof(*rules); i++)
 		if (rules[i].nr == nr && (rules[i].cmd == ANY || rules[i].cmd == cmd))
 			return &rules[i];
@@ -1585,7 +1737,7 @@ static long do_msg(int fd, uint8_t *const p[], uint32_t n[], uint8_t *res, unsig
 			return -ENOBUFS;
 		if (p[3] && (cn = copy_control(control, p[3], n[3], 1, NULL)) < 0)
 			return cn;
-		flags = (flags | MSG_NOSIGNAL) & ~MSG_ZEROCOPY; /* as sendto() */
+		flags = (flags | (wali_mode ? 0 : MSG_NOSIGNAL)) & ~MSG_ZEROCOPY; /* as sendto() */
 	} else if (p[3]) {
 		cn = n[3] < sizeof(control) ? n[3] : sizeof(control);
 		memset(control, 0, cn); /* what the kernel leaves out (padding) */
@@ -1616,6 +1768,54 @@ static long do_msg(int fd, uint8_t *const p[], uint32_t n[], uint8_t *res, unsig
 	return r;
 }
 
+/*
+ * WALI's limits that this process must not have itself (its memory, its
+ * descriptors at 512 and above): kept, reported back, and set just before an exec.
+ */
+#define LIMITS 16
+static struct rlimit limit_later[LIMITS];
+static uint32_t limit_set;
+#define LIMIT_LATER (1u << RLIMIT_AS | 1u << RLIMIT_DATA | 1u << RLIMIT_STACK | 1u << RLIMIT_NOFILE | 1u << RLIMIT_NPROC)
+
+static long do_prlimit(pid_t pid, int res, const void *new, void *old)
+{
+	struct rlimit cur, want;
+	int own_limit = (!pid || pid == getpid()) && res >= 0 && res < LIMITS && (LIMIT_LATER & (1u << res));
+
+	if (!own_limit)
+		return raw(syscall(SYS_prlimit64, pid, res, new, old));
+	if (limit_set & (1u << res))
+		cur = limit_later[res];
+	else if (getrlimit(res, &cur) < 0)
+		return -errno;
+	if (new) {
+		memcpy(&want, new, sizeof(want));
+		if (want.rlim_cur > want.rlim_max)
+			return -EINVAL;
+		if (want.rlim_max > cur.rlim_max && geteuid())
+			return -EPERM;
+		limit_later[res] = want;
+		limit_set |= 1u << res;
+	}
+	if (old)
+		memcpy(old, &cur, sizeof(cur));
+	return 0;
+}
+
+/* set*id and setgroups for WALI: libc's, which every thread of this process does. */
+static long do_setid(uint32_t nr, const uint64_t v[])
+{
+	switch (nr) {
+	case SYS_setuid: return raw(setuid(v[0]));
+	case SYS_setgid: return raw(setgid(v[0]));
+	case SYS_setreuid: return raw(setreuid(v[0], v[1]));
+	case SYS_setregid: return raw(setregid(v[0], v[1]));
+	case SYS_setresuid: return raw(setresuid(v[0], v[1], v[2]));
+	case SYS_setresgid: return raw(setresgid(v[0], v[1], v[2]));
+	default: return raw(setgroups(v[0], (const gid_t *)(uintptr_t)v[1]));
+	}
+}
+
 /* R_SYSCALL. The reply has only what the call wrote; a call that fails replies with its errno alone. */
 static int do_syscall(struct req *r, struct buf *out)
 {
@@ -1643,7 +1843,7 @@ static int do_syscall(struct req *r, struct buf *out)
 		return EINVAL;
 	if (total > LINUX_MAX)
 		return E2BIG;
-	rule = rule_for(nr, v[1]);
+	rule = rule_for(nr, v[0], v[1]);
 	if (!rule)
 		return ENOSYS;
 	if (n != rule->nargs)
@@ -1772,6 +1972,18 @@ static int do_syscall(struct req *r, struct buf *out)
 		ret = do_lock(nr, fd, cmd == F_SETLKW ? F_SETLK : cmd == F_OFD_SETLKW ? F_OFD_SETLK : cmd, (void *)(uintptr_t)v[2], wait);
 		break;
 	}
+	case SYS_setuid:
+	case SYS_setgid:
+	case SYS_setreuid:
+	case SYS_setregid:
+	case SYS_setresuid:
+	case SYS_setresgid:
+	case SYS_setgroups:
+		ret = do_setid(nr, v);
+		break;
+	case SYS_prlimit64:
+		ret = do_prlimit(fd, (int)v[1], p[2], p[3]);
+		break;
 	case SYS_sendmsg:
 		ret = do_msg(fd, p, msgn, NULL, v[4]);
 		break;
@@ -1791,7 +2003,8 @@ static int do_syscall(struct req *r, struct buf *out)
 			ret = raw(syscall(SYS_accept4, fd, v[1], v[2], v[3]));
 		break;
 	case SYS_sendto:
-		v[3] |= MSG_NOSIGNAL; /* EPIPE, not SIGPIPE, as for WASI's writes to a socket */
+		if (!wali_mode)
+			v[3] |= MSG_NOSIGNAL; /* EPIPE, not SIGPIPE, as for WASI's writes to a socket */
 		v[3] &= ~(uint64_t)MSG_ZEROCOPY; /* on a socket inherited with SO_ZEROCOPY: see SYS_setsockopt */
 		/* fallthrough */
 	case SYS_recvfrom: {
@@ -2026,27 +2239,34 @@ static int do_spawn_proc(struct req *r, struct buf *out)
 /* R_SIGACTION: what a signal does: its default, nothing, or a bit that R_SIGTAKE gives. */
 static int do_sigaction(uint32_t sig, uint32_t how)
 {
-	struct sigaction sa = { .sa_flags = SA_RESTART };
+	struct sigaction sa = { .sa_flags = SA_RESTART | SA_SIGINFO };
 	uint64_t bit;
 
 	if (!sig || sig > 64 || how > 2)
 		return EINVAL;
 	/* A fault here is kwwasi's, not the program's, and returning from its handler would repeat it. */
-	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
+	if (!wali_mode && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS))
 		return EINVAL;
 	bit = 1ull << (sig - 1);
 	if (sig == SIGCHLD) {
 		/* Its handler stays (wait4() needs it), so ignoring it, with children reaped by the kernel, cannot be had. */
-		if (how == 1)
+		if (how == 1 && !wali_mode)
 			return EINVAL;
+		/* For WALI it can: its handler stays, and the kernel reaps the children. */
+		chld_ignored = how == 1;
+		sa.sa_sigaction = on_signal;
+		sa.sa_flags |= chld_ignored ? SA_NOCLDWAIT : 0;
+	} else if (how == 2) {
+		sa.sa_sigaction = on_signal;
 	} else {
-		sa.sa_handler = how == 2 ? on_signal : how == 1 ? SIG_IGN : SIG_DFL;
+		sa.sa_flags = SA_RESTART;
+		sa.sa_handler = how == 1 ? SIG_IGN : SIG_DFL;
 	}
 	if (how == 2) {
 		sig_caught |= bit;
 		sig_on = 1;
 	}
-	if (sig != SIGCHLD && sigaction(sig, &sa, NULL) < 0) {
+	if ((sig != SIGCHLD || wali_mode) && sigaction(sig, &sa, NULL) < 0) {
 		sig_caught &= ~bit;
 		return errno;
 	}
@@ -2104,23 +2324,177 @@ static int do_sigfd(int *fd)
 }
 
 /* OP_LINUX: the program imports the Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
-static void linux_enter(void)
+static void linux_enter(int wali)
 {
-	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
-	sigset_t chld;
+	struct sigaction sa = { .sa_sigaction = on_signal, .sa_flags = SA_RESTART | SA_SIGINFO }, was;
+	sigset_t chld, mask;
 
 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
 	own[sig_ev] = 1;
 	linux_mode = 1;
+	wali_mode = wali;
 	virt_fd = -1;
-	if (dup3(root_fd, 3, O_CLOEXEC) < 0)
+	if (wali ? saved3 >= 0 && dup2(saved3, 3) < 0 : dup3(root_fd, 3, O_CLOEXEC) < 0)
 		die("dup3");
+	if (wali && saved3 < 0)
+		close(3);
 	forget_kind(3);
+	if (wali) {
+		sigprocmask(SIG_BLOCK, NULL, &mask);
+		memcpy(&soft_mask, &mask, sizeof(soft_mask));
+		sigaction(SIGCHLD, NULL, &was);
+		chld_ignored = was.sa_handler == SIG_IGN;
+		sa.sa_flags |= chld_ignored ? SA_NOCLDWAIT : 0;
+	}
 	sigaction(SIGCHLD, &sa, NULL);
 	/* It may have been started with SIGCHLD blocked, and do_wait4() waits for the handler. */
 	sigemptyset(&chld);
 	sigaddset(&chld, SIGCHLD);
 	sigprocmask(SIG_UNBLOCK, &chld, NULL);
+}
+
+/* The program's blocked signals as this thread's kernel mask: not SIGCHLD, nor those that musl keeps for itself (32 to 34). */
+static uint64_t kernel_mask(uint64_t mask)
+{
+	return mask & ~(1ull << (SIGCHLD - 1) | 7ull << 31);
+}
+
+/* R_SIGMASK. */
+static int do_sigmask(int set, uint64_t mask, struct buf *out)
+{
+	uint64_t waiting = 0;
+
+	bu64(out, soft_mask);
+	if (set) {
+		mask &= ~(1ull << (SIGKILL - 1) | 1ull << (SIGSTOP - 1));
+		soft_mask = mask;
+		mask = kernel_mask(mask);
+		sig_told = 0;
+		if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, 8) < 0)
+			return errno;
+	}
+	if (syscall(SYS_rt_sigpending, &waiting, 8) < 0)
+		return errno;
+	bu64(out, waiting | (sig_pending & soft_mask));
+	return 0;
+}
+
+/* The connections and the like that a forked child has from its parent: closed, but for "/". */
+static void drop_own(void)
+{
+	for (int fd = 512; fd < OWN_MAX; fd++)
+		if (own[fd] && fd != root_fd) {
+			close(fd);
+			own[fd] = 0;
+		}
+}
+
+static int connect_host(void);
+
+/*
+ * R_FORK. In the child, this thread is the only one, and goes on serving
+ * the connection it makes here: it replies to no request (host_spoke). The parent
+ * waits until the child's FORK is sent, so that a failure is its errno.
+ */
+static int do_fork(struct buf *out)
+{
+	uint64_t all = ~0ull, mask;
+	struct buf f = { 0 };
+	int st[2], err = 0;
+	pid_t pid, parent = getpid();
+	ssize_t n;
+
+	if (pipe2(st, O_CLOEXEC) < 0)
+		return errno;
+	syscall(SYS_rt_sigprocmask, SIG_SETMASK, &all, &mask, 8);
+	pid = fork();
+	if (pid < 0)
+		err = errno;
+	if (pid) {
+		close(st[1]);
+		if (pid > 0) {
+			while ((n = read(st[0], &err, sizeof(err))) < 0 && errno == EINTR)
+				;
+			if (n != sizeof(err))
+				err = EAGAIN; /* it died */
+			if (err)
+				waitpid(pid, NULL, 0);
+		}
+		close(st[0]);
+		syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, 8);
+		if (!err)
+			bu32(out, pid);
+		return err;
+	}
+	close(st[0]);
+	drop_own();
+	thread_conn = threaded = 0;
+	rx.len = rx_at = 0;
+	mod_gone();
+	sig_pending = sig_new = sig_told = 0;
+	sig_fd = -1;
+	sig_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (sig_ev >= 0)
+		sig_ev = high(sig_ev, 540);
+	sock = sig_ev < 0 ? -1 : connect_host();
+	if (sock < 0) {
+		err = errno;
+		(void)!write(st[1], &err, sizeof(err));
+		_exit(126);
+	}
+	own[sig_ev] = 1;
+	bframe(&f);
+	bu32(&f, KWWASI_VERSION);
+	bput(&f, token, TOKEN);
+	bu32(&f, getpid());
+	bu32(&f, parent);
+	send_frame(OP_FORK, &f);
+	free(f.p);
+	(void)!write(st[1], &err, sizeof(err));
+	close(st[1]);
+	syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, 8);
+	host_spoke = 1;
+	return 0;
+}
+
+/* R_EXEC: returns only an errno. */
+static int do_exec(struct req *r)
+{
+	char *path = rcstr(r), **vec[2] = { 0 };
+	struct sigaction ign = { .sa_handler = SIG_IGN }, was;
+	uint64_t mask = soft_mask & ~(7ull << 31), old;
+	struct rlimit lim[LIMITS];
+	int e = 0;
+
+	for (int i = 0; i < 2 && !e; i++) {
+		uint32_t n = ru32(r);
+
+		if (r->bad || n > (size_t)(r->end - r->p) / 4)
+			e = EINVAL;
+		else if (!(vec[i] = calloc(n + 1, sizeof(char *))))
+			e = ENOMEM;
+		for (uint32_t j = 0; !e && j < n; j++)
+			vec[i][j] = rcstr(r);
+	}
+	if (!e && !r->bad) {
+		for (int i = 0; i < LIMITS; i++)
+			if ((limit_set & (1u << i)) && !getrlimit(i, &lim[i]))
+				setrlimit(i, &limit_later[i]);
+		if (chld_ignored)
+			sigaction(SIGCHLD, &ign, &was);
+		syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, &old, 8);
+		execve(path, vec[0], vec[1]);
+		e = errno;
+		syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, NULL, 8);
+		if (chld_ignored)
+			sigaction(SIGCHLD, &was, NULL);
+		for (int i = 0; i < LIMITS; i++)
+			if (limit_set & (1u << i))
+				setrlimit(i, &lim[i]);
+	}
+	free(vec[0]);
+	free(vec[1]);
+	return e;
 }
 
 /* Does a WASI request name a descriptor of kwwasi's own? It is the first word of all but some, the second too of those with two. R_POLL has a list (poll_fd()). */
@@ -2137,7 +2511,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	char *owned[2] = { 0 };
 	int e = 0;
 
-	if (op >= R_SYSCALL && !linux_mode)
+	if ((op >= R_SYSCALL && !linux_mode) || (op >= R_SIGMASK && !wali_mode))
 		return ENOSYS;
 	if (names_own(op, *r))
 		return EBADF;
@@ -2179,7 +2553,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		/* A socket whose peer went away: EPIPE, not SIGPIPE (see the top). */
 		do
 			n = op == R_PWRITE ? pwrite(fd, r->p, r->end - r->p, off) :
-				k == KIND_SOCK ? send(fd, r->p, r->end - r->p, MSG_NOSIGNAL) : write(fd, r->p, r->end - r->p);
+				k == KIND_SOCK && !wali_mode ? send(fd, r->p, r->end - r->p, MSG_NOSIGNAL) : write(fd, r->p, r->end - r->p);
 		while (n < 0 && errno == EINTR);
 		if (n < 0)
 			e = errno;
@@ -2501,7 +2875,15 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		break;
 	case R_SIGACTION: {
 		uint32_t sig = ru32(r), how = ru32(r);
+		struct sigaction was;
 
+		/* WALI: 3 only asks: is it ignored (inherited so)? */
+		if (how == 3 && wali_mode && !r->bad) {
+			SYS(sigaction(sig, NULL, &was));
+			if (!e)
+				bu32(out, sig == SIGCHLD ? chld_ignored : was.sa_handler == SIG_IGN);
+			break;
+		}
 		e = r->bad ? EINVAL : do_sigaction(sig, how);
 		break;
 	}
@@ -2514,6 +2896,31 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		bu64(out, left);
 		break;
 	}
+	case R_SIGMASK: {
+		uint32_t set = ru32(r);
+
+		e = do_sigmask(set, set ? ru64(r) : 0, out);
+		break;
+	}
+	case R_SIGINFO: {
+		uint64_t mask = ru64(r), left, took;
+
+		if (r->bad)
+			break;
+		took = do_sigtake(mask, &left);
+		bu64(out, took);
+		bu64(out, left);
+		for (int i = 1; i <= 64; i++)
+			if (took & (1ull << (i - 1)))
+				bput(out, &sig_info[i], 128);
+		break;
+	}
+	case R_FORK:
+		e = do_fork(out);
+		break;
+	case R_EXEC:
+		e = do_exec(r);
+		break;
 	case R_SIGFD: {
 		int fd;
 
@@ -2580,6 +2987,9 @@ static void preopen(void)
 		virt_fd = 3;
 	}
 	fd = high(fd, 600);
+	saved3 = fcntl(3, F_DUPFD_CLOEXEC, 560);
+	if (saved3 >= 0)
+		own[saved3] = 1;
 	if (dup3(fd, 3, O_CLOEXEC) < 0)
 		die("dup3");
 	close(fd);
@@ -2702,6 +3112,12 @@ static int mod_fd = -1;
 static const char *mod_path;
 static uint64_t mod_size;
 
+/* A forked child has no module to send. */
+static void mod_gone(void)
+{
+	mod_fd = -1;
+}
+
 /* MODULE (the program's connection): send the module if asked, and keep the program's token. */
 static void module_asked(const uint8_t *payload, uint32_t len)
 {
@@ -2738,9 +3154,20 @@ static _Noreturn void serve_requests(void)
 			continue;
 		}
 		if (h[0] == OP_LINUX && !thread_conn) {
-			linux_enter();
-			continue;
+			uint32_t wali = 0;
+
+			if (h[1] >= 4)
+				memcpy(&wali, payload, 4);
+			linux_enter(wali == 1);
 		}
+		/* The program's kind is known now: WALI has its descriptor 3, for others nothing may hold it open. */
+		if (saved3 >= 0) {
+			own[saved3] = 0;
+			close(saved3);
+			saved3 = -1;
+		}
+		if (h[0] == OP_LINUX)
+			continue;
 		r = (struct req){ payload, payload + h[1], 0 };
 		bframe(&out);
 		bu32(&out, 0);
@@ -2748,8 +3175,11 @@ static _Noreturn void serve_requests(void)
 		if (e)
 			out.len = HDR + 4; /* the errno alone */
 		memcpy(out.p + HDR, &e, 4);
-		if (!host_spoke)
+		if (!host_spoke) {
+			if (wali_mode)
+				announce_before_reply();
 			send_frame(OP_REPLY, &out);
+		}
 		host_spoke = 0;
 		btrim(&out);
 	}
@@ -2882,6 +3312,7 @@ int main(int argc, char **argv)
 	bu32(&start, 3);
 	bstr(&start, "/");
 	bstr(&start, getcwd(cwd, sizeof(cwd)) ? cwd : "");
+	bstr(&start, argv[2]);
 	{
 		/* As late as can be, so the host's offsets lag the guest's clocks only by the frame's delivery. */
 		struct timespec rt, mt;

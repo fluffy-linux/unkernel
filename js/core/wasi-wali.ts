@@ -1,0 +1,2031 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Experimental: WALI (the WebAssembly Linux Interface,
+// https://github.com/Wasm-Thin-Kernel-Interfaces/WALI) for the guest's wasm
+// programs. A module that imports `wali` is a Linux program compiled to
+// wasm32: SYS_<name> imports take Linux's arguments (pointers, int and
+// size_t are i32, long and off_t i64) and return an i64, -errno for an error.
+// The stand-in process (guest/src/kwwasi.c, its top: WALI) makes the
+// calls; this side has what cannot be there: the layouts (WALI's structs
+// are x86-64's with 32-bit pointers, the guest's kernel is arm64), the
+// program's memory (mmap), futexes, clocks, signal handlers, setjmp.
+//
+// Two sides. The owner (wasi-exec.ts) calls prepareWali() on a module's
+// bytes before it compiles them. The program's worker (wasi-program.ts)
+// calls runWali(), which has the imports (class Wali).
+//
+// The module, prepared. WALI's modules define and export a shared memory and
+// do not export their function table. prepareWali() edits sections, never
+// code: the memory becomes the import env.memory, so that threads and forked
+// programs can be given one (without a shared channel it is made an
+// unshared one: such a page may have no SharedArrayBuffer, and atomics work
+// there too), and the table and the mutable globals are exported, for signal
+// handlers, fork and longjmp.
+//
+// Memory. mmap() is an arena of 4 KiB pages above the module's initial
+// memory, one state byte per page (Arena), in a buffer that the program's
+// threads share. There is no page protection: PROT_* counts only where this
+// side reads or writes for the program (EFAULT). A file mapping is a copy:
+// a private one is right (but it sees no later change of the file), a
+// MAP_SHARED one is written back (the pages that differ from what was
+// read, kept in a second copy) at msync, munmap, exit and execve, and never
+// shows what others write. A shared anonymous one is shared by the
+// program's threads, not with a forked child.
+//
+// Signals. kwwasi catches them and tells the owner (EV_SIGNAL), here a flag
+// (WaliHost.signalled()). Handlers run on the program's stack inside the import that finds the
+// flag, before it returns, as on a kernel's way back to user space; a
+// program that computes without a system call sees none (a default action
+// that kills works any time: it kills kwwasi).
+//
+// fork, setjmp and longjmp need the wasm stack, which no JavaScript host can
+// copy. They work in a module instrumented by Binaryen's Asyncify pass
+// (asyncify_* exports; WasiExecOptions.wali.asyncify can do that when a module
+// is first run): the stack is unwound into memory, copied, and rewound,
+// twice for a fork: here with the pid, and in another worker, on a copy of
+// the memory, with 0 (its stand-in process is a real fork of this one). In
+// another module fork is ENOSYS, setjmp returns 0 and longjmp ends the
+// program, as in WALI's own engine.
+//
+// One body of code for both ways of asking kwwasi (wasi-program.ts's top):
+// a function here returns a value or a promise (Maybe); the longer ones
+// are generators that yield what they wait for, run by drive().
+// Universal: no node: imports, no DOM.
+
+import {
+	Enc, type Maybe, R_EXEC, R_FORK, R_FSTAT, R_FSYNC, R_FTRUNCATE, R_PREAD, R_PWRITE, R_READ, R_SEEK, R_SIGACTION, R_SIGINFO, R_SIGMASK, R_SYSCALL, R_WRITE, type Reply, then,
+} from "./wasi-program.ts";
+
+/** @internal The import module. */
+export const WALI_MODULE = "wali";
+
+// ---- The module ----
+
+const TABLE = "__wali_table", GLOBAL = "__wali_global_", STACK = "__wali_sp";
+const utf8 = new TextEncoder(), utf8d = new TextDecoder();
+
+/** What Asyncify has to know: the imports that unwind the stack. */
+const UNWINDS = ["SYS_fork", "SYS_vfork", "setjmp", "_setjmp", "sigsetjmp"];
+
+function reader(b: Uint8Array) {
+	const r = {
+		at: 8,
+		byte(): number {
+			if (r.at >= b.length) throw new RangeError("truncated module");
+			return b[r.at++]!;
+		},
+		leb(): number {
+			let v = 0;
+			for (let shift = 0; ; shift += 7) {
+				const c = r.byte();
+				v += (c & 0x7f) * 2 ** shift;
+				if (!(c & 0x80)) return v;
+			}
+		},
+		name(): string {
+			const n = r.leb();
+			r.at += n;
+			return utf8d.decode(b.subarray(r.at - n, r.at));
+		},
+		valtype(): number {
+			const t = r.byte();
+			if (t === 0x63 || t === 0x64) r.leb();
+			return t;
+		},
+		limits(): void {
+			const flags = r.byte();
+			r.leb();
+			if (flags & 1) r.leb();
+		},
+	};
+	return r;
+}
+const leb = (n: number): number[] => {
+	const out: number[] = [];
+	do {
+		const c = n % 128;
+		n = Math.floor(n / 128);
+		out.push(n ? c | 128 : c);
+	} while (n);
+	return out;
+};
+const lebName = (s: string) => [...leb(s.length), ...utf8.encode(s)];
+
+/** The functions a module imports from `wali`, undefined if none. */
+function waliImports(b: Uint8Array): Set<string> | undefined {
+	const r = reader(b);
+	while (r.at < b.length) {
+		const id = r.byte(), size = r.leb(), end = r.at + size;
+		if (id === 2) {
+			const names = new Set<string>();
+			for (let n = r.leb(); n > 0; n--) {
+				const mod = r.name(), field = r.name(), kind = r.byte();
+				if (kind === 0) r.leb();
+				else if (kind === 1) (r.valtype(), r.limits());
+				else if (kind === 2) r.limits();
+				else if (kind === 3) (r.valtype(), r.byte());
+				else return undefined;
+				if (mod === WALI_MODULE && kind === 0) names.add(field);
+			}
+			return names.size ? names : undefined;
+		}
+		if (id > 2) return undefined;
+		r.at = end;
+	}
+	return undefined;
+}
+
+/** The sections of `b` with its memory as the import env.memory, and its table and mutable globals exported. */
+function editSections(b: Uint8Array, shared: boolean): Uint8Array {
+	const r = reader(b);
+	const secs: Array<{ id: number; start: number; end: number }> = [];
+	while (r.at < b.length) {
+		const id = r.byte(), n = r.leb();
+		secs.push({ id, start: r.at, end: r.at + n });
+		r.at += n;
+	}
+	const sec = (id: number) => secs.find((s) => s.id === id);
+	let globals = 0, memory: number[] | undefined;
+	const exports: number[] = [];
+	let count = 0;
+	const imp = sec(2)!;
+	r.at = imp.start;
+	for (let n = r.leb(); n > 0; n--) {
+		r.name();
+		r.name();
+		const kind = r.byte();
+		if (kind === 0) r.leb();
+		else if (kind === 1) (r.valtype(), r.limits());
+		else if (kind === 2) r.limits();
+		else (r.valtype(), r.byte(), globals++);
+	}
+	const mem = sec(5);
+	if (mem) {
+		r.at = mem.start;
+		if (r.leb() !== 1) throw new Error("not one memory");
+		memory = [...b.subarray(r.at, mem.end)];
+		if (!shared) memory[0]! &= ~2;
+	}
+	if (sec(4)) (exports.push(...lebName(TABLE), 1, 0), count++);
+	const glob = sec(6);
+	if (glob) {
+		r.at = glob.start;
+		let first = true;
+		for (let n = r.leb(); n > 0; n--, globals++) {
+			const type = r.valtype(), mutable = r.byte();
+			if (mutable) {
+				exports.push(...lebName(GLOBAL + globals), 3, ...leb(globals));
+				count++;
+				// wasm-ld's first global is __stack_pointer.
+				if (first && type === 0x7f) {
+					exports.push(...lebName(STACK), 3, ...leb(globals));
+					count++;
+					first = false;
+				}
+			}
+			for (let op; (op = r.byte()) !== 0x0b;) {
+				if (op === 0x41 || op === 0x42 || op === 0x23 || op === 0xd0 || op === 0xd2) r.leb();
+				else if (op === 0x43) r.at += 4;
+				else if (op === 0x44) r.at += 8;
+				else if (!(op >= 0x6a && op <= 0x6c) && !(op >= 0x7c && op <= 0x7e)) throw new Error(`global initializer 0x${op.toString(16)}`);
+			}
+		}
+	}
+	const parts: Uint8Array[] = [b.subarray(0, 8)];
+	const put = (id: number, body: Uint8Array[]) => parts.push(Uint8Array.from([id, ...leb(body.reduce((n, x) => n + x.length, 0))]), ...body);
+	const grown = (s: { start: number; end: number }, n: number, extra: number[]) => {
+		r.at = s.start;
+		const had = r.leb();
+		return [Uint8Array.from(leb(had + n)), b.subarray(r.at, s.end), Uint8Array.from(extra)];
+	};
+	for (const s of secs) {
+		if (s.id === 5) continue;
+		if (s.id === 2 && memory) put(2, grown(s, 1, [...lebName("env"), ...lebName("memory"), 2, ...memory]));
+		else if (s.id === 7) put(7, grown(s, count, exports));
+		else put(s.id, [b.subarray(s.start, s.end)]);
+	}
+	const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+	let at = 0;
+	for (const p of parts) {
+		out.set(p, at);
+		at += p.length;
+	}
+	return out;
+}
+
+/** WasiExecOptions.wali. */
+export interface WaliOptions {
+	/**
+	 * Instrument a module with Binaryen's Asyncify, so that fork, setjmp and
+	 * longjmp work in it: `wasm-opt --asyncify --pass-arg=asyncify-imports@IMPORTS`
+	 * with the module's features enabled, `imports` being the list it takes.
+	 * Called once per module that imports one of those and has not been
+	 * instrumented (it exports no `asyncify_start_unwind`), before it is compiled.
+	 */
+	asyncify?: (module: Uint8Array, imports: string[]) => Uint8Array | Promise<Uint8Array>;
+	/** Log each system call that is not implemented (once per program), and other gaps a program meets. */
+	debug?: boolean;
+}
+
+/** @internal The owner: the bytes to compile for a module that imports `wali`, undefined for another. */
+export async function prepareWali(bytes: Uint8Array, shared: boolean, opts: WaliOptions, log: (msg: string) => void): Promise<Uint8Array | undefined> {
+	let names: Set<string> | undefined;
+	try {
+		names = waliImports(bytes);
+	} catch {
+		return undefined; // not a valid module: the compiler says why
+	}
+	if (!names) return undefined;
+	const unwinds = UNWINDS.filter((n) => names.has(n)).map((n) => `${WALI_MODULE}.${n}`);
+	if (opts.asyncify && unwinds.length && !hasExport(bytes, "asyncify_start_unwind")) {
+		try {
+			bytes = await opts.asyncify(bytes, unwinds);
+		} catch (e) {
+			log(`[wasi] wali: asyncify failed, no fork, setjmp or longjmp: ${(e as Error)?.message ?? e}`);
+		}
+	}
+	return editSections(bytes, shared);
+}
+
+function hasExport(b: Uint8Array, want: string): boolean {
+	const r = reader(b);
+	while (r.at < b.length) {
+		const id = r.byte(), size = r.leb(), end = r.at + size;
+		if (id === 7) {
+			for (let n = r.leb(); n > 0; n--) {
+				if (r.name() === want) return true;
+				r.byte();
+				r.leb();
+			}
+			return false;
+		}
+		r.at = end;
+	}
+	return false;
+}
+
+// ---- What the owner and the workers pass on ----
+
+/** @internal A program's state that its threads share (Arena, the signal actions): its size. */
+export const WALI_STATE_BYTES = 0x90000;
+
+/** One setjmp() that longjmp() can return to: the unwound stack, the globals and (sigsetjmp) the signal mask. */
+interface Jump {
+	id: number;
+	root: number;
+	addr: number;
+	sp: number;
+	stack: Uint8Array;
+	globals: Array<[string, number | bigint]>;
+	mask?: bigint;
+}
+/** @internal A forked program, as its parent's worker leaves it. */
+export interface WaliFork {
+	/** The memory's contents, where memories cannot be shared (the message path; else "start" brings the memory). */
+	image?: Uint8Array;
+	globals: Array<[string, number | bigint]>;
+	/** Asyncify's buffer with the unwound stack. */
+	unwound: number;
+	jumps: Jump[];
+	mask: bigint | undefined;
+	altStack: [number, number, number];
+	/** The function the forking thread had started with, if it was not the program's own thread. */
+	thread?: { tid: number; arg: number; fn: number };
+}
+/** @internal "start"'s `wali`. */
+export interface WaliStart {
+	state: SharedArrayBuffer | ArrayBuffer;
+	/** The memory's maximum (64 KiB pages). */
+	max: number;
+	debug: boolean;
+	fork?: WaliFork;
+}
+
+/** @internal What a program's worker gives runWali() (wasi-program.ts). */
+export interface WaliHost {
+	/** Requests block (the shared path), rather than give a promise. */
+	readonly sync: boolean;
+	readonly memory: WebAssembly.Memory;
+	readonly args: Uint8Array[];
+	readonly env: Uint8Array[];
+	/** START's pid, ppid, uid, euid, gid, egid. */
+	readonly ids: number[];
+	readonly thread?: { tid: number; arg: number; fn: number };
+	call(op: number, req: Enc, tail?: Uint8Array[]): Maybe<Reply>;
+	sleep(ms: number): Maybe<void>;
+	/** WASI's clocks: 0 realtime, 1 monotonic, 2 the process's CPU time, 3 this thread's (ns). */
+	now(id: number): bigint;
+	random(buf: number, len: number): void;
+	/** Has an EV_SIGNAL come since the last call? */
+	signalled(): boolean;
+	/** Ends the program: throws. */
+	exit(code: number): never;
+	/** Start a thread that calls table entry `fn` with (tid, arg); its tid or -errno. */
+	spawn(fn: number, arg: number): number;
+	/** The program forked: `pid`'s connection is to run `fork`. */
+	forked(pid: number, state: SharedArrayBuffer | ArrayBuffer, fork: WaliFork | undefined, memory?: WebAssembly.Memory): void;
+	log(msg: string): void;
+}
+
+// ---- Linux, as WALI's programs and the guest have it ----
+
+const EPERM = 1, EINTR = 4, EBADF = 9, EAGAIN = 11, ENOMEM = 12, EACCES = 13, EFAULT = 14, ENODEV = 19, EINVAL = 22, ENOTTY = 25, ENAMETOOLONG = 36, ENOSYS = 38,
+	EMSGSIZE = 90, ENOPROTOOPT = 92, EOPNOTSUPP = 95, ETIMEDOUT = 110, ESPIPE = 29, EISDIR = 21, E2BIG = 7, EIO = 5;
+const AT_FDCWD = -100;
+
+/** The arm64 numbers of the calls that go to kwwasi (R_SYSCALL). */
+const NR = {
+	setxattr: 5, fsetxattr: 7, getxattr: 8, fgetxattr: 10, listxattr: 11, flistxattr: 13,
+	getcwd: 17, eventfd2: 19, epoll_create1: 20, epoll_ctl: 21, epoll_pwait: 22, dup: 23, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, inotify_rm_watch: 28,
+	ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, statfs: 43, fstatfs: 44, truncate: 45, fallocate: 47, faccessat: 48, chdir: 49, fchdir: 50, chroot: 51,
+	fchmod: 52, fchmodat: 53, fchownat: 54, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, sendfile: 71, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, fstat: 80, sync: 81,
+	timerfd_create: 85, timerfd_settime: 86, timerfd_gettime: 87, utimensat: 88, getitimer: 102, setitimer: 103, sched_getaffinity: 123, kill: 129, tkill: 130, tgkill: 131, setpriority: 140, getpriority: 141,
+	setregid: 143, setgid: 144, setreuid: 145, setuid: 146, setresuid: 147, setresgid: 149, times: 153, setpgid: 154, getpgid: 155, getsid: 156, setsid: 157, getgroups: 158, setgroups: 159, uname: 160,
+	getrusage: 165, umask: 166, prctl: 167, getppid: 173, getuid: 174, geteuid: 175, getgid: 176, getegid: 177, sysinfo: 179, socket: 198, socketpair: 199, bind: 200, listen: 201, connect: 203,
+	getsockname: 204, getpeername: 205, sendto: 206, recvfrom: 207, setsockopt: 208, getsockopt: 209, shutdown: 210, sendmsg: 211, recvmsg: 212, fadvise64: 223, accept4: 242, wait4: 260, prlimit64: 261,
+	renameat2: 276, memfd_create: 279, statx: 291, faccessat2: 439,
+} as const;
+
+/**
+ * The calls that only need their arguments sent: the arm64 number, then a
+ * word for each of the kernel's arguments, which take the program's in
+ * order: `i` a number (`l` an i64 one), `s` a path or name, `<N` a struct
+ * of N bytes the kernel reads, `>N` one it writes, `=N` both; `<[K]N` and
+ * `>[K]N` as many elements of N bytes as the program's argument K says (`:M`: at most M of them); `>&K` a
+ * socket's buffer whose size is behind the pointer that is argument K,
+ * and `&` that pointer; `o` is open flags. Not from the program: `@` AT_FDCWD, `#N` the number N. A
+ * struct pointer may be NULL.
+ */
+const FORWARD: Record<string, string> = {
+	// Files.
+	open: "openat @ s o i", openat: "openat i s o i", creat: "openat @ s #577 i", close: "close i", dup: "dup i", dup3: "dup3 i i o",
+	pipe: "pipe2 >8 #0", pipe2: "pipe2 >8 o", flock: "flock i i",
+	access: "faccessat @ s i", faccessat: "faccessat2 i s i i", faccessat2: "faccessat2 i s i i",
+	chmod: "fchmodat @ s i", fchmod: "fchmod i i", chown: "fchownat @ s i i #0", lchown: "fchownat @ s i i #256", fchown: "fchown i i i", fchownat: "fchownat i s i i i",
+	mkdir: "mkdirat @ s i", mkdirat: "mkdirat i s i", rmdir: "unlinkat @ s #512", unlink: "unlinkat @ s #0", unlinkat: "unlinkat i s i",
+	rename: "renameat2 @ s @ s #0", renameat: "renameat2 i s i s #0", renameat2: "renameat2 i s i s i", link: "linkat @ s @ s #0", linkat: "linkat i s i s i",
+	symlink: "symlinkat s @ s", symlinkat: "symlinkat s i s", readlink: "readlinkat @ s >[2]1:4096 i", readlinkat: "readlinkat i s >[3]1:4096 i",
+	mknod: "mknodat @ s i i", mknodat: "mknodat i s i i", truncate: "truncate s l", fallocate: "fallocate i i l l", fadvise: "fadvise64 i l l i", sync: "sync",
+	statfs: "statfs s >120", fstatfs: "fstatfs i >120", statx: "statx i s i i >256", getdents64: "getdents64 i >[2]1:524288 i", utimensat: "utimensat i s <32 i",
+	getxattr: "getxattr s s >[3]1:65536 i", fgetxattr: "fgetxattr i s >[3]1:65536 i", setxattr: "setxattr s s <[3]1 i i", fsetxattr: "fsetxattr i s <[3]1 i i",
+	listxattr: "listxattr s >[2]1:65536 i", flistxattr: "flistxattr i >[2]1:65536 i",
+	getcwd: "getcwd >[1]1:65536 i", chdir: "chdir s", fchdir: "fchdir i", chroot: "chroot s", umask: "umask i", sendfile: "sendfile i i =8 i", memfd_create: "memfd_create s i",
+	// The process and others.
+	getppid: "getppid", getuid: "getuid", geteuid: "geteuid", getgid: "getgid", getegid: "getegid", setsid: "setsid", setpgid: "setpgid i i", getpgid: "getpgid i", getsid: "getsid i",
+	setuid: "setuid i", setgid: "setgid i", setreuid: "setreuid i i", setregid: "setregid i i", setresuid: "setresuid i i i", setresgid: "setresgid i i i",
+	getgroups: "getgroups i >[0]4", setgroups: "setgroups i <[0]4", kill: "kill i i", getpriority: "getpriority i i", setpriority: "setpriority i i i",
+	uname: "uname >390", sysinfo: "sysinfo >112", getrusage: "getrusage i >144", times: "times >32", sched_getaffinity: "sched_getaffinity i i >[1]1:65536",
+	getrlimit: "prlimit64 #0 i <0 >16", setrlimit: "prlimit64 #0 i <16 >0", prlimit64: "prlimit64 i i <16 >16",
+	getitimer: "getitimer i >32", setitimer: "setitimer i <32 >32",
+	// Descriptors that wait.
+	eventfd: "eventfd2 i #0", eventfd2: "eventfd2 i i", epoll_create1: "epoll_create1 i", timerfd_create: "timerfd_create i i", timerfd_settime: "timerfd_settime i i <32 >32",
+	timerfd_gettime: "timerfd_gettime i >32", signalfd: "signalfd4 i <8 i #0", signalfd4: "signalfd4 i <8 i i",
+	inotify_init: "inotify_init1 #0", inotify_init1: "inotify_init1 i", inotify_add_watch: "inotify_add_watch i s i", inotify_rm_watch: "inotify_rm_watch i i",
+	// Sockets.
+	socket: "socket i i i", socketpair: "socketpair i i i >8", bind: "bind i <[2]1 i", connect: "connect i <[2]1 i", listen: "listen i i",
+	accept: "accept4 i >&2 & #0", accept4: "accept4 i >&2 & i", getsockname: "getsockname i >&2 &", getpeername: "getpeername i >&2 &", shutdown: "shutdown i i",
+	getsockopt: "getsockopt i i i >&4 &",
+};
+/** ioctl requests with an argument that is not a number (those are not listed: kwwasi knows them), as in FORWARD. */
+const IOCTL: Record<number, string> = {
+	0x5401: ">36", 0x5402: "<36", 0x5403: "<36", 0x5404: "<36", 0x540f: ">4", 0x5410: "<4", 0x5411: ">4", 0x5412: "<1", 0x5413: ">8", 0x5414: "<8", 0x541b: ">4", 0x5420: "<4", 0x5421: "<4", 0x5429: ">4", 0x5452: "<4",
+	0x80045430: ">4", 0x40045431: "<4",
+	0x8910: "=40", 0x8913: "=40", 0x8915: "=40", 0x8919: "=40", 0x891b: "=40", 0x8921: "=40", 0x8927: "=40", 0x8933: "=40",
+};
+const IOCTL_NUMBER = new Set([0x5409, 0x540a, 0x540b, 0x540c, 0x540d, 0x540e, 0x5422, 0x5450, 0x5451]);
+/** fcntl commands whose argument is a pointer. */
+const FCNTL: Record<number, string> = { 5: "=32", 6: "<32", 7: "<32", 15: "<8", 16: ">8", 36: "=32", 37: "<32", 38: "<32" };
+const F_GETFL = 3, F_SETFL = 4, F_DUPFD_CLOEXEC = 1030;
+/** The calls that a handler with SA_RESTART lets go on (signal(7)); others that wait end with EINTR. */
+const RESTARTS = new Set(["read", "readv", "write", "writev", "open", "openat", "ioctl", "wait4", "flock", "fcntl", "futex", "connect", "accept", "accept4", "sendto", "sendmsg", "recvfrom", "recvmsg"]);
+
+/** Open flags between x86-64's (WALI's) and arm64's: O_DIRECT with O_DIRECTORY, O_LARGEFILE with O_NOFOLLOW (their own inverse). */
+const swapFlags = (f: number) => (f & ~0x3c000) | ((f & 0xc000) << 2) | ((f & 0x30000) >> 2);
+const O_LARGEFILE = 0x8000;
+
+const PAGE = 4096;
+const SIG_IGN = 0xfffffffe;
+const SA_NODEFER = 0x40000000n, SA_RESETHAND = 0x80000000n, SA_RESTART = 0x10000000n;
+const SIGKILL = 9, SIGSTOP = 19;
+const sigBit = (sig: number) => 1n << BigInt(sig - 1);
+/** The most one request reads or writes; a longer one goes on while all of it was done. */
+const CHUNK = 4 << 20;
+/** The most bytes one R_SYSCALL carries (kwwasi.c LINUX_MAX), with room for the other arguments. */
+const MESSAGE = (1 << 20) - 8192;
+
+type Num = number | bigint;
+type Task<T> = Generator<unknown, T, any>;
+/** Run a task: what it yields is waited for if it is a promise. Without one it runs to its end now. */
+function drive<T>(g: Task<T>): Maybe<T> {
+	const step = (r: IteratorResult<unknown, T>): Maybe<T> => {
+		for (;;) {
+			if (r.done) return r.value;
+			if (r.value instanceof Promise) return r.value.then((v) => step(g.next(v)), (e) => step(g.throw(e)));
+			r = g.next(r.value);
+		}
+	};
+	return step(g.next());
+}
+
+/** An argument of a system call for kwwasi: a number, or a buffer (its bytes, where its output goes, both; none: NULL). */
+type Part = Num | { len: number; in?: Uint8Array[]; out?: (b: Uint8Array) => void };
+
+/** longjmp() on its way to the frame that called setjmp(). */
+class Longjmp {
+	readonly jump: Jump;
+	readonly val: number;
+	constructor(jump: Jump, val: number) {
+		this.jump = jump;
+		this.val = val;
+	}
+}
+/** SYS_exit in a thread. */
+class ThreadExit {}
+
+// ---- The program's memory ----
+
+/** A page's state (one byte each): mapped, written since it was last zero, and its protection. */
+const P_USED = 1, P_DIRTY = 2, P_PROT = 2 /* the shift of PROT_READ 1, WRITE 2, EXEC 4 */;
+/** The state buffer: Int32 words, then the file mappings, the signal actions and the pages. */
+const S_LOCK = 0, S_BASE = 1, S_HINT = 2, S_CAUGHT = 3, S_LIVE = 4, S_MAIN_GONE = 5;
+const MAPS_AT = 256, MAPS = 512, MAP_WORDS = 8, ACTIONS_AT = MAPS_AT + MAPS * MAP_WORDS * 4, ACTION_WORDS = 8, PAGES_AT = 0x8000;
+const PAGES = 1 << 19;
+
+/** A mapping of a file. `shadow`: the page of the copy of what was read, for a shared one that is written back. */
+interface FileMap {
+	slot: number;
+	page: number;
+	n: number;
+	fd: number;
+	off: number;
+	shadow: number;
+	shared: boolean;
+	/** The file can be written through the descriptor. */
+	writable: boolean;
+}
+
+class Arena {
+	readonly words: Int32Array;
+	readonly #pages: Uint8Array;
+	#memory: WebAssembly.Memory;
+	#max: number;
+	#blocks: boolean;
+
+	constructor(state: SharedArrayBuffer | ArrayBuffer, memory: WebAssembly.Memory, max: number) {
+		this.words = new Int32Array(state as ArrayBuffer, 0, PAGES_AT / 4);
+		this.#pages = new Uint8Array(state as ArrayBuffer, PAGES_AT, PAGES);
+		this.#memory = memory;
+		this.#max = Math.min(max * 16, PAGES);
+		this.#blocks = !(state instanceof ArrayBuffer);
+		if (!this.words[S_BASE]) this.words[S_BASE] = this.words[S_HINT] = memory.buffer.byteLength / PAGE;
+	}
+	get base(): number {
+		return this.words[S_BASE]!;
+	}
+	lock<T>(f: () => T): T {
+		while (Atomics.compareExchange(this.words, S_LOCK, 0, 1)) if (this.#blocks) Atomics.wait(this.words, S_LOCK, 1, 1);
+		try {
+			return f();
+		} finally {
+			Atomics.store(this.words, S_LOCK, 0);
+			if (this.#blocks) Atomics.notify(this.words, S_LOCK, 1);
+		}
+	}
+	#u8(): Uint8Array {
+		return new Uint8Array(this.#memory.buffer);
+	}
+	/** Have the memory reach page `end`. */
+	#reach(end: number): boolean {
+		const have = this.#memory.buffer.byteLength / PAGE;
+		if (end <= have) return true;
+		if (end > this.#max) return false;
+		try {
+			const at = this.#memory.grow(Math.ceil((end - have) / 16)) * 16;
+			// The program grew it itself meanwhile: those pages are its own.
+			for (let p = have; p < at; p++) this.#pages[p]! = P_USED | 7 << P_PROT;
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	/** Take `n` pages (at page `at`: exactly there), zeroed; the first, or -1. */
+	take(n: number, prot: number, at?: number): number {
+		return this.lock(() => {
+			const pages = this.#pages;
+			if (at === undefined) {
+				let run = 0, p = this.words[S_HINT]!;
+				let first = -1;
+				for (; p < this.#max && run < n; p++) {
+					if (pages[p]! & P_USED) run = 0;
+					else {
+						if (first < 0) first = p;
+						run++;
+					}
+				}
+				if (run < n) return -1;
+				at = p - n;
+				if (!this.#reach(p)) return -1;
+				if (at === first) this.words[S_HINT] = p;
+			} else if (at < this.base || !this.#reach(at + n)) return -1;
+			const u8 = this.#u8();
+			for (let p = at; p < at + n; p++) {
+				if (pages[p]! & P_DIRTY) {
+					let q = p + 1;
+					while (q < at + n && pages[q]! & P_DIRTY) pages[q++]! &= ~P_DIRTY;
+					u8.fill(0, p * PAGE, q * PAGE);
+				}
+				pages[p] = P_USED | P_DIRTY | (prot & 7) << P_PROT;
+			}
+			return at;
+		});
+	}
+	free(page: number, n: number): void {
+		this.lock(() => {
+			for (let p = Math.max(page, this.base); p < page + n && p < PAGES; p++) this.#pages[p]! &= P_DIRTY;
+			if (page < this.words[S_HINT]!) this.words[S_HINT] = Math.max(page, this.base);
+		});
+	}
+	/** Are the `n` pages from `page` all free? */
+	isFree(page: number, n: number): boolean {
+		for (let p = page; p < page + n; p++) if (p >= this.#max || this.#pages[p]! & P_USED) return false;
+		return true;
+	}
+	/** Is each of the pages mapped (the program's data and stack below the arena are)? */
+	mapped(page: number, n: number): boolean {
+		if (page <= 0) return n === 0;
+		for (let p = Math.max(page, this.base); p < page + n; p++) if (p >= PAGES || !(this.#pages[p]! & P_USED)) return false;
+		return true;
+	}
+	protect(page: number, n: number, prot: number): void {
+		for (let p = Math.max(page, this.base); p < page + n; p++) this.#pages[p] = (this.#pages[p]! & (P_USED | P_DIRTY)) | (prot & 7) << P_PROT;
+	}
+	prot(page: number): number {
+		return this.#pages[page]! >> P_PROT;
+	}
+	/** May the program's [ptr, ptr + len) be read (or written) for it? NULL may not. */
+	ok(ptr: number, len: number, write: boolean): boolean {
+		if (!len) return true;
+		const end = ptr + len;
+		if (!ptr) return false;
+		if (end > this.#memory.buffer.byteLength) {
+			// Another thread may have grown it: grow() gives this one the new buffer.
+			this.#memory.grow(0);
+			if (end > this.#memory.buffer.byteLength) return false;
+		}
+		const need = write ? 2 << P_PROT : 7 << P_PROT;
+		for (let p = Math.max(Math.floor(ptr / PAGE), this.base); p * PAGE < end; p++) if (!(this.#pages[p]! & need)) return false;
+		return true;
+	}
+
+	/** The file mappings that overlap the pages. */
+	maps(page = 0, n = PAGES): FileMap[] {
+		const out: FileMap[] = [], w = this.words;
+		for (let slot = 0; slot < MAPS; slot++) {
+			const i = MAPS_AT / 4 + slot * MAP_WORDS;
+			if (w[i + 1]! && w[i]! < page + n && w[i]! + w[i + 1]! > page)
+				out.push({ slot, page: w[i]!, n: w[i + 1]!, fd: w[i + 2]!, off: w[i + 3]!, shadow: w[i + 4]!, shared: !!(w[i + 5]! & 1), writable: !!(w[i + 5]! & 2) });
+		}
+		return out;
+	}
+	/** Store a mapping (n 0: drop it); false: no room. */
+	putMap(m: Omit<FileMap, "slot"> & { slot?: number }): boolean {
+		return this.lock(() => {
+			const w = this.words;
+			let slot = m.slot ?? 0;
+			if (m.slot === undefined) while (slot < MAPS && w[MAPS_AT / 4 + slot * MAP_WORDS + 1]!) slot++;
+			if (slot >= MAPS) return false;
+			w.set([m.page, m.n, m.fd, m.off, m.shadow, (m.shared ? 1 : 0) | (m.writable ? 2 : 0)], MAPS_AT / 4 + slot * MAP_WORDS);
+			return true;
+		});
+	}
+}
+
+interface Action {
+	handler: number;
+	flags: bigint;
+	restorer: number;
+	mask: bigint;
+}
+
+// ---- The calls ----
+
+class Wali {
+	readonly #h: WaliHost;
+	readonly #start: WaliStart;
+	readonly #arena: Arena;
+	#ex!: Record<string, any>;
+	#table: WebAssembly.Table | undefined;
+	#warned = new Set<string>();
+
+	constructor(host: WaliHost, start: WaliStart) {
+		this.#h = host;
+		this.#start = start;
+		this.#arena = new Arena(start.state, host.memory, start.max);
+		const f = start.fork;
+		this.#thread = f ? f.thread : host.thread;
+		this.#other = !f && !!this.#thread;
+		if (f) {
+			this.#mask = this.#sentMask = f.mask;
+			this.#altStack = f.altStack;
+			for (const j of f.jumps) this.#jumps.set(j.id, j);
+			this.#jumpId = f.jumps.reduce((n, j) => Math.max(n, j.id), 0);
+			this.#buf = f.unwound;
+			this.#envDone = true;
+			this.#arena.words[S_LIVE] = 0;
+		}
+	}
+
+	get #u8(): Uint8Array<ArrayBuffer> {
+		return new Uint8Array(this.#h.memory.buffer as ArrayBuffer);
+	}
+	get #dv(): DataView {
+		return new DataView(this.#h.memory.buffer);
+	}
+	#debug(what: string): void {
+		if (!this.#start.debug || this.#warned.has(what)) return;
+		this.#warned.add(what);
+		this.#h.log(`[wasi] wali: ${what}`);
+	}
+
+	// ---- Requests ----
+
+	/** A system call in the stand-in process: its result, or -errno. */
+	#sys(nr: number, parts: Part[]): Maybe<number> {
+		const req = new Enc(8 + parts.length * 16).u32(nr).u32(parts.length), data: Uint8Array[] = [], outs: Array<(b: Uint8Array) => void> = [];
+		for (const p of parts) {
+			if (typeof p !== "object") {
+				req.u32(0).u32(0).u64(BigInt(p));
+				continue;
+			}
+			req.u32((p.in ? 1 : 0) | (p.out ? 2 : 0)).u32(p.len).u64(0n);
+			if (p.in) data.push(...p.in);
+			if (p.out) outs.push(p.out);
+		}
+		return then(this.#h.call(R_SYSCALL, req, data), (r) => {
+			if (r.linux) return -r.linux;
+			const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+			let at = 8;
+			for (const out of outs) {
+				const n = v.getUint32(at, true);
+				out(r.data.subarray(at + 4, at + 4 + n));
+				at += 4 + n;
+			}
+			return Number(v.getBigInt64(0, true));
+		});
+	}
+	/** A request of kwwasi's own: 0 or -errno. */
+	#simple(op: number, req: Enc): Maybe<number> {
+		return then(this.#h.call(op, req), (r) => -r.linux);
+	}
+	#reply(r: Reply): DataView {
+		return new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+	}
+	/** The program's buffer the kernel reads, or writes; NULL as such. -EFAULT if it is not in its memory. */
+	#in(ptr: number, len: number): Part | undefined {
+		if (!ptr) return { len };
+		return this.#arena.ok(ptr, len, false) ? { len, in: [this.#u8.subarray(ptr, ptr + len)] } : undefined;
+	}
+	#out(ptr: number, len: number, both = false): Part | undefined {
+		if (!ptr) return { len };
+		if (!this.#arena.ok(ptr, len, true)) return undefined;
+		return { len, in: both ? [this.#u8.subarray(ptr, ptr + len)] : undefined, out: (b) => this.#u8.set(b.subarray(0, len), ptr) };
+	}
+	/** A path or name with its NUL, or -errno. */
+	#path(ptr: number): Uint8Array | number {
+		const u8 = this.#u8;
+		if (!ptr) return -EFAULT;
+		for (let end = ptr; ; end++) {
+			if (end - ptr > 65536) return -ENAMETOOLONG;
+			if (end >= u8.length) return -EFAULT;
+			if (!u8[end]) return this.#arena.ok(ptr, end + 1 - ptr, false) ? u8.slice(ptr, end + 1) : -EFAULT;
+		}
+	}
+	#pathPart(ptr: number): Part | number {
+		const s = this.#path(ptr);
+		return typeof s === "number" ? s : { len: s.length, in: [s] };
+	}
+
+	/** A FORWARD entry's function. */
+	#forward(spec: string): (...a: Num[]) => Maybe<number> {
+		const [name, ...words] = spec.split(" ");
+		const nr = NR[name as keyof typeof NR];
+		type Arg = (a: Num[], next: () => Num) => Part | number | undefined;
+		// Each gives a Part; a negative number in `err` ends the call.
+		let err = 0;
+		const args: Arg[] = words.map((w): Arg => {
+			const m = /^([<>=])(?:\[(\d)\])?(\d+)(?::(\d+))?$/.exec(w);
+			if (m) {
+				const [, dir, count, size] = m;
+				if (size === "0") return () => 0;
+				return (a, next) => {
+					const ptr = Number(next()) >>> 0;
+					let len = Number(size);
+					if (count !== undefined) {
+						len *= Number(a[Number(count)]) >>> 0;
+						if (len > MESSAGE) return void (err = -EINVAL);
+					}
+					const p = dir === "<" ? this.#in(ptr, len) : this.#out(ptr, len, dir === "=");
+					if (!p) err = -EFAULT;
+					return p;
+				};
+			}
+			if (w[0] === "#") return () => Number(w.slice(1));
+			if (w.startsWith(">&")) {
+				return (a, next) => {
+					const ptr = Number(next()) >>> 0, lenPtr = Number(a[Number(w[2])]) >>> 0;
+					if (!ptr) return { len: 0 };
+					if (!this.#arena.ok(lenPtr, 4, true)) return void (err = -EFAULT);
+					const len = this.#dv.getInt32(lenPtr, true);
+					if (len < 0) return void (err = -EINVAL);
+					const p = this.#out(ptr, Math.min(len, 65536));
+					if (!p) err = -EFAULT;
+					return p;
+				};
+			}
+			switch (w) {
+				case "@": return () => AT_FDCWD;
+				case "i": return (_a, next) => Number(next()) | 0;
+				case "l": return (_a, next) => next();
+				case "o": return (_a, next) => swapFlags(Number(next()) & ~O_LARGEFILE);
+				case "&": return (_a, next) => {
+					const ptr = Number(next()) >>> 0;
+					const p = this.#out(ptr, 4, true);
+					if (!p) err = -EFAULT;
+					// No more than was given room for above.
+					else if (ptr && typeof p === "object") p.in = [new Uint8Array(new Uint32Array([Math.min(this.#dv.getUint32(ptr, true), 65536)]).buffer)];
+					return p;
+				};
+				case "s": return (_a, next) => {
+					const p = this.#pathPart(Number(next()) >>> 0);
+					if (typeof p === "number") err = p;
+					return p;
+				};
+			}
+			throw new Error(`wali: ${spec}`);
+		});
+		/** Those that take the count itself: what is above the limit is not offered to the kernel. */
+		const clamps = words.flatMap((w) => {
+			const m = /^>\[(\d)\]1:(\d+)$/.exec(w);
+			return m ? [[Number(m[1]), Number(m[2])] as const] : [];
+		});
+		return (...a) => {
+			err = 0;
+			for (const [k, most] of clamps) if (Number(a[k]) >>> 0 > most && (Number(a[k]) > 0 || name !== "readlinkat")) a[k] = most;
+			let i = 0;
+			const next = () => a[i++] ?? 0;
+			const parts: Part[] = [];
+			for (const f of args) {
+				const p = f(a, next);
+				if (err) return err;
+				parts.push(p!);
+			}
+			return this.#sys(nr, parts);
+		};
+	}
+
+	// ---- Signals ----
+
+	/** The program's mask in this thread: as it asked, with a running handler's; and what kwwasi was told (undefined: not known yet). */
+	#mask: bigint | undefined;
+	#sentMask: bigint | undefined;
+	/** Signals wait in kwwasi that were blocked when last looked, and the mask has changed since. */
+	#again = false;
+	#held = false;
+	#depth = 0;
+	#altStack: [number, number, number] = [0, 2, 0];
+	/** Where handlers find their siginfo and (an empty) ucontext: pages of this thread. */
+	#infoPage = 0;
+
+	#action(sig: number, set?: Action): Action {
+		const w = this.#arena.words, i = ACTIONS_AT / 4 + sig * ACTION_WORDS;
+		const u64 = (j: number) => BigInt(w[i + j]! >>> 0) | BigInt(w[i + j + 1]! >>> 0) << 32n;
+		const old = { handler: w[i]! >>> 0, restorer: w[i + 1]! >>> 0, flags: u64(2), mask: u64(4) };
+		if (set) {
+			const n = (v: bigint) => Number(BigInt.asIntN(32, v));
+			w.set([set.handler | 0, set.restorer | 0, n(set.flags), n(set.flags >> 32n), n(set.mask), n(set.mask >> 32n), 1], i);
+		}
+		return old;
+	}
+	/** Has the action of `sig` been set, or asked for, before? */
+	#known(sig: number): boolean {
+		return !!this.#arena.words[ACTIONS_AT / 4 + sig * ACTION_WORDS + 6];
+	}
+	*#currentMask(): Task<bigint> {
+		if (this.#mask === undefined) {
+			const r: Reply = yield this.#h.call(R_SIGMASK, new Enc().u32(0).u64(0n));
+			this.#mask = this.#sentMask = r.linux ? 0n : this.#reply(r).getBigUint64(0, true);
+		}
+		return this.#mask;
+	}
+	*#setMask(mask: bigint): Task<void> {
+		mask &= ~(sigBit(SIGKILL) | sigBit(SIGSTOP));
+		this.#mask = mask;
+		if (this.#held) this.#again = true;
+		if (this.#sentMask === mask) return;
+		this.#sentMask = mask;
+		yield this.#h.call(R_SIGMASK, new Enc().u32(1).u64(mask));
+	}
+	/** Is there anything to look for? */
+	#due(): boolean {
+		if (this.#h.signalled()) this.#again = true;
+		return this.#again;
+	}
+	/** Run the handlers of the signals that have come and are not blocked: whether any ran, and all of those with SA_RESTART. */
+	*#deliver(): Task<{ ran: boolean; restart: boolean }> {
+		const did = { ran: false, restart: true };
+		while (this.#due()) {
+			this.#again = false;
+			const mask = yield* this.#currentMask();
+			const r: Reply = yield this.#h.call(R_SIGINFO, new Enc().u64(~mask));
+			if (r.linux) break;
+			const v = this.#reply(r), took = v.getBigUint64(0, true);
+			this.#held = v.getBigUint64(8, true) !== 0n;
+			const infos = r.data.slice(16);
+			for (let sig = 1, i = 0; sig <= 64; sig++) {
+				if (!(took & sigBit(sig))) continue;
+				const info = infos.subarray(i * 128, ++i * 128), act = this.#action(sig);
+				if (act.handler === 0 || act.handler === SIG_IGN) continue;
+				did.ran = true;
+				if (!(act.flags & SA_RESTART)) did.restart = false;
+				if (act.flags & SA_RESETHAND) {
+					this.#action(sig, { handler: 0, flags: 0n, restorer: 0, mask: 0n });
+					yield this.#simple(R_SIGACTION, new Enc().u32(sig).u32(0));
+				}
+				yield* this.#handle(sig, act, info);
+			}
+		}
+		return did;
+	}
+	*#handle(sig: number, act: Action, info: Uint8Array): Task<void> {
+		const fn = this.#table && act.handler < this.#table.length ? this.#table.get(act.handler) as ((...a: number[]) => unknown) | null : null;
+		if (!fn) return this.#debug(`the handler of signal ${sig}, table entry ${act.handler}, is no function`);
+		if (!this.#infoPage) {
+			const p = this.#arena.take(4, 3);
+			if (p < 0) return;
+			this.#infoPage = p * PAGE;
+		}
+		// Eight handlers deep, each has a siginfo of its own.
+		const at = this.#infoPage + (this.#depth % 8) * 2048;
+		this.#u8.fill(0, at, at + 2048).set(info, at);
+		const before = yield* this.#currentMask();
+		this.#mask = before | act.mask | (act.flags & SA_NODEFER ? 0n : sigBit(sig));
+		const deadline = this.#deadline;
+		this.#depth++;
+		try {
+			yield* this.#root(fn, [sig, at, at + 128]);
+		} finally {
+			this.#depth--;
+			this.#deadline = deadline;
+		}
+		// Not after a longjmp() out of it: the mask stays then, as on Linux.
+		yield* this.#setMask(before);
+	}
+	*#sigaction(sig: number, act: number, old: number, size: number): Task<number> {
+		if (size !== 8 || sig < 1 || sig > 64 || (act && (sig === SIGKILL || sig === SIGSTOP))) return -EINVAL;
+		if ((act && !this.#arena.ok(act, 24, false)) || (old && !this.#arena.ok(old, 24, true))) return -EFAULT;
+		const dv = this.#dv;
+		// musl's own (32 to 34) are kwwasi's libc's there: only noted here.
+		const reserved = sig >= 32 && sig <= 34;
+		const next = act ? { handler: dv.getUint32(act, true), flags: dv.getBigUint64(act + 4, true), restorer: dv.getUint32(act + 12, true), mask: dv.getBigUint64(act + 16, true) } : undefined;
+		if (!this.#known(sig) && !reserved) {
+			// Ignored when the program was started (nohup)?
+			const r: Reply = yield this.#h.call(R_SIGACTION, new Enc().u32(sig).u32(3));
+			this.#action(sig, { handler: !r.linux && this.#reply(r).getUint32(0, true) ? SIG_IGN : 0, flags: 0n, restorer: 0, mask: 0n });
+		}
+		const how = (h: number) => h === 0 ? 0 : h === SIG_IGN ? 1 : 2;
+		const was = this.#action(sig);
+		if (next) {
+			if (how(next.handler) === 2) Atomics.store(this.#arena.words, S_CAUGHT, 1);
+			this.#action(sig, next);
+			if (!reserved && how(next.handler) !== how(was.handler)) {
+				const r: number = yield this.#simple(R_SIGACTION, new Enc().u32(sig).u32(how(next.handler)));
+				if (r) {
+					this.#action(sig, was);
+					return r;
+				}
+			}
+		}
+		if (old) {
+			const out = this.#dv;
+			out.setUint32(old, was.handler, true);
+			out.setBigUint64(old + 4, was.flags, true);
+			out.setUint32(old + 12, was.restorer, true);
+			out.setBigUint64(old + 16, was.mask, true);
+		}
+		return 0;
+	}
+	*#sigprocmask(how: number, set: number, old: number, size: number): Task<number> {
+		if (size !== 8) return -EINVAL;
+		if ((set && !this.#arena.ok(set, 8, false)) || (old && !this.#arena.ok(old, 8, true))) return -EFAULT;
+		const now = yield* this.#currentMask();
+		if (set) {
+			if (how < 0 || how > 2) return -EINVAL;
+			const m = this.#dv.getBigUint64(set, true);
+			yield* this.#setMask(how === 0 ? now | m : how === 1 ? now & ~m : m);
+		}
+		if (old) this.#dv.setBigUint64(old, now, true);
+		return 0;
+	}
+	/** Wait with the mask at `ptr` (NULL: the program's) for `body`, a call that a handler ends with EINTR; then the mask is as before. */
+	*#masked(ptr: number, size: number, body: () => Maybe<number>): Task<number> {
+		let before: bigint | undefined;
+		if (ptr) {
+			if (size !== 8) return -EINVAL;
+			if (!this.#arena.ok(ptr, 8, false)) return -EFAULT;
+			before = yield* this.#currentMask();
+			// A signal that this lets through ends the wait: kwwasi keeps it as not seen yet.
+			yield* this.#setMask(this.#dv.getBigUint64(ptr, true));
+		}
+		let r = -EINTR;
+		// Until it is over, or a handler ran: first for signals that the old mask held back.
+		while (!(yield* this.#deliver()).ran) if ((r = yield body()) !== -EINTR) break;
+		if (before !== undefined) yield* this.#setMask(before);
+		return r;
+	}
+	#sigaltstack(ss: number, old: number): number {
+		if ((ss && !this.#arena.ok(ss, 12, false)) || (old && !this.#arena.ok(old, 12, true))) return -EFAULT;
+		const dv = this.#dv, was = this.#altStack;
+		if (ss) {
+			const sp = dv.getUint32(ss, true), flags = dv.getInt32(ss + 4, true), size = dv.getUint32(ss + 8, true);
+			const mode = flags & 0x7fffffff;
+			if (mode !== 0 && mode !== 1 && mode !== 2) return -EINVAL;
+			if (mode !== 2 && size < 2048) return -ENOMEM;
+			this.#altStack = mode === 2 ? [0, 2, 0] : [sp, flags & ~1, size];
+		}
+		if (old) was.forEach((v, i) => dv.setInt32(old + i * 4, v, true));
+		return 0;
+	}
+
+	// ---- Time ----
+
+	/** When the call that waits now has to end (monotonic ns): kept when it is made again after a signal that no handler took. */
+	#deadline: bigint | undefined;
+
+	/** Poll `fds` (n pollfd in guest layout) until #deadline: the result, with `out` given the array. */
+	#ppoll(fds: Uint8Array, out: (b: Uint8Array) => void): Maybe<number> {
+		const ts = new BigInt64Array(2);
+		if (this.#deadline !== undefined) {
+			const left = this.#deadline - this.#h.now(1);
+			if (left > 0n) ts.set([left / 1000000000n, left % 1000000000n]);
+		}
+		return this.#sys(NR.ppoll, [
+			fds.length ? { len: fds.length, in: [fds], out } : { len: 0 }, fds.length / 8,
+			this.#deadline === undefined ? { len: 16 } : { len: 16, in: [new Uint8Array(ts.buffer)] }, 0, 8,
+		]);
+	}
+	/** Set #deadline from a relative time, unless the call is being made again. */
+	#until(ns: bigint | undefined): void {
+		if (ns !== undefined) this.#deadline ??= this.#h.now(1) + ns;
+	}
+	/** A timespec (`unit` 1), or timeval (1000), as ns; -errno. */
+	#time(ptr: number, unit = 1n): bigint | number {
+		if (!this.#arena.ok(ptr, 16, false)) return -EFAULT;
+		const s = this.#dv.getBigInt64(ptr, true), f = this.#dv.getBigInt64(ptr + 8, true);
+		if (s < 0n || f < 0n || f * unit >= 1000000000n) return -EINVAL;
+		return (s > 0x7fffffffn ? 0x7fffffffn : s) * 1000000000n + f * unit;
+	}
+	#putTime(ptr: number, ns: bigint, unit = 1n): void {
+		if (ns < 0n) ns = 0n;
+		this.#dv.setBigInt64(ptr, ns / 1000000000n, true);
+		this.#dv.setBigInt64(ptr + 8, ns % 1000000000n / unit, true);
+	}
+	/** Linux's clocks by the four there are. */
+	#clock(id: number): bigint | undefined {
+		const as = [0, 1, 2, 3, 1, 0, 1, 1, 0, 1, undefined, 0][id];
+		return as === undefined ? undefined : this.#h.now(as);
+	}
+	#nanosleep(req: number, rem: number, clock?: number, flags = 0): Maybe<number> {
+		const t = this.#time(req);
+		if (typeof t === "number") return t;
+		let ns = t;
+		if (clock !== undefined) {
+			const now = this.#clock(clock);
+			if (now === undefined || clock === 3) return -EINVAL;
+			if (flags & 1) ns = t > now ? t - now : 0n;
+		}
+		this.#until(ns);
+		const left = () => this.#deadline! - this.#h.now(1);
+		// Where no handler can want to run, no request is needed.
+		if (this.#other || !Atomics.load(this.#arena.words, S_CAUGHT)) {
+			const ms = Number(left()) / 1e6;
+			return ms > 0 ? then(this.#h.sleep(ms), () => 0) : 0;
+		}
+		if (left() <= 0n) return 0;
+		return then(this.#ppoll(new Uint8Array(), () => {}), (r) => {
+			if (r === -EINTR && rem && !(flags & 1)) {
+				if (!this.#arena.ok(rem, 16, true)) return -EFAULT;
+				this.#putTime(rem, left());
+			}
+			return r;
+		});
+	}
+	#poll(ptr: number, n: number, ns: bigint | undefined): Maybe<number> {
+		if (n > 65536) return -EINVAL;
+		if (n && !this.#arena.ok(ptr, n * 8, true)) return -EFAULT;
+		this.#until(ns);
+		return this.#ppoll(this.#u8.slice(ptr, ptr + n * 8), (b) => this.#u8.set(b, ptr));
+	}
+	#select(n: number, sets: number[], timeout: number, unit: bigint): Maybe<number> {
+		if (n < 0) return -EINVAL;
+		n = Math.min(n, 1024);
+		const bytes = Math.ceil(n / 64) * 8;
+		if (sets.some((s) => s && !this.#arena.ok(s, bytes, true))) return -EFAULT;
+		if (timeout && this.#deadline === undefined) {
+			const t = this.#time(timeout, unit);
+			if (typeof t === "number") return t;
+			this.#until(t);
+		}
+		// POLLIN, POLLOUT, POLLPRI; and what makes each ready (POLLERR 8, POLLHUP 16).
+		const ask = [1, 4, 2], tell = [1 | 8 | 16, 4 | 8, 2], u8 = this.#u8;
+		const wants: Array<[number, number]> = [];
+		for (let fd = 0; fd < n; fd++) {
+			let ev = 0;
+			sets.forEach((s, k) => s && u8[s + (fd >> 3)]! & 1 << (fd & 7) && (ev |= ask[k]!));
+			if (ev) wants.push([fd, ev]);
+		}
+		const fds = new Uint8Array(wants.length * 8), fv = new DataView(fds.buffer);
+		wants.forEach(([fd, ev], i) => (fv.setInt32(i * 8, fd, true), fv.setInt16(i * 8 + 4, ev, true)));
+		let got = fds;
+		return then(this.#ppoll(fds, (b) => (got = b.slice())), (r) => {
+			if (r < 0) return r;
+			const gv = new DataView(got.buffer), revents = wants.map((_, i) => gv.getUint16(i * 8 + 6, true));
+			if (revents.some((e) => e & 32)) return -EBADF;
+			const mem = this.#u8;
+			let count = 0;
+			sets.forEach((s, k) => {
+				if (!s) return;
+				mem.fill(0, s, s + bytes);
+				wants.forEach(([fd, ev], i) => {
+					if (ev & ask[k]! && revents[i]! & tell[k]!) (mem[s + (fd >> 3)]! |= 1 << (fd & 7), count++);
+				});
+			});
+			return count;
+		});
+	}
+	#epollWait(ep: number, ptr: number, max: number, ms: number): Maybe<number> {
+		if (max <= 0 || max > 0x7fffffff / 12) return -EINVAL;
+		max = Math.min(max, 16384);
+		if (!ptr || !this.#arena.ok(ptr, max * 12, true)) return -EFAULT;
+		if (ms >= 0) this.#until(BigInt(ms) * 1000000n);
+		const left = this.#deadline === undefined ? -1 : Math.max(0, Math.ceil(Number(this.#deadline - this.#h.now(1)) / 1e6));
+		return this.#sys(NR.epoll_pwait, [ep, { len: max * 16, out: (b) => {
+			// Packed here: u32 events, u64 data.
+			const from = new DataView(b.buffer, b.byteOffset, b.byteLength), to = this.#dv;
+			for (let i = 0; i * 16 < b.length; i++) {
+				to.setUint32(ptr + i * 12, from.getUint32(i * 16, true), true);
+				to.setBigUint64(ptr + i * 12 + 4, from.getBigUint64(i * 16 + 8, true), true);
+			}
+		} }, max, left, 0, 8]);
+	}
+	/** Futexes on the program's own memory (a wait in no other process sees it). Signals are looked for now and then. */
+	*#futex(addr: number, op: number, val: number, timeout: number, val3: number): Task<number> {
+		const cmd = op & 127;
+		if (addr & 3) return -EINVAL;
+		if (!this.#arena.ok(addr, 4, false)) return -EFAULT;
+		const words = () => new Int32Array(this.#h.memory.buffer as ArrayBuffer);
+		if (cmd === 1 || cmd === 10) return Atomics.notify(words(), addr >> 2, val);
+		// Those moved to the other futex are woken instead: they look at theirs again, which is allowed. `timeout` is a count here.
+		if (cmd === 3 || cmd === 4) {
+			if (cmd === 4 && Atomics.load(words(), addr >> 2) !== (val3 | 0)) return -EAGAIN;
+			return Atomics.notify(words(), addr >> 2, Math.min(0x7fffffff, (val >>> 0) + (timeout >>> 0)));
+		}
+		if (cmd !== 0 && cmd !== 9) return (this.#debug(`futex operation ${cmd}`), -ENOSYS);
+		if (timeout && this.#deadline === undefined) {
+			const t = this.#time(timeout);
+			if (typeof t === "number") return t;
+			// WAIT_BITSET's is a point in time, on the realtime clock with FUTEX_CLOCK_REALTIME.
+			this.#deadline = cmd === 0 ? this.#h.now(1) + t : t - (op & 256 ? this.#h.now(0) - this.#h.now(1) : 0n);
+		}
+		const signals = !this.#other && Atomics.load(this.#arena.words, S_CAUGHT) !== 0;
+		for (;;) {
+			if (Atomics.load(words(), addr >> 2) !== (val | 0)) return -EAGAIN;
+			let ms = this.#deadline === undefined ? Infinity : Number(this.#deadline - this.#h.now(1)) / 1e6;
+			if (ms <= 0) return -ETIMEDOUT;
+			if (!this.#h.sync) {
+				// No other thread can change it: until the time is up, or a signal.
+				yield this.#ppoll(new Uint8Array(), () => {});
+				if (this.#due()) return -EINTR;
+				continue;
+			}
+			if (signals) ms = Math.min(ms, 20);
+			if (Atomics.wait(words(), addr >> 2, val | 0, ms) !== "timed-out") return 0;
+			if (signals && this.#due()) return -EINTR;
+		}
+	}
+
+	// ---- Files ----
+
+	/** The iovecs at `ptr`, or -errno. */
+	#iovs(ptr: number, n: number, write: boolean): Array<[number, number]> | number {
+		if (n < 0 || n > 1024) return -EINVAL;
+		if (!this.#arena.ok(ptr, n * 8, false)) return -EFAULT;
+		const dv = this.#dv, out: Array<[number, number]> = [];
+		for (let i = 0; i < n; i++) {
+			const p = dv.getUint32(ptr + i * 8, true), len = dv.getUint32(ptr + i * 8 + 4, true);
+			if (!this.#arena.ok(p, len, write)) return -EFAULT;
+			out.push([p, len]);
+		}
+		return out;
+	}
+	/** Read into, or write from, the buffers: more than CHUNK in several requests, as long as each does all it was asked. */
+	*#io(fd: number, bufs: Array<[number, number]> | number, write: boolean, off?: bigint): Task<number> {
+		if (typeof bufs === "number") return bufs;
+		const size = bufs.reduce((n, [, l]) => n + l, 0);
+		let done = 0;
+		do {
+			const n = Math.min(CHUNK, size - done), part: Uint8Array[] = [], u8 = this.#u8;
+			let skip = done, left = n;
+			for (const [p, l] of bufs) {
+				if (skip >= l) {
+					skip -= l;
+					continue;
+				}
+				const take = Math.min(l - skip, left);
+				if (take) part.push(u8.subarray(p + skip, p + skip + take));
+				left -= take;
+				skip = 0;
+				if (!left) break;
+			}
+			const req = new Enc().u32(fd);
+			if (!write) req.u32(n);
+			if (off !== undefined) req.u64(off + BigInt(done));
+			const r: Reply = yield this.#h.call(write ? (off === undefined ? R_WRITE : R_PWRITE) : off === undefined ? R_READ : R_PREAD, req, write ? part : undefined);
+			if (r.linux) return done || -r.linux;
+			let got = write ? this.#reply(r).getUint32(0, true) : r.data.length;
+			if (!write) {
+				let at = 0;
+				for (const p of part) {
+					// The memory may have grown, and its views with it, on another thread; these stay good for what they cover.
+					p.set(r.data.subarray(at, at + p.length));
+					at += p.length;
+					if (at >= r.data.length) break;
+				}
+			}
+			done += got;
+			if (got < n) break;
+		} while (done < size);
+		return done;
+	}
+	#putStat(ptr: number, b: Uint8Array): void {
+		const from = new DataView(b.buffer, b.byteOffset, b.byteLength), to = this.#dv;
+		this.#u8.fill(0, ptr, ptr + 144);
+		this.#u8.set(b.subarray(0, 16), ptr); // dev, ino
+		to.setBigUint64(ptr + 16, BigInt(from.getUint32(20, true)), true); // nlink
+		to.setUint32(ptr + 24, from.getUint32(16, true), true); // mode
+		to.setUint32(ptr + 28, from.getUint32(24, true), true); // uid
+		to.setUint32(ptr + 32, from.getUint32(28, true), true); // gid
+		to.setBigUint64(ptr + 40, from.getBigUint64(32, true), true); // rdev
+		to.setBigUint64(ptr + 48, from.getBigUint64(48, true), true); // size
+		to.setBigInt64(ptr + 56, BigInt(from.getInt32(56, true)), true); // blksize
+		this.#u8.set(b.subarray(64, 120), ptr + 64); // blocks, the times
+	}
+	#stat(dirfd: number, path: number, ptr: number, flags: number): Maybe<number> {
+		const p = this.#pathPart(path);
+		if (typeof p === "number") return p;
+		if (!this.#arena.ok(ptr, 144, true)) return -EFAULT;
+		return this.#sys(NR.newfstatat, [dirfd, p, { len: 128, out: (b) => this.#putStat(ptr, b) }, flags]);
+	}
+	#fcntl(fd: number, cmd: number, arg: bigint): Maybe<number> {
+		const spec = FCNTL[cmd];
+		let part: Part | undefined = spec ? undefined : Number(BigInt.asIntN(32, arg));
+		if (spec) {
+			const ptr = Number(BigInt.asUintN(32, arg)), len = Number(spec.slice(1));
+			part = spec[0] === "<" ? this.#in(ptr, len) : this.#out(ptr, len, spec[0] === "=");
+			if (!part || !ptr) return -EFAULT;
+		}
+		if (cmd === F_SETFL) part = swapFlags((part as number) & ~O_LARGEFILE);
+		return then(this.#sys(NR.fcntl, [fd, cmd, part!]), (r) => {
+			if (r === -ENOSYS) return (this.#debug(`fcntl command ${cmd}`), -EINVAL);
+			return cmd === F_GETFL && r >= 0 ? swapFlags(r) : r;
+		});
+	}
+	#ioctl(fd: number, cmd: number, arg: number): Maybe<number> {
+		cmd >>>= 0;
+		const spec = IOCTL[cmd];
+		let part: Part | undefined = arg;
+		if (spec) {
+			const len = Number(spec.slice(1));
+			part = !arg ? undefined : spec[0] === "<" ? this.#in(arg, len) : this.#out(arg, len, spec[0] === "=");
+		}
+		const known = !!spec || IOCTL_NUMBER.has(cmd);
+		if (known && part !== undefined) return then(this.#sys(NR.ioctl, [fd, cmd, part]), (r) => r === -ENOSYS ? -ENOTTY : r);
+		// EBADF comes before all else.
+		return then(this.#sys(NR.fcntl, [fd, 1, 0]), (r) => {
+			if (r < 0) return r;
+			if (known) return -EFAULT;
+			this.#debug(`ioctl 0x${cmd.toString(16)}`);
+			return -ENOTTY;
+		});
+	}
+	/** utimes' and futimesat's timevals. */
+	#utimes(dirfd: number, path: number, tv: number): Maybe<number> {
+		const p = this.#pathPart(path);
+		if (typeof p === "number") return p;
+		if (!tv) return this.#sys(NR.utimensat, [dirfd, p, { len: 32 }, 0]);
+		if (!this.#arena.ok(tv, 32, false)) return -EFAULT;
+		const ts = new BigInt64Array(4);
+		for (let i = 0; i < 4; i++) ts[i] = this.#dv.getBigInt64(tv + i * 8, true) * (i & 1 ? 1000n : 1n);
+		return this.#sys(NR.utimensat, [dirfd, p, { len: 32, in: [new Uint8Array(ts.buffer)] }, 0]);
+	}
+
+	// ---- Sockets ----
+
+	#sendto(fd: number, buf: number, len: number, flags: number, addr: number, alen: number): Maybe<number> {
+		if (!this.#arena.ok(buf, len, false)) return -EFAULT;
+		const name = this.#in(addr, addr ? alen : 0);
+		if (!name || alen > 65536) return alen > 65536 ? -EINVAL : -EFAULT;
+		const send = (at: number): Maybe<number> => {
+			const n = Math.min(len - at, MESSAGE);
+			const data = this.#u8.subarray(buf + at, buf + at + n);
+			return then(this.#sys(NR.sendto, [fd, { len: n, in: [data] }, n, flags, name, addr ? alen : 0]), (r) =>
+				r < 0 ? at || r : r === n && at + n < len ? send(at + n) : at + r);
+		};
+		return send(0);
+	}
+	#recvfrom(fd: number, buf: number, len: number, flags: number, addr: number, alen: number): Maybe<number> {
+		if (!this.#arena.ok(buf, len, true)) return -EFAULT;
+		let room = 0;
+		if (addr && alen) {
+			if (!this.#arena.ok(alen, 4, true)) return -EFAULT;
+			room = this.#dv.getInt32(alen, true);
+			if (room < 0) return -EINVAL;
+			room = Math.min(room, 128);
+			if (!this.#arena.ok(addr, room, true)) return -EFAULT;
+		}
+		const recv = (at: number): Maybe<number> => {
+			const n = Math.min(len - at, MESSAGE);
+			const size = new Uint8Array(new Uint32Array([room]).buffer);
+			return then(this.#sys(NR.recvfrom, [fd, { len: n, out: (b) => this.#u8.set(b, buf + at) }, n, flags,
+				addr && alen ? { len: room, out: (b) => this.#u8.set(b, addr) } : { len: 0 },
+				addr && alen ? { len: 4, in: [size], out: (b) => this.#u8.set(b, alen) } : { len: 0 }]), (r) => {
+				if (r < 0) return at || r;
+				// MSG_WAITALL: kwwasi's may be short.
+				return r > 0 && flags & 0x100 && !(flags & 0x42) && at + r < len ? recv(at + r) : at + r;
+			});
+		};
+		return recv(0);
+	}
+	/** A msghdr (36 bytes: u32 name, namelen, iov, i32 iovlen, 4 bytes, u32 control, controllen, 4 bytes, i32 flags). */
+	#msghdr(ptr: number, write: boolean) {
+		if (!this.#arena.ok(ptr, 36, write)) return -EFAULT;
+		const dv = this.#dv, u32 = (at: number) => dv.getUint32(ptr + at, true);
+		const name = u32(0), control = u32(20), controllen = u32(24);
+		if (name && u32(4) > 0x7fffffff) return -EINVAL;
+		const namelen = name ? Math.min(u32(4), 128) : 0;
+		if (u32(12) > 1024) return -EMSGSIZE;
+		const iovs = this.#iovs(u32(8), u32(12), write);
+		if (typeof iovs === "number") return iovs;
+		const size = iovs.reduce((s, [, l]) => s + l, 0);
+		if (!this.#arena.ok(name, namelen, write) || (control && !this.#arena.ok(control, controllen, write))) return -EFAULT;
+		return { name, namelen, iovs, size, control, controllen };
+	}
+	#sendmsg(fd: number, ptr: number, flags: number): Maybe<number> {
+		const m = this.#msghdr(ptr, false);
+		if (typeof m === "number") return m;
+		if (m.controllen > 65536) return -EINVAL;
+		const u8 = this.#u8, data: Uint8Array[] = [];
+		let size = 0;
+		for (const [p, l] of m.iovs) {
+			const take = Math.min(l, MESSAGE - size);
+			data.push(u8.subarray(p, p + take));
+			size += take;
+		}
+		return this.#sys(NR.sendmsg, [fd, m.name ? { len: m.namelen, in: [u8.subarray(m.name, m.name + m.namelen)] } : { len: 0 }, { len: size, in: data },
+			m.control ? { len: m.controllen, in: [u8.subarray(m.control, m.control + m.controllen)] } : { len: 0 }, flags]);
+	}
+	#recvmsg(fd: number, ptr: number, flags: number): Maybe<number> {
+		const m = this.#msghdr(ptr, true);
+		if (typeof m === "number") return m;
+		return this.#sys(NR.recvmsg, [fd, m.name ? { len: m.namelen, out: (b) => this.#u8.set(b, m.name) } : { len: 0 }, { len: Math.min(m.size, MESSAGE), out: (b) => {
+			let at = 0;
+			for (const [p, l] of m.iovs) {
+				if (at >= b.length) break;
+				this.#u8.set(b.subarray(at, at + l), p);
+				at += l;
+			}
+		} }, m.control ? { len: Math.min(m.controllen, 65536), out: (b) => this.#u8.set(b, m.control) } : { len: 0 }, { len: 12, out: (b) => {
+			const v = new DataView(b.buffer, b.byteOffset, b.byteLength), dv = this.#dv;
+			if (m.name) dv.setUint32(ptr + 4, v.getUint32(0, true), true);
+			dv.setUint32(ptr + 24, v.getUint32(4, true), true);
+			dv.setUint32(ptr + 32, v.getUint32(8, true), true);
+		} }, flags]);
+	}
+
+	// ---- mmap ----
+
+	/** Fill [ptr, ptr + len) from the file; what is past its end stays zero. */
+	*#fill(fd: number, off: number, ptr: number, len: number): Task<number> {
+		for (let at = 0; at < len;) {
+			const r: Reply = yield this.#h.call(R_PREAD, new Enc().u32(fd).u32(Math.min(CHUNK, len - at)).u64(BigInt(off + at)));
+			if (r.linux) return -r.linux;
+			if (!r.data.length) break;
+			this.#u8.set(r.data, ptr + at);
+			at += r.data.length;
+		}
+		return 0;
+	}
+	*#mmap(addr: number, len: number, prot: number, flags: number, fd: number, off64: bigint): Task<number> {
+		const n = Math.ceil(len / PAGE), shared = (flags & 15) === 1 || (flags & 15) === 3, anon = !!(flags & 0x20), off = Number(off64);
+		if (!len || (!shared && (flags & 15) !== 2) || off % PAGE || off < 0) return -EINVAL;
+		if (off / PAGE > 0x7fffffff) return -EINVAL;
+		const env = !anon && fd === ENV_FD ? this.#envFile() : undefined;
+		let writable = false;
+		if (!anon && !env) {
+			const fl: number = yield this.#sys(NR.fcntl, [fd, F_GETFL, 0]);
+			if (fl < 0) return fl;
+			if ((fl & 3) === 1 || (shared && prot & 2 && (fl & 3) !== 2) || fl & 0x200000) return fl & 0x200000 ? -EBADF : -EACCES;
+			writable = (fl & 3) === 2;
+		}
+		let at: number | undefined;
+		if (flags & 0x100010) {
+			// MAP_FIXED (NOREPLACE): within the arena only; below are the program's own data and stack.
+			if (addr % PAGE) return -EINVAL;
+			at = addr / PAGE;
+			if (at < this.#arena.base) return (this.#debug("mmap with MAP_FIXED below the arena"), -ENOMEM);
+			if (!(flags & 0x10) && !this.#arena.isFree(at, n)) return -17; // EEXIST
+			yield* this.#munmap(addr, len);
+		}
+		const page = this.#arena.take(n, anon ? prot : prot | 2, at);
+		if (page < 0) return -ENOMEM;
+		const ptr = page * PAGE;
+		if (env) this.#u8.set(env.subarray(off, off + len), ptr);
+		else if (!anon) {
+			const r = yield* this.#fill(fd, off, ptr, n * PAGE);
+			if (r < 0) {
+				this.#arena.free(page, n);
+				return r === -EISDIR || r === -ESPIPE || r === -EINVAL ? -ENODEV : r;
+			}
+			this.#arena.protect(page, n, prot);
+			// The mapping outlives the program's descriptor, so it has one of its own (for mremap, and what is written back).
+			const own: number = yield this.#sys(NR.fcntl, [fd, F_DUPFD_CLOEXEC, 400]);
+			let shadow = 0;
+			if (shared && writable) {
+				this.#debug("a writable shared file mapping: written back at msync, munmap and exit, and never shows what others write");
+				shadow = this.#arena.take(n, 0);
+				if (shadow > 0) this.#u8.copyWithin(shadow * PAGE, ptr, ptr + n * PAGE);
+			}
+			const ok = own >= 0 && shadow >= 0 && this.#arena.putMap({ page, n, fd: own, off: off / PAGE, shadow, shared, writable });
+			if (!ok) {
+				if (own >= 0) yield this.#sys(NR.close, [own]);
+				if (shadow > 0) this.#arena.free(shadow, n);
+				if (shared) {
+					this.#arena.free(page, n);
+					return -ENOMEM;
+				}
+			}
+		} else if (shared) this.#debug("a shared anonymous mapping: not shared with forked children");
+		return ptr;
+	}
+	/** Write back what the program changed of a shared mapping's pages [page, page + n). */
+	*#writeBack(m: FileMap, page: number, n: number): Task<number> {
+		if (!m.shared || !m.shadow) return 0;
+		const from = Math.max(page, m.page), end = Math.min(page + n, m.page + m.n);
+		let size = -1, err = 0;
+		for (let p = from; p < end; p++) {
+			const at = p * PAGE, copy = (m.shadow + p - m.page) * PAGE;
+			const now = new BigInt64Array(this.#h.memory.buffer as ArrayBuffer, at, PAGE / 8), was = new BigInt64Array(this.#h.memory.buffer as ArrayBuffer, copy, PAGE / 8);
+			if (now.every((v, i) => v === was[i])) continue;
+			if (size < 0) {
+				const r: Reply = yield this.#h.call(R_FSTAT, new Enc().u32(m.fd));
+				if (r.linux) return -r.linux;
+				size = Number(this.#reply(r).getBigUint64(24, true));
+			}
+			const off = (m.off + p - m.page) * PAGE, len = Math.min(PAGE, size - off);
+			if (len <= 0) continue;
+			const data = this.#u8.slice(at, at + PAGE);
+			const r: Reply = yield this.#h.call(R_PWRITE, new Enc().u32(m.fd).u64(BigInt(off)), [data.subarray(0, len)]);
+			if (r.linux) err = -EIO;
+			else this.#u8.set(data, copy);
+		}
+		return err;
+	}
+	/** Every shared mapping, before the program ends or is replaced. */
+	*#writeBackAll(): Task<void> {
+		for (const m of this.#arena.maps()) yield* this.#writeBack(m, m.page, m.n);
+	}
+	*#munmap(addr: number, len: number): Task<number> {
+		if (addr % PAGE || !len) return -EINVAL;
+		const page = addr / PAGE, n = Math.ceil(len / PAGE), end = page + n;
+		for (const m of this.#arena.maps(page, n)) {
+			yield* this.#writeBack(m, page, n);
+			const from = Math.max(page, m.page), to = Math.min(end, m.page + m.n);
+			if (m.shadow) this.#arena.free(m.shadow + from - m.page, to - from);
+			// What stays: the pages before, those after, or none.
+			const after = m.page + m.n - to;
+			const cut = (p: number, k: number) => ({ ...m, page: p, n: k, off: m.off + p - m.page, shadow: m.shadow && m.shadow + p - m.page });
+			if (from > m.page) {
+				this.#arena.putMap(cut(m.page, from - m.page));
+				if (after) {
+					const own: number = yield this.#sys(NR.fcntl, [m.fd, F_DUPFD_CLOEXEC, 400]);
+					if (own < 0 || !this.#arena.putMap({ ...cut(to, after), slot: undefined, fd: own })) this.#debug("a file mapping cut in two lost its second part's file");
+				}
+			} else if (after) this.#arena.putMap(cut(to, after));
+			else {
+				this.#arena.putMap({ ...m, n: 0 });
+				yield this.#sys(NR.close, [m.fd]);
+			}
+		}
+		this.#arena.free(page, n);
+		return 0;
+	}
+	*#mremap(addr: number, oldLen: number, newLen: number, flags: number, to: number): Task<number> {
+		if (addr % PAGE || !newLen || flags & ~7 || (flags & 6 && !(flags & 1)) || (flags & 2 && to % PAGE)) return -EINVAL;
+		const page = addr / PAGE, n = Math.ceil(oldLen / PAGE), want = Math.ceil(newLen / PAGE);
+		if (page < this.#arena.base || !n || !this.#arena.mapped(page, n)) return -EFAULT;
+		const file = this.#arena.maps(page, n)[0], prot = this.#arena.prot(page);
+		if (want <= n && !(flags & 2)) {
+			if (want < n) yield* this.#munmap(addr + want * PAGE, (n - want) * PAGE);
+			return addr;
+		}
+		if (!file && !(flags & 6) && this.#arena.isFree(page + n, want - n) && this.#arena.take(want - n, prot, page + n) >= 0) return addr;
+		if (!(flags & 1)) return -ENOMEM;
+		let ptr: number;
+		if (file) {
+			// Another mapping of the file, as this one is, with its contents.
+			yield* this.#writeBack(file, page, n);
+			ptr = yield* this.#mmap(to, want * PAGE, prot, (file.shared ? 1 : 2) | (flags & 2 ? 0x10 : 0), file.fd, BigInt((file.off + page - file.page) * PAGE));
+		} else {
+			if (flags & 2) yield* this.#munmap(to, want * PAGE);
+			ptr = this.#arena.take(want, prot, flags & 2 ? to / PAGE : undefined) * PAGE;
+		}
+		if (ptr < 0) return -ENOMEM;
+		this.#u8.copyWithin(ptr, addr, addr + Math.min(n, want) * PAGE);
+		if (flags & 4) this.#u8.fill(0, addr, addr + n * PAGE); // MREMAP_DONTUNMAP
+		else yield* this.#munmap(addr, n * PAGE);
+		return ptr;
+	}
+	#mprotect(addr: number, len: number, prot: number): number {
+		if (addr % PAGE) return -EINVAL;
+		if (!len) return 0;
+		const page = addr / PAGE, n = Math.ceil(len / PAGE);
+		if (!addr || !this.#arena.mapped(page, n)) return -ENOMEM;
+		if (prot & 2 && this.#arena.maps(page, n).some((m) => m.shared && !m.writable)) return -EACCES;
+		this.#arena.protect(page, n, prot);
+		return 0;
+	}
+	*#msync(addr: number, len: number, flags: number): Task<number> {
+		if (addr % PAGE || flags & ~7 || (flags & 5) === 5) return -EINVAL;
+		const page = addr / PAGE, n = Math.ceil(len / PAGE);
+		let r = 0;
+		for (const m of this.#arena.maps(page, n)) {
+			r = (yield* this.#writeBack(m, page, n)) || r;
+			if (flags & 4 && m.shared && m.writable && !r) r = yield this.#simple(R_FSYNC, new Enc().u32(m.fd).u32(1));
+		}
+		return r || (this.#arena.mapped(page, n) ? 0 : -ENOMEM);
+	}
+	*#madvise(addr: number, len: number, advice: number): Task<number> {
+		if (addr % PAGE || !((advice >= 0 && advice <= 4) || (advice >= 8 && advice <= 25) || advice === 100 || advice === 101)) return -EINVAL;
+		const page = addr / PAGE, n = Math.ceil(len / PAGE);
+		if (!this.#arena.mapped(page, n)) return -ENOMEM;
+		// MADV_DONTNEED: private pages are as new (the program's own data below the arena, which came from its file, stays).
+		if (advice === 4 && page >= this.#arena.base) {
+			const maps = this.#arena.maps(page, n);
+			if (!maps.length) this.#u8.fill(0, addr, addr + n * PAGE);
+			for (const m of maps) if (!m.shared && m.page >= page && m.page + m.n <= page + n) yield* this.#fill(m.fd, m.off * PAGE, m.page * PAGE, m.n * PAGE);
+		}
+		return 0;
+	}
+
+	// ---- The start: arguments and the environment ----
+
+	#envDone = false;
+	#env: Uint8Array | undefined;
+	/** The environment as libc reads it from a file: a line each, so a variable with a newline cannot be there. */
+	#envFile(): Uint8Array {
+		if (!this.#env) {
+			const vars = this.#h.env.filter((v) => !v.includes(10) || (this.#debug(`${utf8d.decode(v).split("=")[0]} has a newline, which WALI's environment file cannot hold: left out`), false));
+			this.#env = new Uint8Array(vars.reduce((n, v) => n + v.length + 1, 0));
+			let at = 0;
+			for (const v of vars) {
+				this.#env.set(v, at);
+				at += v.length;
+				this.#env[at++] = 10;
+			}
+		}
+		return this.#env;
+	}
+	/** Is it the path that __get_init_envfile() gave, which exists only until libc has closed it? */
+	#isEnv(path: number): boolean {
+		if (this.#envDone || !path) return false;
+		const s = this.#path(path);
+		return typeof s !== "number" && s.length === ENV_PATH.length && s.every((c, i) => c === ENV_PATH[i]);
+	}
+
+	// ---- The stack: fork, setjmp and longjmp, by Asyncify ----
+
+	/** The stacks of wasm this thread runs: its own, and those of the signal handlers on it. */
+	#roots: number[] = [];
+	#rootId = 0;
+	#unwinding: { fork: true } | { jump: number; mask: boolean } | undefined;
+	/** What the import that is rewound to returns. */
+	#rewound: Num = 0;
+	/** Asyncify's buffer in the program's memory. */
+	#buf = 0;
+	#jumps = new Map<number, Jump>();
+	#jumpId = 0;
+	#thread: { tid: number; arg: number; fn: number } | undefined;
+	/** A thread other than the program's first (a forked child has only that one). */
+	#other = false;
+
+	#globals(): Array<[string, number | bigint]> {
+		return Object.keys(this.#ex).filter((k) => k.startsWith(GLOBAL)).map((k) => [k, (this.#ex[k] as WebAssembly.Global).value]);
+	}
+	#setGlobals(g: Array<[string, number | bigint]>): void {
+		for (const [k, v] of g) (this.#ex[k] as WebAssembly.Global).value = v;
+	}
+	/** Call `fn`, a function of the program's, on a stack of its own, which can be unwound: again after each fork, setjmp and longjmp in it. */
+	*#root(fn: (...a: number[]) => unknown, args: number[], rewind = false): Task<void> {
+		const id = ++this.#rootId, ex = this.#ex;
+		// On the message path the handler's imports suspend too, so it needs a suspender of its own.
+		const f = this.#h.sync ? fn : WebAssembly.promising(fn as never) as (...a: number[]) => unknown;
+		this.#roots.push(id);
+		try {
+			if (rewind) ex.asyncify_start_rewind(this.#buf);
+			for (;;) {
+				try {
+					yield f(...args);
+				} catch (e) {
+					if (!(e instanceof Longjmp) || e.jump.root !== id) throw e;
+					const { stack, globals, mask } = e.jump;
+					this.#u8.set(stack, this.#buf + 8);
+					this.#dv.setUint32(this.#buf, this.#buf + 8 + stack.length, true);
+					this.#setGlobals(globals);
+					if (mask !== undefined) yield* this.#setMask(mask);
+					this.#rewound = e.val || 1;
+					ex.asyncify_start_rewind(this.#buf);
+					continue;
+				}
+				const op = this.#unwinding;
+				if (!op) return;
+				this.#unwinding = undefined;
+				ex.asyncify_stop_unwind();
+				if ("fork" in op) this.#rewound = BigInt(yield* this.#fork());
+				else {
+					yield* this.#saveJump(id, op.jump, op.mask);
+					this.#rewound = 0;
+				}
+				ex.asyncify_start_rewind(this.#buf);
+			}
+		} finally {
+			this.#roots.pop();
+		}
+	}
+	/** Is the stack being rewound to this import? Then it is there now, and returns #rewound. */
+	#rewinding(): boolean {
+		if (this.#ex.asyncify_get_state?.() !== 2) return false;
+		this.#ex.asyncify_stop_rewind();
+		return true;
+	}
+	/** Unwind the stack once the import returns; #root() goes on with `op`. False: no memory for it. */
+	#unwind(op: { fork: true } | { jump: number; mask: boolean }): boolean {
+		if (!this.#buf) {
+			const p = this.#arena.take(ASYNCIFY_BYTES / PAGE, 3);
+			if (p < 0) return false;
+			this.#buf = p * PAGE;
+		}
+		this.#unwinding = op;
+		this.#dv.setUint32(this.#buf, this.#buf + 8, true);
+		this.#dv.setUint32(this.#buf + 4, this.#buf + ASYNCIFY_BYTES, true);
+		this.#ex.asyncify_start_unwind(this.#buf);
+		return true;
+	}
+	#stackBytes(): Uint8Array {
+		return this.#u8.slice(this.#buf + 8, this.#dv.getUint32(this.#buf, true));
+	}
+	*#saveJump(root: number, addr: number, withMask: boolean): Task<void> {
+		const sp = Number((this.#ex[STACK] as WebAssembly.Global | undefined)?.value ?? 0);
+		// Those whose function has returned, and the one this replaces. (A jmp_buf may have been copied: the id is in it, bash does that.)
+		for (const [id, j] of this.#jumps) if (j.root === root && (j.sp < sp || (j.addr === addr && j.sp === sp))) this.#jumps.delete(id);
+		const id = ++this.#jumpId;
+		this.#jumps.set(id, { id, root, addr, sp, stack: this.#stackBytes(), globals: this.#globals(), mask: withMask ? yield* this.#currentMask() : undefined });
+		this.#dv.setUint32(addr, JUMP_MAGIC, true);
+		this.#dv.setUint32(addr + 4, id, true);
+	}
+	#setjmp(addr: number, mask: boolean): number {
+		if (this.#rewinding()) return Number(this.#rewound);
+		if (!this.#ex.asyncify_start_unwind) this.#debug("setjmp without Asyncify (WasiExecOptions.wali.asyncify): a longjmp will end the program");
+		else this.#unwind({ jump: addr >>> 0, mask });
+		return 0;
+	}
+	#longjmp(addr: number, val: number): never {
+		addr >>>= 0;
+		const j = this.#dv.getUint32(addr, true) === JUMP_MAGIC ? this.#jumps.get(this.#dv.getUint32(addr + 4, true)) : undefined;
+		if (!j) throw new Error(this.#ex.asyncify_start_unwind ? "longjmp to a setjmp whose function has returned" : "longjmp in a module without Asyncify (WasiExecOptions.wali.asyncify)");
+		if (!this.#roots.includes(j.root)) throw new Error("longjmp into a signal handler that has returned");
+		throw new Longjmp(j, val);
+	}
+	/** SYS_fork: unwinds, and #fork() does it. */
+	#forkCall(): bigint {
+		if (this.#rewinding()) return BigInt(this.#rewound);
+		if (!this.#ex.asyncify_start_unwind) this.#debug("fork without Asyncify (WasiExecOptions.wali.asyncify): ENOSYS");
+		else if (this.#roots.length > 1) this.#debug("fork in a signal handler: ENOSYS");
+		else return this.#unwind({ fork: true }) ? 0n : BigInt(-ENOMEM);
+		return BigInt(-ENOSYS);
+	}
+	*#fork(): Task<number> {
+		const root = this.#roots[0]!, h = this.#h;
+		const r: Reply = yield h.call(R_FORK, new Enc());
+		if (r.linux) return -r.linux;
+		const pid = this.#reply(r).getUint32(0, true);
+		// The unwound stack is in the memory that is copied now. The arena's lock is free: this thread does not hold it, and no other goes on in the child.
+		try {
+			const from = this.#u8, state = new Uint8Array(this.#start.state as ArrayBuffer).slice();
+			new Int32Array(state.buffer)[S_LOCK] = 0;
+			const fork: WaliFork = {
+				globals: this.#globals(), unwound: this.#buf, mask: this.#mask, altStack: this.#altStack, thread: this.#thread,
+				jumps: [...this.#jumps.values()].filter((j) => j.root === root).map((j) => ({ ...j, root: 1 })),
+			};
+			if (h.sync) {
+				const memory = new WebAssembly.Memory({ initial: from.length / 65536, maximum: this.#start.max, shared: true } as WebAssembly.MemoryDescriptor);
+				new Uint8Array(memory.buffer).set(from);
+				const shared = new SharedArrayBuffer(state.length);
+				new Uint8Array(shared).set(state);
+				h.forked(pid, shared, fork, memory);
+			} else {
+				fork.image = from.slice();
+				h.forked(pid, state.buffer, fork);
+			}
+		} catch (e) {
+			this.#debug(`fork: no copy of the memory: ${(e as Error)?.message ?? e}`);
+			h.forked(pid, new ArrayBuffer(0), undefined);
+			return -ENOMEM;
+		}
+		return pid;
+	}
+	*#execve(path: number, argv: number, envp: number): Task<number> {
+		const s = this.#path(path);
+		if (typeof s === "number") return s;
+		const req = new Enc().str(s);
+		for (const list of [argv, envp]) {
+			const strs: Uint8Array[] = [];
+			for (let p = list, total = 0; p; p += 4) {
+				if (!this.#arena.ok(p, 4, false)) return -EFAULT;
+				const at = this.#dv.getUint32(p, true);
+				if (!at) break;
+				const str = this.#path(at);
+				if (typeof str === "number") return str === -ENAMETOOLONG ? -E2BIG : str;
+				strs.push(str);
+				if ((total += str.length) > 2 << 20) return -E2BIG;
+			}
+			req.u32(strs.length);
+			for (const x of strs) req.str(x);
+		}
+		yield* this.#writeBackAll();
+		// No reply when it works: the stand-in process is another program then, and its connection closed.
+		return yield this.#simple(R_EXEC, req);
+	}
+	*#exit(code: number): Task<number> {
+		yield* this.#writeBackAll();
+		return this.#h.exit(code);
+	}
+	/** SYS_exit: this thread only. */
+	*#exitThread(code: number): Task<number> {
+		const w = this.#arena.words;
+		if (this.#other) {
+			if (Atomics.sub(w, S_LIVE, 1) === 1 && Atomics.load(w, S_MAIN_GONE)) return yield* this.#exit(code);
+			throw new ThreadExit();
+		}
+		if (!Atomics.load(w, S_LIVE)) return yield* this.#exit(code);
+		// The program's own thread: the others go on, and the last ends the program.
+		Atomics.store(w, S_MAIN_GONE, 1);
+		for (;;) {
+			Atomics.wait(w, S_MAIN_GONE, 1, 20);
+			if (this.#due()) yield* this.#deliver();
+		}
+	}
+	#spawn(fn: number, arg: number): number {
+		if (!this.#h.sync) return (this.#debug("threads need SharedArrayBuffer"), -EAGAIN);
+		const w = this.#arena.words;
+		Atomics.add(w, S_LIVE, 1);
+		const tid = this.#h.spawn(fn, arg);
+		if (tid < 0) Atomics.sub(w, S_LIVE, 1);
+		return tid;
+	}
+	/** kill(), tkill(): signals 32 to 34 are kwwasi's libc's own in that process. */
+	#tkill(nr: number, args: number[]): Maybe<number> {
+		const sig = args.at(-1)!;
+		if (sig >= 32 && sig <= 34) return (this.#debug(`signal ${sig} to a thread`), -ENOSYS);
+		return this.#sys(nr, args);
+	}
+
+	// ---- The imports ----
+
+	#calls(): Record<string, (...a: any[]) => Maybe<Num>> {
+		const u = (n: number) => n >>> 0, h = this.#h;
+		const out: Record<string, (...a: any[]) => Maybe<Num>> = {};
+		for (const [name, spec] of Object.entries(FORWARD)) out[name] = this.#forward(spec);
+		const forwarded = { ...out };
+		const io = (fd: number, buf: number, n: number, write: boolean, off?: bigint) =>
+			drive(this.#io(fd, this.#arena.ok(u(buf), u(n), !write) ? [[u(buf), Math.min(u(n), 0x7ffff000)]] : -EFAULT, write, off));
+		const put = (ptr: number, f: () => void) => this.#arena.ok(ptr, 16, true) ? (f(), 0) : -EFAULT;
+		const tid = () => this.#other ? this.#thread!.tid : h.ids[0]!;
+		const wait4 = this.#forward("wait4 i >4 i >144");
+		return Object.assign(out, {
+			// The environment's file is this side's.
+			access: (path: number, mode: number) => this.#isEnv(path) ? 0 : forwarded.access!(path, mode),
+			open: (path: number, flags: number, mode: number) => this.#isEnv(path) ? ENV_FD : forwarded.open!(path, flags, mode),
+			openat: (fd: number, path: number, flags: number, mode: number) => this.#isEnv(path) ? ENV_FD : forwarded.openat!(fd, path, flags, mode),
+			close: (fd: number) => {
+				if (fd === ENV_FD && !this.#envDone) return (this.#envDone = true, 0);
+				return forwarded.close!(fd);
+			},
+			fstat: (fd: number, ptr: number) => {
+				if (!this.#arena.ok(u(ptr), 144, true)) return -EFAULT;
+				if (fd === ENV_FD && !this.#envDone) {
+					this.#u8.fill(0, u(ptr), u(ptr) + 144);
+					this.#dv.setBigUint64(u(ptr) + 48, BigInt(this.#envFile().length), true);
+					return 0;
+				}
+				return this.#sys(NR.fstat, [fd, { len: 128, out: (b) => this.#putStat(u(ptr), b) }]);
+			},
+			// Files.
+			read: (fd: number, buf: number, n: number) => io(fd, buf, n, false),
+			write: (fd: number, buf: number, n: number) => io(fd, buf, n, true),
+			pread64: (fd: number, buf: number, n: number, off: bigint) => io(fd, buf, n, false, off),
+			pwrite64: (fd: number, buf: number, n: number, off: bigint) => io(fd, buf, n, true, off),
+			readv: (fd: number, iov: number, n: number) => drive(this.#io(fd, this.#iovs(u(iov), n, true), false)),
+			writev: (fd: number, iov: number, n: number) => drive(this.#io(fd, this.#iovs(u(iov), n, false), true)),
+			preadv: (fd: number, iov: number, n: number, off: Num) => drive(this.#io(fd, this.#iovs(u(iov), n, true), false, BigInt(off))),
+			pwritev: (fd: number, iov: number, n: number, off: Num) => drive(this.#io(fd, this.#iovs(u(iov), n, false), true, BigInt(off))),
+			lseek: (fd: number, off: bigint, whence: number) => then(h.call(R_SEEK, new Enc().u32(fd).u32(whence).u64(off)), (r) => r.linux ? -r.linux : this.#reply(r).getBigInt64(0, true)),
+			ftruncate: (fd: number, size: bigint) => this.#simple(R_FTRUNCATE, new Enc().u32(fd).u64(size)),
+			fsync: (fd: number) => this.#simple(R_FSYNC, new Enc().u32(fd).u32(0)),
+			fdatasync: (fd: number) => this.#simple(R_FSYNC, new Enc().u32(fd).u32(1)),
+			stat: (path: number, ptr: number) => this.#stat(AT_FDCWD, u(path), u(ptr), 0),
+			lstat: (path: number, ptr: number) => this.#stat(AT_FDCWD, u(path), u(ptr), 0x100),
+			newfstatat: (fd: number, path: number, ptr: number, flags: number) => this.#stat(fd, u(path), u(ptr), flags),
+			fchmodat: (fd: number, path: number, mode: number, flags: number) => {
+				if (flags & ~0x1100) return -EINVAL;
+				return flags ? -EOPNOTSUPP : this.#fchmodat(fd, path, mode);
+			},
+			utimensat: (fd: number, path: number, times: number, flags: number) => path ? forwarded.utimensat!(fd, path, times, flags) : this.#futimens(fd, u(times), flags),
+			utimes: (path: number, tv: number) => this.#utimes(AT_FDCWD, u(path), u(tv)),
+			futimesat: (fd: number, path: number, tv: number) => this.#utimes(fd, u(path), u(tv)),
+			fcntl: (fd: number, cmd: number, arg: Num) => this.#fcntl(fd, cmd, BigInt(arg)),
+			ioctl: (fd: number, cmd: number, arg: number) => this.#ioctl(fd, cmd, u(arg)),
+			dup2: (from: number, to: number) => from === to ? then(this.#sys(NR.fcntl, [from, 1, 0]), (r) => r < 0 ? r : to) : this.#sys(NR.dup3, [from, to, 0]),
+			// Waiting.
+			poll: (fds: number, n: bigint, ms: number) => this.#poll(u(fds), Number(n), ms < 0 ? undefined : BigInt(ms) * 1000000n),
+			select: (n: number, r: number, w: number, e: number, tv: number) => then(this.#select(n, [u(r), u(w), u(e)], u(tv), 1000n), (got) => {
+				if (tv && this.#deadline !== undefined && this.#arena.ok(u(tv), 16, true)) this.#putTime(u(tv), this.#deadline - h.now(1), 1000n);
+				return got;
+			}),
+			epoll_create: (size: number) => size > 0 ? this.#sys(NR.epoll_create1, [0]) : -EINVAL,
+			epoll_ctl: (ep: number, op: number, fd: number, ptr: number) => {
+				if (!ptr) return this.#sys(NR.epoll_ctl, [ep, op, fd, { len: 16 }]);
+				if (!this.#arena.ok(u(ptr), 12, false)) return -EFAULT;
+				const ev = new Uint8Array(16), v = new DataView(ev.buffer);
+				v.setUint32(0, this.#dv.getUint32(u(ptr), true), true);
+				v.setBigUint64(8, this.#dv.getBigUint64(u(ptr) + 4, true), true);
+				return this.#sys(NR.epoll_ctl, [ep, op, fd, { len: 16, in: [ev] }]);
+			},
+			epoll_wait: (ep: number, ptr: number, max: number, ms: number) => this.#epollWait(ep, u(ptr), max, ms),
+			futex: (a: number, op: number, val: number, t: number, _a2: number, val3: number) => drive(this.#futex(u(a), op, val, u(t), val3)),
+			nanosleep: (req: number, rem: number) => this.#nanosleep(u(req), u(rem)),
+			clock_nanosleep: (id: number, flags: number, req: number, rem: number) => this.#nanosleep(u(req), u(rem), id, flags),
+			// Time.
+			clock_gettime: (id: number, ptr: number) => {
+				const t = this.#clock(id);
+				return t === undefined ? -EINVAL : put(u(ptr), () => this.#putTime(u(ptr), t));
+			},
+			clock_getres: (id: number, ptr: number) => this.#clock(id) === undefined ? -EINVAL : ptr ? put(u(ptr), () => this.#putTime(u(ptr), id === 5 || id === 6 ? 4000000n : 1n)) : 0,
+			gettimeofday: (tv: number, tz: number) => {
+				if ((tv && !this.#arena.ok(u(tv), 16, true)) || (tz && !this.#arena.ok(u(tz), 8, true))) return -EFAULT;
+				if (tv) this.#putTime(u(tv), h.now(0), 1000n);
+				if (tz) this.#dv.setBigUint64(u(tz), 0n, true);
+				return 0;
+			},
+			time: (ptr: number) => {
+				const s = h.now(0) / 1000000000n;
+				if (ptr) this.#dv.setBigInt64(u(ptr), s, true);
+				return s;
+			},
+			getrandom: (buf: number, len: number, flags: number) => {
+				if (flags & ~7 || (flags & 6) === 6) return -EINVAL;
+				if (!this.#arena.ok(u(buf), u(len), true)) return -EFAULT;
+				h.random(u(buf), u(len));
+				return u(len);
+			},
+			// Sockets.
+			sendto: (fd: number, buf: number, len: number, flags: number, addr: number, alen: number) => this.#sendto(fd, u(buf), u(len), flags, u(addr), u(alen)),
+			recvfrom: (fd: number, buf: number, len: number, flags: number, addr: number, alen: number) => this.#recvfrom(fd, u(buf), u(len), flags, u(addr), u(alen)),
+			sendmsg: (fd: number, msg: number, flags: number) => this.#sendmsg(fd, u(msg), flags),
+			recvmsg: (fd: number, msg: number, flags: number) => this.#recvmsg(fd, u(msg), flags),
+			setsockopt: (fd: number, level: number, name: number, ptr: number, len: number) => {
+				// SO_ATTACH_FILTER's struct has a pointer in it.
+				if (level === 1 && (name === 26 || name === 50 || name === 51)) return -ENOPROTOOPT;
+				if (len < 0 || len > 65536) return -EINVAL;
+				const p = this.#in(u(ptr), len);
+				return p ? this.#sys(NR.setsockopt, [fd, level, name, p, len]) : -EFAULT;
+			},
+			// Memory.
+			mmap: (addr: number, len: number, prot: number, flags: number, fd: number, off: bigint) => drive(this.#mmap(u(addr), u(len), prot, flags, fd, off)),
+			munmap: (addr: number, len: number) => drive(this.#munmap(u(addr), u(len))),
+			mremap: (addr: number, old: number, len: number, flags: number, to: number) => drive(this.#mremap(u(addr), u(old), u(len), flags, u(to))),
+			mprotect: (addr: number, len: number, prot: number) => this.#mprotect(u(addr), u(len), prot),
+			msync: (addr: number, len: number, flags: number) => drive(this.#msync(u(addr), u(len), flags)),
+			madvise: (addr: number, len: number, advice: number) => drive(this.#madvise(u(addr), u(len), advice)),
+			brk: () => 0,
+			mlock: () => 0, munlock: () => 0, mlockall: () => 0, munlockall: () => 0,
+			// The process.
+			getpid: () => h.ids[0]!, gettid: tid, set_tid_address: tid,
+			sched_yield: () => 0, set_robust_list: () => 0,
+			tkill: (t: number, sig: number) => this.#tkill(NR.tkill, [t, sig]),
+			tgkill: (p: number, t: number, sig: number) => this.#tkill(NR.tgkill, [p, t, sig]),
+			prctl: (op: number, a: bigint, b: bigint, c: bigint, d: bigint) => {
+				const ptr = Number(BigInt.asUintN(32, a));
+				let arg: Part | undefined = a;
+				if (op === 15) {
+					// A name of up to 16 bytes, which may end where the memory does.
+					if (!this.#arena.ok(ptr, 1, false)) return -EFAULT;
+					const name = new Uint8Array(16);
+					name.set(this.#u8.subarray(ptr, ptr + 15));
+					arg = { len: 16, in: [name] };
+				} else if (op === 16) arg = ptr ? this.#out(ptr, 16) : undefined;
+				return arg === undefined ? -EFAULT : then(this.#sys(NR.prctl, [op, arg, b, c, d]), (r) => r === -ENOSYS ? (this.#debug(`prctl ${op}`), -EINVAL) : r);
+			},
+			wait4: (pid: number, status: number, options: number, usage: number) => {
+				if (options & ~0xe000000b) return -EINVAL;
+				// __WNOTHREAD, __WALL and __WCLONE: every child is a forked process of this one.
+				return wait4(pid, status, options & 11, usage);
+			},
+			execve: (path: number, argv: number, envp: number) => drive(this.#execve(u(path), u(argv), u(envp))),
+			exit: (code: number) => drive(this.#exitThread(code)),
+			exit_group: (code: number) => drive(this.#exit(code)),
+			// Signals.
+			rt_sigaction: (sig: number, act: number, old: number, size: number) => drive(this.#sigaction(sig, u(act), u(old), size)),
+			rt_sigprocmask: (how: number, set: number, old: number, size: number) => drive(this.#sigprocmask(how, u(set), u(old), size)),
+			rt_sigpending: (ptr: number, size: number) => {
+				if (u(size) > 8) return -EINVAL;
+				if (!this.#arena.ok(u(ptr), size, true)) return -EFAULT;
+				return then(h.call(R_SIGMASK, new Enc().u32(0).u64(0n)), (r) => {
+					if (r.linux) return -r.linux;
+					this.#u8.set(r.data.subarray(8, 8 + size), u(ptr));
+					return 0;
+				});
+			},
+			rt_sigreturn: () => -EPERM,
+			sigaltstack: (ss: number, old: number) => this.#sigaltstack(u(ss), u(old)),
+		});
+	}
+	#fchmodat(fd: number, path: number, mode: number): Maybe<number> {
+		const p = this.#pathPart(path >>> 0);
+		return typeof p === "number" ? p : this.#sys(NR.fchmodat, [fd, p, mode]);
+	}
+	/** utimensat() with a NULL path: the descriptor's file. */
+	#futimens(fd: number, times: number, flags: number): Maybe<number> {
+		const p = this.#in(times, 32);
+		return p ? this.#sys(NR.utimensat, [fd, 0, p, flags]) : -EFAULT;
+	}
+	/** Those that wait with a mask of their own, and see to the handlers themselves (#masked()). */
+	#maskedCalls(): Record<string, (...a: any[]) => Maybe<number>> {
+		const u = (n: number) => n >>> 0;
+		const pause = () => {
+			this.#deadline = undefined;
+			return this.#ppoll(new Uint8Array(), () => {});
+		};
+		return {
+			ppoll: (fds: number, n: bigint, ts: number, mask: number, size: number) => {
+				let ns: bigint | undefined;
+				if (ts) {
+					const t = this.#time(u(ts));
+					if (typeof t === "number") return t;
+					ns = t;
+				}
+				return drive(this.#masked(u(mask), size, () => this.#poll(u(fds), Number(n), ns)));
+			},
+			pselect6: (n: number, r: number, w: number, e: number, ts: number, sig: number) => {
+				if (sig && !this.#arena.ok(u(sig), 16, false)) return -EFAULT;
+				const mask = sig ? this.#dv.getUint32(u(sig), true) : 0, size = sig ? Number(this.#dv.getBigUint64(u(sig) + 8, true)) : 0;
+				return drive(this.#masked(mask, size, () => this.#select(n, [u(r), u(w), u(e)], u(ts), 1n)));
+			},
+			epoll_pwait: (ep: number, ptr: number, max: number, ms: number, mask: number, size: number) =>
+				drive(this.#masked(u(mask), size, () => this.#epollWait(ep, u(ptr), max, ms))),
+			rt_sigsuspend: (mask: number, size: number) => size !== 8 ? -EINVAL : !mask ? -EFAULT : drive(this.#masked(u(mask), size, pause)),
+			pause: () => drive(this.#masked(0, 8, pause)),
+		};
+	}
+
+	/** An import's function around a call: signals before it returns, EINTR or the call again, and an i64. */
+	#wrap(name: string, f: (...a: any[]) => Maybe<Num>, own: boolean): (...a: any[]) => Maybe<bigint> {
+		const restarts = RESTARTS.has(name), self = this;
+		const guarded = (a: any[]): Maybe<Num> => {
+			try {
+				return f(...a);
+			} catch (e) {
+				if (e instanceof RangeError) return -EFAULT;
+				throw e;
+			}
+		};
+		const after = function* (a: any[], first: Maybe<Num>): Task<Num> {
+			let r: Num = yield first;
+			for (;;) {
+				if (own || r !== -EINTR) {
+					if (self.#due()) yield* self.#deliver();
+					return r;
+				}
+				const did = yield* self.#deliver();
+				if (did.ran && !(did.restart && restarts)) return r;
+				r = yield guarded(a);
+			}
+		};
+		return (...a) => {
+			const outer = this.#deadline;
+			this.#deadline = undefined;
+			const done = (r: Num) => {
+				this.#deadline = outer;
+				return BigInt(r);
+			};
+			const r = guarded(a);
+			return !(r instanceof Promise) && r !== -EINTR && !this.#due() ? done(r) : then(drive(after(a, r)), done);
+		};
+	}
+
+	/** The `wali` imports of `module`. */
+	imports(module: WebAssembly.Module): WebAssembly.ModuleImports {
+		const h = this.#h, args = h.args;
+		const calls = this.#calls(), masked = this.#maskedCalls();
+		const u8 = () => this.#u8;
+		// Answered here, without waiting.
+		const plain: Record<string, (...a: any[]) => unknown> = {
+			__init: () => 0,
+			__deinit: () => 0,
+			__cl_get_argc: () => args.length,
+			__cl_get_argv_len: (i: number) => args[i]?.length ?? 0,
+			__cl_copy_argv: (buf: number, i: number) => {
+				const a = args[i];
+				if (!a) return -1;
+				u8().set(a, buf >>> 0);
+				u8()[(buf >>> 0) + a.length] = 0;
+				return 0;
+			},
+			__get_init_envfile: (buf: number, size: number) => {
+				if (!this.#envFile().length || size < ENV_PATH.length) return (this.#envDone = true, 0);
+				u8().set(ENV_PATH, buf >>> 0);
+				return 1;
+			},
+			__wasm_thread_spawn: (fn: number, arg: number) => this.#spawn(fn >>> 0, arg >>> 0),
+			setjmp: (env: number) => this.#setjmp(env, false),
+			_setjmp: (env: number) => this.#setjmp(env, false),
+			sigsetjmp: (env: number, save: number) => this.#setjmp(env, !!save),
+			longjmp: (env: number, val: number) => this.#longjmp(env, val),
+			_longjmp: (env: number, val: number) => this.#longjmp(env, val),
+			SYS_fork: () => this.#forkCall(),
+			SYS_vfork: () => this.#forkCall(),
+		};
+		const out: WebAssembly.ModuleImports = {};
+		for (const { module: mod, name, kind } of WebAssembly.Module.imports(module)) {
+			if (mod !== WALI_MODULE || kind !== "function") continue;
+			if (plain[name]) {
+				out[name] = plain[name] as WebAssembly.ImportValue;
+				continue;
+			}
+			const sys = name.startsWith("SYS_") ? name.slice(4) : "";
+			const f: ((...a: any[]) => unknown) | undefined = name === "__proc_exit" ? (code: number) => drive(this.#exit(code))
+				: Object.hasOwn(masked, sys) ? this.#wrap(sys, masked[sys]!, true)
+				: Object.hasOwn(calls, sys) ? this.#wrap(sys, calls[sys]!, false) : undefined;
+			if (f) out[name] = h.sync ? f as WebAssembly.ImportValue : new WebAssembly.Suspending(f as (...a: any[]) => Promise<unknown>) as unknown as WebAssembly.ImportValue;
+			else {
+				out[name] = () => {
+					this.#debug(`${name} is not implemented (ENOSYS)`);
+					return sys ? BigInt(-ENOSYS) : 0;
+				};
+			}
+		}
+		return out;
+	}
+
+	/** Run the program, or its thread, to its end. */
+	*run(instance: WebAssembly.Instance): Task<"exit" | "done"> {
+		const ex = this.#ex = instance.exports as Record<string, any>, fork = this.#start.fork, t = this.#thread;
+		this.#table = ex[TABLE];
+		if (fork) this.#setGlobals(fork.globals);
+		const fn: ((...a: number[]) => unknown) | null | undefined = t ? this.#table?.get(t.fn) : ex._start;
+		if (!fn) throw new Error(`the thread's function, table entry ${t?.fn}, is not there`);
+		try {
+			yield* this.#root(fn, t ? [t.tid, t.arg] : [], !!fork);
+		} catch (e) {
+			if (e instanceof ThreadExit) return "done";
+			throw e;
+		}
+		yield* this.#writeBackAll();
+		return this.#other ? "done" : "exit";
+	}
+}
+
+const ASYNCIFY_BYTES = 1 << 20;
+const JUMP_MAGIC = 0x4a4d5057;
+/** The environment's file (__get_init_envfile), and the descriptor it opens as. */
+const ENV_PATH = utf8.encode("/proc/self/wali-environ\0");
+const ENV_FD = 0x3fffffff;
+
+/**
+ * @internal The program's worker: instantiate and run a module that imports
+ * `wali` ("done": a thread that ended, "exit": the program returned from
+ * `_start`; SYS_exit_group throws WaliHost.exit()'s).
+ */
+export async function runWali(host: WaliHost, start: WaliStart, module: WebAssembly.Module): Promise<"exit" | "done"> {
+	const wali = new Wali(host, start);
+	const instance = await WebAssembly.instantiate(module, { [WALI_MODULE]: wali.imports(module), env: { memory: host.memory } });
+	return await drive(wali.run(instance));
+}

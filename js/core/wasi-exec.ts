@@ -61,13 +61,15 @@
 
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
-	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
-	LINUX_FUNCTIONS, LINUX_MODULE, OP_DATA, OP_END, OP_EXIT, OP_LINUX, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs, R_EXEC,
+	LINUX_FUNCTIONS, LINUX_MODULE, OP_DATA, OP_END, OP_EXIT, OP_FORK, OP_LINUX, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
 import { errorText } from "./output.ts";
+import { prepareWali, WALI_MODULE, WALI_STATE_BYTES, type WaliOptions, type WaliStart } from "./wasi-wali.ts";
 
+export type { WaliOptions } from "./wasi-wali.ts";
 export type { WasiFromProgram, WasiImportContext, WasiImportFactory, WasiProgramEndpoint, WasiProgramPort, WasiToProgram } from "./wasi-program.ts";
 
 /** The host port kwwasi connects to (guest/src/kwwasi.c KWWASI_PORT). */
@@ -104,6 +106,8 @@ export interface WasiExecOptions {
 	 * guest program that imports them.
 	 */
 	imports?: Record<string, string | URL>;
+	/** Experimental: for programs that import `wali` (the WebAssembly Linux Interface), which run in any case. */
+	wali?: WaliOptions;
 }
 
 /**
@@ -244,16 +248,17 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 		started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, workers: 0, idle: 0, channels: 0,
 		get busyMs() { return busy.ms(); },
 	};
-	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats);
-	const pool = new WorkerPool(opts.spawn, opts.idleWorkers ?? 2, stats);
 	const shared = opts.sharedMemory ?? wasiSharedChannelAvailable();
+	const wali = opts.wali ?? {};
+	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats, (bytes) => prepareWali(bytes, shared, wali, log));
+	const pool = new WorkerPool(opts.spawn, opts.idleWorkers ?? 2, stats);
 	const imports = new Map<string, string>();
 	for (const [mod, url] of Object.entries(opts.imports ?? {})) {
-		if (WASI_MODULES.includes(mod) || mod === LINUX_MODULE || mod === WASI_MEMORY.module || mod === WASI_THREAD_SPAWN.module)
+		if (WASI_MODULES.includes(mod) || mod === LINUX_MODULE || mod === WALI_MODULE || mod === WASI_MEMORY.module || mod === WASI_THREAD_SPAWN.module)
 			throw new TypeError(`serveWasiPrograms: the import module ${mod} is the host's own`);
 		imports.set(mod, new URL(url).href);
 	}
-	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, imports, programs: new Map() };
+	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, imports, waliDebug: wali.debug ?? false, programs: new Map() };
 	const listener: VsockListener = vsock.listen(port, (conn) => {
 		void accept(conn, ctx).catch((e) => log(`[wasi] ${errorText(e)}`));
 	});
@@ -297,6 +302,8 @@ interface RunContext {
 	shared: boolean;
 	/** The embedder's import modules (WasiExecOptions.imports): their URLs. */
 	imports: Map<string, string>;
+	/** WaliOptions.debug. */
+	waliDebug: boolean;
 	/** Running programs by their token (MODULE gave it to kwwasi; its THREAD frames bring it back). */
 	programs: Map<string, Program>;
 	/** The best guest-minus-host monotonic offset of recent STARTs (programClock()). */
@@ -426,9 +433,12 @@ class ModuleCache {
 	#limit: number;
 	#stats: WasiExecStats;
 	#serial = 0;
+	/** The bytes to compile in place of a module's own (prepareWali()), undefined for its own. */
+	#prepare: (bytes: Uint8Array) => Promise<Uint8Array | undefined>;
 	static readonly ID_LIMIT = 256;
 
-	constructor(count: number, bytes: number, stats: WasiExecStats) {
+	constructor(count: number, bytes: number, stats: WasiExecStats, prepare: (bytes: Uint8Array) => Promise<Uint8Array | undefined>) {
+		this.#prepare = prepare;
 		this.#count = Math.max(1, count);
 		this.#limit = bytes;
 		this.#stats = stats;
@@ -486,13 +496,17 @@ class ModuleCache {
 			: `#${++this.#serial}`;
 		const had = this.#touch(key);
 		if (had) return { key, module: had.module };
-		let memory: MemoryImport | undefined;
-		try {
-			memory = importedMemory(bytes);
-		} catch {
-			// not a valid module: compile() says why
-		}
-		const e = { module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => ({ module, memory })), bytes: bytes.length };
+		const make = async (): Promise<Compiled> => {
+			const ready = await this.#prepare(bytes) ?? bytes;
+			let memory: MemoryImport | undefined;
+			try {
+				memory = importedMemory(ready);
+			} catch {
+				// not a valid module: compile() says why
+			}
+			return { module: await WebAssembly.compile(ready as BufferSource), memory };
+		};
+		const e = { module: make(), bytes: bytes.length };
 		e.module.catch(() => {
 			if (this.#modules.get(key) === e) this.#drop(key);
 		});
@@ -542,7 +556,7 @@ async function receiveModule(reader: ByteReader, size: number, identity: Uint8Ar
 	}
 }
 
-/** kwwasi's first frame on a connection: START (a program), or THREAD (one of its threads, wasi-threads). */
+/** kwwasi's first frame on a connection: START (a program), THREAD (one of its threads, wasi-threads) or FORK (a copy of it, WALI). */
 async function accept(conn: VsockConnection, ctx: RunContext): Promise<void> {
 	const reader = new ByteReader(conn.readable);
 	const head = await reader.exact(8);
@@ -550,13 +564,26 @@ async function accept(conn: VsockConnection, ctx: RunContext): Promise<void> {
 	const hv = view(head);
 	const op = hv.getUint32(0, true);
 	const len = hv.getUint32(4, true);
-	if ((op !== OP_START && op !== OP_THREAD) || len > MAX_FRAME) {
+	if ((op !== OP_START && op !== OP_THREAD && op !== OP_FORK) || len > MAX_FRAME) {
 		ctx.log(`[wasi] bad first frame (op ${op}, ${len} bytes)`);
 		return conn.reset();
 	}
 	const payload = await reader.exact(len);
 	if (!payload) return conn.reset();
-	return op === OP_START ? runProgram(conn, reader, payload, ctx) : attachThread(conn, reader, payload, ctx);
+	return op === OP_START ? runProgram(conn, reader, payload, ctx) : op === OP_THREAD ? attachThread(conn, reader, payload, ctx) : attachFork(conn, reader, payload, ctx);
+}
+
+/** FORK: u32 version, the parent program's token, u32 pid, u32 ppid (kwwasi.c). */
+function attachFork(conn: VsockConnection, reader: ByteReader, f: Uint8Array, ctx: RunContext): void {
+	const fv = view(f);
+	const parent = f.length === 12 + WASI_TOKEN_BYTES && fv.getUint32(0, true) === WASI_PROTOCOL_VERSION
+		? ctx.programs.get(hex(f.subarray(4, 4 + WASI_TOKEN_BYTES)))
+		: undefined;
+	if (!parent || parent.ended) {
+		ctx.log("[wasi] a fork of no running program; connection reset");
+		return conn.reset();
+	}
+	parent.fork(conn, reader, fv.getUint32(4 + WASI_TOKEN_BYTES, true), fv.getUint32(8 + WASI_TOKEN_BYTES, true));
 }
 
 /** THREAD: u32 version, the program's token, u32 tid, u32 start argument (kwwasi.c). */
@@ -597,6 +624,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	const preopens: Array<[number, Uint8Array]> = [];
 	/** pid, ppid, uid, euid, gid, egid and the cwd. */
 	let ids: number[], cwd: Uint8Array;
+	/** argv[0] as it was given (args[0] is the program's path when that has no slash). */
+	let argv0: Uint8Array;
 	try {
 		const version = u32();
 		if (version !== WASI_PROTOCOL_VERSION)
@@ -616,6 +645,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			preopens.push([fd, str()]);
 		}
 		cwd = str();
+		argv0 = str();
 	} catch (e) {
 		ctx.log(`[wasi] bad START frame: ${(e as Error).message}`);
 		return conn.reset();
@@ -655,10 +685,14 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		}
 	}
 	const { module } = compiled;
-	let threads = false, memoryImport = false, linux = false;
+	let threads = false, memoryImport = false, linux = false, wali = false;
 	const imports: Record<string, string> = {};
 	for (const imp of WebAssembly.Module.imports(module)) {
 		if (WASI_MODULES.includes(imp.module)) continue;
+		if (imp.module === WALI_MODULE && imp.kind === "function") {
+			wali = true;
+			continue;
+		}
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;
 		else if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") threads = true;
 		else if (imp.module === LINUX_MODULE && LINUX_FUNCTIONS.includes(imp.name) && imp.kind === "function") linux = true;
@@ -668,6 +702,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 				`${[...ctx.imports.keys()].map((m) => `${m}, `).join("")}and for wasi-threads wasi.thread-spawn and env.memory, are provided`);
 		}
 	}
+	if (wali && (linux || threads || WebAssembly.Module.imports(module).some((i) => WASI_MODULES.includes(i.module))))
+		return link.exit(126, `kwwasi: ${name}: imports ${WALI_MODULE} and WASI or ${LINUX_MODULE}; a program has one or the other`);
 	const exports = WebAssembly.Module.exports(module);
 	const hasStart = exports.some((e) => e.name === "_start" && e.kind === "function");
 	if (!hasStart) return link.exit(126, `kwwasi: ${name}: no _start export (not a WASI command)`);
@@ -691,7 +727,15 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		}
 	}
 	if (linux) link.send(new Enc().frame(OP_LINUX));
-	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, linux: linux ? { ids, cwd } : undefined }, memory);
+	if (wali) {
+		if (!mem?.maximum) return link.exit(126, `kwwasi: ${name}: a ${WALI_MODULE} module without a memory that has a maximum`);
+		link.send(new Enc().u32(1).frame(OP_LINUX));
+		if (args.length) args[0] = argv0;
+	}
+	prog = new Program(ctx, hex(token), name, compiled, {
+		args, env, preopens, clock, imports, linux: linux || wali ? { ids, cwd } : undefined,
+		wali: wali ? { state: new (ctx.shared ? SharedArrayBuffer : ArrayBuffer)(WALI_STATE_BYTES), max: mem!.maximum!, debug: ctx.waliDebug } : undefined,
+	}, memory);
 	prog.run(link);
 }
 
@@ -707,6 +751,8 @@ class Link {
 	name: string;
 	/** No more requests (stop()). */
 	stopped = false;
+	/** The request in flight is an execve() (WALI): when it works, the connection ends. */
+	exec = false;
 	#writer: WritableStreamDefaultWriter<Uint8Array | string>;
 	#ctx: RunContext;
 	#broken: () => void;
@@ -822,6 +868,7 @@ class Link {
 	}
 	async #request(frame: Uint8Array, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
 		this.#ctx.stats.requests++;
+		this.exec = view(frame).getUint32(0, true) === R_EXEC;
 		this.send(frame);
 		const { h, len } = await (this.#next ?? this.#head());
 		let body: Uint8Array | null = null;
@@ -856,11 +903,14 @@ class Link {
 			const op = h ? this.#replyView.getUint32(0, true) : 0, len = h ? this.#replyView.getUint32(4, true) : 0;
 			if (op === EV_SIGNAL && len === 0) {
 				if (this.#ctl) Atomics.store(this.#ctl, CH_SIGNAL, 1);
+				else this.signal = true;
 				continue;
 			}
 			return { h, len: op === OP_REPLY ? len : -1 };
 		}
 	}
+	/** The message path: an EV_SIGNAL came since the last reply was posted. */
+	signal = false;
 	/** The next REPLY's header, read ahead: for the program's own connection when it imports the Linux module, as its signals come between requests too. */
 	#next: Promise<{ h: boolean; len: number }> | undefined;
 	watch(): void {
@@ -940,7 +990,7 @@ class Link {
 }
 
 /** What every thread's "start" brings of its program's START. */
-type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock" | "imports" | "linux">;
+type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock" | "imports" | "linux" | "wali">;
 
 /** One of a program's threads: its connection and its worker (tid 0: the program's own, `_start`). */
 interface Part {
@@ -1030,6 +1080,32 @@ class Program {
 		}
 	}
 
+	/** WALI: the table entries that threads start with, by tid; and forks of which one of two things is there: the parent's copy, or the child's connection. */
+	#threadFns = new Map<number, number>();
+	#forks = new Map<number, { copy?: Extract<WasiFromProgram, { t: "forked" }>; conn?: () => void; reset?: () => void }>();
+
+	/** A forked child's connection: it runs once the parent's worker has copied the program. */
+	fork(conn: VsockConnection, reader: ByteReader, pid: number, ppid: number): void {
+		this.#forked(pid, { conn: () => {
+			const { state, fork, memory } = this.#forks.get(pid)!.copy!;
+			this.#forks.delete(pid);
+			if (!fork) return conn.reset();
+			const ctx = this.#ctx, token = crypto.getRandomValues(new Uint8Array(WASI_TOKEN_BYTES));
+			let prog: Program | undefined;
+			const link = new Link(conn, reader, ctx, this.name, () => prog?.end());
+			link.send(new Enc().u32(0).bytes(token).frame(OP_MODULE));
+			const start = this.#start, linux = start.linux!;
+			const wali: WaliStart = { ...start.wali!, state, fork };
+			prog = new Program(ctx, hex(token), this.name, this.#compiled, { ...start, linux: { ...linux, ids: [pid, ppid, ...linux.ids.slice(2)] }, wali }, memory);
+			prog.run(link);
+		}, reset: () => conn.reset() });
+	}
+	#forked(pid: number, what: { copy?: Extract<WasiFromProgram, { t: "forked" }>; conn?: () => void; reset?: () => void }): void {
+		const both = { ...this.#forks.get(pid), ...what };
+		this.#forks.set(pid, both);
+		if (both.copy && both.conn) both.conn();
+	}
+
 	/** Run the program on `link` with a worker of its own, or (`thread`) one of its threads. */
 	run(link: Link, thread?: { tid: number; arg: number }): void {
 		const ctx = this.#ctx;
@@ -1066,7 +1142,11 @@ class Program {
 		worker.on = {
 			message: (m) => {
 				if (m.t === "request") {
-					link.queue(m.frame, (body) => worker.ep.post({ t: "reply", body }, [body.buffer as ArrayBuffer]), m.at, m.slept);
+					link.queue(m.frame, (body) => {
+						const signal = link.signal;
+						link.signal = false;
+						worker.ep.post({ t: "reply", body, signal }, [body.buffer as ArrayBuffer]);
+					}, m.at, m.slept);
 				} else if (m.t === "exit") {
 					link.busyEnd();
 					if (m.failed) ctx.stats.failed++;
@@ -1076,12 +1156,15 @@ class Program {
 				} else if (m.t === "spawned") {
 					// The worker is about to return the tid: wait until it is, then SPAWN_GRACE_MS.
 					const { tid, n } = m;
+					if (m.fn !== undefined) this.#threadFns.set(tid, m.fn);
 					const returned = () => {
 						if (this.ended) return;
 						const on = link.spawned() >= n;
 						setTimeout(on ? () => this.#hold(tid, true) : returned, SPAWN_GRACE_MS);
 					};
 					returned();
+				} else if (m.t === "forked") {
+					this.#forked(m.pid, { copy: m });
 				} else if (m.t === "log") {
 					ctx.log(m.msg);
 				}
@@ -1094,7 +1177,7 @@ class Program {
 		};
 		void link.conn.closed.then(() => {
 			if (this.ended || part.done) return;
-			ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
+			if (!link.exec) ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
 			this.end();
 		});
 		const { module, memory: mem } = this.#compiled;
@@ -1102,6 +1185,7 @@ class Program {
 		if (this.#memory) start.memory = this.#memory;
 		else if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
 		const go = () => {
+			if (thread) start.thread = { ...thread, fn: this.#threadFns.get(thread.tid) };
 			worker.ep.post(start);
 			link.busyStart();
 		};
@@ -1174,6 +1258,7 @@ class Program {
 		}
 		this.#parts.clear();
 		this.#held.clear();
+		for (const f of this.#forks.values()) f.reset?.();
 	}
 }
 

@@ -62,10 +62,14 @@
 // instantiation end with an "exit" message; the stack has unwound and the
 // instance is garbage then, so the owner may keep the worker for its next
 // program (wasi-exec.ts, WorkerPool).
+// A program that imports `wali` instead (experimental) has its imports from
+// wasi-wali.ts (#runWali()), over the same requests.
 // Universal: no node: imports, no DOM.
 
+import { runWali, type WaliFork, type WaliStart } from "./wasi-wali.ts";
+
 /** @internal kwwasi.c's protocol version and the frames the owner handles. */
-export const WASI_PROTOCOL_VERSION = 4;
+export const WASI_PROTOCOL_VERSION = 5;
 export const OP_START = 1;
 export const OP_REPLY = 2;
 export const OP_EXIT = 3;
@@ -75,15 +79,16 @@ export const OP_END = 6;
 export const OP_THREAD = 7;
 export const OP_LINUX = 8;
 export const EV_SIGNAL = 9;
+export const OP_FORK = 10;
 /** @internal The token in MODULE and THREAD frames (kwwasi.c TOKEN). */
 export const WASI_TOKEN_BYTES = 16;
-const R_READ = 16;
-const R_PREAD = 17;
-const R_WRITE = 18;
-const R_PWRITE = 19;
-const R_SEEK = 20;
+export const R_READ = 16;
+export const R_PREAD = 17;
+export const R_WRITE = 18;
+export const R_PWRITE = 19;
+export const R_SEEK = 20;
 const R_CLOSE = 21;
-const R_FSTAT = 22;
+export const R_FSTAT = 22;
 const R_FDSTAT = 23;
 const R_SETFL = 24;
 const R_OPENAT = 25;
@@ -94,8 +99,8 @@ const R_UNLINKAT = 29;
 const R_RENAMEAT = 30;
 const R_READLINKAT = 31;
 const R_SYMLINKAT = 32;
-const R_FTRUNCATE = 33;
-const R_FSYNC = 34;
+export const R_FTRUNCATE = 33;
+export const R_FSYNC = 34;
 const R_UTIMENS = 35;
 const R_LINKAT = 36;
 const R_POLL = 37;
@@ -106,11 +111,16 @@ const R_SEND = 41;
 const R_SHUTDOWN = 42;
 const R_SPAWN = 43;
 const R_ALLOCATE = 44;
-const R_SYSCALL = 45;
+export const R_SYSCALL = 45;
 const R_SPAWN_PROC = 46;
-const R_SIGACTION = 47;
+export const R_SIGACTION = 47;
 const R_SIGTAKE = 48;
 const R_SIGFD = 49;
+/** @internal For WALI only (wasi-wali.ts). */
+export const R_SIGMASK = 50;
+export const R_SIGINFO = 51;
+export const R_FORK = 52;
+export const R_EXEC = 53;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -215,9 +225,10 @@ export function channelRoom(sab: SharedArrayBuffer, bytes: number): boolean {
 const SPIN_MS = 0.2;
 const pause: (() => void) | undefined = (Atomics as { pause?: () => void }).pause;
 
-type Maybe<T> = T | Promise<T>;
-/** f(x), after x settles if it is a promise: one body for the shared (sync) and the message (JSPI) path. */
-function then<T, U>(x: Maybe<T>, f: (v: T) => Maybe<U>): Maybe<U> {
+/** @internal */
+export type Maybe<T> = T | Promise<T>;
+/** @internal f(x), after x settles if it is a promise: one body for the shared (sync) and the message (JSPI) path. */
+export function then<T, U>(x: Maybe<T>, f: (v: T) => Maybe<U>): Maybe<U> {
 	return x instanceof Promise ? x.then(f) : f(x);
 }
 
@@ -353,6 +364,20 @@ const RIGHT_FD_WRITE = 1n << 6n;
 const RIGHTS_SOCKET = (1n << 1n) | (1n << 3n) | (1n << 6n) | (1n << 21n) | (1n << 27n) | (1n << 28n) | (1n << 29n);
 const FT_SOCK_DGRAM = 5;
 
+/** Random bytes for [buf, buf + len) of the memory that `mem` gives. */
+function randomInto(mem: () => Uint8Array): (buf: number, len: number) => void {
+	return (buf, len) => {
+		const u8 = mem();
+		// getRandomValues() takes no view of a SharedArrayBuffer (a threads program's memory) in browsers.
+		const shared = typeof SharedArrayBuffer !== "undefined" && (u8.buffer as ArrayBufferLike) instanceof SharedArrayBuffer;
+		for (let at = 0; at < len; at += 65536) {
+			const part = u8.subarray(buf + at, buf + Math.min(len, at + 65536)) as Uint8Array<ArrayBuffer>;
+			if (shared) part.set(crypto.getRandomValues(new Uint8Array(part.length)));
+			else crypto.getRandomValues(part);
+		}
+	};
+}
+
 /** proc_exit. */
 class ProcExit extends Error {
 	readonly code: number;
@@ -438,7 +463,7 @@ export type WasiToProgram =
 		/** env.memory's limits when the module imports one that is not shared (made here). */
 		memoryType?: { initial: number; maximum?: number };
 		/** A wasi-threads thread: call `wasi_thread_start(tid, arg)` instead of `_start`. */
-		thread?: { tid: number; arg: number };
+		thread?: { tid: number; arg: number; fn?: number };
 		/** The program's clocks (every thread gets the same). */
 		clock: ProgramClock;
 		/** A threaded program's CPU words (CPU_DONE, CPU_LIVE). */
@@ -447,9 +472,12 @@ export type WasiToProgram =
 		linux?: { ids: number[]; cwd: Uint8Array };
 		/** The embedder's import modules that this one imports (WasiExecOptions.imports): the URL of each. */
 		imports?: Record<string, string>;
+		/** For a program that imports `wali` (wasi-wali.ts): what its threads share, and a forked one's stack. */
+		wali?: WaliStart;
 	}
 	/** kwwasi's REPLY to the last request: i32 Linux errno, then the result. */
-	| { t: "reply"; body: Uint8Array };
+	/** `signal`: an EV_SIGNAL came before it. */
+	| { t: "reply"; body: Uint8Array; signal?: boolean };
 
 /** What a program's worker sends its owner. */
 export type WasiFromProgram =
@@ -461,7 +489,9 @@ export type WasiFromProgram =
 	/** A thread's `wasi_thread_start` returned (the program goes on); `cpu`: its CPU time (ns), where the engine tells it. */
 	| { t: "done"; cpu?: bigint }
 	/** This thread's `n`th thread-spawn returns `tid`: that thread may start once CH_SPAWNED is `n` (wasi-exec.ts, Program's #held). */
-	| { t: "spawned"; tid: number; n: number }
+	| { t: "spawned"; tid: number; n: number; /** WALI: the table entry it starts with. */ fn?: number }
+	/** WALI: the program forked, and `pid`'s connection is to run a copy of it (no `fork`: it could not be made). */
+	| { t: "forked"; pid: number; state: SharedArrayBuffer | ArrayBuffer; fork?: WaliFork; memory?: WebAssembly.Memory }
 	| { t: "log"; msg: string };
 
 /** What an embedder's import module (WasiExecOptions.imports) is made with. */
@@ -517,12 +547,13 @@ export function serveWasiProgram(port: WasiProgramPort): void {
 				if (prog === p) prog = undefined;
 			});
 		} else if (msg.t === "reply") {
-			prog?.reply(msg.body);
+			prog?.reply(msg.body, msg.signal);
 		}
 	});
 }
 
-interface Reply {
+/** @internal */
+export interface Reply {
 	/** The errno as WASI's, and as Linux's. */
 	err: number;
 	linux: number;
@@ -611,6 +642,7 @@ class Program {
 			// The owner's samples of this worker's CPU time count from here (threads run on the shared path only).
 			if (this.#ch && threadCpuUs) Atomics.store(new BigInt64Array(this.#ch, 0, CH_DATA / 8), CH_CPU0, BigInt(this.#cpu0));
 		}
+		if (start.wali) return this.#runWali(start, start.wali);
 		let instance: WebAssembly.Instance;
 		try {
 			// env.memory: the owner's shared one, or one of this program's own.
@@ -645,8 +677,70 @@ class Program {
 		}
 	}
 
+	/** A program that imports `wali`, or a thread of one: wasi-wali.ts, with what it needs of this class. */
+	async #runWali(start: Extract<WasiToProgram, { t: "start" }>, wali: WaliStart): Promise<void> {
+		const { module, name, thread } = start;
+		try {
+			const image = wali.fork?.image;
+			if (image) {
+				this.memory = new WebAssembly.Memory({ initial: image.length / 65536, maximum: wali.max });
+				this.#u8.set(image);
+				wali.fork!.image = undefined;
+			} else this.memory = start.memory ?? new WebAssembly.Memory(start.memoryType!);
+			const program = this;
+			const how = await runWali({
+				sync: !!this.#ch,
+				memory: this.memory,
+				args: this.#args,
+				env: this.#env,
+				ids: start.linux!.ids,
+				thread: thread && { tid: thread.tid, arg: thread.arg, fn: thread.fn! },
+				call: (op, req, tail) => this.#call(op, req, tail),
+				sleep: (ms) => this.#sleep(ms),
+				now: (id) => this.#now(id)!,
+				random: randomInto(() => this.#u8),
+				signalled: () => {
+					if (this.#ctl) return Atomics.load(this.#ctl, CH_SIGNAL) !== 0 && Atomics.exchange(this.#ctl, CH_SIGNAL, 0) !== 0;
+					const s = this.#signal;
+					this.#signal = false;
+					return s;
+				},
+				exit(code) {
+					throw new ProcExit(code);
+				},
+				spawn: (fn, arg) => {
+					const tid = program.#spawnThread(arg, fn);
+					return typeof tid === "number" ? tid : -tid.linux;
+				},
+				forked: (pid, state, fork, memory) => this.#port.post({ t: "forked", pid, state, fork, memory }, fork?.image ? [fork.image.buffer as ArrayBuffer] : undefined),
+				log: (msg) => this.#port.post({ t: "log", msg }),
+			}, wali, module);
+			if (how === "exit") this.#exit(0);
+			else this.#port.post({ t: "done", cpu: threadCpuUs ? this.#threadCpu() : undefined });
+		} catch (e) {
+			if (e instanceof ProcExit) return this.#exit(e.code);
+			if (e instanceof WebAssembly.LinkError || e instanceof WebAssembly.CompileError) return this.#exit(126, `kwwasi: ${name}: ${e.message}`);
+			const msg = e instanceof WebAssembly.RuntimeError ? `wasm trap: ${e.message}` : `${(e as Error)?.message ?? e}`;
+			this.#exit(134, `kwwasi: ${name}: ${msg}${thread ? ` (in thread ${thread.tid})` : ""}`, true);
+		}
+	}
+	/** The message path: an EV_SIGNAL came before a reply (`signal`), and WaliHost.signalled() has not told yet. */
+	#signal = false;
+
+	/** thread-spawn (R_SPAWN): the new thread's tid (kwwasi's pthread for it has connected; the owner starts it on "spawned"), or kwwasi's failed reply. */
+	#spawnThread(arg: number, fn?: number): number | Reply {
+		const r = this.#call(R_SPAWN, new Enc().u32(arg)) as Reply;
+		if (r.err) return r;
+		const tid = this.#u32(r);
+		const n = Atomics.load(this.#ctl!, CH_SPAWNED) + 1;
+		this.#port.post({ t: "spawned", tid, n, fn });
+		Atomics.store(this.#ctl!, CH_SPAWNED, n);
+		return tid | 0;
+	}
+
 	/** kwwasi's reply to the request in flight. */
-	reply(body: Uint8Array): void {
+	reply(body: Uint8Array, signal?: boolean): void {
+		if (signal) this.#signal = true;
 		const p = this.#pending;
 		this.#pending = undefined;
 		p?.(body);
@@ -1385,6 +1479,7 @@ class Program {
 			poll_oneoff: (inp: number, out: number, n: number, nev: number) => this.#poll(inp, out, n, nev, true),
 		};
 		delete remote0.sock_accept;
+		const random = randomInto(() => this.#u8);
 		const local: Record<string, (...a: any[]) => number> = {
 			args_sizes_get: (c: number, s: number) => this.#sizes(this.#args, c, s),
 			args_get: (p: number, b: number) => this.#strings(this.#args, p, b),
@@ -1418,14 +1513,7 @@ class Program {
 				return E.SUCCESS;
 			},
 			random_get(buf: number, len: number) {
-				const u8 = self.#u8;
-				// getRandomValues() takes no view of a SharedArrayBuffer (a threads program's memory) in browsers.
-				const shared = typeof SharedArrayBuffer !== "undefined" && u8.buffer instanceof SharedArrayBuffer;
-				for (let at = 0; at < len; at += 65536) {
-					const part = u8.subarray(buf + at, buf + Math.min(len, at + 65536));
-					if (shared) part.set(crypto.getRandomValues(new Uint8Array(part.length)));
-					else crypto.getRandomValues(part);
-				}
+				random(buf, len);
 				return E.SUCCESS;
 			},
 			sched_yield: () => E.SUCCESS,
@@ -1445,13 +1533,8 @@ class Program {
 				// The new thread's tid (kwwasi's pthread for it has connected; the owner starts it on "spawned"), or a negative errno.
 				(out[imp.module] ??= {})[imp.name] = (arg: number) => {
 					if (!this.#ch) return -E.NOTSUP;
-					const r = this.#call(R_SPAWN, new Enc().u32(arg)) as Reply;
-					if (r.err) return -r.err;
-					const tid = this.#u32(r);
-					const n = Atomics.load(this.#ctl!, CH_SPAWNED) + 1;
-					this.#port.post({ t: "spawned", tid, n });
-					Atomics.store(this.#ctl!, CH_SPAWNED, n);
-					return tid | 0;
+					const tid = this.#spawnThread(arg);
+					return typeof tid === "number" ? tid : -tid.err;
 				};
 				continue;
 			}
