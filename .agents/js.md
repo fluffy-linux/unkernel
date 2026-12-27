@@ -1357,6 +1357,15 @@ parts that are easy to get wrong.
   so kwwasi's own descriptors are gone in the program; descriptor 3 and
   KWWASI_TCPLISTEN's, close-on-exec for a spawned child's sake, are not so
   during RUN (`keep_open()`).
+- `KWWASI_RUN=serve` (for tests; on Node, inline, with one CPU) runs the
+  program, compiled as it is, in a worker of the host, while its guest
+  process does its system calls in the kernel (KWPROG_IOC_SERVE). The worker
+  has a copy of the shim, `prog-hop-shim.wat`, that posts each call in a
+  small shared memory (`prog-worker.ts`, where its layout is); the kernel's
+  thread hears a bell, a shared word, when the kernel reads its clock or is
+  idle, and copies what the call names of the window (`prog-serve.ts`). A
+  new call in that shim must name what the kernel reads and writes (`$in0`,
+  `$out0`, ...) right before `$sys`.
 - No JavaScript frame may lie between the kernel and the program, or JSPI
   could not suspend them. So the program's imports are the exports of a
   wasm module, the shim (`prog-shim.wat`), which has the program's memory
@@ -1365,7 +1374,7 @@ parts that are easy to get wrong.
   program needs the shim's functions and the shim the program's memory:
   `prog-tramp.wat` breaks that cycle. The kernel enters every program
   through one slot of its function table: `prog-enter.wat`, whose own table
-  grows. `prog-shim.ts` holds them and `prog-fuel.wat` as bytes: after a change to a
+  grows. `prog-shim.ts` holds them, `prog-fuel.wat` and `prog-hop-shim.wat` as bytes: after a change to a
   `.wat`, `node js/core/prog-shim.build.mjs`, which also makes the
   trampoline's exports from the shim's signatures (a new function: its name
   in `EXPORTS`).

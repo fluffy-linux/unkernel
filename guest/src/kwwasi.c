@@ -39,7 +39,9 @@
  * that is not WASI's, no device, no memory) runs in a worker
  * after all, without a word. KWWASI_RUN in the environment: "direct" (as
  * unset), "direct-only" makes that an error (126), "worker" is the worker
- * always.
+ * always. "serve" (for tests, until it replaces the first two) runs the
+ * program in a worker whose calls the kernel does in this process's name,
+ * without a connection, or fails (126).
  *
  * Sockets are this process's too: one the program inherited (a listening
  * one, or a connection, as `nc -l -e` gives its program on 0 and 1) works
@@ -2594,17 +2596,23 @@ struct kwprog_args {
 enum { KWPROG_CWD_OFF, KWPROG_CWD_AUTO_WARN, KWPROG_CWD_AUTO, KWPROG_CWD_ROOT, KWPROG_CWD_CWD };
 #define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)
 #define KWPROG_IOC_RUN _IOW(0xBC, 0x01, uint32_t)
+#define KWPROG_LOAD_SERVE 1
+struct kwprog_run {
+	uint32_t id, flags, event, reserved[5];
+};
+#define KWPROG_IOC_SERVE _IOWR(0xBC, 0x02, struct kwprog_run)
 /* The kernel's default window, which the strings may take a quarter of. */
 #define KWPROG_WINDOW (256u << 10)
 
 /*
  * Become the program (the top): returns only when that cannot be, with
  * errno, and then nothing has changed. argv is the program's; mod_fd is open
- * and preopen() ran.
+ * and preopen() ran. serve: the program runs in a worker of the host's, and
+ * this process does its calls, in the kernel; ESTALE: the host lost it.
  */
-static void direct(char **argv, char **env)
+static void direct(char **argv, char **env, int serve)
 {
-	struct kwprog_load load = { .fd = mod_fd };
+	struct kwprog_load load = { .fd = mod_fd, .flags = serve ? KWPROG_LOAD_SERVE : 0 };
 	struct kwprog_args head = { 0 }, *a;
 	size_t argv_len = 0, env_len = 0, need;
 	char *to;
@@ -2637,8 +2645,16 @@ static void direct(char **argv, char **env)
 	for (char **v = env; v && *v; v++)
 		to = stpcpy(to, *v) + 1;
 	keep_open(1);
-	ioctl(dev, KWPROG_IOC_RUN, &load.id);
+	if (serve)
+		ioctl(dev, KWPROG_IOC_SERVE, &(struct kwprog_run){ .id = load.id });
+	else
+		ioctl(dev, KWPROG_IOC_RUN, &load.id);
 	e = errno;
+	if (serve && e == ESTALE) {
+		/* It ran, and dev is closed. */
+		fprintf(stderr, "kwwasi: lost the connection to the host\n");
+		exit(126);
+	}
 	keep_open(0);
 	munmap(a, load.window_len);
 	errno = e;
@@ -2956,9 +2972,12 @@ int main(int argc, char **argv)
 	if (!strchr(argv[2], '/'))
 		argv[2] = argv[1];
 	if (!strncmp(run, "direct", 6)) {
-		direct(argv + 2, environ);
+		direct(argv + 2, environ, 0);
 		if (!strcmp(run, "direct-only"))
 			die(argv[1]);
+	} else if (!strcmp(run, "serve")) {
+		direct(argv + 2, environ, 1);
+		die(argv[1]);
 	}
 	sock = connect_host();
 	if (sock < 0)
