@@ -815,6 +815,9 @@ static int wait_ready(int fd, short events)
 
 	if (fl < 0 || (fl & O_NONBLOCK))
 		return 0;
+	/* Not open for it (a pipe's other end): EBADF at once. */
+	if ((fl & O_ACCMODE) == (events & POLLIN ? O_WRONLY : O_RDONLY))
+		return 0;
 	k = wait_fds(p, 1, -1);
 	return k == -EINTR || k == -ECANCELED ? -k : 0;
 }
@@ -1213,6 +1216,7 @@ static int resolve(int dirfd, const char *path, int creating)
 
 static int spawn_thread(uint32_t arg, int *tid);
 static int high(int fd, int at);
+static int dup_high(int fd, int at);
 static void mod_gone(void);
 
 /*
@@ -2305,7 +2309,7 @@ static int do_sigfd(int *fd)
 
 	pthread_mutex_lock(&sig_lock);
 	if (sig_fd < 0) {
-		int ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), hi = ev < 0 ? -1 : fcntl(ev, F_DUPFD_CLOEXEC, 540);
+		int ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), hi = ev < 0 ? -1 : dup_high(ev, 540);
 
 		e = hi < 0 ? errno : 0;
 		if (ev >= 0)
@@ -2382,7 +2386,7 @@ static int do_sigmask(int set, uint64_t mask, struct buf *out)
 /* The connections and the like that a forked child has from its parent: closed, but for "/". */
 static void drop_own(void)
 {
-	for (int fd = 512; fd < OWN_MAX; fd++)
+	for (int fd = 3; fd < OWN_MAX; fd++)
 		if (own[fd] && fd != root_fd) {
 			close(fd);
 			own[fd] = 0;
@@ -2949,10 +2953,21 @@ static int open_dir(const char *path)
 	return fd;
 }
 
-/* Move fd to `at` or above (close-on-exec); dies on failure. */
+/* A copy of fd at `at` or above, or where RLIMIT_NOFILE is lower than that, among its last 16 (close-on-exec). */
+static int dup_high(int fd, int at)
+{
+	int hi = fcntl(fd, F_DUPFD_CLOEXEC, at);
+	struct rlimit lim;
+
+	if (hi < 0 && errno == EINVAL && !getrlimit(RLIMIT_NOFILE, &lim))
+		hi = fcntl(fd, F_DUPFD_CLOEXEC, lim.rlim_cur > 19 ? (int)lim.rlim_cur - 16 : 3);
+	return hi;
+}
+
+/* Move fd to `at` or above (dup_high()); dies on failure. */
 static int high(int fd, int at)
 {
-	int hi = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, at);
+	int hi = fd < 0 ? -1 : dup_high(fd, at);
 
 	if (hi < 0)
 		die("fcntl");
@@ -3097,7 +3112,7 @@ static int connect_host(void)
 		errno = e;
 		return -1;
 	}
-	hi = fcntl(s, F_DUPFD_CLOEXEC, 512);
+	hi = dup_high(s, 512);
 	if (hi >= 0) {
 		close(s);
 		s = hi;

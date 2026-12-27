@@ -353,7 +353,7 @@ const NR = {
  * of N bytes the kernel reads, `>N` one it writes, `=N` both; `<[K]N` and
  * `>[K]N` as many elements of N bytes as the program's argument K says (`:M`: at most M of them); `>&K` a
  * socket's buffer whose size is behind the pointer that is argument K,
- * and `&` that pointer; `o` is open flags. Not from the program: `@` AT_FDCWD, `#N` the number N. A
+ * and `&` that pointer; `!`: EFAULT for a NULL one; `o` is open flags. Not from the program: `@` AT_FDCWD, `#N` the number N. A
  * struct pointer may be NULL.
  */
 const FORWARD: Record<string, string> = {
@@ -375,7 +375,7 @@ const FORWARD: Record<string, string> = {
 	setuid: "setuid i", setgid: "setgid i", setreuid: "setreuid i i", setregid: "setregid i i", setresuid: "setresuid i i i", setresgid: "setresgid i i i",
 	getgroups: "getgroups i >[0]4", setgroups: "setgroups i <[0]4", kill: "kill i i", getpriority: "getpriority i i", setpriority: "setpriority i i i",
 	uname: "uname >390", sysinfo: "sysinfo >112", getrusage: "getrusage i >144", times: "times >32", sched_getaffinity: "sched_getaffinity i i >[1]1:65536",
-	getrlimit: "prlimit64 #0 i <0 >16", setrlimit: "prlimit64 #0 i <16 >0", prlimit64: "prlimit64 i i <16 >16",
+	getrlimit: "prlimit64 #0 i <0 >!16", setrlimit: "prlimit64 #0 i <!16 >0", prlimit64: "prlimit64 i i <16 >16",
 	getitimer: "getitimer i >32", setitimer: "setitimer i <32 >32",
 	// Descriptors that wait.
 	eventfd: "eventfd2 i #0", eventfd2: "eventfd2 i i", epoll_create1: "epoll_create1 i", timerfd_create: "timerfd_create i i", timerfd_settime: "timerfd_settime i i <32 >32",
@@ -713,12 +713,13 @@ class Wali {
 		// Each gives a Part; a negative number in `err` ends the call.
 		let err = 0;
 		const args: Arg[] = words.map((w): Arg => {
-			const m = /^([<>=])(?:\[(\d)\])?(\d+)(?::(\d+))?$/.exec(w);
+			const m = /^([<>=])(!?)(?:\[(\d)\])?(\d+)(?::(\d+))?$/.exec(w);
 			if (m) {
-				const [, dir, count, size] = m;
+				const [, dir, must, count, size] = m;
 				if (size === "0") return () => 0;
 				return (a, next) => {
 					const ptr = Number(next()) >>> 0;
+					if (must && !ptr) return void (err = -EFAULT);
 					let len = Number(size);
 					if (count !== undefined) {
 						len *= Number(a[Number(count)]) >>> 0;
@@ -824,6 +825,14 @@ class Wali {
 		if (this.#sentMask === mask) return;
 		this.#sentMask = mask;
 		yield this.#h.call(R_SIGMASK, new Enc().u32(1).u64(mask));
+	}
+	#asked = 0;
+	#quiet(): boolean {
+		if (this.#h.sync || !this.#arena.words[S_CAUGHT]) return false;
+		const now = Number(this.#h.now(1)) / 1e6;
+		if (now - this.#asked < 20) return false;
+		this.#asked = now;
+		return true;
 	}
 	/** Is there anything to look for? */
 	#due(): boolean {
@@ -1000,7 +1009,8 @@ class Wali {
 		let ns = t;
 		if (clock !== undefined) {
 			const now = this.#clock(clock);
-			if (now === undefined || clock === 3) return -EINVAL;
+			if (now === undefined) return -EINVAL;
+			if (clock >= 3 && clock <= 6) return -EOPNOTSUPP;
 			if (flags & 1) ns = t > now ? t - now : 0n;
 		}
 		this.#until(ns);
@@ -1083,6 +1093,7 @@ class Wali {
 		if (addr & 3) return -EINVAL;
 		if (!this.#arena.ok(addr, 4, false)) return -EFAULT;
 		const words = () => new Int32Array(this.#h.memory.buffer as ArrayBuffer);
+		if ((cmd === 9 || cmd === 10) && !val3) return -EINVAL;
 		if (cmd === 1 || cmd === 10) return Atomics.notify(words(), addr >> 2, val);
 		// Those moved to the other futex are woken instead: they look at theirs again, which is allowed. `timeout` is a count here.
 		if (cmd === 3 || cmd === 4) {
@@ -1313,6 +1324,10 @@ class Wali {
 
 	// ---- mmap ----
 
+	/** A copy of the descriptor out of the program's way: from 400, or where RLIMIT_NOFILE is lower, anywhere. */
+	#dupHigh(fd: number): Maybe<number> {
+		return then(this.#sys(NR.fcntl, [fd, F_DUPFD_CLOEXEC, 400]), (r) => r === -EINVAL ? this.#sys(NR.fcntl, [fd, F_DUPFD_CLOEXEC, 3]) : r);
+	}
 	/** Fill [ptr, ptr + len) from the file; what is past its end stays zero. */
 	*#fill(fd: number, off: number, ptr: number, len: number): Task<number> {
 		for (let at = 0; at < len;) {
@@ -1357,7 +1372,7 @@ class Wali {
 			}
 			this.#arena.protect(page, n, prot);
 			// The mapping outlives the program's descriptor, so it has one of its own (for mremap, and what is written back).
-			const own: number = yield this.#sys(NR.fcntl, [fd, F_DUPFD_CLOEXEC, 400]);
+			const own: number = yield this.#dupHigh(fd);
 			let shadow = 0;
 			if (shared && writable) {
 				this.#debug("a writable shared file mapping: written back at msync, munmap and exit, and never shows what others write");
@@ -1416,7 +1431,7 @@ class Wali {
 			if (from > m.page) {
 				this.#arena.putMap(cut(m.page, from - m.page));
 				if (after) {
-					const own: number = yield this.#sys(NR.fcntl, [m.fd, F_DUPFD_CLOEXEC, 400]);
+					const own: number = yield this.#dupHigh(m.fd);
 					if (own < 0 || !this.#arena.putMap({ ...cut(to, after), slot: undefined, fd: own })) this.#debug("a file mapping cut in two lost its second part's file");
 				}
 			} else if (after) this.#arena.putMap(cut(to, after));
@@ -1489,6 +1504,7 @@ class Wali {
 	// ---- The start: arguments and the environment ----
 
 	#envDone = false;
+	#envAt = 0;
 	#env: Uint8Array | undefined;
 	/** The environment as libc reads it from a file: a line each, so a variable with a newline cannot be there. */
 	#envFile(): Uint8Array {
@@ -1717,6 +1733,19 @@ class Wali {
 		const forwarded = { ...out };
 		const io = (fd: number, buf: number, n: number, write: boolean, off?: bigint) =>
 			drive(this.#io(fd, this.#arena.ok(u(buf), u(n), !write) ? [[u(buf), Math.min(u(n), 0x7ffff000)]] : -EFAULT, write, off));
+		/** read() and readv() of the environment's file. */
+		const readEnv = (bufs: Array<[number, number]> | number): number => {
+			if (typeof bufs === "number") return bufs;
+			let n = 0;
+			for (const [p, l] of bufs) {
+				const part = this.#envFile().subarray(this.#envAt, this.#envAt + l);
+				this.#u8.set(part, p);
+				this.#envAt += part.length;
+				n += part.length;
+			}
+			return n;
+		};
+		const env = (fd: number) => fd === ENV_FD && !this.#envDone;
 		const put = (ptr: number, f: () => void) => this.#arena.ok(ptr, 16, true) ? (f(), 0) : -EFAULT;
 		const tid = () => this.#other ? this.#thread!.tid : h.ids[0]!;
 		const wait4 = this.#forward("wait4 i >4 i >144");
@@ -1726,12 +1755,12 @@ class Wali {
 			open: (path: number, flags: number, mode: number) => this.#isEnv(path) ? ENV_FD : forwarded.open!(path, flags, mode),
 			openat: (fd: number, path: number, flags: number, mode: number) => this.#isEnv(path) ? ENV_FD : forwarded.openat!(fd, path, flags, mode),
 			close: (fd: number) => {
-				if (fd === ENV_FD && !this.#envDone) return (this.#envDone = true, 0);
+				if (env(fd)) return (this.#envDone = true, 0);
 				return forwarded.close!(fd);
 			},
 			fstat: (fd: number, ptr: number) => {
 				if (!this.#arena.ok(u(ptr), 144, true)) return -EFAULT;
-				if (fd === ENV_FD && !this.#envDone) {
+				if (env(fd)) {
 					this.#u8.fill(0, u(ptr), u(ptr) + 144);
 					this.#dv.setBigUint64(u(ptr) + 48, BigInt(this.#envFile().length), true);
 					return 0;
@@ -1739,11 +1768,11 @@ class Wali {
 				return this.#sys(NR.fstat, [fd, { len: 128, out: (b) => this.#putStat(u(ptr), b) }]);
 			},
 			// Files.
-			read: (fd: number, buf: number, n: number) => io(fd, buf, n, false),
+			read: (fd: number, buf: number, n: number) => env(fd) ? readEnv(this.#arena.ok(u(buf), u(n), true) ? [[u(buf), u(n)]] : -EFAULT) : io(fd, buf, n, false),
 			write: (fd: number, buf: number, n: number) => io(fd, buf, n, true),
 			pread64: (fd: number, buf: number, n: number, off: bigint) => io(fd, buf, n, false, off),
 			pwrite64: (fd: number, buf: number, n: number, off: bigint) => io(fd, buf, n, true, off),
-			readv: (fd: number, iov: number, n: number) => drive(this.#io(fd, this.#iovs(u(iov), n, true), false)),
+			readv: (fd: number, iov: number, n: number) => env(fd) ? readEnv(this.#iovs(u(iov), n, true)) : drive(this.#io(fd, this.#iovs(u(iov), n, true), false)),
 			writev: (fd: number, iov: number, n: number) => drive(this.#io(fd, this.#iovs(u(iov), n, false), true)),
 			preadv: (fd: number, iov: number, n: number, off: Num) => drive(this.#io(fd, this.#iovs(u(iov), n, true), false, BigInt(off))),
 			pwritev: (fd: number, iov: number, n: number, off: Num) => drive(this.#io(fd, this.#iovs(u(iov), n, false), true, BigInt(off))),
@@ -1917,8 +1946,10 @@ class Wali {
 				throw e;
 			}
 		};
-		const after = function* (a: any[], first: Maybe<Num>): Task<Num> {
+		const after = function* (a: any[], first: Maybe<Num>, ask: boolean): Task<Num> {
 			let r: Num = yield first;
+			// The message path hears of a signal with a reply only: ask, when a program that has handlers made none for a while.
+			if (ask) yield self.#h.call(R_SIGMASK, new Enc().u32(0).u64(0n));
 			for (;;) {
 				if (own || r !== -EINTR) {
 					if (self.#due()) yield* self.#deliver();
@@ -1936,8 +1967,8 @@ class Wali {
 				this.#deadline = outer;
 				return BigInt(r);
 			};
-			const r = guarded(a);
-			return !(r instanceof Promise) && r !== -EINTR && !this.#due() ? done(r) : then(drive(after(a, r)), done);
+			const r = guarded(a), ask = !(r instanceof Promise) && this.#quiet();
+			return !(r instanceof Promise) && r !== -EINTR && !this.#due() && !ask ? done(r) : then(drive(after(a, r, ask)), done);
 		};
 	}
 
