@@ -375,29 +375,11 @@ class Blocks {
 	/** A try_table's handlers: indexes of blocks. */
 	handlers: (number[] | undefined)[] = [];
 	grow(): void {
-		this.loop = more(this.loop);
-		this.label = more(this.label);
-		this.other = more(this.other);
-		this.thrown = more(this.thrown);
-		this.labelSince = more(this.labelSince);
-		this.otherSince = more(this.otherSince);
-		this.calls = more(this.calls);
-		this.added = more(this.added);
-		this.written = more(this.written);
-		this.writtenAtEnd = more(this.writtenAtEnd);
-		this.pays = more(this.pays);
-		this.turns = more(this.turns);
-		this.head = more(this.head);
-		this.order = more(this.order);
-		this.height = more(this.height);
-		this.results = more(this.results);
-		this.takes = more(this.takes);
+		const arrays = this as unknown as Record<string, Int32Array | Uint8Array>;
+		for (const name of Object.keys(this)) if (name !== "handlers") arrays[name] = more(arrays[name]!);
 	}
 }
 
-interface MemoryType {
-	shared: boolean;
-}
 interface TableType {
 	/** Where its limits and what follows them are; what is before is its type. */
 	at: number;
@@ -460,7 +442,9 @@ class Rewriter {
 	/** Where those of a type are. */
 	paramsAt: number[] = [];
 	results: number[] = [];
-	memories: MemoryType[] = [];
+	memories = 0;
+	/** One of them is shared. */
+	shared = false;
 	tables = 0;
 	/** The module's own, imported ones not among them. */
 	ownTables: TableType[] = [];
@@ -544,8 +528,8 @@ class Rewriter {
 		return { at, limits, rest, end: rest, initial, maximum: flags ? this.#number(this.skip(limits + 1)) : 0xffffffff };
 	}
 	#memory(): void {
-		this.memories.push({ shared: !!(this.#limits("memory") & 2) });
-		if (this.memories.length > MAX_MEMORIES) refuse("too many memories", this.#p);
+		if (this.#limits("memory") & 2) this.shared = true;
+		if (++this.memories > MAX_MEMORIES) refuse("too many memories", this.#p);
 	}
 
 	/** Where run() yielded last. */
@@ -1269,7 +1253,7 @@ class Rewriter {
 			if (sub > 0x4e || (sub > 0x03 && sub < 0x10)) unknown();
 			const end = this.#memarg(p);
 			// memory.atomic.wait*. In a memory of its own nothing could ever wake it; it would stop the kernel's thread.
-			if ((sub === 1 || sub === 2) && this.memories.some((m) => m.shared)) refuse("a memory.atomic.wait in a module with a shared memory", at);
+			if ((sub === 1 || sub === 2) && this.shared) refuse("a memory.atomic.wait in a module with a shared memory", at);
 			if (!sub) this.extra = NOTIFY_WEIGHT; // memory.atomic.notify
 			return end;
 		}
@@ -1423,25 +1407,24 @@ class Rewriter {
 	 * could call thousands of them for next to no fuel (MAX_UNPAID_CODE).
 	 */
 	#payEntry(at: number, price: number, fresh: boolean): void {
-		const { out } = this, l = uleb(this.locals), g = uleb(this.fuel);
+		const { out } = this;
 		if (fresh) {
 			const own = uleb(this.fuel + 1 + this.paid++);
 			out.put(0x23, ...own);
 			this.#unlikely(out.n - at);
 			out.put(0x04, VOID, ...constant(0), 0x24, ...own, 0x10, ...uleb(this.tick), 0x0b);
 		}
-		if (!price) return;
-		out.put(0x23, ...g, ...constant(price), 0x6b, 0x22, ...l, 0x24, ...g, 0x20, ...l, ...constant(0), 0x48);
-		this.#unlikely(out.n - at);
-		out.put(0x04, VOID, 0x10, ...uleb(this.tick), 0x0b);
+		if (price) this.#payNow(at, price, false, true);
 	}
 
-	/** Pay in the body that starts at `at` in the output, and look at what is left; from the counter, or from $fuel. */
-	#payNow(at: number, price: number, counter: boolean): void {
-		const l = uleb(this.locals), g = uleb(this.fuel);
-		this.out.put(...(counter ? [0x20, ...l] : [0x23, ...g]), ...constant(price), 0x6b, 0x22, ...l, ...(counter ? [] : [0x24, ...g, 0x20, ...l]), ...constant(0), 0x48);
-		this.#unlikely(this.out.n - at);
-		this.out.put(0x04, VOID, ...(counter ? [0x10, ...uleb(this.refill), 0x21, ...l] : [0x10, ...uleb(this.tick)]), 0x0b);
+	/** Pay in the body that starts at `at` in the output, from the counter or from $fuel, and perhaps look at what is left. */
+	#payNow(at: number, price: number, counter: boolean, look: boolean): void {
+		const { out } = this, l = uleb(this.locals), g = uleb(this.fuel);
+		out.put(...(counter ? [0x20, ...l] : [0x23, ...g]), ...constant(price), 0x6b);
+		if (!look) return out.put(...(counter ? [0x21, ...l] : [0x24, ...g]));
+		out.put(0x22, ...l, ...(counter ? [] : [0x24, ...g, 0x20, ...l]), ...constant(0), 0x48);
+		this.#unlikely(out.n - at);
+		out.put(0x04, VOID, ...(counter ? [0x10, ...uleb(this.refill), 0x21, ...l] : [0x10, ...uleb(this.tick)]), 0x0b);
 	}
 
 	/** Code that saves these locals in globals, and that loads them again. None once that has made the function twice as long. */
@@ -1519,9 +1502,7 @@ class Rewriter {
 			out.copy(b, from, s.at[i]!);
 			from = s.end[i]!;
 			out.room(48);
-			if (kind === Edit.Pay || kind === Edit.PayInner) this.#payNow(at, v, kind === Edit.PayInner);
-			else if (kind === Edit.Take) out.put(0x23, ...g, ...constant(v), 0x6b, 0x24, ...g);
-			else if (kind === Edit.TakeInner) out.put(0x20, ...l, ...constant(v), 0x6b, 0x21, ...l);
+			if (kind <= Edit.TakeInner /* the first four */) this.#payNow(at, v, kind >= Edit.PayInner, kind === Edit.Pay || kind === Edit.PayInner);
 			else if (kind === Edit.Leave || kind === Edit.MayLeave || kind === Edit.LeaveIf) {
 				if (kind === Edit.LeaveIf) out.put(0x04, VOID);
 				out.op(0x20, locals);
