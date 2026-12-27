@@ -80,9 +80,9 @@
  * thread-local, so a program without threads pays nothing for them: no
  * locks and no other system calls.
  *
- * The process, file and Linux modules: preview 1 cannot spawn, signal, change
- * a mode or make a socket, and tells neither the cwd nor a pid. A program can
- * import modules for that, any of them:
+ * The process, file, terminal and Linux modules: preview 1 cannot spawn,
+ * signal, change a mode, set a terminal or make a socket, and tells neither
+ * the cwd nor a pid. A program can import modules for that, any of them:
  *
  *   posix_proc_v0 (test/wasi/posix-proc.h): processes, signals, pipes, dup
  *   and who the program is, with WASI's errnos and results through pointers.
@@ -90,6 +90,8 @@
  *   requests here, and turns errnos and wait statuses into its own.
  *   posix_fs_v0 (test/wasi/posix-fs.h): file modes, owners, access, the
  *   umask, file systems and FIFOs, in the same way.
+ *   posix_tty_v0 (test/wasi/posix-tty.h): terminals, by the same rules; the
+ *   host makes it from R_SYSCALL's ioctls.
  *   unkernel_linux_v0 (test/wasi/unkernel-linux.h): this kernel's system
  *   calls, with arm64's numbers and structs and negative errnos.
  *
@@ -159,7 +161,10 @@
  *   wait, and a caught signal. Hence a blocking sendto or MSG_WAITALL may
  *   be short, SO_RCVTIMEO and SO_SNDTIMEO are kept here for these calls
  *   (not for WASI's), and wait4 knows WNOHANG, WUNTRACED and WCONTINUED
- *   only. Opening a FIFO does block in the kernel, as WASI's path_open does.
+ *   only. Opening a FIFO does block in the kernel, as WASI's path_open does,
+ *   and so do the terminal ioctls that wait until its output is sent
+ *   (TCSBRK, TCSETSW, TCSETSF): a signal that kills ends them, one that is
+ *   caught TCSBRK only, and a host that is gone is seen after them.
  * - File locks: no poll() reports a lock that became free, so one that
  *   waits is tried again, after 1 ms at first and every LOCK_NS (20 ms) in
  *   the end: it may come that late, and waiters are not served in order.
@@ -313,6 +318,7 @@
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
@@ -378,7 +384,7 @@ enum {
 	R_SHUTDOWN = 42,  /* u32 fd, u32 WASI sdflags (1 read, 2 write) */
 	R_SPAWN = 43,     /* u32 start argument -> u32 tid (its THREAD came on a connection of its own) */
 	R_ALLOCATE = 44,  /* u32 fd, u64 offset, u64 len (posix_fallocate: fallocate mode 0) */
-	/* Only after OP_EXTEND (the process and the Linux module), else ENOSYS. */
+	/* Only after OP_EXTEND (the process, terminal and Linux modules), else ENOSYS. */
 	R_SYSCALL = 45,   /* u32 nr, u32 n, n x (u32 kind, u32 len, u64 value; kind 0 with a len: a NULL buffer), the in and inout bytes -> i64 result, per out and inout u32 len, bytes */
 	R_SPAWN_PROC = 46, /* a process (not R_SPAWN's thread): do_spawn_proc() -> u32 pid */
 	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
@@ -421,7 +427,7 @@ static int poll_fd(int fd)
 	return own_fd(fd) ? INT32_MAX : fd;
 }
 
-/* The program imports the process module or the Linux module (OP_EXTEND). */
+/* The program imports the process, the terminal or the Linux module (OP_EXTEND). */
 static int extended;
 /* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
 static _Atomic int threaded, sig_on;
@@ -769,16 +775,25 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 /*
  * Before an operation that may block for long (a read or write of a
  * blocking pipe, tty or socket), wait until fd is ready (wait_fds()).
- * Returns 0 to go on with the operation, else the errno to answer.
+ * Returns 0 to go on with the operation, else the errno to answer. Or -1:
+ * a read of a terminal that a program with one of the modules has in raw
+ * mode with VMIN 0 (posix_tty_v0's setattr) has nothing after VTIME, which
+ * poll() does not tell, and ends so.
  */
 static int wait_ready(int fd, short events)
 {
 	struct pollfd p[3] = { { .fd = fd, .events = events } };
 	int fl = fcntl(fd, F_GETFL), k;
+	struct termios t;
+	int64_t ns = -1;
 
 	if (fl < 0 || (fl & O_NONBLOCK))
 		return 0;
-	k = wait_fds(p, 1, -1);
+	if (extended && events == POLLIN && !tcgetattr(fd, &t) && !(t.c_lflag & ICANON) && !t.c_cc[VMIN])
+		ns = t.c_cc[VTIME] * 100000000ll;
+	k = wait_fds(p, 1, ns);
+	if (!k)
+		return -1;
 	return k == -EINTR || k == -ECANCELED ? -k : 0;
 }
 
@@ -2176,6 +2191,9 @@ static int do_sigaction(uint32_t sig, uint32_t how)
 	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
 		return EINVAL;
 	bit = 1ull << (sig - 1);
+	/* The kernel sends it for a terminal's ioctl from the background, which would send it again for ever: EINTR, as POSIX has it. */
+	if (sig == SIGTTOU)
+		sa.sa_flags = 0;
 	if (sig == SIGCHLD) {
 		/* Its handler stays (wait4() needs it), so ignoring it, with children reaped by the kernel, cannot be had. */
 		if (how == 1)
@@ -2244,7 +2262,7 @@ static int do_sigfd(int *fd)
 	return e;
 }
 
-/* OP_EXTEND: the program imports the process, file or Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
+/* OP_EXTEND: the program imports the process, file, terminal or Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
 static void extend(void)
 {
 	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
@@ -2296,7 +2314,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		if (len > MAX_FRAME / 2)
 			len = MAX_FRAME / 2;
 		if (op == R_READ && may_block(fd) && (e = wait_ready(fd, POLLIN)))
-			return e;
+			return e < 0 ? 0 : e;
 		void *p = bspace(out, len);
 		do
 			n = op == R_PREAD ? pread(fd, p, len, off) : read(fd, p, len);

@@ -1066,7 +1066,7 @@ parts that are easy to get wrong.
 - The owner (`wasi-exec.ts`) is wherever `vm.vsock`'s VsockHost runs: the
   kernel's thread inline, the owner's thread in worker mode and with
   several CPUs. It parses START, gets the module (below), checks its
-  imports (WASI preview 1 and 0; the process module, the Linux module and
+  imports (WASI preview 1 and 0; the process, terminal and Linux modules and
   the embedder's, below; for wasi-threads `wasi.thread-spawn` and `env.memory`; any other
   exits 126) and gives each running program (each of its
   threads, below) a worker of its own, started by the owner, not by the
@@ -1226,7 +1226,7 @@ parts that are easy to get wrong.
   uses std.Thread, with the no_panic handler (the default one does not
   build for threaded wasm32-wasi) and a page-aligned allocator buffer
   (std.Thread aligns relative to its allocation's start).
-- The process, file and Linux modules: what preview 1 lacks, as
+- The process, file, terminal and Linux modules: what preview 1 lacks, as
   import modules (`HOST_FUNCTIONS`), of which a program may import any;
   kwwasi.c's top has the design and its reasons. The names have a
   version, as preview 1's; `v0` may still change without another name.
@@ -1256,6 +1256,16 @@ parts that are easy to get wrong.
     path. `stat` is statx, whose device numbers are packed as stat() does, so
     that they equal a filestat's. `statvfs` in a directory opens the path
     with O_PATH for the call, as statfs() has no dirfd.
+  - `posix_tty_v0` (`test/wasi/posix-tty.h`, `#posixTtyCalls()`), by the
+    same rule: `getattr` and `setattr` (termios), `getwinsize`,
+    `setwinsize`, `getpgrp`, `setpgrp`, `drain`, `flush`, `sendbreak`, each
+    an ioctl as R_SYSCALL. The header's flags are POSIX's with the kernel's
+    (asm-generic) numbers, so only masks translate them; the terminal's
+    other bits, and its other `c_cc`, are not shown, and `setattr` reads
+    them (TCGETS) to write them back: two requests, not atomic. A program
+    can put a terminal in raw mode with it, so kwwasi ends a read with VMIN
+    0 itself (`wait_ready()`: poll() does not tell VTIME's end), and SIGTTOU
+    is caught without SA_RESTART (else a background ioctl never ends).
   - `unkernel_linux_v0` (`test/wasi/unkernel-linux.h`, `#linuxCalls()`; not
     `unkernel`, the module of the kernel's own host imports): `syscall`
     (arm64 numbers and structs; each argument a number, or an in, out or
@@ -1271,7 +1281,7 @@ parts that are easy to get wrong.
     is done with real pointers into kwwasi's buffers, so each needs a rule
     that says what its arguments are and how large. Add a call with a rule
     there and a check in `test/wasi/linux.c` or `linux-io.c` (`posix.c` has
-    the process module's, `posix-fs.c` the file module's, and each imports no other); one that may
+    the process module's, `posix-fs.c` the file module's, `posix-tty.c` the terminal module's, and each imports no other); one that may
     block also needs a case in `do_syscall()` that waits in `wait_fds()`. At
     most 1 MiB of buffers a call, and no pointers inside a struct: sendmsg
     and recvmsg are imports of their own (ENOSYS in `syscall`), whose msghdr
@@ -1347,7 +1357,7 @@ parts that are easy to get wrong.
   header kept in front of the payload), buffers kept between requests and
   no copies of the program's data (kwwasi.c's top).
 - `test/wasi-binfmt.ts` (`--messages` forces the fallback; state and
-  numbers in status.md). `test/wasi-bench.ts` times both modules' calls
+  numbers in status.md). `test/wasi-bench.ts` times the process and Linux modules' calls
   beside the nearest WASI ones, and with `--against DIR` this checkout by
   turns with another.
 

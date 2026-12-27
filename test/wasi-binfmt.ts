@@ -23,7 +23,8 @@
 // thread, kills; on --messages a clean refusal), the process module (posix.c:
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, what is refused;
 // posix-threads.zig), the file module (posix-fs.c: modes, owners, paths, the
-// umask, file systems, FIFOs), the Linux module (linux.c: sockets, the cwd, what is
+// umask, file systems, FIFOs), the terminal module (posix-tty.c, posix-tty-jobs.c, on
+// pty.c's terminals, beside stty), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
 // file locks; linux-alone.c: without the process module) and an embedder's import
 // module (extra.c), and that a module is sent only
@@ -66,7 +67,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "linux", "linux-io", "linux-alone", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-tty", "posix-tty-jobs", "linux", "linux-io", "linux-alone", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
 // Two modules of the same size that print different things.
 for (const v of ["A", "B"]) cc("wasm32-wasi", path.join(root, "test/wasi/ver.c"), `ver${v}.wasm`, [`-DVARIANT="${v}"`]);
@@ -74,13 +75,14 @@ assert.equal(statSync(path.join(dir, "verA.wasm")).size, statSync(path.join(dir,
 cc("aarch64-linux-musl", path.join(root, "test/wasi/loop.c"), "loop.a64");
 cc("aarch64-linux-musl", path.join(root, "test/wasi/sockclient.c"), "sockclient");
 cc("aarch64-linux-musl", path.join(root, "test/wasi/clock.c"), "clock.a64");
+cc("aarch64-linux-musl", path.join(root, "test/wasi/pty.c"), "pty");
 // wasi-threads: zig's wasi-libc has no pthreads (its thread stub), so this one is Zig (std.Thread).
 for (const t of ["threads", "posix-threads"]) execFileSync(zig, ["build-exe", path.join(root, `test/wasi/${t}.zig`), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
 	"-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory", "--max-memory=67108864", "--export=wasi_thread_start",
 	`-femit-bin=${path.join(dir, `${t}.wasm`)}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
-for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-fs", "posix_fs_v0"], ["posix-threads", "posix_proc_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
+for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-fs", "posix_fs_v0"], ["posix-threads", "posix_proc_v0"], ["posix-tty", "posix_tty_v0"], ["posix-tty-jobs", "posix_proc_v0 posix_tty_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
 	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, `${f}.wasm`)))).map((i) => i.module);
 	assert.equal([...new Set(mods)].filter((m) => /_v0$/.test(m)).sort().join(" "), want, `${f}.wasm's import modules`);
 }
@@ -143,7 +145,7 @@ try {
 		d=/proc/sys/fs/binfmt_misc
 		[ -e $d/wasi ] || printf '%s\\n' ':wasi:M::\\x00asm\\x01\\x00\\x00\\x00::/usr/lib/kw/kwwasi:P' > $d/register || :
 		mkdir -p /root/work/sub /tmp/w /root/bin
-		cp /mnt/kw/*.wasm /mnt/kw/loop.a64 /mnt/kw/sockclient /mnt/kw/clock.a64 /root/work/ && chmod 755 /root/work/*.wasm /root/work/*.a64 /root/work/sockclient
+		cp /mnt/kw/*.wasm /mnt/kw/loop.a64 /mnt/kw/sockclient /mnt/kw/clock.a64 /mnt/kw/pty /root/work/ && chmod 755 /root/work/*.wasm /root/work/*.a64 /root/work/sockclient /root/work/pty
 		cp /root/work/hello.wasm /root/bin/ && ln -s /root/work/hello.wasm /root/bin/hello-link
 		echo "file in work dir" > /root/work/sub/data.txt
 		cat /proc/sys/fs/binfmt_misc/wasi`);
@@ -180,6 +182,7 @@ try {
 	await threadChecks();
 	await posixChecks();
 	await posixFsChecks();
+	await ttyChecks();
 	await linuxChecks();
 	await importChecks();
 	await check("trap", "/root/work/trap.wasm", { stdout: "before trap\n", stderr: /wasm trap: unreachable/, code: 134 });
@@ -772,6 +775,54 @@ async function posixFsChecks() {
 			stat -f -c '%s %S %b %f %a %c %l' $p > ../pf.b; diff ../pf.a ../pf.b; done; umount ${d}/m; rm -r ${d} ../pf.*`.replaceAll("../pf", "/tmp/w/pf"),
 	{ stdout: /^\n?ro nosuid\nro\n$/, code: 0 });
 	await check("posix-fs: pointers, flags, modes and descriptors that do not fit", `umask 022; cd / && timeout -s KILL 30 ${fs} refused`, { stdout: "refused ok\n", code: 0 });
+}
+
+/**
+ * The terminal module (test/wasi/posix-tty.h, posix-tty.c, which imports
+ * nothing else but WASI; posix-tty-jobs.c with the process module), on a
+ * pseudoterminal of test/wasi/pty.c, beside the guest's own stty.
+ */
+async function ttyChecks() {
+	const tty = "/root/work/posix-tty.wasm", jobs = "/root/work/posix-tty-jobs.wasm";
+	const pty = (cmd: string) => `timeout -s KILL 30 /root/work/pty '${cmd}'`;
+	// Everything the program shows of a terminal, stty -a shows too.
+	const shown = async (what: string, cmd: string, more: string[]) => {
+		const r = await sh(pty(`${cmd}; stty -a > /tmp/w/stty.out; ${tty} show > /tmp/w/show.out`) + "; echo \"=== $?\"; cat /tmp/w/show.out; echo ---; cat /tmp/w/stty.out");
+		const [show = "", stty = ""] = r.stdout.split("=== ").pop()!.split("---\n"), [code, ...lines] = show.trim().split("\n");
+		const has = (l: string) => ` ${stty.replace(/\s+/g, " ")} `.includes(` ${l} `);
+		const bad = [...lines, ...more].filter((l) => !has(l));
+		if (code === "0" && lines.length > 40 && !bad.length) console.log(`ok   tty: ${what}`);
+		else {
+			failed++;
+			console.log(`FAIL tty: ${what}: exit ${code}, ${lines.length} settings, stty does not show ${JSON.stringify(bad)}\n  stdout: ${JSON.stringify(r.stdout)}\n  stderr: ${JSON.stringify(r.stderr)}`);
+		}
+	};
+	await shown("a new terminal's settings are those stty shows", "true", ["speed 38400 baud;", "icanon", "intr = ^C;"]);
+	await shown("... after stty changed them", "stty 9600 -brkint ignbrk istrip inlcr igncr -icrnl ixany ixoff ocrnl onlret cstopb parodd hupcl clocal echonl noflsh tostop -echoe -iexten tab3 intr ^A eol x susp undef",
+		["speed 9600 baud;", "-icrnl", "eol = x;", "susp = <undef>;"]);
+	await shown("... in raw mode", "stty raw -echo min 0 time 7", ["min = 0;", "time = 7;", "-icanon"]);
+	await shown("stty shows what the program set", `${tty} set 19200 igncr -icrnl ixoff -opost cstopb -echo noflsh`,
+		["speed 19200 baud;", "igncr", "-icrnl", "ixoff", "-opost", "cstopb", "-echo", "noflsh"]);
+	// Settings that POSIX does not have (stty's iutf8, echoctl, echoke, imaxbel, crtscts, werase, lnext) stay.
+	const own = "iutf8 imaxbel -echoctl echoprt -echoke crtscts werase ^A lnext ^B rprnt undef";
+	await shown("settings that are not POSIX's stay", `stty ${own}; ${tty} set noflsh 9600 && ${tty} raw`,
+		["iutf8", "imaxbel", "-echoctl", "echoprt", "-echoke", "crtscts", "werase = ^A;", "lnext = ^B;", "rprnt = <undef>;", "noflsh", "speed 9600 baud;"]);
+	for (const [mode, what] of [
+		["settings", "every flag, character and speed there and back"],
+		["raw", "raw mode, VMIN and back"],
+		["flush", "what drops input that was not read; drain, sendbreak"],
+		["refused", "pointers and values that do not fit"],
+	]) await check(`tty: ${what}`, `${pty(`${tty} ${mode}`)} | tail -n 1`, { stdout: `${mode} ok\n`, code: 0 });
+	await check("tty: a read with VTIME alone ends by itself", pty(`${tty} vtime`), { stdout: /^read ended after (2[5-9]\d|[3-9]\d\d|1\d\d\d) ms\nvtime ok\n$/, code: 0 });
+	await check("tty: the console", `${tty} line < /dev/console`, { stdout: "line ok\n", code: 0 });
+	await check("tty: no terminal is ENOTTY, no descriptor EBADF", `cd / && true | ${tty} notty | tail -n 1`, { stdout: "notty ok\n", code: 0 });
+	await check("tty: the window's size, as stty has it", pty(`${tty} size; stty rows 33 cols 99; ${tty} size; ${tty} size 50 132 800 600; stty size; ${tty} size`),
+		{ stdout: "24 80 0 0\n33 99 0 0\n50 132 800 600\n50 132\n50 132 800 600\n", code: 0 });
+	// pty's sh is the session's leader, and its group is in the foreground.
+	await check("tty: the foreground group", pty(`echo $$; ${tty} pgrp; true`), { stdout: /^(\d+)\n\1\n$/, code: 0 });
+	await check("tty: ... of another session's terminal: ENOTTY", pty(`setsid ${tty} other > /tmp/w/other.out; cat /tmp/w/other.out`), { stdout: "other ok\n", code: 0 });
+	await check("tty: SIGWINCH for a size that this and another program sets", pty(`${jobs} winch`), { stdout: "winch ok\n", code: 0 });
+	await check("tty: job control: a job stopped, the terminal given and taken back", pty(`set -m; ${jobs} jobs; true`), { stdout: "jobs ok\n", code: 0 });
 }
 
 /**

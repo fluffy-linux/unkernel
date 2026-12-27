@@ -139,6 +139,11 @@ export const POSIX_MODULE = "posix_proc_v0";
  */
 export const POSIX_FS_MODULE = "posix_fs_v0";
 /**
+ * @internal The terminal module: <termios.h>, by the same rules
+ * (#posixTtyCalls(); the specification is test/wasi/posix-tty.h).
+ */
+export const POSIX_TTY_MODULE = "posix_tty_v0";
+/**
  * @internal The Linux module: system calls of the guest, with arm64 Linux's
  * numbers, structs and negative errnos (#linuxCalls(); the C declarations are
  * test/wasi/unkernel-linux.h). Not `unkernel`, the module of the kernel's own
@@ -153,6 +158,7 @@ export const LINUX_MODULE = "unkernel_linux_v0";
 export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
 	[POSIX_MODULE, ["start_info", "start_cwd", "getgroups", "uname", "setsid", "setpgid", "getpgid", "getsid", "spawn", "exec", "wait", "kill", "sigaction", "sigtake", "sigfd", "pipe", "dup", "dup2"]],
 	[POSIX_FS_MODULE, ["stat", "fstat", "chmod", "fchmod", "chown", "fchown", "access", "umask", "statvfs", "fstatvfs", "mkfifo"]],
+	[POSIX_TTY_MODULE, ["getattr", "setattr", "getwinsize", "setwinsize", "getpgrp", "setpgrp", "drain", "flush", "sendbreak"]],
 	[LINUX_MODULE, ["syscall", "sendmsg", "recvmsg", "has_syscall"]],
 ]);
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
@@ -166,6 +172,18 @@ const SYS_mknodat = 33, SYS_statfs = 43, SYS_fstatfs = 44, SYS_fchmod = 52, SYS_
 	SYS_umask = 166, SYS_statx = 291, SYS_faccessat2 = 439;
 /** Linux's AT_FDCWD, the file module's PF_CWD, and the longest path with its NUL (Linux's PATH_MAX). */
 const AT_FDCWD = -100, PF_CWD = -2, PATH_MAX = 4096;
+/** The terminal module's ioctls (asm-generic). TCSETS + 1 is TCSETSW, + 2 TCSETSF. */
+const SYS_ioctl = 29, TCGETS = 0x5401, TCSETS = 0x5402, TCSBRK = 0x5409, TCFLSH = 0x540b, TIOCGPGRP = 0x540f, TIOCSPGRP = 0x5410, TIOCGWINSZ = 0x5413, TIOCSWINSZ = 0x5414;
+/**
+ * The bits of c_iflag, c_oflag, c_cflag and c_lflag that struct pt_termios
+ * has (its numbers are asm-generic's), and the indices of c_cc. The others
+ * are the terminal's own: hidden, and kept.
+ */
+const TERMIOS_BITS = [0x1dff, 0x183d, 0x0ff0, 0x81fb], TERMIOS_CC = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11];
+/** c_cflag's speeds (asm-generic): CBAUD's bits (the input's, CIBAUD, 16 up) by speed; BOTHER is one that only TCGETS2 tells. */
+const CBAUD = 0x100f, BOTHER = 0x1000, SPEED_OTHER = 0xffffffff;
+const SPEEDS = new Map([0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, SPEED_OTHER, 57600, 115200, 230400, 460800, 500000,
+	576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000].map((baud, i) => [baud, i < 16 ? i : BOTHER | (i - 16)]));
 /** R_SYSCALL's kinds of argument (kwwasi.c KIND_*). */
 const IMM = 0, IN = 1, OUT = 2;
 /** The most iovecs one message has (Linux's UIO_MAXIOV), and the size of its longest name (struct sockaddr_storage). */
@@ -186,6 +204,8 @@ const UTS_FIELDS = 5, UTS_LINUX = 65, UTS_FIELD = 256;
 const ACTION_OPEN = 3;
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
+/** Those the terminal module's look at. */
+const EPERM = 1, ESRCH = 3, ENOTTY = 25;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -1298,6 +1318,77 @@ class Program {
 	}
 
 	/**
+	 * POSIX_TTY_MODULE's functions (test/wasi/posix-tty.h), by the same rules
+	 * as #posixCalls(). struct pt_termios: u32 iflag, oflag, cflag, lflag,
+	 * ispeed, ospeed, u8 cc[12]; the kernel's: u32 iflag, oflag, cflag (with
+	 * the speeds), lflag, u8 line, cc[19].
+	 */
+	#posixTtyCalls(): Record<string, (...a: any[]) => Maybe<number>> {
+		/** The arguments are checked, so an EINVAL is of a device that does not know the ioctl (/dev/urandom): no terminal. */
+		const ioctl = (fd: number, cmd: number, arg: number | [number, number], data?: Uint8Array): Maybe<Reply> =>
+			then(this.#sys(SYS_ioctl, [fd, cmd, arg], data && [data]), (r) => r.linux === EINVAL ? { ...r, err: wasiErrno(ENOTTY) } : r);
+		/** An ioctl whose result, `size` bytes, goes to `out` as it is. */
+		const get = (fd: number, cmd: number, out: number, size: number): Maybe<number> =>
+			!this.#inside(out, size) ? E.FAULT : then(ioctl(fd, cmd, [OUT, size]), (r) => {
+				if (!r.err) this.#u8.set(r.data.subarray(12, 12 + size), out);
+				return r.err;
+			});
+		const done = (r: Reply) => r.err;
+		const speedOf = (bits: number) => {
+			for (const [baud, b] of SPEEDS) if (b === (bits & CBAUD)) return baud;
+			return SPEED_OTHER; // not reached: SPEEDS has all 32
+		};
+		return {
+			// (i32 fd, struct pt_termios *)
+			getattr: (fd: number, out: number) => !this.#inside(out >>>= 0, 36) ? E.FAULT : then(ioctl(fd, TCGETS, [OUT, 36]), (r) => {
+				if (r.err) return r.err;
+				const t = r.data.subarray(12), v = new DataView(t.buffer, t.byteOffset, t.byteLength), dv = this.#dv, mem = this.#u8;
+				TERMIOS_BITS.forEach((mask, i) => dv.setUint32(out + i * 4, v.getUint32(i * 4, true) & mask, true));
+				// No input speed: the output's.
+				const c = v.getUint32(8, true), ispeed = (c >>> 16) & CBAUD;
+				dv.setUint32(out + 16, speedOf(ispeed || c), true);
+				dv.setUint32(out + 20, speedOf(c), true);
+				mem.fill(0, out + 24, out + 36);
+				for (const i of TERMIOS_CC) mem[out + 24 + i] = t[17 + i]!;
+				return E.SUCCESS;
+			}),
+			// (i32 fd, u32 when: 0 now, 1 drain, 2 flush, const struct pt_termios *): the terminal's own bits are read, and written back
+			setattr: (fd: number, when: number, ptr: number) => {
+				if (!this.#inside(ptr >>>= 0, 36)) return E.FAULT;
+				const want = this.#u8.slice(ptr, ptr + 36), w = new DataView(want.buffer);
+				const ispeed = w.getUint32(16, true), ospeed = w.getUint32(20, true);
+				if (when >>> 0 > 2 || want[24 + 7] || !SPEEDS.has(ispeed) || !SPEEDS.has(ospeed) || TERMIOS_BITS.some((mask, i) => w.getUint32(i * 4, true) & ~mask)) return E.INVAL;
+				return then(ioctl(fd, TCGETS, [OUT, 36]), (r) => {
+					if (r.err) return r.err;
+					const t = r.data.slice(12, 48), v = new DataView(t.buffer);
+					const old = v.getUint32(8, true), oldIn = (old >>> 16) & CBAUD, out = ospeed === SPEED_OTHER ? old & CBAUD : SPEEDS.get(ospeed)!;
+					// An input speed that is the output's is 0; one that stays while the output's changes gets bits of its own (of BOTHER the kernel has the number).
+					let inp = ispeed === SPEED_OTHER ? oldIn || (out === (old & CBAUD) ? 0 : old & CBAUD) : SPEEDS.get(ispeed)!;
+					if (inp === out && inp !== BOTHER) inp = 0;
+					TERMIOS_BITS.forEach((mask, i) => v.setUint32(i * 4, (v.getUint32(i * 4, true) & ~mask) | w.getUint32(i * 4, true), true));
+					v.setUint32(8, (v.getUint32(8, true) & ~(CBAUD | (CBAUD << 16))) | out | (inp << 16), true);
+					for (const i of TERMIOS_CC) t[17 + i] = want[24 + i]!;
+					return then(ioctl(fd, TCSETS + when, [IN, 36], t), done);
+				});
+			},
+			// (i32 fd, struct pt_winsize *: u16 rows, cols, xpixel, ypixel), as the kernel's
+			getwinsize: (fd: number, out: number) => get(fd, TIOCGWINSZ, out >>> 0, 8),
+			setwinsize: (fd: number, ptr: number) => this.#inside(ptr >>>= 0, 8) ? then(ioctl(fd, TIOCSWINSZ, [IN, 8], this.#u8.slice(ptr, ptr + 8)), done) : E.FAULT,
+			// (i32 fd, i32 *pgrp)
+			getpgrp: (fd: number, out: number) => get(fd, TIOCGPGRP, out >>> 0, 4),
+			// (i32 fd, i32 pgrp). POSIX's errno for a group that is not there is that for one of another session.
+			setpgrp: (fd: number, pgrp: number) => pgrp < 0 ? E.INVAL :
+				then(ioctl(fd, TIOCSPGRP, [IN, 4], new Uint8Array(new Int32Array([pgrp]).buffer)), (r) => r.linux === ESRCH ? wasiErrno(EPERM) : r.err),
+			// (i32 fd): TCSBRK with a number that is not 0 only waits
+			drain: (fd: number) => then(ioctl(fd, TCSBRK, 1), done),
+			// (i32 fd, u32 which: 0 input, 1 output, 2 both)
+			flush: (fd: number, which: number) => which >>> 0 > 2 ? E.INVAL : then(ioctl(fd, TCFLSH, which), done),
+			// (i32 fd, u32 duration: 0)
+			sendbreak: (fd: number, duration: number) => duration ? E.INVAL : then(ioctl(fd, TCSBRK, 0), done),
+		};
+	}
+
+	/**
 	 * LINUX_MODULE's functions. Pointers are the program's (u32), errors are
 	 * negative Linux errnos (not WASI's), structs and numbers those of arm64.
 	 * kwwasi checks each system call's arguments against what the call takes;
@@ -1721,7 +1812,7 @@ class Program {
 				throw new ProcExit(code);
 			},
 		};
-		const host: Record<string, Record<string, (...a: any[]) => Maybe<number | bigint>>> = { [POSIX_MODULE]: this.#posixCalls(), [POSIX_FS_MODULE]: this.#posixFsCalls(), [LINUX_MODULE]: this.#linuxCalls() };
+		const host: Record<string, Record<string, (...a: any[]) => Maybe<number | bigint>>> = { [POSIX_MODULE]: this.#posixCalls(), [POSIX_FS_MODULE]: this.#posixFsCalls(), [POSIX_TTY_MODULE]: this.#posixTtyCalls(), [LINUX_MODULE]: this.#linuxCalls() };
 		const out: Record<string, Record<string, unknown>> = {};
 		for (const imp of WebAssembly.Module.imports(module)) {
 			if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") {
