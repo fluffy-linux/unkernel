@@ -14,7 +14,7 @@
 //                  longjmp; without it those checks are skipped
 //
 // WALI_CC is a C compiler command for WALI's target, called with `-O1 -o
-// OUT.wasm FILE.c`. With WALI's sources (github.com/Wasm-Thin-Kernel-Interfaces/WALI,
+// OUT.wasm FILE.c` (high.c: with -Wl,--max-memory=4294967296 too). With WALI's sources (github.com/Wasm-Thin-Kernel-Interfaces/WALI,
 // `git submodule update --init wali-musl`) and an upstream LLVM 23 (its
 // target is wasm32-unknown-linux-muslwali; `toolchains/gen_toolchains.py`,
 // `make compiler SLIM=1`, `make libc`), it is a script of
@@ -49,7 +49,7 @@ execFileSync(process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "
 const sources = path.join(root, "test/wali");
 for (const f of readdirSync(sources).filter((f) => f.endsWith(".c"))) {
 	const out = f.replace(/c$/, "wasm");
-	if (WALI_CC) execFileSync(WALI_CC, ["-O1", "-o", path.join(dir, out), path.join(sources, f)]);
+	if (WALI_CC) execFileSync(WALI_CC, ["-O1", ...(f === "high.c" ? ["-Wl,--max-memory=4294967296"] : []), "-o", path.join(dir, out), path.join(sources, f)]);
 	else if (existsSync(path.join(WALI_BIN!, out))) copyFileSync(path.join(WALI_BIN!, out), path.join(dir, out));
 }
 for (const f of ["lua.wasm", "precompiled/bash/bash.wasm", "precompiled/sqlite/sqlite3.wasm", "precompiled/sqlite/chinook.db", "precompiled/vim.wasm", "precompiled/memcached.wasm"])
@@ -114,10 +114,16 @@ try {
 	for (const t of ["fileio", "pipepoll", "clock", "tty"]) await pass(t);
 	await pass("unkimport", "call");
 	// T2: memory. T3: sockets and descriptors that wait.
-	for (const t of ["mem", "mmapfile", "socktcp", "sockunix", "epoll", "timerfd"]) await pass(t);
+	for (const t of ["mem", "high", "mmapfile", "socktcp", "sockunix", "epoll", "timerfd"]) await pass(t);
+	// Mappings of files and between processes; calls that wait in the kernel, whole sends, sigwait.
+	await pass("shared", unwinds ? "" : "nofork");
+	if (unwinds) await pass("waits");
 	// T4: threads.
 	if (messages) await check("threads: refused on this path", "/root/w/threads.wasm", { stdout: /pthread_create.*errno 11 /, code: 1, log: /threads need SharedArrayBuffer/ }, ["threads.wasm"]);
-	else await pass("threads");
+	else {
+		for (const t of ["threads", "memrace"]) await pass(t);
+		if (unwinds) await pass("thrsig");
+	}
 	// T5: signals. T6: processes.
 	await pass("siginfo");
 	await check("a signal's default action", "/root/w/siginfo.wasm die; echo $?", { stdout: /143\n$/ }, ["siginfo.wasm"]);
@@ -136,6 +142,9 @@ try {
 	}
 	await check("sqlite3", "cp /mnt/kw/chinook.db /tmp/c.db && cd /root/w && ./sqlite3.wasm /tmp/c.db 'create table t(a); insert into t values (42);' && ./sqlite3.wasm /tmp/c.db 'select a, (select count(*) from albums) from t;'",
 		{ stdout: "42|347\n" }, ["sqlite3.wasm", "chinook.db"]);
+	await check("sqlite3: a connection that stays open sees another process's commits (WAL)", `cd /root/w; d=/tmp/w.db; ./sqlite3.wasm $d 'pragma journal_mode=wal; create table t(a);' > /dev/null
+		(for i in 1 2 3; do echo 'select count(*) from t;'; sleep 0.6; done; echo .quit) | ./sqlite3.wasm $d &
+		(sleep 0.3; for i in 1 2; do echo "insert into t values($i);"; sleep 0.6; done; echo .quit) | ./sqlite3.wasm $d; wait`, { stdout: "0\n1\n2\n" }, ["sqlite3.wasm"]);
 	await check("vim", "echo abc > /tmp/v && /root/w/vim.wasm -u NONE -es -c s/b/X/ -c wq /tmp/v && cat /tmp/v", { stdout: "aXc\n" }, ["vim.wasm"]);
 	if (!messages) {
 		await check("memcached (threads, epoll)", "/root/w/memcached.wasm -u root -p 11222 > /dev/null & sleep 1; printf 'set a 0 0 3\\r\\nxyz\\r\\nget a\\r\\nquit\\r\\n' | nc 127.0.0.1 11222; kill $!; wait",
