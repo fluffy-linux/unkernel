@@ -249,7 +249,7 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 	const shared = opts.sharedMemory ?? wasiSharedChannelAvailable();
 	const imports = new Map<string, string>();
 	for (const [mod, url] of Object.entries(opts.imports ?? {})) {
-		if (WASI_MODULES.includes(mod) || mod === LINUX_MODULE || mod === WASI_MEMORY.module || mod === WASI_THREAD_SPAWN.module || mod === "kw_prog")
+		if (WASI_MODULES.includes(mod) || mod === LINUX_MODULE || mod === WASI_MEMORY.module || mod === WASI_THREAD_SPAWN.module)
 			throw new TypeError(`serveWasiPrograms: the import module ${mod} is the host's own`);
 		imports.set(mod, new URL(url).href);
 	}
@@ -434,10 +434,7 @@ export class ModuleCache {
 	#serial = 0;
 	static readonly ID_LIMIT = 256;
 
-	#compiler: (bytes: Uint8Array) => Promise<WebAssembly.Module>;
-
-	constructor(count: number, bytes: number, stats: Pick<WasiExecStats, "cached">, compiler = (b: Uint8Array) => WebAssembly.compile(b as BufferSource)) {
-		this.#compiler = compiler;
+	constructor(count: number, bytes: number, stats: Pick<WasiExecStats, "cached">) {
 		this.#count = Math.max(1, count);
 		this.#limit = bytes;
 		this.#stats = stats;
@@ -515,7 +512,7 @@ export class ModuleCache {
 			// not a valid module: compile() says why
 		}
 		const e: { module: Promise<Compiled>; bytes: number; compiled?: Compiled } = {
-			module: this.#compiler(bytes).then((module): Compiled => (e.compiled = { module, memory })), bytes: bytes.length,
+			module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => (e.compiled = { module, memory })), bytes: bytes.length,
 		};
 		e.module.catch(() => {
 			if (this.#modules.get(key) === e) this.#drop(key);

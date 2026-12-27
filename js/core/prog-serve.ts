@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The kernel's side of WebAssembly programs that run in workers and whose
-// system calls their task in the guest does (KWPROG_IOC_SERVE; kernel:
+// system calls their task in the guest does (KWPROG_IOC_RUN; kernel:
 // arch/wasm/kernel/kwprog.c; the worker's side and the layout of the memory
 // between the two: prog-worker.ts). It is in the thread of the kernel, of CPU
 // 0's on SMP: prog.ts has the modules, this has the workers.
 //
-// What the two say to each other with one CPU: a worker counts the machine's bell up when
-// its program started, failed or has a system call. The kernel's thread looks
+// What the two say to each other with one CPU: a worker counts the machine's
+// bell up when its program started, failed or has a system call. The kernel's thread looks
 // at the bell when the kernel reads its clock and when it is idle (hear() and
 // listen(), wasi.ts), and raises WASM_IRQ_PROG_CALL; the kernel then asks for
 // the state of each program whose task sleeps (wasm_prog_ready()).
@@ -20,15 +20,15 @@
 // Universal: no node: imports, no DOM.
 
 import { ANSWER_BYTES, type DirectStart, CALL, DEAD, EXITED, IN, lastWords, LINKED, NR_exit_group, NR_write, OUT, RANGES, REP, REQ, result, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
-import { type Compiled, type ProgramWorker, wasiSharedChannelAvailable, WorkerPool } from "./wasi-exec.ts";
+import { type Compiled, type ProgramWorker, WorkerPool } from "./wasi-exec.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 
 const ENOENT = -2, ENOEXEC = -8, EAGAIN = -11, ENOMEM = -12, EFAULT = -14, ENODEV = -19, EINVAL = -22, ESTALE = -116;
 /** struct kwprog_args, and KWPROG_SCRATCH_MIN (uapi/linux/kwprog.h). */
-export const ARGS_HEADER = 32, SCRATCH_MIN = 65536;
+const ARGS_HEADER = 32, SCRATCH_MIN = 65536;
 /** KW_PROG_* (kwprog.c). */
 const STARTING = 0, RUNS = 1, CALLS = 2, DIED = 3;
-/** Programs at a time: each is a thread, and any user can start them. */
+/** Programs at a time, unless told otherwise: each is a thread, and any user can start them. */
 const RUNNING_MAX = 64;
 /** Workers kept for the next program. */
 const IDLE_WORKERS = 2;
@@ -68,6 +68,8 @@ export interface ProgServerOptions {
 	compiled: (id: number) => Compiled | undefined;
 	/** Raise WASM_IRQ_PROG_CALL. */
 	raise: () => void;
+	/** Programs at a time; one more is an error, ENOMEM. Default RUNNING_MAX. */
+	max?: number;
 }
 
 /** @internal */
@@ -89,10 +91,7 @@ export class ProgServer {
 		this.#opts = opts;
 	}
 
-	get available(): boolean {
-		return !!this.#opts.spawn && wasiSharedChannelAvailable();
-	}
-	get serving(): number {
+	get running(): number {
 		return this.#served.size;
 	}
 	get workers(): { workers: number; idle: number } {
@@ -263,7 +262,7 @@ export class ProgServer {
 		if (!compiled) return ENOENT; // a restored snapshot's
 		if (!spawn || this.#closed) return ENODEV;
 		if (this.#served.has(id)) return EINVAL;
-		if (this.#served.size >= RUNNING_MAX) return ENOMEM;
+		if (this.#served.size >= (this.#opts.max ?? RUNNING_MAX)) return ENOMEM;
 		const kernel = this.#kernel();
 		// Read once: the process may write there at any time, and the shim trusts these.
 		const window = kernel.slice(pa, pa + len);

@@ -25,7 +25,7 @@ import type { UsbFromWorker, UsbToWorker } from "./usb.ts";
 import type { GpuInit, GpuReply, GpuRequest } from "./gl-gpu.ts";
 import type { ExitKind } from "./kernel.ts";
 import type { FetchInit } from "./load.ts";
-import type { BootProgress, InstanceStats } from "./instance.ts";
+import type { BootProgress, CreateKernelOptions, InstanceStats } from "./instance.ts";
 import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
 
@@ -96,8 +96,8 @@ export interface WorkerBootSpec {
 	vsock?: boolean;
 	/** kwshm: the worker's kernel offers it and runs the owner's "shm" calls (the copies happen there). */
 	shm?: boolean;
-	/** CreateKernelOptions.wasmPrograms: the worker's kernel offers kwprog, and compiles and runs the programs there. */
-	wasmPrograms?: boolean;
+	/** CreateKernelOptions.wasmPrograms: the worker's kernel offers kwprog, compiles the programs and starts their workers. */
+	wasmPrograms?: CreateKernelOptions["wasmPrograms"];
 	/**
 	 * kwserial: the ports the worker's kernel offers. The ports themselves
 	 * (SerialHost, the backends) are the owner's; "serial" batches carry the

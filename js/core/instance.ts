@@ -15,7 +15,6 @@ import { VsockHost, type Vsock, type VsockStats } from "./vsock.ts";
 import { inlineShm, type Shm, type ShmClient, type ShmStats } from "./shm.ts";
 import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialStats } from "./serial.ts";
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
-import { checkProgramsOnce } from "./prog-check.ts";
 import type { ProgStats } from "./prog.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
@@ -27,7 +26,7 @@ import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mou
 import type { GlHost, GlModuleSource, GlOption } from "./gl.ts";
 import type { VkHost, VkOption, VkPlatform } from "./vk.ts";
 import type { VaHost, VaOption } from "./va.ts";
-import { Kernel, bundledBoot, moduleFeature, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
+import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
@@ -284,16 +283,16 @@ export interface CreateKernelOptions {
 	shm?: boolean;
 	/**
 	 * The guest runs executable .wasm files (WASI preview 1 or 0, one
-	 * thread) on their process's own stack in the kernel, so that their
-	 * system calls are direct calls (/dev/kwprog, prog.ts). Such a program
-	 * stays on the CPU it started on, and a snapshot is refused while one
-	 * runs. What cannot run so (threads, a module that prog-preempt.ts
-	 * refuses, an engine that lacks something, which the log says) goes to
-	 * serveWasiPrograms(), if that is there, as does a program with
-	 * KWWASI_RUN=worker in its environment. Default true; false: no device,
-	 * and every program needs serveWasiPrograms().
+	 * thread) in workers of this host, and its kernel does their system calls
+	 * as their processes' (/dev/kwprog, prog.ts). A program that computes
+	 * takes a core of the host's, not a CPU of the guest's. At most `max`
+	 * (default 64) run at a time. What cannot run so (one more, threads, the
+	 * Linux module, a host without SharedArrayBuffer, which the log says) goes
+	 * to serveWasiPrograms(), if that is there, as does a program with
+	 * KWWASI_RUN=vsock in its environment. Default true; false: no device, and
+	 * every program needs serveWasiPrograms().
 	 */
-	wasmPrograms?: boolean;
+	wasmPrograms?: boolean | { max?: number };
 	/**
 	 * Serial ports (kwserial, serial.ts): the guest gets /dev/ttyACM0 to
 	 * ttyACM3 (or `ports` of them), and `serial` on the instance attaches a
@@ -557,7 +556,7 @@ export interface Platform {
 	spawnWorker?: () => WorkerEndpoint;
 	/** Start a thread running a secondary CPU of an SMP kernel (cpu.ts, runCpu()); without it the kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
-	/** Start a worker for a guest's WebAssembly program (serveWasiProgram(), wasi-program.ts) from the kernel's thread; without it the kernel serves none. */
+	/** Start a worker for a guest's WebAssembly program (serveWasiProgram(), wasi-program.ts) from the kernel's thread; without it there is no /dev/kwprog. */
 	spawnWasi?: () => WasiProgramEndpoint;
 	/** Why spawnCpu cannot work on the kernel's thread (browsers: no cross-origin isolation, a main thread), or undefined. */
 	whyNoCpus?: () => CpuBlocker | undefined;
@@ -1312,6 +1311,8 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 		throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m.path).join(", ")}), which do not resume with vsock.raw`);
 	const mountsWhy = opts.restore && !raw && snapshotMountMismatch(savedMounts, mounts);
 	if (mountsWhy) throw new BootError("boot", `snapshot: ${mountsWhy}`);
+	const max = typeof opts.wasmPrograms === "object" ? opts.wasmPrograms.max : undefined;
+	if (max !== undefined && !(Number.isInteger(max) && max > 0)) throw new BootError("boot", `wasmPrograms: max is ${max}, not a number of programs (false: no device)`);
 	return { options: opts, vopt, raw, mounts, commands, progress, log: opts.log ?? ((m) => console.error(m)) };
 }
 
@@ -1342,9 +1343,6 @@ export async function bootLocalKernel(
 	const t0 = performance.now();
 	const kernelSource = opts.kernel ?? platform.defaultKernel();
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
-	// Can the engine run programs on their task's stack? Meanwhile the kernel loads. A memory64 kernel has no device for them.
-	const offered = opts.wasmPrograms ?? true, only64 = (m: WebAssembly.Module) => moduleFeature(m, "memory64") === true;
-	const checked = offered && !(kernelSource instanceof WebAssembly.Module && only64(kernelSource)) ? checkProgramsOnce((opts.cpus ?? 1) > 1) : undefined;
 	const [module, initrdBytes] = await Promise.all([
 		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1, fetch: kernelFetchOf(opts) }),
 		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
@@ -1409,11 +1407,6 @@ export async function bootLocalKernel(
 		log,
 	}) : undefined;
 
-	// What the engine cannot run on a task's stack must not be offered: kwwasi then takes every program.
-	const unfit = only64(module) ? undefined : await checked;
-	if (unfit) log(`[prog] this engine cannot run programs on their task's stack (${unfit}); not offered`);
-	const wasmPrograms = offered && !unfit;
-
 	let instance: KernelInstance | undefined;
 	let started!: () => void;
 	const startedP = new Promise<void>((r) => (started = r));
@@ -1448,7 +1441,7 @@ export async function bootLocalKernel(
 			onVsockPacket: raw ? raw.onPacket : vsock && ((pkt) => vsock.receive(pkt)),
 			onVsockInit: raw ? raw.onInit : vsock && ((cid, rxMax) => vsock.deviceReady(cid, rxMax)),
 			shm: !!opts.shm,
-			wasmPrograms,
+			wasmPrograms: opts.wasmPrograms ?? true,
 			serialPorts: nSerial,
 			onSerial: serialOpt?.raw ? serialOpt.raw.send : serialHost && ((m) => serialHost.receive(m)),
 			bluetooth: !!opts.bluetooth,

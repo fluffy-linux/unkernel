@@ -196,10 +196,10 @@
 //                                      fails to start then reloads once on the page's thread,
 //                                      boot.ts bootUpOnce()), else off; ?worker=0: the page's
 //                                      thread, one CPU unless ?cpus= asks for more.
-//   ?wasmprog=0                        URL only: no WASI program runs on its task's own stack in
-//                                      the kernel (the SDK's wasmPrograms, /dev/kwprog); each
-//                                      runs in a worker of its own (js/web/wasi.ts), as those do
-//                                      that cannot run so, or in an engine that cannot.
+//   ?wasmprog=0                        URL only: the guest has no /dev/kwprog (the SDK's
+//                                      wasmPrograms), through which its kernel does the system calls
+//                                      of WASI programs; all of them then go over kwwasi's
+//                                      connection (js/web/wasi.ts), as those do that cannot run so.
 //   ?shared=0                          in worker mode: messages even where shared memory works
 //                                      (to compare the two)
 //   ?cpus=N                            boot the SMP kernel on N CPUs (2 to 16, at most

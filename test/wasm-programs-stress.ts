@@ -94,7 +94,7 @@ async function check(name: string, cmd: string, want: string | RegExp, workers =
 	}
 }
 
-interface Left { loaded: number; serving: number; fds: number; mappings: number; virtualGiB: number; procs: number; memMiB: number }
+interface Left { loaded: number; running: number; fds: number; mappings: number; virtualGiB: number; procs: number; memMiB: number }
 async function left(): Promise<Left> {
 	await sh("echo 3 > /proc/sys/vm/drop_caches");
 	for (let i = 0; i < 5; i++) {
@@ -103,9 +103,9 @@ async function left(): Promise<Left> {
 	}
 	const g = (await sh("ls -d /proc/[0-9]* | wc -l; awk '/^MemAvailable/ { print $2 }' /proc/meminfo")).stdout.split("\n").map(Number);
 	if (worker) await sleep(1100); // its stats come once a second
-	const { loaded, serving, workers } = vm.stats().wasmPrograms!;
+	const { loaded, running, workers } = vm.stats().wasmPrograms!;
 	return {
-		loaded, serving, fds: readdirSync("/proc/self/fd").length - 4 * (workers + wasi.stats.workers), // 4 are a thread's own
+		loaded, running, fds: readdirSync("/proc/self/fd").length - 4 * (workers + wasi.stats.workers), // 4 are a thread's own
 		mappings: readFileSync("/proc/self/maps", "utf8").split("\n").length,
 		virtualGiB: Math.round(Number(/^VmSize:\s+(\d+)/m.exec(readFileSync("/proc/self/status", "utf8"))![1]) / 2 ** 20), procs: g[0]!, memMiB: Math.round(g[1]! / 1024),
 	};
@@ -118,7 +118,7 @@ async function left(): Promise<Left> {
  */
 function clean(what: string, before: Left, after: Left) {
 	const gc = !!(globalThis as { gc?: unknown }).gc;
-	const bad = after.loaded || after.serving || after.fds > before.fds + 3 || after.procs > before.procs + 3 ||
+	const bad = after.loaded || after.running || after.fds > before.fds + 3 || after.procs > before.procs + 3 ||
 		after.memMiB < before.memMiB - 8 * (cpus ?? 1) || (gc && after.virtualGiB > 2500);
 	report(`nothing is left after ${what}`, bad && `${JSON.stringify(before)}, then ${JSON.stringify(after)}`);
 	if (!bad) console.log(`     ${JSON.stringify(after)}`);

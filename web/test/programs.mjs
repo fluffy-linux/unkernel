@@ -1,26 +1,26 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Headless-Chromium test of WASI programs in the page: on their guest task's
-// stack (js/core/prog.ts) and in workers of the page (kwwasi:
-// js/web/wasi.ts), over the DevTools protocol (lib.mjs). No internet access.
+// Headless-Chromium test of WASI programs in the page: through the guest's
+// /dev/kwprog (js/core/prog.ts) and over kwwasi's connection (js/web/wasi.ts),
+// over the DevTools protocol (lib.mjs). No internet access.
 //
 //   node web/test/programs.mjs [--dev] [--chrome path] [--verbose]
-//        [--only probe,worker,smp,inline,lan,default,off,unfit] [--bench]
+//        [--only worker,smp,inline,lan,default,off,unfit] [--bench]
 //
 // Runs against the built output (web/.output, `pnpm build:web` with Alpine
 // in vendor/build/distro) or, with --dev, the Vite dev server. ZIG names a Zig
 // that builds the programs (test/wasi/). Takes the whole Chromium, not its
 // headless shell (lib.mjs findChrome()).
-//   probe    /prog-probe.html: what the programs need of the engine
 //   worker   the page's default: the kernel in a worker, on one CPU
 //   smp      two CPUs, each a worker
 //   inline   ?worker=0: the kernel on the page's thread
 //   lan      the page from this machine's address over http: not cross-origin
-//            isolated, so the kernel is inline and kwwasi has no shared memory
-//   default  the page as it is: a program run by its name goes on its task's stack
-//   off      ?wasmprog=0: no device, every program in a worker
-//   unfit    an engine without multi-memory: the same, with a line in the log
+//            isolated, so the kernel is inline and has no device, and kwwasi
+//            no shared memory
+//   default  the page as it is: a program run by its name uses the device
+//   off      ?wasmprog=0: no device, every program over the connection
+//   unfit    an engine that does not take the shim: the same, with a line in the log
 //   --bench  only the times, in `worker`, `smp` and `inline`
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -29,10 +29,10 @@ import path from "node:path";
 import { flag, openPage, opt, sleep, startServer, webDir } from "./lib.mjs";
 
 const bench = flag("bench");
-const only = opt("only", bench ? "worker,smp,inline" : "probe,worker,smp,inline,lan,default,off,unfit").split(",");
+const only = opt("only", bench ? "worker,smp,inline" : "worker,smp,inline,lan,default,off,unfit").split(",");
 const root = path.join(webDir, "..");
 const dir = mkdtempSync(path.join(tmpdir(), "kw-programs-"));
-const programs = ["hello", "cat", "calls", "prog", "compute"];
+const programs = ["hello", "cat", "calls", "prog", "loop"];
 for (const p of programs)
 	execFileSync(process.env.ZIG ?? "zig", ["cc", "-target", "wasm32-wasi", "-O2", "-s", "-mcpu=generic+bulk_memory+bulk_memory_opt", "-o", path.join(dir, `${p}.wasm`), path.join(root, `test/wasi/${p}.c`)]);
 const files = Object.fromEntries(programs.map((p) => [`${p}.wasm`, readFileSync(path.join(dir, `${p}.wasm`))]));
@@ -89,8 +89,8 @@ async function withPage(server, query, fn, { host = "127.0.0.1", init } = {}) {
 	}
 }
 
-/** What a program sees and how it ends, by `run`: KWWASI_RUN=… or nothing. `stack`: on its task's stack. */
-async function smoke(mode, how, run, stack, { sh, stats }) {
+/** What a program sees and how it ends, by `run`: KWWASI_RUN=… or nothing. `own`: through /dev/kwprog. */
+async function smoke(mode, how, run, own, { sh, stats }) {
 	const is = (name, r, want) => check(`${mode}, ${how}: ${name}`, Object.entries(want).every(([k, v]) => (v instanceof RegExp ? v.test(r[k]) : r[k] === v)),
 		Object.entries(want).every(([k, v]) => (v instanceof RegExp ? v.test(r[k]) : r[k] === v)) ? "" : JSON.stringify(r));
 	const before = (await stats()).started;
@@ -99,27 +99,20 @@ async function smoke(mode, how, run, stack, { sh, stats }) {
 	is("a read() of an empty pipe, with another process running", await sh(`mkfifo f; ${run} ./cat.wasm < f > out & exec 5> f; n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; ` +
 		"echo counted, $(wc -c < out); echo data >&5; exec 5>&-; wait $!; cat out; rm f out"), { out: "counted, 0\ndata\n", code: 0 });
 	is("kill -9 while it waits", await sh(`mkfifo f; exec 5<> f; ${run} ./cat.wasm < f & p=$!; sleep 0.3; kill -9 $p; wait $p; echo $?; rm f`), { out: "137\n" });
-	is("kill -9 while it computes, and the guest answers before", await sh(`${run} ./compute.wasm forever & p=$!; sleep 0.5; echo here; kill -9 $p; wait $p; echo $?`), { out: "here\n137\n" });
-	// (prog.wasm calls the device's own import, which a worker has not.)
-	if (stack) for (const [what, why] of [["trap", "wasm trap: unreachable"], ["oob", "wasm trap: memory access out of bounds"], ["deep stat /etc/hostname", "Maximum call stack size exceeded"]])
+	is("kill -9 while it computes, and the guest answers before", await sh(`${run} ./loop.wasm 1000000000000 & p=$!; sleep 0.5; echo here; kill -9 $p; wait $p; echo $?`), { out: /here\n137\n$/ });
+	for (const [what, why] of [["trap", "wasm trap: unreachable"], ["oob", "wasm trap: memory access out of bounds"], ["deep stat /etc/hostname", "Maximum call stack size exceeded"]])
 		is(`a trap: ${what}`, await sh(`${run} ./prog.wasm ${what}`), { err: `kwwasi: ./prog.wasm: ${why}\n`, code: 134 });
 	is("1 MB through a pipe", await sh(`head -c 1000000 /dev/urandom > big; ${run} ./calls.wasm copy 65536 < big | cmp - big && echo same; rm big`), { out: "same\n" });
 	is("20 at a time", await sh(`i=0; while [ $i -lt 20 ]; do ${run} ./hello.wasm $i > /dev/null & i=$((i+1)); done; wait; ${run} ./hello.wasm > /dev/null; echo $?`), { out: "41\n" });
 	const workers = (await stats()).started - before;
-	check(`${mode}, ${how}: ${stack ? "no worker had a part" : "all in workers"}`, stack ? workers === 0 : workers >= 27, `${workers} programs in workers`);
+	check(`${mode}, ${how}: ${own ? "none" : "all"} over kwwasi's connection`, own ? workers === 0 : workers >= 27, `${workers} programs`);
 }
 
-const refusals = async (mode, { sh, stats }) => {
-	const cases = [["imports it has not", "import.wasm", /./, 126], ...(mode === "inline" || mode === "lan" ? [["over 8 MiB on the page's thread", "large.wasm", /^$/, 7]] : [])];
-	for (const [what, file, err, code] of cases) {
-		const only = await sh(`KWWASI_RUN=direct-only ./${file}`), before = (await stats()).started, r = await sh(`KWWASI_RUN=direct ./${file}`);
-		const took = (await stats()).started - before;
-		check(`${mode}: a program refused goes to a worker: ${what}`, only.code === 126 && err.test(r.err) && r.code === code && (code === 126 || took === 1), `${only.err.trim()}; then ${r.err.trim() || `exit ${r.code}, ${took} in a worker`}`);
-	}
-	if (cases.length === 1) {
-		const r = await sh("KWWASI_RUN=direct-only ./large.wasm");
-		check(`${mode}: a program over 8 MiB`, r.code === 7 && r.err === "", `exit ${r.code} ${r.err}`);
-	}
+const refusals = async (mode, { sh }) => {
+	const only = await sh("KWWASI_RUN=direct-only ./import.wasm"), r = await sh("KWWASI_RUN=direct ./import.wasm");
+	check(`${mode}: a program refused goes over the connection: imports it has not`, only.code === 126 && r.code === 126 && r.err !== "" && r.err !== only.err, `${only.err.trim()}; then ${r.err.trim()}`);
+	const large = await sh("KWWASI_RUN=direct-only ./large.wasm");
+	check(`${mode}: a program over 8 MiB`, large.code === 7 && large.err === "", `exit ${large.code} ${large.err}`);
 };
 
 /** ns for each of N calls: `cmd` with $N, less a run with N = 1; the better of three. */
@@ -130,58 +123,37 @@ async function each(sh, cmd, n) {
 }
 async function measure(mode, { sh }) {
 	const say = (what, text) => console.log(`     ${mode}: ${what}: ${text}`);
-	const own = "KWWASI_RUN=direct-only", worker = "KWWASI_RUN=worker";
+	const own = "KWWASI_RUN=direct-only", other = "KWWASI_RUN=vsock";
 	await sh("head -c 1000000 /dev/zero > zeros");
 	for (const [what, args, n] of [["stat()", "stat $N /etc/hostname", 1000000], ["pread() of 16 bytes", "pread $N zeros", 1000000], ["write() of 1 byte to /dev/null", "write $N > /dev/null", 1000000]])
-		say(what, `${Math.round(await each(sh, `${own} ./calls.wasm ${args}`, n))} ns, in a worker ${Math.round(await each(sh, `${worker} ./calls.wasm ${args}`, n / 50))} ns`);
-	say("64 KiB at a time in /dev/shm", `${(await sh(`${own} ./calls.wasm rate 65536 /dev/shm/r`)).out.trim()}, in a worker ${(await sh(`${worker} ./calls.wasm rate 65536 /dev/shm/r; rm /dev/shm/r`)).out.trim()}`);
+		say(what, `${Math.round(await each(sh, `${own} ./calls.wasm ${args}`, n))} ns, over kwwasi's connection ${Math.round(await each(sh, `${other} ./calls.wasm ${args}`, n / 50))} ns`);
+	say("64 KiB at a time in /dev/shm", `${(await sh(`${own} ./calls.wasm rate 65536 /dev/shm/r`)).out.trim()}, over kwwasi's connection ${(await sh(`${other} ./calls.wasm rate 65536 /dev/shm/r; rm /dev/shm/r`)).out.trim()}`);
 	const run = "./hello.wasm > /dev/null";
-	say("hello, start to end", `${((await each(sh, `i=0; while [ $i -lt $N ]; do ${own} ${run}; i=$((i+1)); done`, 100)) / 1e6).toFixed(1)} ms, in a worker ${((await each(sh, `i=0; while [ $i -lt $N ]; do ${worker} ${run}; i=$((i+1)); done`, 100)) / 1e6).toFixed(1)} ms`);
-	// Computing, made preemptible or as it is in a worker: ms, compute.c's own clock.
-	const names = ["tight", "bytes", "calls", "sha", "matmul", "mandel", "sort", "words", "chase"];
-	for (const name of names) {
-		const ms = async (run) => Math.min(...(await sh(`for i in 1 2 3; do ${run} ./compute.wasm ${name} > /dev/null; done`, { ms: 180000 })).err.trim().split("\n").map((l) => Number(l.split(" ")[1])));
-		const a = await ms(own), b = await ms(worker);
-		say(`compute ${name}`, `${a} ms, in a worker ${b} ms (${a >= b ? "+" : ""}${((a / b - 1) * 100).toFixed(0)} %)`);
-	}
+	say("hello, start to end", `${((await each(sh, `i=0; while [ $i -lt $N ]; do ${own} ${run}; i=$((i+1)); done`, 100)) / 1e6).toFixed(1)} ms, over kwwasi's connection ${((await each(sh, `i=0; while [ $i -lt $N ]; do ${other} ${run}; i=$((i+1)); done`, 100)) / 1e6).toFixed(1)} ms`);
 }
 
 const port = 23000 + Math.floor(Math.random() * 1000);
 const server = { ...(await startServer({ port, host: "0.0.0.0" })), port };
 const queries = { worker: "&worker=1&cpus=1", smp: "&worker=1&cpus=2", inline: "&worker=0" };
 const modes = {
-	async probe() {
-		const page = await openPage("probe", { full: true });
-		try {
-			await page.send("Page.navigate", { url: `http://127.0.0.1:${port}/prog-probe.html` });
-			let got;
-			for (let i = 0; i < 300 && !got; i++) { await sleep(200); got = await page.evaluate("globalThis.progProbe").catch(() => undefined); }
-			if (!got) throw new Error("no results");
-			for (const [where, probes] of Object.entries(got)) {
-				const bad = typeof probes === "string" ? probes : probes.filter((p) => p.needed && p.ok === false).map((p) => `${p.name}: ${p.detail}`).join("; ");
-				check(`probe: ${where} has what programs need`, !bad, bad || `${probes.length} probes`);
-			}
-		} finally { await page.close(); }
-	},
 	...Object.fromEntries(Object.entries(queries).map(([mode, q]) => [mode, () => withPage(server, q, async (vm) => {
 		if (bench) return measure(mode, vm);
-		await smoke(mode, "on the task's stack", "KWWASI_RUN=direct-only", true, vm);
-		await smoke(mode, "in a worker", "KWWASI_RUN=worker", false, vm);
+		await smoke(mode, "through the device", "KWWASI_RUN=direct-only", true, vm);
+		await smoke(mode, "over the connection", "KWWASI_RUN=vsock", false, vm);
 		await refusals(mode, vm);
 	})])),
 	async lan() {
 		if (!lan) return console.log("skip lan: this machine has no address but the loopback one");
 		await withPage(server, "", async (vm) => {
 			check("lan: the page is not cross-origin isolated", await vm.page.evaluate("!crossOriginIsolated && !isSecureContext"));
-			await smoke("lan", "on the task's stack", "KWWASI_RUN=direct-only", true, vm);
-			await smoke("lan", "in a worker", "KWWASI_RUN=worker", false, vm);
-			await refusals("lan", vm);
+			check("lan: no /dev/kwprog", (await vm.sh("[ ! -e /dev/kwprog ]")).code === 0);
+			await smoke("lan", "by its name", "", false, vm);
 		}, { host: lan });
 	},
 	default: () => withPage(server, "", async (vm) => {
 		await smoke("default", "by its name", "", true, vm);
-		const before = (await vm.stats()).started, r = await vm.sh("KWWASI_RUN=worker ./hello.wasm > /dev/null");
-		check("default: KWWASI_RUN=worker means a worker", r.code === 41 && (await vm.stats()).started === before + 1);
+		const before = (await vm.stats()).started, r = await vm.sh("KWWASI_RUN=vsock ./hello.wasm > /dev/null");
+		check("default: KWWASI_RUN=vsock means the connection", r.code === 41 && (await vm.stats()).started === before + 1);
 	}),
 	off: () => withPage(server, `${queries.worker}&wasmprog=0`, async (vm) => {
 		check("off: no /dev/kwprog", (await vm.sh("[ ! -e /dev/kwprog ]")).code === 0);
@@ -189,15 +161,11 @@ const modes = {
 	}),
 	// The page's thread, where a script gets in before the page: the check is the same in a worker.
 	unfit: () => withPage(server, queries.inline, async (vm) => {
-		const said = /\[prog\] this engine cannot run programs on their task's stack \([^)]*no multi-memory\)[^\n]*/.exec(await vm.log());
+		const said = /\[prog\] no \/dev\/kwprog [^\n]*the engine lacks[^\n]*/.exec(await vm.log());
 		check("unfit: the log says so", !!said, said?.[0] ?? (await vm.log()).split("\n").filter((l) => /prog/.test(l)).join("; "));
 		check("unfit: no /dev/kwprog", (await vm.sh("[ ! -e /dev/kwprog ]")).code === 0);
 		await smoke("unfit", "by its name", "", false, vm);
-	}, { init: `WebAssembly.Module = new Proxy(WebAssembly.Module, { construct(M, args, target) {
-		const m = Reflect.construct(M, args, target);
-		if (M.imports(m).filter((i) => i.kind === "memory").length > 1) throw new WebAssembly.CompileError("no multi-memory");
-		return m;
-	} });` }),
+	}, { init: "const { validate } = WebAssembly; WebAssembly.validate = (b) => b.length < 4096 && validate(b); // not the shim" }),
 };
 try {
 	for (const mode of only) await modes[mode]().catch((e) => check(mode, false, e.stack ?? e));

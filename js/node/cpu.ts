@@ -26,7 +26,6 @@ export function spawnNodeCpu(init: CpuInit): CpuEndpoint {
 			w.on("message", (m: CpuMessage) => h.message(m));
 			w.on("error", h.error);
 		},
-		post: (m) => w.postMessage(m),
 		terminate: () => void w.terminate(),
 	};
 }

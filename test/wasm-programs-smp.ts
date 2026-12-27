@@ -154,8 +154,8 @@ try {
 		await check(`300 programs killed at random moments, ${cpus} at a time`, `mkfifo /tmp/p; exec 5<> /tmp/p; $W/storm map 5000 > /dev/null 2>&1 & s=$!\n${jobs}\nwait $s; echo $?; wait; rm /tmp/p`, "0\n", 180);
 	}
 	await new Promise((r) => setTimeout(r, 1500)); // worker mode: stats come once a second
-	const { loaded, serving } = vm.stats().wasmPrograms!;
-	report("nothing is left of them on the host", (loaded || serving) && `${loaded} loaded, ${serving} running`);
+	const { loaded, running } = vm.stats().wasmPrograms!;
+	report("nothing is left of them on the host", (loaded || running) && `${loaded} loaded, ${running} running`);
 	await check("the guest's log has no warning", "dmesg | grep -E 'WARNING|BUG:|rcu.*stall|lost the program|detected|hung|Oops'", "");
 	const bad = hostLog.filter((m) => /trap|fatal/i.test(m));
 	report("the host's log has no trap", bad.length && bad.join("\n"));

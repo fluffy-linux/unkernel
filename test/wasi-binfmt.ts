@@ -994,7 +994,7 @@ async function refusedAtRun() {
  */
 async function snapshotCheck() {
 	/** Programs over the connection, and with --direct (all but the one with threads) those without. */
-	const running = () => wasi.stats.running + (direct ? vm.stats().wasmPrograms!.serving : 0);
+	const running = () => wasi.stats.running + (direct ? vm.stats().wasmPrograms!.running : 0);
 	const names = messages ? ["l", "c", "p"] : ["l", "c", "p", "t"], n = names.length;
 	await sh(`rm -f /tmp/w/*.rc
 		(/root/work/loop.wasm 100000000000 >/tmp/w/l.out 2>/tmp/w/l.err; echo $? > /tmp/w/l.rc) >/dev/null 2>&1 &

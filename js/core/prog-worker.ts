@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // A guest's WASI program in a worker of the host whose system calls the
 // kernel does itself, in the name of the guest process that it is (prog.ts,
-// Serving; kernel: arch/wasm/kernel/kwprog.c, KWPROG_IOC_SERVE). This is the
-// worker's side, and where the layout of the memory between the two is.
+// prog-serve.ts; kernel: arch/wasm/kernel/kwprog.c, KWPROG_IOC_RUN). This is
+// the worker's side, and where the layout of the memory between the two is.
 //
 // The worker (its entry calls serveWasiProgram(), wasi-program.ts) gets a
 // "start-direct" message and makes three instances: prog-tramp.wat, whose
-// exports the program imports; the program; and prog-hop-shim.wat, which
+// exports the program imports; the program; and prog-shim.wat, which
 // implements them with arm64 system calls and has the program's memory and
 // one with the channel and the process's window. A call is one round trip: the
 // shim writes it to the channel (CALL) and its input to the window and calls
@@ -34,7 +34,7 @@
 // and exit_group(134).
 // Universal: no node: imports, no DOM.
 
-import { progHopShimWasm, progTrampWasm } from "./prog-shim.ts";
+import { progShimWasm, progTrampWasm } from "./prog-shim.ts";
 import { endedBy, threadCpuUs, WASI_MEMORY, WASI_MODULES } from "./wasi-common.ts";
 
 /**
@@ -114,7 +114,9 @@ function stackEnd(): unknown {
 	}
 }
 
-const compile = (base64: string) => new WebAssembly.Module(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
+const unbase64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+/** @internal prog-shim.wat. */
+export const shimBytes = (): Uint8Array<ArrayBuffer> => unbase64(progShimWasm);
 let tramp: WebAssembly.Module | undefined, shim: WebAssembly.Module | undefined;
 
 const constant = (value: number | bigint): WebAssembly.Global =>
@@ -190,7 +192,7 @@ export function runDirect(start: DirectStart): void {
 	const cpu0 = threadCpuUs?.() ?? 0, time0 = performance.now();
 	let run: () => void, broken: WebAssembly.Global;
 	try {
-		const { table, poll: _, ...all } = new WebAssembly.Instance((tramp ??= compile(progTrampWasm))).exports;
+		const { table, ...all } = new WebAssembly.Instance((tramp ??= new WebAssembly.Module(unbase64(progTrampWasm)))).exports;
 		// Preview 1, and preview 0, whose own variants end in "0"; it has no sock_accept.
 		// Without Object.prototype: a module may import any name.
 		const wasi: Record<string, Record<string, WebAssembly.ImportValue>> = { wasi_snapshot_preview1: Object.create(null), wasi_unstable: Object.create(null) };
@@ -203,11 +205,9 @@ export function runDirect(start: DirectStart): void {
 		const imported = memoryType && new WebAssembly.Memory(memoryType);
 		const program = new WebAssembly.Instance(module, {
 			...wasi,
-			// Programs that poll by themselves for the kernel's sake need not here.
-			kw_prog: { poll: () => {} },
 			...(imported ? { [WASI_MEMORY.module]: { [WASI_MEMORY.name]: imported } } : {}),
 		} as WebAssembly.Imports).exports;
-		broken = new WebAssembly.Instance((shim ??= compile(progHopShimWasm)), {
+		broken = new WebAssembly.Instance((shim ??= new WebAssembly.Module(shimBytes())), {
 			hop: {
 				memory, hop, call: constant(channel + CALL), enter, leave,
 				// Its task's time is that of its system calls, as a process's system time is. Without threadCpuUs all time counts.
@@ -224,7 +224,8 @@ export function runDirect(start: DirectStart): void {
 		run = program._start as () => void;
 	} catch (e) {
 		const room = new Uint8Array(MESSAGE_MAX);
-		// As in prog.ts: a LinkError, or a RangeError when there is no room for the memory.
+		// A LinkError: a WASI import of another type than the shim's. A RangeError: V8 has no room for the memory
+		// (what other engines throw then was not looked at; kwwasi takes either errno alike).
 		const { written } = new TextEncoder().encodeInto(`${(e as Error)?.message ?? e}`, room);
 		if (shut()) return;
 		enter();

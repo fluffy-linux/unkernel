@@ -26,26 +26,28 @@
 // other processes beside a program that does; the small carrier (kwprog), a program run by its name, and a host without
 // the device; snapshots
 // and park cycles while programs wait, compute, copy, start and end: the machine goes on as if
-// there had been none, and in one restored from them they end as kwwasi's do; and that nothing is left
+// there had been none, and in one restored from them they end as kwwasi's do; that wasmPrograms.max
+// holds; and that nothing is left
 // of any of them, on the host (threads, programs, file descriptors, with
-// --expose-gc memories) and in the guest (processes, memory).
+// --expose-gc memories) and in the guest (processes, memory). With the kernel in a
+// browser (web/test/sdk/run.mjs) its threads are not seen.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus as hostCpus, loadavg, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { KernelSnapshot, Pty } from "../js/node.ts";
+import type { CreateKernelOptions, KernelSnapshot, Pty } from "../js/node.ts";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProgHost } from "../js/core/prog.ts";
 import { num } from "./wasi/attacks.ts";
-import { TRAP } from "./wasi/engines.ts";
+import { browser, TRAP } from "./wasi/engines.ts";
 import { STARTED } from "./wasi/guest.ts";
 import { named, preload, Threads, type Thread } from "./wasi/threads.ts";
 
 const worker = process.argv.includes("--worker"), cpus = Number(process.env.UNKERNEL_TEST_CPUS) || 1;
-if (worker) preload();
+if (worker && !browser) preload();
 const { createKernel, nodeFs, serveWasiPrograms } = await import(process.env.UNKERNEL_DIST ? "unkernel" : "../js/node.ts") as typeof import("../js/node.ts");
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
@@ -94,7 +96,7 @@ writeFileSync(path.join(dir, "own.wasm"), Uint8Array.from([0, 97, 115, 109, 1, 0
 
 const all = new Threads(worker), threads = all.live;
 const hostLog: string[] = [];
-const boot = (restore?: KernelSnapshot, wasmPrograms = true) => createKernel({
+const boot = (restore?: KernelSnapshot, wasmPrograms: CreateKernelOptions["wasmPrograms"] = true) => createKernel({
 	kernel, distro, worker, cpus, log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } }, restore, wasmPrograms,
 });
 let vm = await boot();
@@ -142,7 +144,7 @@ async function settles(name: string, ok: () => boolean, what: () => unknown) {
 /** The threads that are not programs' (the kernel's own, its disks'); kwwasi's programs have their own. */
 let others = 0;
 const workersLeft = (after: string) => settles(`no program and no thread but idle ones after ${after}`,
-	() => stats().serving === 0 && stats().loaded === 0 && stats().workers === stats().idle && threads.size - others - wasi.stats.workers === stats().idle, () => [stats(), threads.size, others, wasi.stats.workers]);
+	() => stats().running === 0 && stats().loaded === 0 && stats().workers === stats().idle && (!!browser || threads.size - others - wasi.stats.workers === stats().idle), () => [stats(), threads.size, others, wasi.stats.workers]);
 
 interface Left { fds: number; large: number; small: number; procs: number; memMiB: number }
 /**
@@ -176,7 +178,7 @@ function clean(after: string, a: Left, b: Left) {
 /** What the kernel sends the host is bounded: modules not compiled yet, and it takes more once they are freed. */
 function pendingCheck() {
 	const chunk = 8 << 20, memory = { buffer: new ArrayBuffer(chunk) } as WebAssembly.Memory;
-	const host = new ProgHost({ memory: () => memory, log: () => {}, enabled: true, supported: () => true, raise: () => {}, send: () => false, others: () => [] });
+	const host = new ProgHost({ memory: () => memory, log: () => {}, enabled: true, supported: () => true, raise: () => {}, spawnWasi: () => { throw new Error("nothing is started here"); } });
 	const { wasm_prog_compile: send, wasm_prog_free: free } = host.imports() as Record<string, (...a: unknown[]) => number>;
 	let taken = 0;
 	while (taken < 100 && !send!(1 + taken % 4, 0n, BigInt(chunk), 1)) taken++;
@@ -210,8 +212,8 @@ async function checks() {
 		{ stdout: "argv[0]=/root/w/hello.wasm\nargv[1]=one\nargv[2]=two words\nKW_GREETING=hola\ngetcwd=/\n", code: 43 });
 	await fresh();
 	try {
-		const { received, serving, workers, idle } = stats();
-		assert.deepEqual({ received, serving, workers, idle }, { received: 1, serving: 0, workers: 1, idle: 1 });
+		const { received, running, workers, idle } = stats();
+		assert.deepEqual({ received, running, workers, idle }, { received: 1, running: 0, workers: 1, idle: 1 });
 		report("it ran in a worker, which is kept");
 	} catch (e) {
 		report("it ran in a worker, which is kept", e);
@@ -244,7 +246,7 @@ async function checks() {
 	await terminal();
 	await tracing();
 	await ends();
-	await deaths();
+	if (!browser) await deaths(); // nobody here can end a thread there
 	await unfit();
 	await busy();
 	await many();
@@ -256,6 +258,7 @@ async function checks() {
 	const { reason } = await vm.stop();
 	report("the kernel stops", performance.now() - t < 10000 && reason !== "panic" ? undefined : `${reason} after ${performance.now() - t} ms`);
 	await settles("... and with it the threads of the programs that ran", () => threads.size === 0 && named("unkernel-wasi") === 0, () => [stats(), threads.size, named("unkernel-wasi")]);
+	await limited();
 }
 
 /** A program that waits in read(), or computes without a call; its pid in $p. */
@@ -440,7 +443,7 @@ async function deaths() {
 async function unfit() {
 	const before = all.started, wasi0 = wasi.stats.started;
 	await check("a program that cannot be instantiated: kwwasi's worker runs it", "for i in $(seq 20); do KWWASI_RUN=direct $W/kwwasi $W/mistyped.wasm mistyped.wasm < /dev/null || echo $?; done", { stdout: "ready\n".repeat(20) });
-	report("... 20 of them, one after another, in two threads", wasi.stats.started - wasi0 === 20 && all.started - before <= 2 ? undefined : `${wasi.stats.started - wasi0} programs, ${all.started - before} threads`);
+	report("... 20 of them, one after another, in two threads", wasi.stats.started - wasi0 === 20 && (browser || all.started - before <= 2) ? undefined : `${wasi.stats.started - wasi0} programs, ${all.started - before} threads`);
 	await check("... and with direct-only: an error", "S mistyped.wasm < /dev/null", { stdout: "", stderr: /^kwwasi: \/root\/w\/mistyped\.wasm: Exec format error\n$/, code: 126 });
 	const reasons = () => hostLog.filter((m) => /cannot instantiate the program: .*sched_yield/.test(m)).length;
 	await settles("... the host's log says why", () => reasons() === 21, reasons);
@@ -538,6 +541,23 @@ async function off() {
 	}
 }
 
+/** wasmPrograms: { max }, on a machine of its own. */
+async function limited() {
+	for (const max of [0, -1, 1.5, NaN, "2" as unknown as number])
+		report(`max: ${typeof max} ${max} is an error`, await boot(undefined, { max }).then((k) => k.stop().then(() => "it booted"), (e: Error) => /wasmPrograms: max is/.test(e.message) ? undefined : e));
+	vm = await boot(undefined, { max: 2 });
+	wasi = serveWasiPrograms(vm.vsock!);
+	await sh("cp -r /mnt/kw /root/w; mkfifo /tmp/p; for i in 1 2; do (S cat.wasm <> /tmp/p) > /dev/null 2>&1 & done; started $!; echo $! > /tmp/pid");
+	await settles("max: 2: two run", () => stats().running === 2, stats);
+	await check("... a third is an error", "S hello.wasm", { stdout: "", stderr: /./, code: 126 });
+	await check("... or takes kwwasi's connection", "$W/hello.wasm again", { stdout: HELLO, code: 42 });
+	report("... to the server", wasi.stats.started === 1 && stats().running === 2 ? undefined : JSON.stringify([wasi.stats, stats()]));
+	await sh("kill -9 $(cat /tmp/pid)");
+	await settles("... one ends", () => stats().running === 1, stats);
+	await check("... and there is room", "S hello.wasm again", { stdout: HELLO, code: 42 });
+	await vm.stop();
+}
+
 async function many() {
 	await sh("(S hello.wasm)"); // a first one of each
 	let before = await left();
@@ -603,10 +623,10 @@ async function restored(of: string) {
 	report(`${of}: all the programs that ran ended with 126 and the same words, in ${took} ms`, bad.length ? bad.join(", ") : undefined);
 	await check(`${of}: no process of them is left`, "pidof kwwasi", { code: 1 });
 	await fresh();
-	report(`${of}: the host has none`, stats().serving || stats().loaded ? JSON.stringify(stats()) : undefined);
+	report(`${of}: the host has none`, stats().running || stats().loaded ? JSON.stringify(stats()) : undefined);
 	await check(`${of}: programs run`, "(S hello.wasm again) | head -1; (S calls.wasm copy 4000000) < /tmp/huge | cmp - /tmp/huge; (S prog.wasm trap) 2> /dev/null; echo $?; for i in $(seq 20); do (S cat.wasm /etc/hostname) > /tmp/o$i & done; wait; for i in $(seq 20); do cmp /tmp/o$i /etc/hostname; done",
 		{ stdout: "argv[0]=/root/w/hello.wasm\n134\n" });
-	await settles(`${of}: ... and end`, () => stats().serving === 0 && stats().loaded === 0 && stats().workers === stats().idle, stats);
+	await settles(`${of}: ... and end`, () => stats().running === 0 && stats().loaded === 0 && stats().workers === stats().idle, stats);
 	await check(`${of}: no warning in the guest's log`, "dmesg | grep -E 'WARNING|BUG:|rcu.*stall|detected|hung|Oops|corrupt'", { stdout: "", code: 1 });
 }
 
@@ -670,17 +690,17 @@ async function snapshots() {
 		await sh("rm -f /tmp/st.*; ((S start.wasm); echo $? > /tmp/st.rc) > /dev/null 2> /tmp/st.err < /dev/null &");
 		const starts = async () => {
 			const t = performance.now();
-			while (!stats().serving && performance.now() - t < 5000) await sleep(20);
+			while (!stats().running && performance.now() - t < 5000) await sleep(20);
 			await sleep(200);
 			await fresh();
-			return stats().serving === 1;
+			return stats().running === 1;
 		};
 		report("a program that starts", await starts() ? undefined : JSON.stringify(stats()));
 		const starting = await take();
 		await inside(starting.snap, async () => {
 			report("... starts again in a machine restored from then", await starts() ? undefined : JSON.stringify(stats()));
 			await check("... and is ended there", "kill -9 $(pidof kwwasi); until [ -e /tmp/st.rc ]; do sleep 0.01; done; cat /tmp/st.rc /tmp/st.err", { stdout: /^137\n(Killed\n)?$/ });
-			await settles("... with its thread", () => stats().serving === 0 && stats().loaded === 0 && stats().workers === 0, stats);
+			await settles("... with its thread", () => stats().running === 0 && stats().loaded === 0 && stats().workers === 0, stats);
 		});
 		report("... goes on starting in the one that goes on", await starts() ? undefined : JSON.stringify(stats()));
 		await sh("killall -9 kwwasi");

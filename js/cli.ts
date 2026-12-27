@@ -257,12 +257,12 @@ needs vsock. Half-closes pass through; a refused guest port resets the host
 connection.
 
 WASI programs (wasm32-wasi .wasm files, preview 1 or 0, executable, run by
-path) run on this host's wasm engine, each on its process's own stack in the
-kernel, with system calls well under a microsecond (/dev/kwprog). A snapshot
-is refused while one runs. --no-wasm-programs turns that off.
+path) run on this host's wasm engine, each in a worker thread, and the guest's
+kernel does their system calls as their processes' (/dev/kwprog); at most 64
+at a time. --no-wasm-programs turns that off.
 
 --wasi (prototype) runs the others: those that cannot run so (wasi-threads,
-the Linux module unkernel_linux_v0), those with KWWASI_RUN=worker in their
+the Linux module unkernel_linux_v0), those with KWWASI_RUN=vsock in their
 environment, or with --no-wasm-programs all of them, each in a worker thread
 of its own (one per wasm thread): the guest's binfmt_misc hands them to kwwasi (/usr/lib/kw/kwwasi, a link to
 kwbox), which talks to the host over vsock port 1021 and does the program's
