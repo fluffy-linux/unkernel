@@ -19,7 +19,7 @@
 // too, so nothing here uses them later.
 // Universal: no node: imports, no DOM.
 
-import { ANSWER_BYTES, type DirectStart, CALL, DEAD, EXITED, IN, lastWords, LINKED, NR_exit_group, NR_write, OUT, RANGES, REP, REQ, result, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
+import { ANSWER_BYTES, type DirectStart, CALL, DEAD, EXITED, IN, keepBytes, lastWords, LINKED, NR_exit_group, NR_write, OUT, RANGES, REP, REQ, result, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
 import { type Compiled, type ProgramWorker, WorkerPool } from "./wasi-exec.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 
@@ -32,6 +32,22 @@ const STARTING = 0, RUNS = 1, CALLS = 2, DIED = 3;
 const RUNNING_MAX = 64;
 /** Workers kept for the next program. */
 const IDLE_WORKERS = 2;
+
+/**
+ * V8 13.6 (Node 24) may free the machine code between wasm and an imported
+ * JavaScript function twice, and end the process, when a thread stops using it
+ * while another begins to. All threads share that code, one for each type of
+ * function, compiled after 1000 calls. An instance that stays here has those
+ * of the shim's imports in use for good.
+ */
+let kept: WebAssembly.Exports | undefined;
+function keep(): void {
+	if (kept) return;
+	// As many parameters as runDirect()'s: it is part of the type.
+	const hop = { hop: (_: number) => {}, enter: () => {}, leave: () => {}, cpu: (task: number) => task };
+	kept = new WebAssembly.Instance(new WebAssembly.Module(keepBytes()), { hop }).exports;
+	(kept.run as (n: number) => void)(2000);
+}
 
 interface Served {
 	worker: ProgramWorker;
@@ -278,6 +294,7 @@ export class ProgServer {
 		this.#pool ??= new WorkerPool(spawn, IDLE_WORKERS, this.#counts);
 		let worker: ProgramWorker | undefined;
 		try {
+			keep();
 			worker = this.#pool.take();
 			let memory = shared ? this.#opts.memory() : this.#memories.get(worker);
 			if (!memory || (!shared && memory.buffer.byteLength < WINDOW + len)) {

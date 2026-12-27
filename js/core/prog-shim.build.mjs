@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Assembles prog-tramp.wat and prog-shim.wat with Binaryen's wasm-as and
+// Assembles prog-tramp.wat, prog-shim.wat and prog-keep.wat with Binaryen's wasm-as and
 // embeds them in prog-shim.ts, so that the SDK runs from source:
 //
 //   node js/core/prog-shim.build.mjs [--check] [WASM_AS]
@@ -72,13 +72,16 @@ function assemble(name) {
 }
 const out = `// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Generated from prog-tramp.wat and prog-shim.wat by prog-shim.build.mjs; do not edit.
+// Generated from prog-tramp.wat, prog-shim.wat and prog-keep.wat by prog-shim.build.mjs; do not edit.
 
 /** @internal What a program imports (prog-tramp.wat), base64. */
 export const progTrampWasm =${assemble("prog-tramp.wat")};
 
 /** @internal The module between a program and its task (prog-shim.wat), base64. */
 export const progShimWasm =${assemble("prog-shim.wat")};
+
+/** @internal What keeps V8's wrappers of the shim's imports (prog-keep.wat), base64. */
+export const progKeepWasm =${assemble("prog-keep.wat")};
 `;
 rmSync(dir, { recursive: true });
 const file = path.join(here, "prog-shim.ts");

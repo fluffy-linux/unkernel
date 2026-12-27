@@ -1380,11 +1380,21 @@ parts that are easy to get wrong.
   starts none while twice `max` threads are there, idle ones aside (in browsers,
   which do not say when a worker is gone, a terminated one no longer counts).
   `test/wasi/attacks.ts` has such modules, but with an end.
+- V8 13.6 (Node 24, 2026-12-27) may free an import wrapper, the machine code
+  between wasm and an imported JavaScript function, twice when a thread stops
+  using it while another begins to: the process aborts ("Check failed:
+  jit_page.has_value()", under `Runtime_TierUpWasmToJSWrapper`) or glibc finds
+  its heap corrupted. Threads that instantiate one small module are enough: 13
+  of 80 runs of 25 s failed on Node 24, none of 16 on Node 22 and on Node 26.
+  The wrappers are the process's, one for each type of function. `ProgServer`
+  keeps an instance (`prog-keep.wat`) that has those of the shim's imports in
+  use, with which none of 80 failed: a new import of the shim's of another
+  type goes there too. Programs over the connection have no such thing.
 - The program's imports are the exports of `prog-tramp.wat`, which call the
   shim (`prog-shim.wat`) through a table: the program needs the shim's
   functions and the shim the program's memory. The shim translates WASI to
   arm64 system calls, copies through the window and posts each call.
-  `prog-shim.ts` holds both as bytes: after a change to a
+  `prog-shim.ts` holds them, and `prog-keep.wat`, as bytes: after a change to a
   `.wat`, `node js/core/prog-shim.build.mjs`, which also makes the
   trampoline's exports from the shim's signatures (a new function: its name
   in `EXPORTS`).

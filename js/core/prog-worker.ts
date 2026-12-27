@@ -34,7 +34,7 @@
 // and exit_group(134).
 // Universal: no node: imports, no DOM.
 
-import { progShimWasm, progTrampWasm } from "./prog-shim.ts";
+import { progKeepWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
 import { endedBy, threadCpuUs, WASI_MEMORY, WASI_MODULES } from "./wasi-common.ts";
 
 /**
@@ -117,6 +117,8 @@ function stackEnd(): unknown {
 const unbase64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 /** @internal prog-shim.wat. */
 export const shimBytes = (): Uint8Array<ArrayBuffer> => unbase64(progShimWasm);
+/** @internal prog-keep.wat. */
+export const keepBytes = (): Uint8Array<ArrayBuffer> => unbase64(progKeepWasm);
 let tramp: WebAssembly.Module | undefined, shim: WebAssembly.Module | undefined;
 
 const constant = (value: number | bigint): WebAssembly.Global =>

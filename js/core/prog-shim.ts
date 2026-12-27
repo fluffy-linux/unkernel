@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Generated from prog-tramp.wat and prog-shim.wat by prog-shim.build.mjs; do not edit.
+// Generated from prog-tramp.wat, prog-shim.wat and prog-keep.wat by prog-shim.build.mjs; do not edit.
 
 /** @internal What a program imports (prog-tramp.wat), base64. */
 export const progTrampWasm =
@@ -129,3 +129,8 @@ export const progShimWasm =
 	"BRACGUEBJA4ACyAFCxsBAX8GQBABIAAgARBsIQIQAhlBASQOAAsgAgsLlgEFARJrd3dhc2k6IHdhcm5pbmc6ICIBDSIgbWF5IG1lYW4gLi8BBSBvciAvASkg" +
 	"KGEgV0FTSSBwcm9ncmFtIGNhbm5vdCBzYXkgd2hpY2gpOyB1c2VkIAE+LiBLV1dBU0lfQ1dEPWF1dG8sIHJvb3QsIGN3ZCBvciBvZmYgY2hvb3NlcyBhbmQg" +
 	"c2lsZW5jZXMgdGhpcwo=";
+
+/** @internal What keeps V8's wrappers of the shim's imports (prog-keep.wat), base64. */
+export const progKeepWasm =
+	"AGFzbQEAAAABDQNgAX8AYAAAYAF8AXwCLQQDaG9wA2hvcAAAA2hvcAVlbnRlcgABA2hvcAVsZWF2ZQABA2hvcANjcHUAAgMCAQAHBwEDcnVuAAQKJAEiAANA" +
+	"QQAQABABEAJEAAAAAAAAAAAQAxogAEEBayIADQALCw==";
