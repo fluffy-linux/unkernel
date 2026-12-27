@@ -106,8 +106,9 @@ export function runDirect(start: DirectStart): void {
 		Atomics.notify(bell, 0);
 	};
 	/**
-	 * The last call is posted: what is left of the program only unwinds, and
-	 * touches the shared memory no more, which may be the next program's.
+	 * The last call is posted: what is left of the program only unwinds. The
+	 * shared memory may be the next program's by now, which starts after that:
+	 * the shim still writes zeros to the call's ranges, and nothing else does.
 	 */
 	let ended = false;
 	const settle = (n: number) => {
