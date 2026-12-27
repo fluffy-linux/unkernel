@@ -393,6 +393,7 @@ export class ProgHost {
 				const p = this.#progs.get(id);
 				if (!p) return;
 				this.#pending -= p.bytes;
+				p.chunks.length = 0; // #queue may hold `p` for long yet
 				this.#progs.delete(id);
 				// After every "prog" of it: those come from here too, and none follows.
 				for (const cpu of p.sentTo) this.#opts.send(cpu, { t: "prog-free", id });

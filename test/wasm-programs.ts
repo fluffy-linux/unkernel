@@ -26,6 +26,8 @@ import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, wri
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { WASI } from "node:wasi";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance } from "../js/node.ts";
 import { ProgHost } from "../js/core/prog.ts";
@@ -115,6 +117,17 @@ function pendingCheck() {
 	for (let id = 1; id <= 5; id++) free!(id);
 	const after = send!(6, 0n, BigInt(chunk), 1);
 	assert.deepEqual([taken, full, after], [16, -12, 0]);
+	free!(6);
+	// All of a module, and freed before its turn, again and again.
+	setFlagsFromString("--expose-gc");
+	const gc = runInNewContext("gc") as () => void, before = process.memoryUsage().arrayBuffers;
+	for (let id = 7; id < 107; id++) {
+		assert.equal(send!(id, 0n, BigInt(chunk), 0), 0);
+		free!(id);
+	}
+	gc();
+	const held = process.memoryUsage().arrayBuffers - before;
+	assert.ok(held <= 128 << 20, `${held >> 20} MiB of freed modules are held`);
 }
 
 try {

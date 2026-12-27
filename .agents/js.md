@@ -1400,7 +1400,7 @@ parts that are easy to get wrong.
   import that is not here is refused at that chunk; one whose imports go on
   after it, or that is refused for something else, is sent whole each time.
 - Any user can send modules, and compiling one takes several times its size:
-  `ProgHost` compiles one after another, skips what was freed meanwhile, and
+  `ProgHost` compiles one after another, drops what is freed meanwhile, and
   answers ENOMEM (so kwwasi goes to a worker) while 128 MiB wait. The cache
   keeps 128 MiB of modules, but a program that is loaded keeps its own.
 - What differs from a worker: a bad pointer is EFAULT (there the program
