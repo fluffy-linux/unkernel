@@ -71,6 +71,9 @@ What it covers beyond syscalls:
   stay still across a cycle that completes and one that a stopped child
   makes fail, and so does a frozen vfork child across the second; a
   cycle requested while a vfork child fails execve calls must complete.
+- `kwprog:` (with the host's `/dev/kwprog`; skipped without): a LOAD that
+  cannot map its window (RLIMIT_AS) leaves the file a program that maps but
+  neither runs nor is replaced.
 - AF_VSOCK: with the host device (the CLI's default) the guest CID is 3 and
   a connect to host port 9 is refused (ECONNRESET); with `--no-vsock`
   `connect()` fails with ENODEV.

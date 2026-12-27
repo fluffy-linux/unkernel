@@ -3536,6 +3536,66 @@ static int misc_minor(const char *name)
 	return p && sscanf(p, "%u", &minor) == 1 ? (int)minor : -1;
 }
 
+/*
+ * /dev/kwprog, where the host offers it: a LOAD that cannot map the window
+ * leaves the file a program that maps but does not run.
+ */
+static void kwprog_checks(void)
+{
+	static const unsigned char module[] = {
+		0, 'a', 's', 'm', 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1,
+		7, 19, 2, 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 0, 6, '_', 's', 't', 'a', 'r', 't', 0, 0,
+		10, 4, 1, 2, 0, 11,
+	};
+	/* include/uapi/linux/kwprog.h */
+	struct { int32_t fd; uint32_t flags; uint64_t window; uint32_t window_len, id; } load = { 0 }, first;
+	const unsigned long LOAD = 0xc018bc00, RUN = 0x4004bc01;
+	struct rlimit old, none;
+	int minor = misc_minor("kwprog"), dev, dev2, made, r, e, again, run;
+	const char *path;
+	char *w;
+
+	if (minor < 0) {
+		CHECK(1, "kwprog: no host device (skipped)");
+		return;
+	}
+	path = chrdev_node("/dev/kwprog", "/tmp/.kwtest-kwprog", 10, minor, &made);
+	dev = path ? open(path, O_RDWR) : -1;
+	dev2 = path ? open(path, O_RDWR) : -1;
+	if (made)
+		unlink(path);
+	CHECK(dev >= 0 && dev2 >= 0, "kwprog: the device opens");
+	if (dev < 0 || dev2 < 0)
+		return;
+	load.fd = syscall(SYS_memfd_create, "module", 0);
+	CHECK(load.fd >= 0 && write(load.fd, module, sizeof(module)) == sizeof(module), "kwprog: module written");
+	first = load;
+	r = ioctl(dev2, LOAD, &first);
+	CHECK(!r && first.window && first.window_len, "kwprog: LOAD: %s", r ? strerror(errno) : "ok");
+	getrlimit(RLIMIT_AS, &old);
+	none = old;
+	none.rlim_cur = 4096;
+	setrlimit(RLIMIT_AS, &none);
+	r = ioctl(dev, LOAD, &load);
+	e = errno;
+	setrlimit(RLIMIT_AS, &old);
+	CHECK(r < 0 && e == ENOMEM, "kwprog: LOAD without room for the window: %s", r ? strerror(e) : "ok");
+	again = ioctl(dev, LOAD, &load) ? errno : 0;
+	/* Its program's number: the one after the first's. */
+	first.id++;
+	run = ioctl(dev, RUN, &first.id) ? errno : 0;
+	w = mmap(NULL, 131072, PROT_READ | PROT_WRITE, MAP_SHARED, dev, 0);
+	CHECK(again == EBUSY && run == ENOENT && w != MAP_FAILED, "kwprog: ... then LOAD: %s, RUN: %s, mmap: %s",
+	      strerror(again), strerror(run), w == MAP_FAILED ? strerror(errno) : "ok");
+	close(dev);
+	if (w != MAP_FAILED) {
+		w[0] = w[131071] = 1;
+		munmap(w, 131072);
+	}
+	close(dev2);
+	close(load.fd);
+}
+
 static int shm_memfd(size_t size)
 {
 	int fd = syscall(__NR_memfd_create, "kwtest", 2 /* MFD_ALLOW_SEALING */);
@@ -6195,6 +6255,7 @@ int main(int argc, char **argv)
 	vsock_checks();
 	ninep_checks();
 	fuse_checks();
+	kwprog_checks();
 	camera_checks();
 	shm_checks();
 	fb_checks();

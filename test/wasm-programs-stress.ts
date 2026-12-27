@@ -47,11 +47,14 @@ const cc = (target: string, src: string, out: string) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), "-o", path.join(dir, out), path.join(root, src)]);
 cc("aarch64-linux-musl", "test/wasi/tracer.c", "tracer");
 cc("aarch64-linux-musl", "test/wasi/wake.c", "wake");
+cc("aarch64-linux-musl", "test/wasi/mapped.c", "mapped");
 cc("aarch64-linux-musl", "test/wasi/loop.c", "loop.a64");
 cc("aarch64-linux-musl", "test/wasi/taskset.c", "taskset");
 mkdirSync(path.join(dir, "attacks"));
 for (const [i, a] of attacks.entries()) writeFileSync(path.join(dir, "attacks", `${i}.wasm`), a.module());
 for (const t of ["hello", "cat", "calls", "prog", "hostile", "loop"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
+// Two modules of the same size that print different things.
+for (const v of ["A", "B"]) execFileSync(zig, ["cc", "-target", "wasm32-wasi", "-O2", "-s", `-DVARIANT="${v}"`, "-o", path.join(dir, `ver${v}.wasm`), path.join(root, "test/wasi/ver.c")]);
 execFileSync(zig, ["build-exe", path.join(root, "test/wasi/threads.zig"), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
 	"-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory", "--max-memory=67108864", "--export=wasi_thread_start",
 	`-femit-bin=${path.join(dir, "threads.wasm")}`], { cwd: dir });
@@ -286,6 +289,10 @@ try {
 	// execve, rt_sigreturn: the program cannot go on, or gets an error; the kernel does. 1000: no such call.
 	for (const nr of [221, 139, 134, 215, 1000])
 		await check(`a tracer makes one of its calls number ${nr}: only that process may end`, `${waiting} $W/tracer inject $p ${nr} | tail -1; echo x >&5; sleep 0.2; kill -9 $p 2> /dev/null; wait $p; rm /tmp/p; $W/hello.wasm | head -1`, /argv\[0\]=\/root\/w\/hello\.wasm\n$/);
+	await check("a tracer makes its read() an execve() of a file with the same entry: it ends", `${waiting} $W/tracer exec $p | tail -1; sleep 0.2; echo x >&5; wait $p; echo $?; rm /tmp/p /tmp/entry`, "detached\n137\n");
+
+	// The writer has it open, so exec would be ETXTBSY: kwwasi by hand.
+	await check("a module changed through a shared mapping, whose times stay: the new one runs", "mount -t tmpfs m /mnt; cp $W/verA.wasm /mnt/v.wasm; $W/mapped /mnt/v.wasm $W/verB.wasm '/usr/lib/kw/kwwasi /mnt/v.wasm v'; umount /mnt", "variant A\nvariant B\n");
 
 	// What cannot run so.
 	await check("wasi-threads: in a worker", "cd /; $W/threads.wasm exit; echo $?", "7\n", 1);

@@ -51,19 +51,19 @@ Without a host that offers it nothing is registered.
  arch/wasm/Kconfig                             |  12 +
  arch/wasm/Makefile                            |   6 +-
  arch/wasm/include/asm/irq.h                   |   1 +
- arch/wasm/include/asm/kwprog.h                |  67 ++
- arch/wasm/include/asm/processor.h             |   6 +
+ arch/wasm/include/asm/kwprog.h                |  58 ++
+ arch/wasm/include/asm/processor.h             |   5 +
  arch/wasm/include/asm/tlbflush.h              |   3 +
  arch/wasm/kernel/Makefile                     |   1 +
  arch/wasm/kernel/entry.S                      |  26 +
- arch/wasm/kernel/kwprog.c                     | 891 ++++++++++++++++++
- arch/wasm/kernel/park.c                       |  39 +-
- arch/wasm/kernel/process.c                    |  18 +-
- arch/wasm/kernel/traps.c                      |  65 +-
+ arch/wasm/kernel/kwprog.c                     | 903 ++++++++++++++++++
+ arch/wasm/kernel/park.c                       |  40 +-
+ arch/wasm/kernel/process.c                    |  24 +-
+ arch/wasm/kernel/traps.c                      |  68 +-
  arch/wasm/mm/tlb.c                            |  36 +-
  include/uapi/linux/kwprog.h                   |  75 ++
  kernel/sched/core.c                           |   5 +-
- 16 files changed, 1220 insertions(+), 32 deletions(-)
+ 16 files changed, 1232 insertions(+), 32 deletions(-)
  create mode 100644 arch/wasm/include/asm/kwprog.h
  create mode 100644 arch/wasm/kernel/kwprog.c
  create mode 100644 include/uapi/linux/kwprog.h
@@ -139,7 +139,7 @@ diff --git a/arch/wasm/include/asm/kwprog.h b/arch/wasm/include/asm/kwprog.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kwprog.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,58 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * WebAssembly programs that run on their task's own stack (kernel/kwprog.c).
@@ -158,6 +158,7 @@ new file mode 100644
 +/* user_mode_loop(), interrupts disabled: @current's program runs instead of its arm64 code. */
 +void __noreturn kw_prog_run(struct pt_regs *regs);
 +
++/* KWPROG_IOC_RUN gave current a program, which it keeps until it exits. */
 +static inline bool kw_prog_pending(void)
 +{
 +	return unlikely(current->thread.prog);
@@ -166,16 +167,11 @@ new file mode 100644
 +/*
 + * SMP: @t has a program, whose instance is in the host thread of @t's CPU,
 + * so it never moves (process.c). For another task, with its pi_lock held.
++ * And @t cannot park (park.c), which looks without the lock.
 + */
 +static inline bool kw_prog_held(struct task_struct *t)
 +{
 +	return unlikely(READ_ONCE(t->thread.prog));
-+}
-+
-+/* A program is on @t's stack, so @t cannot park (park.c). */
-+static inline bool kw_prog_live(struct task_struct *t)
-+{
-+	return READ_ONCE(t->thread.prog_live);
 +}
 +
 +/* traps.c, for the program's calls. Interrupts are disabled. */
@@ -199,11 +195,6 @@ new file mode 100644
 +{
 +	return false;
 +}
-+
-+static inline bool kw_prog_live(struct task_struct *t)
-+{
-+	return false;
-+}
 +#endif
 +
 +#endif /* _ASM_WASM_KWPROG_H */
@@ -218,14 +209,13 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
  
  #ifdef CONFIG_SMP
  /*
-@@ -54,6 +55,11 @@ struct thread_struct {
+@@ -54,6 +55,10 @@ struct thread_struct {
  	int (*park_fn)(void *);	/* kernel thread: re-enters its loop */
  	void *park_arg;
  	int park_state;		/* KW_PARK_* (asm/park.h) */
 +#ifdef CONFIG_KWPROG
 +	/* The WebAssembly program that is the task's user mode (kwprog.c). */
 +	struct kw_prog *prog;
-+	bool prog_live;		/* its frames are on the task's stack */
 +#endif
  #ifdef CONFIG_SMP
  	/* The CPU whose host thread holds the task's wasm stack (process.c). */
@@ -294,7 +284,7 @@ diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -0,0 +1,891 @@
+@@ -0,0 +1,903 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwprog: WebAssembly programs on their task's own stack.
@@ -331,7 +321,8 @@ new file mode 100644
 + *    refuses a process that has one, or more than one thread, and the calls
 + *    let through (kw_prog_allowed()) can neither set a handler nor make a
 + *    thread. Fatal signals and stops work. A tracer can inject other calls:
-+ *    whatever then moves the pc (a handler, execve()) ends the process.
++ *    an execve() that succeeds ends the process (flush_thread()), and so does
++ *    whatever else moves the pc (a handler).
 + *  - The task's state is not all in pt_regs, so it cannot park: a park cycle
 + *    is refused while a program runs (park.c).
 + *
@@ -464,7 +455,6 @@ new file mode 100644
 +struct kw_prog {
 +	struct kref ref;	/* the file's, the task's that runs it */
 +	u32 id;
-+	bool loaded;
 +	bool started;
 +	u32 index;		/* of the instance, its CPU's host's */
 +	int status;		/* of the compilation: -EINPROGRESS, 0 or an error */
@@ -473,7 +463,7 @@ new file mode 100644
 +	struct work_struct free;
 +	unsigned int order;	/* of the window */
 +	struct page *window;
-+	unsigned long uaddr;
++	unsigned long uaddr;	/* of the window in the process, 0: LOAD failed */
 +};
 +
 +/* A /dev/kwprog file. */
@@ -494,9 +484,8 @@ new file mode 100644
 +/*
 + * The function whose table slot the host's entry takes: it runs program @id,
 + * its instance @index, and returns 0 when that returned. If that instance is
-+ * not there (the host is another one since a snapshot), it returns an error,
-+ * as this one does. The store keeps the linker from merging it with another
-+ * function.
++ * not there, it returns an error, as this one does. The store keeps the linker
++ * from merging it with another function.
 + */
 +static u32 kw_prog_last_lost;
 +static int kw_prog_lost(u32 index, u32 id)
@@ -545,8 +534,7 @@ new file mode 100644
 +		return;
 +	/* @t is current, and still on the CPU whose host has the instance. */
 +	wasm_prog_detach(p->id, p->index);
-+	t->thread.prog = NULL;
-+	WRITE_ONCE(t->thread.prog_live, false);
++	WRITE_ONCE(t->thread.prog, NULL);
 +	kw_prog_put(p);
 +}
 +
@@ -733,7 +721,6 @@ new file mode 100644
 +{
 +	struct kw_prog *p = current->thread.prog;
 +
-+	WRITE_ONCE(current->thread.prog_live, true);
 +	local_irq_enable();
 +	/*
 +	 * Not in the ioctl: that holds its file, perhaps by a reference that only
@@ -765,7 +752,7 @@ new file mode 100644
 +	struct kw_prog *p = current->thread.prog;
 +
 +	/* The host calls this only for a trap outside the kernel. */
-+	if (WARN_ON_ONCE(!p || !kw_prog_live(current))) {
++	if (WARN_ON_ONCE(!p)) {
 +		kw_prog_return();
 +		kw_prog_kill(current_pt_regs(), SIGKILL);
 +	}
@@ -778,9 +765,16 @@ new file mode 100644
 +	panic("kwprog: exit_group() returned");
 +}
 +
-+/* False when the file may still change without its identity doing so: ctimes are coarse. */
++/*
++ * False when the file may be another one, or still change, with the same
++ * identity: what a FUSE server says about its files is up to that; a store
++ * through a shared mapping sets the times only at a page's first fault; and
++ * ctimes are coarse. On overlayfs the real file has the filesystem and the
++ * mappings.
++ */
 +static bool kw_prog_identify(struct file *f, struct kw_prog_identity *id)
 +{
++	struct inode *real = d_real_inode(f->f_path.dentry);
 +	struct timespec64 now;
 +	struct kstat st;
 +
@@ -792,6 +786,9 @@ new file mode 100644
 +	id->ino = st.ino;
 +	id->mtime = timespec64_to_ns(&st.mtime);
 +	id->ctime = timespec64_to_ns(&st.ctime);
++	if ((real->i_sb->s_iflags & (SB_I_UNTRUSTED_MOUNTER | SB_I_IMA_UNVERIFIABLE_SIGNATURE)) ||
++	    mapping_writably_mapped(real->i_mapping))
++		return false;
 +	ktime_get_real_ts64(&now);
 +	return timespec64_to_ns(&now) - id->ctime >= 2 * NSEC_PER_SEC;
 +}
@@ -927,15 +924,15 @@ new file mode 100644
 +	if (err)
 +		goto err_put;
 +
-+	pf->prog = p;
++	/*
++	 * For kw_prog_mmap(), which takes no lock: whoever has the file may be in
++	 * there from now on, so @p stays the file's even if this fails.
++	 */
++	smp_store_release(&pf->prog, p);
 +	uaddr = vm_mmap(file, 0, PAGE_SIZE << p->order, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
-+	if (IS_ERR_VALUE(uaddr)) {
-+		pf->prog = NULL;
-+		err = uaddr;
-+		goto err_put;
-+	}
++	if (IS_ERR_VALUE(uaddr))
++		return uaddr;
 +	p->uaddr = uaddr;
-+	p->loaded = true;
 +	a->window = uaddr;
 +	a->window_len = PAGE_SIZE << p->order;
 +	a->id = p->id;
@@ -1001,8 +998,11 @@ new file mode 100644
 +			return -EIO;
 +		if (n > 8)
 +			schedule_timeout_interruptible(1);
-+		/* The host keeps few that nobody ran: perhaps it dropped this one. */
-+		if (!(n % 64))
++		/*
++		 * The host keeps few that nobody ran: perhaps it dropped this one.
++		 * A message would have come by the 8th yield.
++		 */
++		if (n == 8 || !(n % 64))
 +			p->cpu = -1;
 +		else
 +			kw_yield_now();
@@ -1024,7 +1024,7 @@ new file mode 100644
 +	raw_spin_lock_irq(&current->pi_lock);
 +	stays = cpumask_test_cpu(raw_smp_processor_id(), &current->cpus_mask);
 +	if (stays)
-+		current->thread.prog = p;	/* user_mode_loop() enters it */
++		WRITE_ONCE(current->thread.prog, p);	/* user_mode_loop() enters it */
 +	raw_spin_unlock_irq(&current->pi_lock);
 +	return stays;
 +}
@@ -1033,7 +1033,7 @@ new file mode 100644
 +{
 +	int index;
 +
-+	if (!p || !p->loaded || p->id != id)
++	if (!p || !p->uaddr || p->id != id)
 +		return -ENOENT;
 +	if (p->started || current->thread.prog)
 +		return -EBUSY;
@@ -1135,9 +1135,11 @@ new file mode 100644
 +};
 +
 +/*
-+ * For everybody, like the binfmt_misc entry that leads here: a program can do
-+ * nothing that arm64 code of the same user cannot, as long as the host makes
-+ * its code poll. The host decides whether there is a device at all.
++ * For everybody, like the binfmt_misc entry that leads here: a program can
++ * call nothing that arm64 code of the same user cannot, as long as the host
++ * makes its code poll. But its memory and its compiled module are the host's:
++ * no cgroup, rlimit or OOM killer of the guest counts them, and only the host
++ * can limit them. The host decides whether there is a device at all.
 + */
 +static struct miscdevice kw_prog_misc = {
 +	.minor	= MISC_DYNAMIC_MINOR,
@@ -1197,15 +1199,16 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
  #include <asm/park.h>
  #include <asm/smp.h>
  #include <asm/wasi.h>
-@@ -473,13 +474,43 @@ static int kw_park_kick(bool kthreads)
+@@ -473,13 +474,44 @@ static int kw_park_kick(bool kthreads)
  	return left;
  }
  
 +/*
-+ * A WebAssembly program's state is on its task's Wasm stack for as long as
-+ * it runs (kwprog.c), so no wait would help: refuse the cycle, naming the
-+ * task, before it disturbs anything. A program that starts during a cycle
-+ * parks first (user_mode_loop()).
++ * A WebAssembly program is an instance of the host's from KWPROG_IOC_RUN on,
++ * and its state is on its task's Wasm stack for as long as it runs
++ * (kwprog.c), so no wait would help: refuse the cycle, naming the task,
++ * before it disturbs anything. A program that starts while user tasks park
++ * ends the cycle (kw_park_phase()).
 + */
 +static bool kw_park_refused(void)
 +{
@@ -1216,7 +1219,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 +		return false;
 +	rcu_read_lock();
 +	for_each_process_thread(g, t) {
-+		if (!t->exit_state && kw_prog_live(t)) {
++		if (!t->exit_state && kw_prog_held(t)) {
 +			kw_park_record(t);
 +			refused = true;
 +			goto out;
@@ -1242,7 +1245,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
  	return left;
  }
  
-@@ -649,6 +680,9 @@ static void kw_park_cycle(void)
+@@ -649,6 +681,9 @@ static void kw_park_cycle(void)
  	/* A CPU that comes up later would find no state to resume in the snapshot. */
  	kw_smp_bringup_sync();
  	kw_park_drop_us = 0;
@@ -1252,7 +1255,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
  	if (kw_park_drop) {
  		/* While everything runs, as sync(2): dirty pages cannot be dropped. */
  		kw_park_t0 = ktime_get_ns();
-@@ -661,6 +695,9 @@ static void kw_park_cycle(void)
+@@ -661,6 +696,9 @@ static void kw_park_cycle(void)
  	kw_park_nr_users = kw_park_nr_kthreads = 0;
  	kw_park_nr_free = 0;	/* /proc/kwpark: this cycle's snapshot's */
  	kw_park_wiped = 0;
@@ -1265,7 +1268,15 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 --- a/arch/wasm/kernel/process.c
 +++ b/arch/wasm/kernel/process.c
-@@ -26,6 +26,7 @@
+@@ -15,6 +15,7 @@
+ #include <linux/ptrace.h>
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
++#include <linux/sched/signal.h>
+ #include <linux/sched/stat.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/task_stack.h>
+@@ -26,6 +27,7 @@
  #include <asm/entry.h>
  #include <asm/kw_emu.h>
  #include <asm/kwcpu.h>
@@ -1273,7 +1284,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  #include <asm/park.h>
  #include <asm/wasm.h>
  
-@@ -57,6 +58,10 @@
+@@ -57,6 +59,10 @@
   * without waiting (kernel/sched/core.c): arch_stay_move() sets TIF_KW_MOVE,
   * and the exit work (asm/entry-common.h) then releases the task, which the
   * stopper moves as soon as it is off the CPU.
@@ -1284,7 +1295,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
   */
  #define KW_STACK_DROPS	32
  
-@@ -244,7 +249,7 @@ static void kw_stay_schedule(int dest)
+@@ -244,7 +250,7 @@ static void kw_stay_schedule(int dest)
  {
  	struct task_struct *p = current;
  
@@ -1293,7 +1304,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  		schedule();
  		return;
  	}
-@@ -293,6 +298,8 @@ void kw_exit_to_user_move(void)
+@@ -293,6 +299,8 @@ void kw_exit_to_user_move(void)
  	int dest = p->thread.move_to - 1;
  
  	p->thread.move_to = 0;
@@ -1302,7 +1313,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	if (dest >= 0) {
  		this_cpu_inc(kw_move_stats.hinted);
  		dest = single_task_running() ? -1 : kw_move_idle_cpu(p, dest);
-@@ -343,13 +350,14 @@ static void __noreturn kw_user_resume(struct task_struct *prev)
+@@ -343,13 +351,14 @@ static void __noreturn kw_user_resume(struct task_struct *prev)
  /*
   * An affinity change that excludes a held task's CPU (kernel/sched/core.c):
   * a user task moves on its way to user mode, a kthread only as
@@ -1319,13 +1330,25 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  }
  
  void arch_stay_move(struct task_struct *p)
-@@ -462,6 +470,10 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -433,6 +442,12 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ 
+ void flush_thread(void)
+ {
++	/*
++	 * execve() under a WebAssembly program, by a tracer's doing (kwprog.c):
++	 * the program must not go on in the new process image, whatever its pc.
++	 */
++	if (kw_prog_pending())
++		force_fatal_sig(SIGKILL);
+ }
+ 
+ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -462,6 +477,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
  	p->thread.park_fn = NULL;
  	p->thread.park_arg = NULL;
  	p->thread.park_state = KW_PARK_NONE;
 +#ifdef CONFIG_KWPROG
 +	p->thread.prog = NULL;
-+	p->thread.prog_live = false;
 +#endif
  #ifdef CONFIG_SMP
  	p->thread.restart_fn = NULL;
@@ -1389,18 +1412,21 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  void __noreturn user_mode_loop(struct pt_regs *regs)
  {
  	struct kw_cpu *cpu = wasm_kw_cpu;
-@@ -262,6 +304,10 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
- 		if (kw_park_users_pending() && !READ_ONCE(current->vfork_done))
- 			kw_park_user();
+@@ -253,6 +295,13 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  
-+		/* A WebAssembly program takes over from here (kwprog.c). */
+ 		regs->cause = PT_CAUSE_NONE;
+ 
++		/*
++		 * A WebAssembly program takes over from here (kwprog.c). Before
++		 * the park: its instance is not in the task's state.
++		 */
 +		if (kw_prog_pending())
 +			kw_prog_run(regs);
 +
- 		if (unlikely(__this_cpu_read(kw_slice_recut)))
- 			kw_slice_cut(cpu, 0);
- 
-@@ -332,9 +378,8 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		/*
+ 		 * The exit work is done: the task's whole state is in *regs, and
+ 		 * it can park here (park.c) to resume on a fresh stack. A vfork
+@@ -332,9 +381,8 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  			}
  		}
  
@@ -1411,7 +1437,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  
  		switch (ev) {
  		case KW_EV_SYSCALL:
-@@ -353,21 +398,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -353,21 +401,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
  			break;
  		case KW_EV_BUDGET:
@@ -1579,7 +1605,7 @@ new file mode 100644
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -3342,8 +3342,11 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
+@@ -3344,8 +3344,11 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
  			 * Held on its CPU by its stack (sched_stay_release()).
  			 * A user task moves on its way back to user mode, a
  			 * kernel thread only where the arch can restart it.

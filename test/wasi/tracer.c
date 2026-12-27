@@ -9,8 +9,12 @@
 //                                its next stop, detach: prints what it saw
 //   tracer inject PID NR         attach, make its next system call NR (with
 //                                arguments 0), detach: prints how it goes on
+//   tracer exec PID              attach while it is in read(), make that an
+//                                execve() of a file whose entry is the very pc
+//                                the program is at, detach
 #include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,6 +105,34 @@ static int run(char **argv)
 	return 0;
 }
 
+#define ENTRY_FILE "/tmp/entry"
+
+/* An executable whose first instruction is at PC. */
+static void entry_file(unsigned long pc)
+{
+	static char f[8192];
+	Elf64_Ehdr *e = (void *)f;
+	Elf64_Phdr *p = (void *)(e + 1);
+	int fd = open(ENTRY_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+
+	memcpy(e->e_ident, ELFMAG, SELFMAG);
+	e->e_ident[EI_CLASS] = ELFCLASS64;
+	e->e_ident[EI_DATA] = ELFDATA2LSB;
+	e->e_ident[EI_VERSION] = e->e_version = EV_CURRENT;
+	e->e_type = ET_EXEC;
+	e->e_machine = EM_AARCH64;
+	e->e_entry = pc;
+	e->e_phoff = e->e_ehsize = sizeof(*e);
+	e->e_phentsize = sizeof(*p);
+	e->e_phnum = 1;
+	p->p_type = PT_LOAD;
+	p->p_flags = PF_R | PF_X;
+	p->p_offset = p->p_filesz = p->p_memsz = p->p_align = 4096;
+	p->p_vaddr = pc & ~4095ul;
+	if (fd < 0 || write(fd, f, sizeof(f)) != sizeof(f) || close(fd))
+		fail(ENTRY_FILE);
+}
+
 int main(int argc, char **argv)
 {
 	int st;
@@ -130,6 +162,28 @@ int main(int argc, char **argv)
 		if (ptrace(PTRACE_SETREGSET, pid, (void *)NT_ARM_SYSTEM_CALL, &v))
 			fail("SETREGSET");
 		printf("injected %d\n", nr);
+	}
+	if (!strcmp(argv[1], "exec")) {
+		int nr = 221;
+		struct iovec v = { &nr, sizeof(nr) }, rv;
+		char path[16] = ENTRY_FILE;
+		struct regs r;
+
+		if (ptrace(PTRACE_SYSCALL, pid, 0, 0))
+			fail("SYSCALL");
+		waitpid(pid, &st, __WALL);
+		r = get(pid);
+		entry_file(r.pc);
+		/* read()'s buffer is in the window, and writable: the path goes there. */
+		for (int i = 0; i < 16; i += 8)
+			if (ptrace(PTRACE_POKEDATA, pid, r.x[1] + i, *(long *)(path + i)))
+				fail("POKEDATA");
+		r.x[0] = r.x[1];
+		r.x[1] = r.x[2] = 0;
+		rv = (struct iovec){ &r, sizeof(r) };
+		if (ptrace(PTRACE_SETREGSET, pid, (void *)NT_PRSTATUS, &rv) ||
+		    ptrace(PTRACE_SETREGSET, pid, (void *)NT_ARM_SYSTEM_CALL, &v))
+			fail("SETREGSET");
 	}
 	if (ptrace(PTRACE_DETACH, pid, 0, 0))
 		fail("DETACH");
