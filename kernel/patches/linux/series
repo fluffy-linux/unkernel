@@ -72,3 +72,4 @@ arch-wasm/look-for-work-for-a-moment-before-an-idle-.patch
 fs-9p-times-to-the-nanosecond.patch
 fs-9p-reads-and-writes-without-the-page-cache-are-co.patch
 9p-remotefifo-the-server-reads-and-writes-FIFOs.patch
+9p-without-a-cache-O_APPEND-and-SEEK_END-ask-the-ser.patch
