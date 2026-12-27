@@ -68,7 +68,7 @@ export interface ProgServerOptions {
 	compiled: (id: number) => Compiled | undefined;
 	/** Raise WASM_IRQ_PROG_CALL. */
 	raise: () => void;
-	/** Programs at a time; one more is an error, ENOMEM. Default RUNNING_MAX. */
+	/** Programs at a time; one more is an error, ENOMEM. Default RUNNING_MAX. Twice as many threads, with those of ended programs. */
 	max?: number;
 }
 
@@ -262,7 +262,10 @@ export class ProgServer {
 		if (!compiled) return ENOENT; // a restored snapshot's
 		if (!spawn || this.#closed) return ENODEV;
 		if (this.#served.has(id)) return EINVAL;
-		if (this.#served.size >= (this.#opts.max ?? RUNNING_MAX)) return ENOMEM;
+		// A thread that terminate() does not end (V8 13.6, in a loop of memory.grow or array.new) is no program any more,
+		// but takes a core: any user could leave any number of them.
+		const max = this.#opts.max ?? RUNNING_MAX;
+		if (this.#served.size >= max || this.#counts.workers - this.#counts.idle >= 2 * max) return ENOMEM;
 		const kernel = this.#kernel();
 		// Read once: the process may write there at any time, and the shim trusts these.
 		const window = kernel.slice(pa, pa + len);
