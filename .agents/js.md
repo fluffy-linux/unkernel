@@ -1250,23 +1250,29 @@ parts that are easy to get wrong.
     and whose results it turns into the module's.
   - `posix_fs_v0` (`test/wasi/posix-fs.h` is its specification,
     `#posixFsCalls()`): `stat` and `fstat` (mode, owner, birth time), `chmod`,
-    `chown`, `access`, `umask`, `statvfs`, `mkfifo`, by the same rule, all as
-    R_SYSCALLs. A path has a dirfd: a descriptor, or PF_CWD (-2, wasi-libc's
-    AT_FDCWD), which becomes Linux's (-100), as does any dirfd of an absolute
-    path. `stat` is statx, whose device numbers are packed as stat() does, so
-    that they equal a filestat's. `statvfs` in a directory opens the path
-    with O_PATH for the call, as statfs() has no dirfd.
-  - `posix_tty_v0` (`test/wasi/posix-tty.h`, `#posixTtyCalls()`), by the
-    same rule: `getattr` and `setattr` (termios), `getwinsize`,
-    `setwinsize`, `getpgrp`, `setpgrp`, `drain`, `flush`, `sendbreak`, each
-    an ioctl as R_SYSCALL. The header's flags are POSIX's with the kernel's
-    (asm-generic) numbers, so only masks translate them; the terminal's
-    other bits, and its other `c_cc`, are not shown, and `setattr` reads
-    them (TCGETS) to write them back: two requests, not atomic. A program
-    can put a terminal in raw mode with it, so kwwasi ends a read with VMIN
-    0 itself (`wait_ready()`: poll() does not tell VTIME's end), and SIGTTIN
-    and SIGTTOU are caught without SA_RESTART and end the call
-    (`tty_signal()`; else a background read, write or ioctl never ends).
+    `chown`, `access`, `umask`, `statvfs`, `mkfifo`, `mkdir`, `open`, `lock`
+    (fcntl's record locks), by the same rule, all as R_SYSCALLs. A path has a
+    dirfd: a descriptor, or PF_CWD (-2, wasi-libc's AT_FDCWD), which becomes
+    Linux's (-100), as does any dirfd of an absolute path. `stat` is statx,
+    whose `dev` is packed as stat() does, so that it equals a filestat's;
+    `rdev` is its major and minor. `statvfs` in a directory opens the path
+    with O_PATH for the call, as statfs() has no dirfd; its close drops none
+    of the process's record locks, as another open's would. Its `type` is a
+    name for f_type (`FS_TYPES`: add one with a file system in the kernel's
+    config). `open` is R_SYSCALL's openat, so with arm64's flags, not
+    R_OPENAT's.
+  - `posix_tty_v0` (`test/wasi/posix-tty.h`, `#posixTtyCalls()`), by the same
+    rule: `getattr` and `setattr` (termios), `getwinsize`, `setwinsize`,
+    `getpgrp`, `setpgrp`, `drain`, `flush`, `sendbreak`, each an ioctl as
+    R_SYSCALL, and `ttyname` (`#ttyPath()`: the link in /proc/self/fd, which
+    is kwwasi's, if it still names the same file). The header's flags are
+    POSIX's with the kernel's (asm-generic) numbers, so only masks translate
+    them; the terminal's other bits, and its other `c_cc`, are not shown, and
+    `setattr` reads them (TCGETS) to write them back: two requests, not
+    atomic. A program can put a terminal in raw mode with it, so kwwasi ends a
+    read with VMIN 0 itself (`wait_ready()`: poll() does not tell VTIME's
+    end), and SIGTTIN and SIGTTOU are caught without SA_RESTART and end the
+    call (`tty_signal()`; else a background read, write or ioctl never ends).
     A pty has no output to drain: the driver's serial port
     (`FakeSerialBackend`) has, and keeps CS5 to CS8 and parity.
   - `unkernel_linux_v0` (`test/wasi/unkernel-linux.h`, `#linuxCalls()`; not
@@ -1280,18 +1286,19 @@ parts that are easy to get wrong.
     process module can catch a signal, so only with it is the connection
     read ahead and a sleep a request (below), and only it gets START's ids
     and cwd.
-  - kwwasi does the calls of its `rules[]` table only, else ENOSYS: a call
-    is done with real pointers into kwwasi's buffers, so each needs a rule
-    that says what its arguments are and how large. Add a call with a rule
-    there and a check in `test/wasi/linux.c` or `linux-io.c` (`posix.c` has
-    the process module's, `posix-fs.c` the file module's, `posix-tty.c` the terminal module's, and each imports no other); one that may
-    block also needs a case in `do_syscall()` that waits in `wait_fds()`. At
-    most 1 MiB of buffers a call, and no pointers inside a struct: sendmsg
-    and recvmsg are imports of their own (ENOSYS in `syscall`), whose msghdr
-    `Program` turns into R_SYSCALL's name, data and control buffers, the
-    iovecs gathered into one (no sendmmsg or recvmmsg). Control
-    messages are copied by type (`cmsg_ok()`), and a descriptor of kwwasi's
-    in SCM_RIGHTS is EBADF.
+  - kwwasi does the calls of its `rules[]` table only, else ENOSYS: a call is
+    done with real pointers into kwwasi's buffers, so each needs a rule that
+    says what its arguments are and how large. Add a call with a rule there
+    and a check in `test/wasi/linux.c` or `linux-io.c` (`posix.c` has the
+    process module's, `posix-fs.c` the file module's, `posix-tty.c` the
+    terminal module's, and each imports no other; `posix-fs-child.c` and
+    `posix-tty-jobs.c` add the process module); one that may block also needs
+    a case in `do_syscall()` that waits in `wait_fds()`. At most 1 MiB of
+    buffers a call, and no pointers inside a struct: sendmsg and recvmsg are
+    imports of their own (ENOSYS in `syscall`), whose msghdr `Program` turns
+    into R_SYSCALL's name, data and control buffers, the iovecs gathered into
+    one (no sendmmsg or recvmmsg). Control messages are copied by type
+    (`cmsg_ok()`), and a descriptor of kwwasi's in SCM_RIGHTS is EBADF.
   - A wait for a file lock tries again every 20 ms at most (no poll()
     reports a free lock), and F_SETLKW reports no deadlock.
   - A spawned process's groups, gid and uid are set in posix_spawn's child

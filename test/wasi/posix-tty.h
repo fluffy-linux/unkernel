@@ -9,9 +9,11 @@
  *
  * - Conventions are preview 1's: a function returns a WASI errno (0, or the
  *   number that wasi-libc's <errno.h> has), and its result goes to a pointer,
- *   written only on success. A pointer outside the memory, or NULL, is
- *   EFAULT, before anything was done. Then flags, bits and values that are
- *   not defined here are EINVAL. Structs are laid out as wasm32's.
+ *   written only on success. Structs are laid out as wasm32's.
+ * - Errors are looked for in this order. First the pointers, each of them:
+ *   one that is NULL, or to something that is not all in the memory, is
+ *   EFAULT. Then flags, bits and values that are not defined here: EINVAL.
+ *   Nothing was done yet. Then the call's own.
  * - Descriptors are WASI's: the same numbers, in one set. One that is not
  *   open is EBADF, one that is no terminal ENOTTY.
  * - The numbers of flags and indices are this file's, not those of the
@@ -143,4 +145,13 @@ PT_IMPORT("flush") int32_t pt_flush(int32_t fd, uint32_t which);
  * `duration` is 0: POSIX leaves others to the host, so they are EINVAL.
  */
 PT_IMPORT("sendbreak") int32_t pt_sendbreak(int32_t fd, uint32_t duration);
+
+/*
+ * As ttyname(): an absolute path of the terminal, such as "/dev/pts/0".
+ * `size` gets its length with the NUL, also with ERANGE: more than `len`, and
+ * `buf` was not written. With `len` 0, to ask for the size, `buf` is not
+ * looked at. ENODEV if the terminal has no name that the program could open
+ * (it was removed, say).
+ */
+PT_IMPORT("ttyname") int32_t pt_ttyname(int32_t fd, char *buf, uint32_t len, uint32_t *size);
 #endif

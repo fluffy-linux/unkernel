@@ -23,7 +23,7 @@
 // thread, kills; on --messages a clean refusal), the process module (posix.c:
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, what is refused;
 // posix-threads.zig), the file module (posix-fs.c: modes, owners, paths, the
-// umask, file systems, FIFOs), the terminal module (posix-tty.c, posix-tty-jobs.c, on
+// umask, file systems, FIFOs, open, record locks; posix-fs-child.c: what children and signals do to those), the terminal module (posix-tty.c, posix-tty-jobs.c, on
 // pty.c's terminals and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
 // file locks; linux-alone.c: without the process module) and an embedder's import
@@ -67,7 +67,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-tty", "posix-tty-jobs", "linux", "linux-io", "linux-alone", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-fs-child", "posix-tty", "posix-tty-jobs", "linux", "linux-io", "linux-alone", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
 // Two modules of the same size that print different things.
 for (const v of ["A", "B"]) cc("wasm32-wasi", path.join(root, "test/wasi/ver.c"), `ver${v}.wasm`, [`-DVARIANT="${v}"`]);
@@ -82,7 +82,7 @@ for (const t of ["threads", "posix-threads"]) execFileSync(zig, ["build-exe", pa
 	`-femit-bin=${path.join(dir, `${t}.wasm`)}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
-for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-fs", "posix_fs_v0"], ["posix-threads", "posix_fs_v0 posix_proc_v0 posix_tty_v0"], ["posix-tty", "posix_tty_v0"], ["posix-tty-jobs", "posix_proc_v0 posix_tty_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
+for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-fs", "posix_fs_v0"], ["posix-fs-child", "posix_fs_v0 posix_proc_v0"], ["posix-threads", "posix_fs_v0 posix_proc_v0 posix_tty_v0"], ["posix-tty", "posix_tty_v0"], ["posix-tty-jobs", "posix_proc_v0 posix_tty_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
 	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, `${f}.wasm`)))).map((i) => i.module);
 	assert.equal([...new Set(mods)].filter((m) => /_v0$/.test(m)).sort().join(" "), want, `${f}.wasm's import modules`);
 }
@@ -817,7 +817,7 @@ async function posixFsChecks() {
 		mkdir ${d} && cd ${d} && echo data > f && chown 12:34 f && ln f hard && ln -s f l && mkfifo p && /root/work/sockclient sock unix - && mkdir s && chmod 1777 s && cp f g && chmod 6711 g
 		touch -d '2001-02-03 04:05:06' old
 		set -- f hard l p sock s g old / /etc/alpine-release /bin/busybox /dev/null /dev/console /proc/version /mnt/kw /mnt/kw/hello.wasm
-		stat -c '%n %d %i %f %h %u %g %s %b %o %X %Y %Z' "$@" > ../pf.want; ${fs} stat "$@" > ../pf.got
+		stat -c '%n %d %i %f %h %u %g %t %T %s %b %o %X %Y %Z' "$@" > ../pf.want; ${fs} stat "$@" > ../pf.got
 		diff ../pf.want ../pf.got; wc -l < ../pf.got; cd /; rm -r ${d}`, { stdout: "16\n", stderr: /^$/, code: 0 });
 	await check("posix-fs: when a file was made, where its file system knows it (tmpfs, the overlay root, devtmpfs), else 0 (proc, devpts, 9p, erofs)",
 		`touch /tmp/w/born /root/born; ${fs} birth /tmp/w/born /root/born /dev/null /proc/version /dev/pts /mnt/kw/hello.wasm /etc/alpine-release | sed 's/ [1-9][0-9]*$/ known/'; rm /tmp/w/born /root/born`,
@@ -825,7 +825,7 @@ async function posixFsChecks() {
 	await check("posix-fs: paths from a descriptor, the preopen, the working directory and /; links", `set -e
 		mkdir -p ${d}/sub && cd ${d}/sub && echo x > f && ln -s f link && ln -s nowhere broken && ln -s loop loop && ln -s sub ../dirlink
 		KWWASI_CWD=cwd ${fs} paths; cd /; rm -r ${d}`, { stdout: "paths ok\n", stderr: /^$/, code: 0 });
-	await check("posix-fs: umask, chmod, chown, mkfifo, times, a device, a pipe",
+	await check("posix-fs: umask, chmod, chown, mkfifo, mkdir, times, a device, a pipe",
 		`mkdir ${d} && touch -d @-100 ${d}/old && umask 022 && echo | ${fs} modes; rc=$?; stat -c '%n %a %u %g %F' ${d}/f ${d}/l ${d}/p; rm -r ${d}; exit $rc`,
 		{ stdout: `modes ok\n${d}/f 0 4000000000 5 regular file\n${d}/l 777 7 8 symbolic link\n${d}/p 640 0 0 fifo\n`, code: 0 });
 	await check("posix-fs: another user's rights", `set -e
@@ -839,6 +839,20 @@ async function posixFsChecks() {
 			stat -f -c '%s %S %b %f %a %c %l' $p > ../pf.b; diff ../pf.a ../pf.b; done; umount ${d}/m; rm -r ${d} ../pf.*`.replaceAll("../pf", "/tmp/w/pf"),
 	{ stdout: /^\n?ro nosuid\nro\n$/, code: 0 });
 	await check("posix-fs: pointers, flags, modes and descriptors that do not fit", `umask 022; cd / && timeout -s KILL 30 ${fs} refused`, { stdout: "refused ok\n", code: 0 });
+	// The last mount on each path; devtmpfs is a tmpfs, and the base's rootfs a ramfs or tmpfs. A FAT one is made here.
+	await check("posix-fs: the names of the file systems that /proc/mounts has", `set -e
+		mkdir -p ${d}/fat ${d}/ram && truncate -s 1M ${d}/img && mkdosfs ${d}/img > /dev/null && mount -t vfat -o loop ${d}/img ${d}/fat && mount -t ramfs none ${d}/ram
+		awk '$3 != "rootfs" { t[$2] = $3 == "devtmpfs" ? "tmpfs" : $3 } END { for (p in t) print p, t[p] }' /proc/mounts > /tmp/w/mounts
+		for t in 9p binfmt_misc cgroup2 devpts erofs overlay proc ramfs sysfs tmpfs vfat; do grep -q " $t$" /tmp/w/mounts || echo "no $t"; done
+		${fs} types < /tmp/w/mounts; umount ${d}/fat ${d}/ram; rm -r ${d} /tmp/w/mounts`, { stdout: "types ok\n", stderr: /^$/, code: 0 });
+	await check("posix-fs: open: modes, flags, a FIFO, and its descriptor in WASI's calls", `umask 022; mkdir ${d} && timeout -s KILL 30 ${fs} open; rc=$?; rm -r ${d}; exit $rc`, { stdout: "open ok\n", code: 0 });
+	await check("posix-fs: record locks between two programs: ranges, whose, a wait, a close, an exit",
+		`mkdir ${d} && cd ${d} && : > f && mkfifo go held && { ${fs} hold > out & p=$!; timeout -s KILL 60 ${fs} locks $p; rc=$?; wait $p; echo "$? $(cat out)"; }; cd /; rm -r ${d}; exit $rc`,
+		{ stdout: "locks ok\n0 \n", code: 0 });
+	const child = "/root/work/posix-fs-child.wasm";
+	await check("posix-fs: a child gets neither pf_open's descriptor nor a lock", `timeout -s KILL 30 ${child} child ${fs}`, { stdout: "child ok\n", code: 0 });
+	await check("posix-fs: exec ends the locks, but not one through stdin", `${child} exec ${fs}; ${child} exec0 ${fs}`, { stdout: "locked\nResource temporarily unavailable\n", code: 0 });
+	await signalled("posix-fs: a signal ends a wait for a record lock with EINTR, the holder's end the next", child, "wait");
 }
 
 /**
@@ -899,6 +913,9 @@ async function ttyChecks() {
 		{ stdout: "24 80 0 0\n33 99 0 0\n50 132 800 600\n50 132\n50 132 800 600\n", code: 0 });
 	// pty's sh is the session's leader, and its group is in the foreground.
 	await check("tty: the foreground group", pty(`echo $$; ${tty} pgrp; true`), { stdout: /^(\d+)\n\1\n$/, code: 0 });
+	await check("tty: its name, as tty(1) has it", `${pty(`${tty} name; tty; ${tty} name < /dev/tty`)}; ${tty} name < /dev/console`, { stdout: /^(\/dev\/pts\/\d+)\n\1\n\/dev\/tty\n\/dev\/console\n$/, code: 0 });
+	await check("tty: ... not one that another file has, or none", `mkdir /tmp/w/pts && mount -t devpts -o newinstance,ptmxmode=666 none /tmp/w/pts && ${pty(`${tty} name; mount --bind /tmp/w/pts /dev/pts; ${tty} name; umount /dev/pts; ${tty} name`)}; umount /tmp/w/pts; rmdir /tmp/w/pts`,
+		{ stdout: /^(\/dev\/pts\/\d+)\nNo such device\n\1\n$/, code: 0 });
 	await check("tty: ... of another session's terminal: ENOTTY", pty(`setsid ${tty} other > /tmp/w/other.out; cat /tmp/w/other.out`), { stdout: "other ok\n", code: 0 });
 	await check("tty: SIGWINCH for a size that this and another program sets", pty(`${jobs} winch`), { stdout: "winch ok\n", code: 0 });
 	await check("tty: job control: a job stopped, the terminal given and taken back", pty(`set -m; ${jobs} jobs; true`), { stdout: "jobs ok\n", code: 0 });

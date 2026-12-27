@@ -349,6 +349,10 @@ static void refused(const char *what, int fd, int e)
 	want("drain", pt_drain(fd), e);
 	want("flush", pt_flush(fd, PT_FLUSH_BOTH), e);
 	want("sendbreak", pt_sendbreak(fd, 0), e);
+	char name[4] = "abc";
+	uint32_t size = 7;
+	want("ttyname", pt_ttyname(fd, name, sizeof(name), &size), e);
+	want("nothing written", size == 7 && !strcmp(name, "abc"), 1);
 }
 
 /* Descriptors that are no terminal: stdin is a pipe. */
@@ -373,6 +377,8 @@ static int do_refused(void)
 	struct pt_winsize w0, w;
 	int32_t pgrp;
 	size_t end = __builtin_wasm_memory_size(0) * 65536;
+	char name[64];
+	uint32_t size;
 
 	want("getwinsize", pt_getwinsize(0, &w0), 0);
 	// The end of the memory less 4: a pgrp fits there, the others do not.
@@ -385,7 +391,18 @@ static int do_refused(void)
 		want("getwinsize", pt_getwinsize(0, p), EFAULT);
 		want("setwinsize", pt_setwinsize(0, p), EFAULT);
 		want("getpgrp", pt_getpgrp(0, p), EFAULT);
+		// EFAULT before EBADF too, and for either pointer.
+		want("getattr, a closed fd", pt_getattr(99, p), EFAULT);
+		want("getwinsize, a closed fd", pt_getwinsize(99, p), EFAULT);
+		want("setwinsize, a closed fd", pt_setwinsize(99, p), EFAULT);
+		want("getpgrp, a closed fd", pt_getpgrp(99, p), EFAULT);
+		want("ttyname", pt_ttyname(99, p, 5, &size), EFAULT);
+		want("ttyname's size", pt_ttyname(99, name, sizeof(name), p), EFAULT);
+		want("... both", pt_ttyname(99, p, 5, p), EFAULT);
 	}
+	want("flush: EINVAL before EBADF", pt_flush(99, 3), EINVAL);
+	want("sendbreak: EINVAL before EBADF", pt_sendbreak(99, 1), EINVAL);
+	want("setpgrp: EINVAL before EBADF", pt_setpgrp(99, -1), EINVAL);
 	want("getattr, cut", pt_getattr(0, (void *)(end - 35)), EFAULT);
 	want("getpgrp at the end", pt_getpgrp(0, (void *)(end - 4)), 0);
 	t.lflag ^= PT_ECHO;
@@ -464,6 +481,31 @@ static int do_vtime(void)
 	return done("vtime");
 }
 
+/* What tty(1) prints, or the errno; the size it needs when there is less room. */
+static int do_name(void)
+{
+	char name[256], less[256];
+	uint32_t size = 0, need = 0;
+	int e = pt_ttyname(0, name, sizeof(name), &size);
+
+	if (e) {
+		printf("%s\n", strerror(e));
+		return fails;
+	}
+	want("the size", size, strlen(name) + 1);
+	want("no room", pt_ttyname(0, 0, 0, &need), ERANGE);
+	want("... what it needs", need, size);
+	memset(less, 'x', sizeof(less));
+	need = 0;
+	want("one byte less", pt_ttyname(0, less, size - 1, &need), ERANGE);
+	want("... what it needs", need, size);
+	for (size_t i = 0; i < sizeof(less); i++)
+		want("nothing written", less[i], 'x');
+	want("just enough", pt_ttyname(0, less, size, &need), 0);
+	want("the same", strcmp(less, name) || less[size] != 'x', 0);
+	printf("%s\n", name);
+	return fails;
+}
 int main(int argc, char **argv)
 {
 	const char *m = argc > 1 ? argv[1] : "";
@@ -478,6 +520,7 @@ int main(int argc, char **argv)
 	if (!strcmp(m, "flush")) return do_flush();
 	if (!strcmp(m, "size")) return do_size(argv + 2, argc - 2);
 	if (!strcmp(m, "notty")) return do_notty();
+	if (!strcmp(m, "name")) return do_name();
 	if (!strcmp(m, "refused")) return do_refused();
 	if (!strcmp(m, "pgrp")) return do_pgrp(0);
 	if (!strcmp(m, "other")) return do_pgrp(1);

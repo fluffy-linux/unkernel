@@ -133,9 +133,9 @@ export const WASI_MEMORY = { module: "env", name: "memory" } as const;
  */
 export const POSIX_MODULE = "posix_proc_v0";
 /**
- * @internal The file module: modes, owners, access, the umask, file systems
- * and FIFOs, by the same rule (#posixFsCalls(); the specification is
- * test/wasi/posix-fs.h).
+ * @internal The file module: modes, owners, access, the umask, file systems,
+ * FIFOs and record locks, by the same rule (#posixFsCalls(); the
+ * specification is test/wasi/posix-fs.h).
  */
 export const POSIX_FS_MODULE = "posix_fs_v0";
 /**
@@ -157,8 +157,8 @@ export const LINUX_MODULE = "unkernel_linux_v0";
  */
 export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
 	[POSIX_MODULE, ["start_info", "start_cwd", "getgroups", "uname", "setsid", "setpgid", "getpgid", "getsid", "spawn", "exec", "wait", "kill", "sigaction", "sigtake", "sigfd", "pipe", "dup", "dup2"]],
-	[POSIX_FS_MODULE, ["stat", "fstat", "chmod", "fchmod", "chown", "fchown", "access", "umask", "statvfs", "fstatvfs", "mkfifo"]],
-	[POSIX_TTY_MODULE, ["getattr", "setattr", "getwinsize", "setwinsize", "getpgrp", "setpgrp", "drain", "flush", "sendbreak"]],
+	[POSIX_FS_MODULE, ["stat", "fstat", "chmod", "fchmod", "chown", "fchown", "access", "umask", "statvfs", "fstatvfs", "mkfifo", "mkdir", "open", "lock"]],
+	[POSIX_TTY_MODULE, ["getattr", "setattr", "getwinsize", "setwinsize", "getpgrp", "setpgrp", "drain", "flush", "sendbreak", "ttyname"]],
 	[LINUX_MODULE, ["syscall", "sendmsg", "recvmsg", "has_syscall"]],
 ]);
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
@@ -168,10 +168,18 @@ const SYS_dup3 = 24, SYS_fcntl = 25, SYS_close = 57, SYS_pipe2 = 59, SYS_kill = 
 	SYS_setsid = 157, SYS_getgroups = 158, SYS_uname = 160, SYS_sendmsg = 211, SYS_recvmsg = 212, SYS_wait4 = 260;
 const F_DUPFD_CLOEXEC = 1030;
 /** ... and those of the file module. */
-const SYS_mknodat = 33, SYS_statfs = 43, SYS_fstatfs = 44, SYS_fchmod = 52, SYS_fchmodat = 53, SYS_fchownat = 54, SYS_fchown = 55, SYS_openat = 56,
+const SYS_mknodat = 33, SYS_mkdirat = 34, SYS_statfs = 43, SYS_fstatfs = 44, SYS_fchmod = 52, SYS_fchmodat = 53, SYS_fchownat = 54, SYS_fchown = 55, SYS_openat = 56,
 	SYS_umask = 166, SYS_statx = 291, SYS_faccessat2 = 439;
 /** Linux's AT_FDCWD, the file module's PF_CWD, and the longest path with its NUL (Linux's PATH_MAX). */
 const AT_FDCWD = -100, PF_CWD = -2, PATH_MAX = 4096;
+/** arm64's own open flags, as SYS_openat takes them (R_OPENAT has asm-generic's, below), and fcntl's F_GETLK (+ 1 is F_SETLK, + 2 F_SETLKW). */
+const ARM64_O_DIRECTORY = 0x4000, ARM64_O_NOFOLLOW = 0x8000, F_GETLK = 5, F_UNLCK = 2;
+/** struct pf_statvfs's `type` by statfs()'s f_type: the file systems that the guest's kernel has. Ext2, ext3 and ext4 share a number, as do msdos and vfat. */
+const FS_TYPES = new Map([
+	[0x0187, "autofs"], [0x1cd1, "devpts"], [0x4d44, "vfat"], [0x9660, "iso9660"], [0x9fa0, "proc"], [0xef53, "ext4"], [0x27e0eb, "cgroup"], [0x01021994, "tmpfs"],
+	[0x01021997, "9p"], [0x19800202, "mqueue"], [0x2011bab0, "exfat"], [0x42494e4d, "binfmt_misc"], [0x62656572, "sysfs"], [0x63677270, "cgroup2"],
+	[0x65735543, "fusectl"], [0x65735546, "fuse"], [0x73717368, "squashfs"], [0x794c7630, "overlay"], [0x858458f6, "ramfs"], [0xe0f5e1e2, "erofs"],
+].map(([magic, name]) => [magic, new TextEncoder().encode(name as string)] as [number, Uint8Array]));
 /** The terminal module's ioctls (asm-generic). TCSETS + 1 is TCSETSW, + 2 TCSETSF. */
 const SYS_ioctl = 29, TCGETS = 0x5401, TCSETS = 0x5402, TCSBRK = 0x5409, TCFLSH = 0x540b, TIOCGPGRP = 0x540f, TIOCSPGRP = 0x5410, TIOCGWINSZ = 0x5413, TIOCSWINSZ = 0x5414;
 /**
@@ -185,7 +193,7 @@ const CBAUD = 0x100f, BOTHER = 0x1000, SPEED_OTHER = 0xffffffff;
 const SPEEDS = new Map([0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, SPEED_OTHER, 57600, 115200, 230400, 460800, 500000,
 	576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000].map((baud, i) => [baud, i < 16 ? i : BOTHER | (i - 16)]));
 /** R_SYSCALL's kinds of argument (kwwasi.c KIND_*). */
-const IMM = 0, IN = 1, OUT = 2;
+const IMM = 0, IN = 1, OUT = 2, INOUT = 3;
 /** The most iovecs one message has (Linux's UIO_MAXIOV), and the size of its longest name (struct sockaddr_storage). */
 const IOV_MAX = 1024, NAME_MAX = 128;
 /**
@@ -205,7 +213,7 @@ const ACTION_OPEN = 3;
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 /** Those the terminal module's look at. */
-const EPERM = 1, ESRCH = 3, ENOTTY = 25;
+const EPERM = 1, ESRCH = 3, ENODEV = 19, ENOTTY = 25;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -1103,7 +1111,7 @@ class Program {
 
 	/**
 	 * A system call made here, for these modules' functions: each argument a
-	 * number, or [IN or OUT, length] of a buffer (`data`: the IN ones' bytes).
+	 * number, or [IN, OUT or INOUT, length] of a buffer (`data`: the IN and INOUT ones' bytes).
 	 */
 	#sys(nr: number, args: Array<number | [kind: number, len: number]>, data?: Uint8Array[]): Maybe<Reply> {
 		const req = new Enc(8 + args.length * 16).u32(nr).u32(args.length);
@@ -1222,22 +1230,34 @@ class Program {
 
 	/**
 	 * POSIX_FS_MODULE's functions (test/wasi/posix-fs.h), with #posixCalls()'s
-	 * conventions. A path is relative to a descriptor or PF_CWD; for an
-	 * absolute one the descriptor is not looked at, whatever it is.
+	 * conventions, in the header's order: pointers (EFAULT), then flags and
+	 * values (EINVAL), then the call. A path is relative to a descriptor or
+	 * PF_CWD; for an absolute one the descriptor is not looked at.
 	 */
 	#posixFsCalls(): Record<string, (...a: any[]) => Maybe<number>> {
-		const NOFOLLOW = 1, EFFECTIVE = 8;
+		const NOFOLLOW = 128, EFFECTIVE = 512;
 		const failed = (r: Reply) => r.err;
-		/** `call` with the directory (AT_FDCWD for PF_CWD) and the path at `ptr`, or why there is none. */
-		const at = (dirfd: number, ptr: number, call: (dir: number, path: Uint8Array) => Maybe<number>): Maybe<number> => {
+		/**
+		 * `call` with the directory (AT_FDCWD for PF_CWD) and the path at `ptr`,
+		 * or why there is none, or EINVAL when the other arguments are not
+		 * `valid`. Its result's pointer is checked before.
+		 */
+		const at = (dirfd: number, ptr: number, valid: boolean, call: (dir: number, path: Uint8Array) => Maybe<number>): Maybe<number> => {
 			const path = this.#cstr(ptr >>>= 0, PATH_MAX);
-			if (!path) return this.#inside(ptr, PATH_MAX) ? E.NAMETOOLONG : E.FAULT;
+			if (!path && !this.#inside(ptr, PATH_MAX)) return E.FAULT;
+			if (!valid) return E.INVAL;
+			if (!path) return E.NAMETOOLONG;
 			if (path[0] === 0x2f || dirfd === PF_CWD) return call(AT_FDCWD, path);
 			return dirfd < 0 ? E.BADF : call(dirfd, path);
 		};
+		/** A call whose result is a u32 at `out`. */
+		const u32 = (out: number, call: Maybe<Reply>) => then(call, (r) => {
+			if (!r.err) this.#dv.setUint32(out, this.#u32(r), true);
+			return r.err;
+		});
 		/** statx() into struct pf_stat: a name's, or with AT_EMPTY_PATH the descriptor's own. */
 		const stat = (dir: number, path: Uint8Array, flags: number, out: number) =>
-			then(this.#sys(SYS_statx, [dir, [IN, path.length], flags | AT_NO_AUTOMOUNT, STATX_BASIC_STATS | STATX_BTIME, [OUT, 256]], [path]), (r) => {
+			then(this.#statx(dir, path, flags), (r) => {
 				if (!r.err) this.#putStat(out, r.data);
 				return r.err;
 			});
@@ -1247,33 +1267,29 @@ class Program {
 			return r.err;
 		};
 		return {
-			// (i32 dirfd, path, u32 flags: 1 the link itself, struct pf_stat *)
-			stat: (dirfd: number, path: number, flags: number, out: number) => flags & ~NOFOLLOW ? E.INVAL : !this.#inside(out >>>= 0, 96) ? E.FAULT :
-				at(dirfd, path, (dir, p) => stat(dir, p, flags ? AT_SYMLINK_NOFOLLOW : 0, out)),
+			// (i32 dirfd, path, u32 flags: 128 the link itself, struct pf_stat *)
+			stat: (dirfd: number, path: number, flags: number, out: number) => !this.#inside(out >>>= 0, 96) ? E.FAULT :
+				at(dirfd, path, !(flags & ~NOFOLLOW), (dir, p) => stat(dir, p, flags ? AT_SYMLINK_NOFOLLOW : 0, out)),
 			// (i32 fd, struct pf_stat *). A negative one never reaches statx(), where AT_FDCWD would be the cwd.
 			fstat: (fd: number, out: number) => !this.#inside(out >>>= 0, 96) ? E.FAULT : fd < 0 ? E.BADF : stat(fd, new Uint8Array(1), AT_EMPTY_PATH, out),
 			// (i32 dirfd, path, u32 mode)
-			chmod: (dirfd: number, path: number, mode: number) => mode & ~0o7777 ? E.INVAL :
-				at(dirfd, path, (dir, p) => then(this.#sys(SYS_fchmodat, [dir, [IN, p.length], mode], [p]), failed)),
+			chmod: (dirfd: number, path: number, mode: number) =>
+				at(dirfd, path, !(mode & ~0o7777), (dir, p) => then(this.#sys(SYS_fchmodat, [dir, [IN, p.length], mode], [p]), failed)),
 			// (i32 fd, u32 mode)
 			fchmod: (fd: number, mode: number) => mode & ~0o7777 ? E.INVAL : then(this.#sys(SYS_fchmod, [fd, mode]), failed),
-			// (i32 dirfd, path, u32 uid, u32 gid: -1 keeps it, u32 flags: 1 the link itself)
-			chown: (dirfd: number, path: number, uid: number, gid: number, flags: number) => flags & ~NOFOLLOW ? E.INVAL :
-				at(dirfd, path, (dir, p) => then(this.#sys(SYS_fchownat, [dir, [IN, p.length], uid, gid, flags ? AT_SYMLINK_NOFOLLOW : 0], [p]), failed)),
+			// (i32 dirfd, path, u32 uid, u32 gid: -1 keeps it, u32 flags: 128 the link itself)
+			chown: (dirfd: number, path: number, uid: number, gid: number, flags: number) =>
+				at(dirfd, path, !(flags & ~NOFOLLOW), (dir, p) => then(this.#sys(SYS_fchownat, [dir, [IN, p.length], uid, gid, flags ? AT_SYMLINK_NOFOLLOW : 0], [p]), failed)),
 			// (i32 fd, u32 uid, u32 gid)
 			fchown: (fd: number, uid: number, gid: number) => then(this.#sys(SYS_fchown, [fd, uid, gid]), failed),
-			// (i32 dirfd, path, u32 mode: 4 read, 2 write, 1 execute, u32 flags: 8 the effective ids)
-			access: (dirfd: number, path: number, mode: number, flags: number) => mode & ~7 || flags & ~EFFECTIVE ? E.INVAL :
-				at(dirfd, path, (dir, p) => then(this.#sys(SYS_faccessat2, [dir, [IN, p.length], mode, flags ? AT_EACCESS : 0], [p]), failed)),
+			// (i32 dirfd, path, u32 mode: 4 read, 2 write, 1 execute, u32 flags: 512 the effective ids)
+			access: (dirfd: number, path: number, mode: number, flags: number) =>
+				at(dirfd, path, !(mode & ~7 || flags & ~EFFECTIVE), (dir, p) => then(this.#sys(SYS_faccessat2, [dir, [IN, p.length], mode, flags ? AT_EACCESS : 0], [p]), failed)),
 			// (u32 mask, u32 *old)
-			umask: (mask: number, out: number) => mask & ~0o777 ? E.INVAL : !this.#inside(out >>>= 0, 4) ? E.FAULT :
-				then(this.#sys(SYS_umask, [mask]), (r) => {
-					if (!r.err) this.#dv.setUint32(out, this.#u32(r), true);
-					return r.err;
-				}),
-			// (i32 dirfd, path, struct pf_statvfs *). statfs() has no directory, so a path in one is opened (O_PATH: no right to the file needed) for the call.
-			statvfs: (dirfd: number, path: number, out: number) => !this.#inside(out >>>= 0, 72) ? E.FAULT :
-				at(dirfd, path, (dir, p) => dir === AT_FDCWD ? then(this.#sys(SYS_statfs, [[IN, p.length], [OUT, 120]], [p]), (r) => statvfs(out, r)) :
+			umask: (mask: number, out: number) => !this.#inside(out >>>= 0, 4) ? E.FAULT : mask & ~0o777 ? E.INVAL : u32(out, this.#sys(SYS_umask, [mask])),
+			// (i32 dirfd, path, struct pf_statvfs *). statfs() has no directory, so a path in one is opened for the call (O_PATH: no right to the file needed, and its close drops no lock).
+			statvfs: (dirfd: number, path: number, out: number) => !this.#inside(out >>>= 0, 88) ? E.FAULT :
+				at(dirfd, path, true, (dir, p) => dir === AT_FDCWD ? then(this.#sys(SYS_statfs, [[IN, p.length], [OUT, 120]], [p]), (r) => statvfs(out, r)) :
 					then(this.#sys(SYS_openat, [dir, [IN, p.length], O_PATH | O_CLOEXEC, 0], [p]), (r) => {
 						if (r.err) return r.err;
 						const fd = this.#u32(r);
@@ -1283,11 +1299,45 @@ class Program {
 						});
 					})),
 			// (i32 fd, struct pf_statvfs *)
-			fstatvfs: (fd: number, out: number) => !this.#inside(out >>>= 0, 72) ? E.FAULT : then(fstatfs(fd), (r) => statvfs(out, r)),
+			fstatvfs: (fd: number, out: number) => !this.#inside(out >>>= 0, 88) ? E.FAULT : then(fstatfs(fd), (r) => statvfs(out, r)),
 			// (i32 dirfd, path, u32 mode)
-			mkfifo: (dirfd: number, path: number, mode: number) => mode & ~0o777 ? E.INVAL :
-				at(dirfd, path, (dir, p) => then(this.#sys(SYS_mknodat, [dir, [IN, p.length], 0o010000 | mode, 0], [p]), failed)),
+			mkfifo: (dirfd: number, path: number, mode: number) =>
+				at(dirfd, path, !(mode & ~0o777), (dir, p) => then(this.#sys(SYS_mknodat, [dir, [IN, p.length], 0o010000 | mode, 0], [p]), failed)),
+			// (i32 dirfd, path, u32 mode)
+			mkdir: (dirfd: number, path: number, mode: number) =>
+				at(dirfd, path, !(mode & ~0o777), (dir, p) => then(this.#sys(SYS_mkdirat, [dir, [IN, p.length], mode], [p]), failed)),
+			// (i32 dirfd, path, u32 flags, u32 mode, i32 *fd): the first six flags are PP_OPEN's, 64 a directory, 128 no link, 256 non-blocking. Close-on-exec, as path_open's.
+			open: (dirfd: number, path: number, flags: number, mode: number, out: number) => {
+				if (!this.#inside(out >>>= 0, 4)) return E.FAULT;
+				const base = flags & ~511 ? undefined : openFlags(flags & 63), create = flags & 4;
+				const valid = base !== undefined && !(create ? flags & 64 || mode & ~0o777 : flags & 8) && !(flags & 16 && !(flags & 2));
+				const fl = base! | (flags & 64 ? ARM64_O_DIRECTORY : 0) | (flags & NOFOLLOW ? ARM64_O_NOFOLLOW : 0) | (flags & 256 ? O_NONBLOCK : 0) | O_CLOEXEC;
+				return at(dirfd, path, valid, (dir, p) => u32(out, this.#sys(SYS_openat, [dir, [IN, p.length], fl, create ? mode : 0], [p])));
+			},
+			// (i32 fd, u32 cmd: 0 get, 1 set, 2 wait, struct pf_lock *: u32 type, whence, i64 start, len, i32 pid); types and whence are Linux's too, whose struct has i16s
+			lock: (fd: number, cmd: number, ptr: number) => {
+				if (!this.#inside(ptr >>>= 0, 32)) return E.FAULT;
+				const get = cmd === 0, type = this.#dv.getUint32(ptr, true), whence = this.#dv.getUint32(ptr + 4, true);
+				if (cmd >>> 0 > 2 || type > (get ? 1 : F_UNLCK) || whence > 2) return E.INVAL;
+				const l = new Uint8Array(32), v = new DataView(l.buffer);
+				v.setInt16(0, type, true);
+				v.setInt16(2, whence, true);
+				l.set(this.#u8.subarray(ptr + 8, ptr + 24), 8);
+				return then(this.#sys(SYS_fcntl, [fd, F_GETLK + cmd, [get ? INOUT : IN, 32]], [l]), (r) => {
+					if (r.err || !get) return r.err;
+					const got = r.data.subarray(12, 44), g = new DataView(got.buffer, got.byteOffset, 32), dv = this.#dv;
+					dv.setUint32(ptr, g.getInt16(0, true), true);
+					if (g.getInt16(0, true) === F_UNLCK) return E.SUCCESS;
+					dv.setUint32(ptr + 4, g.getInt16(2, true), true);
+					this.#u8.set(got.subarray(8, 28), ptr + 8);
+					return E.SUCCESS;
+				});
+			},
 		};
+	}
+	/** statx() of a name, or with AT_EMPTY_PATH and an empty one the descriptor's own. */
+	#statx(dir: number, path: Uint8Array, flags: number): Maybe<Reply> {
+		return this.#sys(SYS_statx, [dir, [IN, path.length], flags | AT_NO_AUTOMOUNT, STATX_BASIC_STATS | STATX_BTIME, [OUT, 256]], [path]);
 	}
 	/** R_SYSCALL's reply to a statx() (i64 result, u32 length, struct statx) as struct pf_stat. */
 	#putStat(out: number, data: Uint8Array): void {
@@ -1295,13 +1345,14 @@ class Program {
 		const u32 = (i: number) => x.getUint32(i, true), u64 = (i: number) => x.getBigUint64(i, true);
 		const ns = (i: number) => x.getBigInt64(i, true) * 1000000000n + BigInt(u32(i + 8));
 		// As stat() packs them (Linux's new_encode_dev()), so that `dev` is a filestat's.
-		const dev = (i: number) => {
-			const major = u32(i), minor = u32(i + 4);
-			return BigInt(((minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12)) >>> 0);
-		};
-		[dev(136), u64(32)].forEach((v, i) => dv.setBigUint64(out + i * 8, v, true));
+		const major = u32(136), minor = u32(140), dev = BigInt(((minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12)) >>> 0);
+		[dev, u64(32)].forEach((v, i) => dv.setBigUint64(out + i * 8, v, true));
 		[x.getUint16(28, true), u32(20), u32(24), u32(4)].forEach((v, i) => dv.setUint32(out + 16 + i * 4, v, true));
-		[BigInt(u32(16)), dev(128), u64(40), u64(48)].forEach((v, i) => dv.setBigUint64(out + 32 + i * 8, v, true));
+		dv.setBigUint64(out + 32, BigInt(u32(16)), true);
+		dv.setUint32(out + 40, u32(128), true);
+		dv.setUint32(out + 44, u32(132), true);
+		dv.setBigUint64(out + 48, u64(40), true);
+		dv.setBigUint64(out + 56, u64(48), true);
 		[ns(64), ns(112), ns(96), u32(0) & STATX_BTIME ? ns(80) : 0n].forEach((v, i) => dv.setBigInt64(out + 64 + i * 8, v, true));
 	}
 	/** R_SYSCALL's reply to a statfs() (i64 result, u32 length, arm64's struct statfs) as struct pf_statvfs. */
@@ -1315,6 +1366,7 @@ class Program {
 		[u64(2), u64(3), u64(4), u64(5), u64(6), u64(6), u64(7)].forEach((v, i) => dv.setBigUint64(out + 8 + i * 8, v, true));
 		dv.setUint32(out + 64, u32(10) & 3, true);
 		dv.setUint32(out + 68, u32(8), true);
+		this.#u8.fill(0, out + 72, out + 88).set(FS_TYPES.get(u32(0)) ?? [], out + 72);
 	}
 
 	/**
@@ -1385,7 +1437,40 @@ class Program {
 			flush: (fd: number, which: number) => which >>> 0 > 2 ? E.INVAL : then(ioctl(fd, TCFLSH, which), done),
 			// (i32 fd, u32 duration: 0)
 			sendbreak: (fd: number, duration: number) => duration ? E.INVAL : then(ioctl(fd, TCSBRK, 0), done),
+			// (i32 fd, buf, u32 len, u32 *size): the path and its NUL, or RANGE and the size it needs
+			ttyname: (fd: number, buf: number, len: number, size: number) => {
+				buf >>>= 0, len >>>= 0, size >>>= 0;
+				if (!this.#inside(size, 4) || (len && !this.#inside(buf, len))) return E.FAULT;
+				return then(ioctl(fd, TCGETS, [OUT, 36]), (r) => r.err || then(this.#ttyPath(fd), (path) => {
+					if (!path) return wasiErrno(ENODEV);
+					this.#dv.setUint32(size, path.length, true);
+					if (path.length > len) return E.RANGE;
+					this.#u8.set(path, buf);
+					return E.SUCCESS;
+				}));
+			},
 		};
+	}
+
+	/**
+	 * The path (with its NUL) of the terminal `fd`, as libc's ttyname() finds
+	 * it: what /proc says the descriptor was opened as, if that still names the
+	 * same file (it may be deleted, or another mount namespace's). /proc/self
+	 * is kwwasi, whose descriptors are the program's.
+	 */
+	#ttyPath(fd: number): Maybe<Uint8Array | undefined> {
+		const link = new TextEncoder().encode(`/proc/self/fd/${fd}`);
+		return then(this.#call(R_READLINKAT, new Enc().u32(AT_FDCWD), [link]), (r) => {
+			if (r.err || r.data[0] !== 0x2f) return undefined;
+			const path = new Uint8Array(r.data.length + 1);
+			path.set(r.data);
+			// ino, and rdev's and dev's major and minor (copied: a reply lasts until the next request).
+			const file = (r: Reply) => r.err ? undefined : [...r.data.subarray(12 + 32, 12 + 40), ...r.data.subarray(12 + 128, 12 + 144)].join();
+			return then(this.#statx(AT_FDCWD, path, 0), (r) => {
+				const named = file(r);
+				return named === undefined ? undefined : then(this.#statx(fd, new Uint8Array(1), AT_EMPTY_PATH), (r) => file(r) === named ? path : undefined);
+			});
+		});
 	}
 
 	/**

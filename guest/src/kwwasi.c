@@ -89,9 +89,10 @@
  *   Nothing in it is Linux's: the host (wasi-program.ts) makes it from the
  *   requests here, and turns errnos and wait statuses into its own.
  *   posix_fs_v0 (test/wasi/posix-fs.h): file modes, owners, access, the
- *   umask, file systems and FIFOs, in the same way.
+ *   umask, file systems, FIFOs and record locks, in the same way.
  *   posix_tty_v0 (test/wasi/posix-tty.h): terminals, by the same rules; the
- *   host makes it from R_SYSCALL's ioctls.
+ *   host makes it from R_SYSCALL's ioctls, and a terminal's name from
+ *   /proc/self/fd.
  *   unkernel_linux_v0 (test/wasi/unkernel-linux.h): this kernel's system
  *   calls, with arm64's numbers and structs and negative errnos.
  *
@@ -1362,6 +1363,7 @@ static const struct syscall_rule {
 	{ SYS_fchown, 3, 0, ANY, { F, I, I } },
 	{ SYS_fchownat, 5, 0, ANY, { F, S, I, I, I } },
 	{ SYS_mknodat, 4, 0, ANY, { F, S, I, I } },
+	{ SYS_mkdirat, 3, 0, ANY, { F, S, I } },
 	{ SYS_inotify_init1, 1, 0, ANY, { I } },
 	{ SYS_inotify_add_watch, 3, 0, ANY, { F, S, I } },
 	{ SYS_inotify_rm_watch, 2, 0, ANY, { F, I } },
