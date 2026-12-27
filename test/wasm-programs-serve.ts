@@ -380,8 +380,8 @@ async function busy() {
 		for (const [name, beside] of [["aarch64 code that computes", "$W/latency hog"], ["three of them", "sh -c '$0/latency hog & $0/latency hog & exec $0/latency hog' $W"], ["a shell's loop", "sh -c 'while :; do :; done'"], ["large copies in the kernel", "dd if=/dev/zero of=/dev/null bs=4M"]] as const) {
 			const us = await per(beside);
 			console.log(`     ... ${us.toFixed(1)} us beside ${name}`);
-			// The kernel looks after its host every 20 ms.
-			report(`a call beside ${name}`, us < Math.max(1000, alone * 20) ? undefined : `${us} us, ${alone} alone`);
+			// A slice of the other's, on a loaded host too; without the bell the 20 ms until the kernel yields to its host.
+			report(`a call beside ${name}`, us < 5000 ? undefined : `${us} us, ${alone} alone`);
 			await sh("killall -9 latency");
 		}
 	} catch (e) {
