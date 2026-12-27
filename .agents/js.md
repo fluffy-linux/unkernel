@@ -1271,6 +1271,16 @@ parts that are easy to get wrong.
     Only the program's own thread is interrupted.
   - Both paths work, the message path in a page without cross-origin
     isolation too.
+- WALI programs (experimental; import module `wali`, `js/core/wasi-wali.ts`,
+  whose top has the design; kwwasi.c's top: WALI): `prepareWali()` edits the
+  module's sections before it is compiled (memory imported, table and mutable
+  globals exported) and `runWali()` has the imports. A call that only needs its
+  arguments sent is a line in `FORWARD` plus a rule in kwwasi's `rules[]` or
+  `wali_rules[]`. fork, setjmp and longjmp unwind the stack with Asyncify
+  (`WasiExecOptions.wali.asyncify`; no Binaryen in the SDK). A forked child's
+  kwwasi is a real fork, whose connection starts with OP_FORK; the parent's
+  worker posts "forked" with the copied memory, in either order
+  (`Program.fork()`). Check: `test/wali.ts` (its top: how to build the programs).
 - `serveWasiPrograms(vsock, { imports: { NAME: URL } })`: import modules of
   the embedder's own. The URL is of an ES module whose default export
   (`WasiImportFactory`) gets the program's name, tid and memory and returns
