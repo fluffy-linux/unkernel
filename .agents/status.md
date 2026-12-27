@@ -20,17 +20,17 @@ threaded ones, and those that import the Linux module or an embedder's, take
 kwwasi's connection. Inline and in worker mode, on any number of CPUs; snapshots
 are taken while programs run, and those end in the restored machine. By mode
 (`pnpm test:wasm-programs-matrix --bench`, 2026-12-27, Ryzen 9 9950X3D, Node
-24.22.1, load average 6-15, so compare within the table only; through the
+24.22.1, load average 3; through the
 device / over the connection):
 
 | | stat(), µs | pread() of 16 bytes, µs | write() of 1 byte, µs | read, 64 KiB, GB/s | write, 64 KiB, GB/s | hello.wasm, ms |
 | --- | --- | --- | --- | --- | --- | --- |
-| inline, 1 CPU | 7.7 / 11.0 | 2.5 / 10.9 | 2.4 / 10.5 | 5.6 / 1.3 | 5.5 / 1.5 | 0.7 / 0.8 |
-| inline, 2 CPUs | 7.0 / 15.8 | 2.5 / 15.9 | 2.5 / 15.2 | 7.2 / 1.1 | 6.3 / 1.2 | 0.7 / 0.9 |
-| inline, 4 CPUs | 6.6 / 16.1 | 2.6 / 15.9 | 2.1 / 15.6 | 7.8 / 0.8 | 7.2 / 1.1 | 0.7 / 0.7 |
-| worker, 1 CPU | 7.6 / 18.2 | 2.5 / 17.3 | 2.5 / 16.4 | 5.8 / 1.1 | 5.3 / 1.1 | 0.7 / 0.8 |
-| worker, 2 CPUs | 6.2 / 23.6 | 2.5 / 23.0 | 2.4 / 26.3 | 7.4 / 0.8 | 6.5 / 0.8 | 0.8 / 0.8 |
-| worker, 4 CPUs | 6.9 / 40.0 | 3.5 / 43.0 | 3.0 / 42.6 | 5.1 / 0.6 | 4.0 / 0.6 | 1.6 / 1.3 |
+| inline, 1 CPU | 7.9 / 12.1 | 2.5 / 11.4 | 2.4 / 10.8 | 6.1 / 1.3 | 5.3 / 1.3 | 0.7 / 0.9 |
+| inline, 2 CPUs | 6.5 / 17.1 | 2.4 / 16.4 | 2.4 / 16.5 | 6.9 / 0.8 | 6.3 / 0.9 | 0.9 / 1.2 |
+| inline, 4 CPUs | 7.0 / 17.2 | 2.5 / 16.3 | 2.5 / 15.9 | 7.2 / 0.9 | 6.6 / 1.0 | 0.9 / 1.1 |
+| worker, 1 CPU | 7.9 / 18.2 | 2.4 / 17.8 | 2.4 / 16.9 | 5.9 / 1.1 | 5.3 / 1.1 | 0.8 / 0.8 |
+| worker, 2 CPUs | 6.5 / 23.1 | 2.6 / 22.7 | 2.5 / 22.6 | 6.5 / 0.8 | 5.6 / 0.9 | 1.0 / 0.9 |
+| worker, 4 CPUs | 6.6 / 23.7 | 2.4 / 24.0 | 2.7 / 23.6 | 7.1 / 0.8 | 6.3 / 1.0 | 0.8 / 0.9 |
 
 Where a call's time goes: two wake-ups of threads (the kernel's and the
 program's). A stat() is up to three calls, since the shim looks for the path
