@@ -63,11 +63,13 @@ try {
 	unwinds = false;
 	console.log(`     no ${wasmOpt}: fork, setjmp and longjmp are not checked`);
 }
+// (Not --all-features: Binaryen 134 then writes imports in a form V8 does not read.)
+const FEATURES = ["--enable-threads", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-sign-ext", "--enable-nontrapping-float-to-int", "--enable-simd", "--enable-multivalue", "--enable-reference-types"];
 let n = 0;
 function asyncify(module: Uint8Array, imports: string[]): Uint8Array {
 	const f = path.join(dir, `async${n++}`);
 	writeFileSync(f, module);
-	execFileSync(wasmOpt, ["--all-features", "--asyncify", `--pass-arg=asyncify-imports@${imports.join(",")}`, "-o", `${f}.out`, f], { stdio: ["ignore", "ignore", "inherit"] });
+	execFileSync(wasmOpt, [...FEATURES, "--asyncify", `--pass-arg=asyncify-imports@${imports.join(",")}`, "-o", `${f}.out`, f], { stdio: ["ignore", "ignore", "inherit"] });
 	return new Uint8Array(readFileSync(`${f}.out`));
 }
 
