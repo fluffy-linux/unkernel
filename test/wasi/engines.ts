@@ -7,7 +7,7 @@
 /** The browser the kernel runs in; undefined: Node. */
 export const browser = process.env.UNKERNEL_TEST_BROWSER;
 /** Is that V8? */
-export const v8 = !browser || browser === "chromium";
+const v8 = !browser || browser === "chromium";
 
 const engine = v8 ? 0 : browser === "firefox" ? 1 : 2;
 export const TRAP = {

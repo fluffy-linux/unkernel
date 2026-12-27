@@ -405,7 +405,7 @@ export class ProgHost {
 	imports(): Record<string, unknown> {
 		return {
 			wasm_driver_prog_init: (): number => {
-				if (!this.#opts.enabled) return ENODEV;
+				if (!this.#opts.enabled || !this.server.available) return ENODEV;
 				if (this.#opts.supported()) return 0;
 				this.#opts.log("[prog] WebAssembly programs need a kernel with a 32-bit memory; not offered");
 				return ENODEV;
@@ -465,7 +465,7 @@ export class ProgHost {
 
 	#program(id: number): Loaded {
 		let p = this.#progs.get(id);
-		if (!p) this.#progs.set(id, (p = { chunks: [], bytes: 0, status: EINPROGRESS, sentTo: new Set() }));
+		if (!p) this.#progs.set(id, (p = { chunks: [], bytes: 0, status: EINPROGRESS, plain: true, sentTo: new Set() }));
 		return p;
 	}
 

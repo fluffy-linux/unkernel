@@ -30,18 +30,16 @@
  * is replaced; 4 and up stay). The connections and kwwasi's own
  * descriptors sit at 512 or above.
  *
- * On the task's own stack: where the host offers /dev/kwprog, the program
- * does not run in a worker: this process becomes it (direct()), and its
- * calls are direct calls into the kernel (js/core/prog.ts, and the kernel's
- * kwprog.c). All of the above and below about descriptors, sockets, paths
- * and arguments holds, and nothing about connections. What the kernel or the
- * host cannot run like that (threads, the Linux module and any other import
- * that is not WASI's, no device, no memory) runs in a worker
- * after all, without a word. KWWASI_RUN in the environment: "direct" (as
- * unset), "direct-only" makes that an error (126), "worker" is the worker
- * always. "serve" and "serve-only" (for tests, until they replace the first
- * two) are as those, but the program runs in a worker whose calls the kernel
- * does in this process's name, without a connection.
+ * Without a connection: where the host offers /dev/kwprog, this process
+ * becomes the program (direct()). That still runs in a worker of the host's,
+ * but the kernel itself does its system calls, in this process's name
+ * (js/core/prog.ts, and the kernel's kwprog.c). All of the above and below
+ * about descriptors, sockets, paths and arguments holds, and nothing about
+ * connections. What cannot run like that (threads, the Linux module and any
+ * other import that is not WASI's, no device, no memory, too many programs at
+ * once) runs over the connection after all, without a word. KWWASI_RUN in the
+ * environment: "direct" (as unset), "direct-only" makes that an error (126),
+ * "vsock" is the connection always.
  *
  * Sockets are this process's too: one the program inherited (a listening
  * one, or a connection, as `nc -l -e` gives its program on 0 and 1) works
@@ -2594,28 +2592,25 @@ struct kwprog_args {
 	char strings[];
 };
 enum { KWPROG_CWD_OFF, KWPROG_CWD_AUTO_WARN, KWPROG_CWD_AUTO, KWPROG_CWD_ROOT, KWPROG_CWD_CWD };
-#define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)
-#define KWPROG_IOC_RUN _IOW(0xBC, 0x01, uint32_t)
-#define KWPROG_LOAD_SERVE 1
 struct kwprog_run {
 	uint32_t id, flags, event, reserved[5];
 };
-#define KWPROG_IOC_SERVE _IOWR(0xBC, 0x02, struct kwprog_run)
+#define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)
+#define KWPROG_IOC_RUN _IOWR(0xBC, 0x01, struct kwprog_run)
 /* The kernel's default window, which the strings may take a quarter of. */
 #define KWPROG_WINDOW (256u << 10)
 
 /*
  * Become the program (the top): returns only when that cannot be, with
  * errno, and then nothing has changed. argv is the program's; mod_fd is open
- * and preopen() ran. serve: the program runs in a worker of the host's, and
- * this process does its calls, in the kernel. ESTALE: this machine was
- * restored from a snapshot, whose worker is gone, or the host lost it
- * otherwise. ENOENT: restored before the program did anything, so once more.
+ * and preopen() ran. ESTALE: this machine was restored from a snapshot, whose
+ * worker is gone, or the host lost it otherwise. ENOENT: restored before the
+ * program did anything, so once more.
  */
-static void direct(char **argv, char **env, int serve)
+static void direct(char **argv, char **env)
 {
 	static int restored;
-	struct kwprog_load load = { .fd = mod_fd, .flags = serve ? KWPROG_LOAD_SERVE : 0 };
+	struct kwprog_load load = { .fd = mod_fd };
 	struct kwprog_args head = { 0 }, *a;
 	size_t argv_len = 0, env_len = 0, need;
 	char *to;
@@ -2648,20 +2643,17 @@ static void direct(char **argv, char **env, int serve)
 	for (char **v = env; v && *v; v++)
 		to = stpcpy(to, *v) + 1;
 	keep_open(1);
-	if (serve)
-		ioctl(dev, KWPROG_IOC_SERVE, &(struct kwprog_run){ .id = load.id });
-	else
-		ioctl(dev, KWPROG_IOC_RUN, &load.id);
+	ioctl(dev, KWPROG_IOC_RUN, &(struct kwprog_run){ .id = load.id });
 	e = errno;
-	if (serve && e == ESTALE) {
+	if (e == ESTALE) {
 		/* It ran, and dev is closed. The same words as for one that ran through kwwasi. */
 		lost(ECONNRESET);
 	}
 	keep_open(0);
 	munmap(a, load.window_len);
-	if (serve && e == ENOENT && restored++ < 8) {
+	if (e == ENOENT && restored++ < 8) {
 		close(dev);
-		direct(argv, env, serve);
+		direct(argv, env);
 		return;
 	}
 	errno = e;
@@ -2970,17 +2962,14 @@ int main(int argc, char **argv)
 	mod_path = argv[1];
 	mod_size = st.st_size;
 
-	run = getenv("KWWASI_RUN");
-	if (!run || !*run)
-		run = "direct";
-
 	tcp_listen();
 	preopen();
 	if (!strchr(argv[2], '/'))
 		argv[2] = argv[1];
-	if (!strncmp(run, "direct", 6) || !strncmp(run, "serve", 5)) {
-		direct(argv + 2, environ, *run == 's');
-		if (strstr(run, "-only"))
+	run = getenv("KWWASI_RUN");
+	if (!run || strcmp(run, "vsock")) {
+		direct(argv + 2, environ);
+		if (run && !strcmp(run, "direct-only"))
 			die(argv[1]);
 	}
 	sock = connect_host();

@@ -6,9 +6,9 @@
 # every distro needs on top: cgroup2, devpts, /dev/shm, /run/lock, the
 # hostname (/etc/hostname, unless it is empty or localhost: unkernel), and
 # binfmt_misc with WebAssembly modules (binary format version 1, which WASI
-# preview 1 programs are) run on the host's wasm engine through kwwasi: on
-# their task's stack where there is /dev/kwprog, and otherwise by a host that
-# serves vsock port 1021 (the CLI's --wasi).
+# preview 1 programs are) run on the host's wasm engine through kwwasi, with
+# their system calls done by the kernel where there is /dev/kwprog, and
+# otherwise by a host that serves vsock port 1021 (the CLI's --wasi).
 # A distro registers its own formats after this (Alpine: qemu-user).
 # There is no udev, so this gives the console user's devices the groups
 # and modes udev's rules give them: the framebuffer, DRM's card nodes and

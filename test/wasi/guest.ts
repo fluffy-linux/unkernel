@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Shell functions for the guest side of the tests of programs on their task's
-// stack (test/wasm-programs*.ts), to put before a command:
+// Shell functions for the guest side of the tests of programs whose system
+// calls the kernel does (test/wasm-programs*.ts), to put before a command:
 //
 //   started PID...   wait until each runs as a WebAssembly program. Its carrier
 //                    has "/" or the cwd at descriptor 3 only once it holds its

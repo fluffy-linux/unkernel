@@ -3549,7 +3549,8 @@ static void kwprog_checks(void)
 	};
 	/* include/uapi/linux/kwprog.h */
 	struct { int32_t fd; uint32_t flags; uint64_t window; uint32_t window_len, id; } load = { 0 }, first;
-	const unsigned long LOAD = 0xc018bc00, RUN = 0x4004bc01;
+	struct { uint32_t id, flags, event, reserved[5]; } prog = { 0 };
+	const unsigned long LOAD = 0xc018bc00, RUN = 0xc020bc01;
 	struct rlimit old, none;
 	int minor = misc_minor("kwprog"), dev, dev2, made, r, e, again, run;
 	const char *path;
@@ -3582,8 +3583,8 @@ static void kwprog_checks(void)
 	CHECK(r < 0 && e == ENOMEM, "kwprog: LOAD without room for the window: %s", r ? strerror(e) : "ok");
 	again = ioctl(dev, LOAD, &load) ? errno : 0;
 	/* Its program's number: the one after the first's. */
-	first.id++;
-	run = ioctl(dev, RUN, &first.id) ? errno : 0;
+	prog.id = first.id + 1;
+	run = ioctl(dev, RUN, &prog) ? errno : 0;
 	w = mmap(NULL, 131072, PROT_READ | PROT_WRITE, MAP_SHARED, dev, 0);
 	CHECK(again == EBUSY && run == ENOENT && w != MAP_FAILED, "kwprog: ... then LOAD: %s, RUN: %s, mmap: %s",
 	      strerror(again), strerror(run), w == MAP_FAILED ? strerror(errno) : "ok");

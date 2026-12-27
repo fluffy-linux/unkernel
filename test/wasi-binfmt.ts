@@ -7,21 +7,19 @@
 // registers it with the guest's binfmt_misc (the kw layer does that at
 // boot), and runs the programs by path.
 //
-//   node test/wasi-binfmt.ts [--worker] [--messages] [--direct | --serve]
+//   node test/wasi-binfmt.ts [--worker] [--messages] [--direct]
 //   --messages                      requests as messages and JSPI (the fallback),
 //                                   not through a SharedArrayBuffer
-//   --direct                        the programs on their task's own stack
+//   --direct                        the programs through /dev/kwprog
 //                                   (js/core/prog.ts, the SDK's default)
-//                                   instead of a worker (wasmPrograms: false,
-//                                   what this checks otherwise). Each check also
-//                                   fails when its programs went to a worker
-//                                   and were not meant to (threads, the Linux
-//                                   module, an embedder's imports and bad
-//                                   modules are). What is about workers is
-//                                   printed as skipped.
-//   --serve                         as --direct, but the programs in workers
-//                                   whose calls the kernel does
-//                                   (KWWASI_RUN=serve, js/core/prog-serve.ts)
+//                                   instead of kwwasi's connection to the host
+//                                   (wasmPrograms: false, what this checks
+//                                   otherwise). Each check also fails when its
+//                                   programs took the connection and were not
+//                                   meant to (threads, the Linux module, an
+//                                   embedder's imports and bad modules are).
+//                                   What is about the connection is printed as
+//                                   skipped.
 //   UNKERNEL_TEST_KERNEL=path ...   another bundle instead of the bundled kernel
 //   UNKERNEL_TEST_DISTRO_DIR=dir    where alpine.erofs is (default vendor/build/distro)
 //   UNKERNEL_TEST_CPUS=n ...        CPUs for an SMP kernel (implies a worker)
@@ -45,7 +43,7 @@
 // module cached) and as aarch64 in the guest, how fast a small program
 // starts with and without idle workers, a 16 MiB copy through kwwasi and
 // what one small request costs.
-// Without --direct it also saves a snapshot with programs running (one
+// It also saves a snapshot with programs running (one
 // computing, one waiting for its stdin, one blocked writing to a full pipe,
 // and on the shared path one with two threads computing),
 // stops, resumes it and checks that kwwasi tells them they are gone. A host
@@ -63,11 +61,8 @@ import { browser, TRAP } from "./wasi/engines.ts";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const worker = process.argv.includes("--worker");
 const messages = process.argv.includes("--messages");
-const serving = process.argv.includes("--serve");
-/** Not through kwwasi: on the programs' tasks' own stacks, or served by the kernel. */
-const direct = serving || process.argv.includes("--direct");
-/** KWWASI_RUN for that. */
-const own = serving ? "serve" : "direct";
+/** Through /dev/kwprog, where a program's calls are its process's, not a connection's. */
+const direct = process.argv.includes("--direct");
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
 const distro = path.join(path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? path.join(root, "vendor/build/distro")), "alpine.erofs");
 if (!existsSync(distro)) {
@@ -115,7 +110,7 @@ let wasi = serve(vm);
 assert.equal(wasi.shared, !messages);
 console.log(`     requests ${wasi.shared ? "through a SharedArrayBuffer" : "as messages (JSPI)"}`);
 // As root: the distro images' exec user is uid 1000 (`user`).
-const sh = (cmd: string, input?: string) => vm.exec("sh", ["-c", cmd], { input, user: "root", ...(serving && { env: { KWWASI_RUN: own } }) });
+const sh = (cmd: string, input?: string) => vm.exec("sh", ["-c", cmd], { input, user: "root" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Wait until `cond` holds (at most `ms`); the time it took, in ms. */
 async function until(cond: () => boolean, ms: number, what: string): Promise<number> {
@@ -132,12 +127,12 @@ let failed = 0;
 /** Kill the process whose pid is in `file`; it is gone then, or a zombie: busybox's init, its parent now, reaps once a second. */
 const killed = (file: string) => `kill -9 $(cat ${file}) && sleep 0.1 && ! grep -q '^State:.[^Z]' /proc/$(cat ${file})/status 2>/dev/null`;
 const skip = (what: string, why: string) => console.log(`skip ${what}: ${why}`);
-/** `worker`: with --direct, its programs cannot run so and go to a worker ("later": after the check, or to be refused there). */
+/** `worker`: with --direct, its programs cannot run so and take the connection ("later": after the check, or to be refused there). */
 async function check(name: string, cmd: string, want: { stdout?: string | RegExp; stderr?: RegExp; code: number; worker?: boolean | "later" }, input?: string) {
 	const started = wasi.stats.started;
 	const r = await sh(cmd, input);
 	try {
-		if (direct && want.worker !== "later") assert.equal(wasi.stats.started > started, !!want.worker, want.worker ? "nothing ran in a worker" : "a program ran in a worker");
+		if (direct && want.worker !== "later") assert.equal(wasi.stats.started > started, !!want.worker, want.worker ? "nothing took kwwasi's connection" : "a program took kwwasi's connection");
 		if (typeof want.stdout === "string") assert.equal(r.stdout, want.stdout);
 		else if (want.stdout) assert.match(r.stdout, want.stdout);
 		if (want.stderr) assert.match(r.stderr, want.stderr);
@@ -148,7 +143,7 @@ async function check(name: string, cmd: string, want: { stdout?: string | RegExp
 		console.log(`FAIL ${name}: ${(e as Error).message}\n  stdout: ${JSON.stringify(r.stdout)}\n  stderr: ${JSON.stringify(r.stderr)}\n  exit: ${r.exitCode}`);
 	}
 }
-/** check() of what runs in a worker with --direct too: it imports more than WASI. */
+/** check() of what takes the connection with --direct too: it imports more than WASI. */
 const workerCheck: typeof check = (name, cmd, want, input) => check(name, cmd, { worker: true, ...want }, input);
 
 try {
@@ -219,7 +214,7 @@ try {
 	await check("SIGPIPE", "/root/work/cat.wasm /dev/zero | head -c 100000 | wc -c", { stdout: "100000\n", code: 0 });
 	await until(quiet, 2000, "no program and no busy worker");
 	console.log(`ok   instances dropped (stats ${JSON.stringify(wasi.stats)})`);
-	if (direct) skip("the protocol's ends (3 checks)", "about the worker's connection");
+	if (direct) skip("the protocol's ends (3 checks)", "about the connection");
 	else await fakeHostChecks();
 
 	const secs = async (cmd: string, code = 0) => {
@@ -229,7 +224,7 @@ try {
 		return (performance.now() - t) / 1000;
 	};
 	if (direct) {
-		skip("busyMs (4 checks)", "about workers");
+		skip("busyMs (4 checks)", "about serveWasiPrograms()");
 	}
 	await computeChecks(secs);
 
@@ -267,8 +262,7 @@ try {
 	await until(quiet, 2000, "every worker to end");
 	console.log(`ok   no worker left (stats ${JSON.stringify(wasi.stats)})`);
 
-	if (direct && !serving) skip("snapshot with programs running", "refused (test/wasm-programs.ts checks that)");
-	else await snapshotCheck();
+	await snapshotCheck();
 } finally {
 	await vm.stop();
 	rmSync(dir, { recursive: true, force: true });
@@ -913,7 +907,7 @@ async function moduleChecks() {
 		if (r.stdout === stdout && r.exitCode === 0 && got === sent && !workers) console.log(`ok   ${name}`);
 		else {
 			failed++;
-			console.log(`FAIL ${name}: ${JSON.stringify(r.stdout)} ${JSON.stringify(r.stderr)} exit ${r.exitCode}, ${got} modules sent, want ${JSON.stringify(stdout)} and ${sent}${workers ? `; ${workers} of the programs ran in a worker` : ""}`);
+			console.log(`FAIL ${name}: ${JSON.stringify(r.stdout)} ${JSON.stringify(r.stderr)} exit ${r.exitCode}, ${got} modules sent, want ${JSON.stringify(stdout)} and ${sent}${workers ? `; ${workers} of the programs took the connection` : ""}`);
 		}
 	};
 	/** Until the guest's clock (it may lag this one) is 2 s past the file's ctime, in whole seconds. */
@@ -940,7 +934,7 @@ async function moduleChecks() {
 		const run = "/root/work/linux.wasm info";
 		const before = (await progStats()).received;
 		const r = await sh(`${run} && ${run}`), again = (await progStats()).received - before;
-		if (r.exitCode === 0 && !again) console.log(`ok   a module that cannot run ${serving ? "in a worker that the kernel serves" : "on its task's stack"} is refused by its imports, before all of it is sent`);
+		if (r.exitCode === 0 && !again) console.log(`ok   a module that cannot run without the connection is refused by its imports, before all of it is sent`);
 		else {
 			failed++;
 			console.log(`FAIL a refused module: exit ${r.exitCode}, received ${again} more`);
@@ -978,15 +972,15 @@ async function refusedAtRun() {
 		return r.stdout + r.stderr;
 	};
 	const n = refusals(), started = wasi.stats.started;
-	const after = await state(own), refused = refusals() - n, never = await state("worker");
+	const after = await state("direct"), refused = refusals() - n, never = await state("vsock");
 	const cloexec = after.match(/^flags:\s+0?2\d{6}$/gm)?.length;
 	if (after === never && refused === 1 && cloexec === 3 && /^0\nexit 0\nready\n$/m.test(after) && wasi.stats.started === started + 2)
-		console.log("ok   a module refused only when it is instantiated runs in a worker, with kwwasi as if it had not tried");
+		console.log("ok   a module refused only when it is instantiated runs over the connection, with kwwasi as if it had not tried");
 	else {
 		failed++;
-		console.log(`FAIL a module refused only when it is instantiated: ${refused} refusals, ${wasi.stats.started - started} in a worker\n  after it: ${JSON.stringify(after)}\n  with KWWASI_RUN=worker: ${JSON.stringify(never)}`);
+		console.log(`FAIL a module refused only when it is instantiated: ${refused} refusals, ${wasi.stats.started - started} over the connection\n  after it: ${JSON.stringify(after)}\n  with KWWASI_RUN=vsock: ${JSON.stringify(never)}`);
 	}
-	await check(`... and with KWWASI_RUN=${own}-only: 126`, `KWWASI_RUN=${own}-only /root/work/mistyped.wasm </dev/null`,
+	await check("... and with KWWASI_RUN=direct-only: 126", "KWWASI_RUN=direct-only /root/work/mistyped.wasm </dev/null",
 		{ stdout: "", stderr: /^kwwasi: \/root\/work\/mistyped\.wasm: Exec format error\n$/, code: 126 });
 }
 
@@ -999,9 +993,8 @@ async function refusedAtRun() {
  * finds its connection reset and exits 126.
  */
 async function snapshotCheck() {
-	/** Programs that run through kwwasi, and with --serve (all but the one with threads) those that the kernel serves. */
-	const running = () => wasi.stats.running + (serving ? vm.stats().wasmPrograms!.serving : 0);
-	const env = serving ? { KWWASI_RUN: own } : undefined;
+	/** Programs over the connection, and with --direct (all but the one with threads) those without. */
+	const running = () => wasi.stats.running + (direct ? vm.stats().wasmPrograms!.serving : 0);
 	const names = messages ? ["l", "c", "p"] : ["l", "c", "p", "t"], n = names.length;
 	await sh(`rm -f /tmp/w/*.rc
 		(/root/work/loop.wasm 100000000000 >/tmp/w/l.out 2>/tmp/w/l.err; echo $? > /tmp/w/l.rc) >/dev/null 2>&1 &
@@ -1015,7 +1008,7 @@ async function snapshotCheck() {
 	const old = wasi;
 	// One without stop: the guest and the programs go on.
 	await vm.snapshot();
-	await sleep(serving && worker ? 1100 : 200); // the kernel's worker sends its stats twice a second
+	await sleep(direct && worker ? 1100 : 200); // the kernel's worker sends its stats twice a second
 	if (running() === n && old.stats.workers - old.stats.idle === old.stats.running + 2 * (n - 3)) console.log(`ok   a snapshot without stop leaves the ${n} programs running`);
 	else {
 		failed++;
@@ -1047,7 +1040,7 @@ async function snapshotCheck() {
 			failed++;
 			console.log(`FAIL after the restore: ${(e as Error).message}`);
 		}
-		const h = await vm2.exec("sh", ["-c", "/root/work/hello.wasm"], { user: "root", env });
+		const h = await vm2.exec("sh", ["-c", "/root/work/hello.wasm"], { user: "root" });
 		if (h.exitCode === 41) console.log("ok   a program runs in the resumed machine");
 		else {
 			failed++;

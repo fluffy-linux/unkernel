@@ -444,7 +444,7 @@ console.log(stdout.trim());
 		const script = `const { createKernel, serveWasiPrograms } = await import(${JSON.stringify(import.meta.resolve(spec))});
 const vm = await createKernel({ worker: true, kernel: process.env.KERNEL || undefined, cpus: ${cpus}, log: () => {} });
 serveWasiPrograms(vm.vsock);
-const r = await vm.exec("sh", ["-c", ${JSON.stringify(`nproc; printf '${wasm}' > /tmp/e.wasm; chmod +x /tmp/e.wasm; KWWASI_RUN=worker /tmp/e.wasm; echo "wasi $?"`)}], { user: "root" });
+const r = await vm.exec("sh", ["-c", ${JSON.stringify(`nproc; printf '${wasm}' > /tmp/e.wasm; chmod +x /tmp/e.wasm; KWWASI_RUN=vsock /tmp/e.wasm; echo "wasi $?"`)}], { user: "root" });
 await vm.stop();
 console.log(r.stdout + r.stderr);
 `;

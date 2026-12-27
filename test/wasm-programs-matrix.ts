@@ -6,11 +6,10 @@
 //
 //   node test/wasm-programs-matrix.ts [--bench] [SUITE...]
 //   SUITE: programs (wasm-programs.ts), smp (wasm-programs-smp.ts), stress
-//     (wasm-programs-stress.ts), binfmt (wasi-binfmt.ts --direct), serve
-//     (wasm-programs-serve.ts), binfmt-serve (wasi-binfmt.ts --serve) and with
-//     several CPUs kill (wasm-programs-kill.ts); default all
+//     (wasm-programs-stress.ts), binfmt (wasi-binfmt.ts --direct) and kill
+//     (wasm-programs-kill.ts), smp and kill with several CPUs; default all
 //   --bench      instead: what a call costs and what a file copies at in each
-//                mode, on the task's stack and through kwwasi
+//                mode, without kwwasi's connection and over it
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
 //
 // Prints each suite's checks passed, failed and skipped per mode, and the
@@ -25,9 +24,8 @@ import { createKernel, nodeFs, serveWasiPrograms } from "../js/node.ts";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const modes = [false, true].flatMap((worker) => [1, 2, 4].map((cpus) => ({ worker, cpus, name: `${worker ? "worker" : "inline"}, ${cpus} CPU${cpus > 1 ? "s" : ""}` })));
 const suites: Record<string, string[]> = {
-	programs: ["test/wasm-programs.ts"], smp: ["test/wasm-programs-smp.ts"],
+	programs: ["--expose-gc", "test/wasm-programs.ts"], smp: ["test/wasm-programs-smp.ts"],
 	stress: ["--expose-gc", "test/wasm-programs-stress.ts"], binfmt: ["test/wasi-binfmt.ts", "--direct"],
-	serve: ["--expose-gc", "test/wasm-programs-serve.ts"], "binfmt-serve": ["test/wasi-binfmt.ts", "--serve"],
 	kill: ["--expose-gc", "test/wasm-programs-kill.ts"],
 };
 /** Whether a suite has anything to check with so many CPUs. */
@@ -40,7 +38,7 @@ async function bench() {
 	const distro = path.join(path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? path.join(root, "vendor/build/distro")), "alpine.erofs");
 	const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
 	for (const t of ["calls", "hello"]) execFileSync(zig, ["cc", "-target", "wasm32-wasi", "-O2", "-s", "-o", path.join(dir, `${t}.wasm`), path.join(root, `test/wasi/${t}.c`)]);
-	console.log(`${new Date().toISOString().slice(0, 10)}, ${hostCpus()[0]?.model.trim()}, Node ${process.version}, load ${loadavg().map((l) => l.toFixed(1)).join(" ")}; on the task's stack / through kwwasi`);
+	console.log(`${new Date().toISOString().slice(0, 10)}, ${hostCpus()[0]?.model.trim()}, Node ${process.version}, load ${loadavg().map((l) => l.toFixed(1)).join(" ")}; served by the process / over kwwasi's connection`);
 	table([["", "stat(), us", "pread() of 16 bytes, us", "write() of 1 byte, us", "read, 64 KiB, MB/s", "write, 64 KiB, MB/s", "hello.wasm, ms"], Array(7).fill("---")]);
 	for (const { worker, cpus, name } of modes) {
 		const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } } });
@@ -52,8 +50,8 @@ async function bench() {
 		};
 		await sh("cp /mnt/kw/*.wasm /root; chmod 755 /root/*.wasm; mkdir -p /tmp/b; mount -t tmpfs b /tmp/b; sleep 3; true");
 		const row: string[][] = [];
-		for (const run of ["direct-only", "worker"]) {
-			const direct = run !== "worker", few = direct ? 100000 : 3000, W = `KWWASI_RUN=${run} /root`;
+		for (const run of ["direct-only", "vsock"]) {
+			const direct = run !== "vsock", few = direct ? 10000 : 3000, W = `KWWASI_RUN=${run} /root`;
 			const call = async (cmd: (n: number) => string) => {
 				const best = [Infinity, Infinity];
 				for (let i = 0; i < 5; i++) for (const j of [0, 1]) best[j] = Math.min(best[j]!, (await sh(cmd(few * (1 + 4 * j)))).ms);

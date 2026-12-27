@@ -4,9 +4,8 @@
 //   prog.wasm bench stat N PATH   N stat()s: prints ns per call
 //   prog.wasm bench write N       N one-byte write()s to stdout; ns per call on stderr
 //   prog.wasm bench clock N       N clock_gettime()s
-//   prog.wasm bench poll N        N kw_prog.poll()s
-//   prog.wasm spin MS             compute for MS ms, polling
-//   prog.wasm hog N               compute for N rounds of 2^20 steps without polling
+//   prog.wasm spin MS             compute for MS ms, looking at the clock
+//   prog.wasm hog N               compute for N rounds of 2^20 steps without a call
 //   prog.wasm oob|div|trap        trap that way
 //   prog.wasm deep [stat PATH | write | exit N]   recurse without end, with that
 //                                 call at each level (exit: at level N)
@@ -18,8 +17,6 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-
-__attribute__((import_module("kw_prog"), import_name("poll"))) void kw_prog_poll(void);
 
 static double now(void)
 {
@@ -76,8 +73,7 @@ int main(int argc, char **argv)
 			t = now();
 			for (long i = 0; i < n; i++) {
 				if (!strcmp(argv[2], "stat") ? stat(argv[4], &st) :
-				    !strcmp(argv[2], "write") ? write(1, "x", 1) != 1 :
-				    !strcmp(argv[2], "clock") ? now() < 0 : (kw_prog_poll(), 0))
+				    !strcmp(argv[2], "write") ? write(1, "x", 1) != 1 : now() < 0)
 					return 1;
 			}
 			t = now() - t;
@@ -90,7 +86,7 @@ int main(int argc, char **argv)
 
 		if (*cmd == 's') {
 			while (now() < end)
-				compute(10000), kw_prog_poll();
+				compute(10000);
 		} else {
 			for (long r = 0; r < atof(argv[2]); r++)
 				compute(1 << 20);

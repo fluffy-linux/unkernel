@@ -195,8 +195,8 @@ new file mode 100644
 +CONFIG_FB_KWFB=y
 +# kwshm: the host reads and writes shmem files in place, /dev/kwshm
 +CONFIG_KWSHM=y
-+# kwprog: WebAssembly programs on their task's stack, /dev/kwprog, when the
-+# host offers it
++# kwprog: WebAssembly programs in threads of the host's, whose system calls
++# their process does, /dev/kwprog, when the host offers it
 +CONFIG_KWPROG=y
 +# /dev/udmabuf: dma-bufs from memfds (lavapipe exports its images so)
 +CONFIG_UDMABUF=y

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Served WebAssembly programs (KWWASI_RUN=serve; js/core/prog-serve.ts) that
+// WebAssembly programs (/dev/kwprog; js/core/prog-serve.ts) that
 // are started and killed at random moments on every CPU, on Alpine: a
 // program's worker has the kernel's memory, and must not write to its pages
 // once they are free.
@@ -56,7 +56,7 @@ async function sh(cmd: string, seconds = 60): Promise<string> {
 	let timer: NodeJS.Timeout | undefined;
 	try {
 		const r = await Promise.race([
-			vm.exec("sh", ["-c", `${STARTED} W=/root/w; S() { f=$1; shift; KWWASI_RUN=serve-only exec $W/kwwasi $W/$f $f "$@"; }; ${cmd}`], { user: "root" }),
+			vm.exec("sh", ["-c", `${STARTED} W=/root/w; S() { f=$1; shift; KWWASI_RUN=direct-only exec $W/kwwasi $W/$f $f "$@"; }; ${cmd}`], { user: "root" }),
 			vm.exited.then((r) => { throw new Error(`the kernel ended: ${r.reason}\n${hostLog.slice(-12).join("\n")}`); }),
 			new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer in ${seconds} s\n${hostLog.slice(-5).join("\n")}`)), seconds * 1000))),
 		]);

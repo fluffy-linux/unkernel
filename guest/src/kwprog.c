@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 /*
- * kwprog: run a WebAssembly WASI program (wasm32-wasi, preview 1) on this
- * process's own stack in the kernel (static aarch64 musl):
+ * kwprog: run a WebAssembly WASI program (wasm32-wasi, preview 1) whose
+ * system calls the kernel does as this process's (static aarch64 musl):
  *
  *   kwprog PATH [ARG...]
  *
  * It loads PATH through /dev/kwprog (the kernel's include/uapi/linux/
  * kwprog.h), passes it argv (PATH as argv[0]) and the environment, and
- * becomes it: the program's system calls are this process's, direct calls
- * from the program into the kernel, and its exit status or fatal signal is
- * this process's. The device exists only where the host offers it (not with
- * the SDK's wasmPrograms: false, the CLI's --no-wasm-programs).
+ * becomes it: the program computes in a worker of the host's, its system
+ * calls are this process's, and so is its exit status or fatal signal. The
+ * device exists only where the host offers it (not with the SDK's
+ * wasmPrograms: false, the CLI's --no-wasm-programs).
  *
  * This is the smallest carrier, for tests and as an example; it is in no
  * image. kwwasi.c is what runs WASI programs: it
- * does the same, with a cwd and all its other knobs, and it falls back to a
- * worker of the host for a program that cannot run here. This one exits
+ * does the same, with a cwd and all its other knobs, and it falls back to its
+ * connection to the host for a program that cannot run so. This one exits
  * with 126 and a message then, and its programs find every path from "/",
  * whatever the cwd: descriptors 0, 1 and 2 are inherited and 3 is "/", the
  * one preopened directory.
@@ -43,9 +43,12 @@ struct kwprog_args {
 	uint32_t argc, argv_len, envc, env_len, cwd, reserved[3];
 	char strings[];
 };
+struct kwprog_run {
+	uint32_t id, flags, event, reserved[5];
+};
 #define KWPROG_SCRATCH_MIN 65536
 #define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)
-#define KWPROG_IOC_RUN _IOW(0xBC, 0x01, uint32_t)
+#define KWPROG_IOC_RUN _IOWR(0xBC, 0x01, struct kwprog_run)
 
 #define PREOPEN 3
 /* Out of the way of the program's descriptors. */
@@ -126,6 +129,6 @@ int main(int argc, char **argv, char **envp)
 		if (root != PREOPEN)
 			close(root);
 	}
-	ioctl(dev, KWPROG_IOC_RUN, &load.id);
+	ioctl(dev, KWPROG_IOC_RUN, &(struct kwprog_run){ .id = load.id });
 	die(argv[0]);
 }
