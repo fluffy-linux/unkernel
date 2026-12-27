@@ -2608,10 +2608,13 @@ struct kwprog_run {
  * Become the program (the top): returns only when that cannot be, with
  * errno, and then nothing has changed. argv is the program's; mod_fd is open
  * and preopen() ran. serve: the program runs in a worker of the host's, and
- * this process does its calls, in the kernel; ESTALE: the host lost it.
+ * this process does its calls, in the kernel. ESTALE: this machine was
+ * restored from a snapshot, whose worker is gone, or the host lost it
+ * otherwise. ENOENT: restored before the program did anything, so once more.
  */
 static void direct(char **argv, char **env, int serve)
 {
+	static int restored;
 	struct kwprog_load load = { .fd = mod_fd, .flags = serve ? KWPROG_LOAD_SERVE : 0 };
 	struct kwprog_args head = { 0 }, *a;
 	size_t argv_len = 0, env_len = 0, need;
@@ -2651,12 +2654,16 @@ static void direct(char **argv, char **env, int serve)
 		ioctl(dev, KWPROG_IOC_RUN, &load.id);
 	e = errno;
 	if (serve && e == ESTALE) {
-		/* It ran, and dev is closed. */
-		fprintf(stderr, "kwwasi: lost the connection to the host\n");
-		exit(126);
+		/* It ran, and dev is closed. The same words as for one that ran through kwwasi. */
+		lost(ECONNRESET);
 	}
 	keep_open(0);
 	munmap(a, load.window_len);
+	if (serve && e == ENOENT && restored++ < 8) {
+		close(dev);
+		direct(argv, env, serve);
+		return;
+	}
 	errno = e;
 out:
 	e = errno;

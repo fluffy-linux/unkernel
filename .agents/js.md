@@ -1381,6 +1381,8 @@ parts that are easy to get wrong.
   worker's alone; without `process.threadCpuUsage()` both have the time
   since the start). A worker that dies ends its program as a trap does, with 134:
   `ProgServer` then makes the last calls (`KW_PROG_DIED`, kwprog.c).
+  A snapshot can be taken meanwhile, unlike with one on its task's stack; in a
+  machine restored from it the program ends with 126, as one of kwwasi's.
   Beside a process that computes, a call waits for the end of that one's
   slice, where the kernel reads its clock.
 - No JavaScript frame may lie between the kernel and the program, or JSPI
