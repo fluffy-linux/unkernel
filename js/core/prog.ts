@@ -133,6 +133,34 @@ export const variable = (value: "i32" | "i64") => new WebAssembly.Global({ value
 /** The most pages that one program's memory can have. (Not all 65536: so every size in bytes is a number of 32 bits.) */
 export const most = (programMiB = 4096): number => Math.min(programMiB * 16, 65535);
 
+/** A number as WebAssembly writes it, and where it ends. */
+function leb(bytes: Uint8Array, at: number): [n: number, at: number] {
+	let n = 0;
+	for (let shift = 0, b = 128; b & 128; shift += 7) {
+		b = bytes[at++]!;
+		n += (b & 127) * 2 ** shift;
+	}
+	return [n, at];
+}
+
+/** A module's sections: which one it is, where it begins, where its content does, and where it ends. */
+function* sections(bytes: Uint8Array): Generator<[id: number, from: number, at: number, end: number]> {
+	for (let from = 8, end; from < bytes.length; from = end) {
+		const [size, at] = leb(bytes, from + 1);
+		yield [bytes[from]!, from, at, (end = at + size)];
+	}
+}
+
+/**
+ * A program's module. One with a start function (section 8) is refused: the
+ * engine calls that while it makes an instance, which is in the middle of a
+ * call of the kernel's to this host, and no program can sleep there.
+ */
+export function compile(bytes: Uint8Array): WebAssembly.Module {
+	for (const [id] of sections(bytes)) if (id === 8) throw new Error("it has a start function");
+	return new WebAssembly.Module(bytes as BufferSource);
+}
+
 /** The two modules in `pieces`. */
 function load(pieces: Uint8Array[]): File {
 	const bytes = new Uint8Array(pieces.reduce((n, piece) => n + piece.length, 0));
@@ -141,22 +169,10 @@ function load(pieces: Uint8Array[]): File {
 		bytes.set(piece, at);
 		at += piece.length;
 	}
-	// The sections: a number and a length each; the last one's name.
-	const number = () => {
-		let n = 0;
-		for (let shift = 0, b = 128; b & 128; shift += 7) {
-			b = bytes[at++]!;
-			n += (b & 127) * 2 ** shift;
-		}
-		return n;
-	};
-	for (at = 8; at < bytes.length; ) {
-		const from = at, custom = bytes[at++] === 0, size = number(), end = at + size;
-		if (custom && end === bytes.length) {
-			const length = number(), name = new TextDecoder().decode(bytes.subarray(at, at + length));
-			if (name === "resume") return { module: new WebAssembly.Module(bytes.subarray(0, from)), second: bytes.slice(at + length) };
-		}
-		at = end;
+	for (const [id, from, at, end] of sections(bytes)) {
+		if (id !== 0 || end !== bytes.length) continue;
+		const [length, name] = leb(bytes, at), second = name + length;
+		if (new TextDecoder().decode(bytes.subarray(name, second)) === "resume") return { module: compile(bytes.subarray(0, from)), second: bytes.slice(second) };
 	}
 	throw new Error("it has no section \"resume\" at its end: it cannot leave its stack");
 }
@@ -499,7 +515,7 @@ export class ProgHost {
 			if (!part) break;
 			if (!part.ready) {
 				part.ready = true;
-				part.file.resume ??= new WebAssembly.Module(part.file.second);
+				part.file.resume ??= compile(part.file.second);
 				new WebAssembly.Instance(part.file.resume, { env: part.imports, program: part.exports } as WebAssembly.Imports);
 			}
 			if ((number & 65535) === 0 && place < part.base + 2) break;

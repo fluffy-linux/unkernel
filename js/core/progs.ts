@@ -23,7 +23,7 @@
 // No function of this file is ever between a program and the kernel: JSPI
 // cannot suspend a stack with a JavaScript frame on it.
 
-import { SIGABRT, SIGILL, SIGNALS, constant, most, own, variable, words } from "./prog.ts";
+import { SIGABRT, SIGILL, SIGNALS, compile, constant, most, own, variable, words } from "./prog.ts";
 import { collect, collectNow, thread } from "./prog-clock.ts";
 import { progPagesWasm } from "./prog-shim.ts";
 import { progsEnterWasm, progsMemoryWasm, progsShimWasm } from "./progs-shim.ts";
@@ -334,7 +334,7 @@ export class ProgsHost {
 				return BigInt(kept.second);
 			},
 			wasm_prog_compile: (n: number, second: bigint): number => answer(() => {
-				const bytes = this.#whole(n, ArrayBuffer), module = new WebAssembly.Module(bytes), name = this.#names.get(n);
+				const bytes = this.#whole(n, ArrayBuffer), module = compile(bytes), name = this.#names.get(n);
 				this.#names.delete(n);
 				this.#file(n).module = module;
 				this.#make(`file ${n}`, { file: n, module });
@@ -522,7 +522,7 @@ export class ProgsHost {
 				if (!f.second && !f.resume) return part.file;
 				part.ready = true;
 				if (!f.resume) {
-					const resume = new WebAssembly.Module(f.second!.slice());
+					const resume = compile(f.second!.slice());
 					this.#resumes(part.file, resume);
 					this.#make(`resume ${part.file}`, { file: part.file, resume });
 				}

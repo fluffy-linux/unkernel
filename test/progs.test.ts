@@ -47,6 +47,10 @@ const PRELUDE = `
     (call $syscall (i64.const 222) (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4) (i64.const 0)))
   (func $instance (param i64 i64 i64) (result i64)
     (call $syscall (i64.const 1000) (local.get 0) (local.get 1) (local.get 2) (i64.const 0) (i64.const 0) (i64.const 0)))
+  (func $sleep ;; for 1 ms
+    (i64.store (i32.const 0x2000) (i64.const 0))
+    (i64.store (i32.const 0x2008) (i64.const 1000000))
+    (drop (call $syscall (i64.const 101) (i64.const 0x2000) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
   (func $say (param i64 i64)
     (drop (call $write (i64.const 1) (local.get 0) (local.get 1))))
   ;; To copy a program, and to end it, the kernel wants it to have left its stack: so whoever calls these has to return at once.
@@ -68,8 +72,8 @@ const PRELUDE = `
 const leb = (n: number, size: number) => Array.from({ length: size }, (_, i) => ((n >>> (7 * i)) & 127) | (i < size - 1 ? 128 : 0));
 const custom = (name: string, content: Uint8Array) => Buffer.concat([Buffer.from([0, ...leb(1 + name.length + content.length, 5), name.length]), Buffer.from(name), content]);
 
-/** test/progs/NAME.wat as a file for the kernel: an ELF file in the first section, with everything but the code; the module; and last "resume", a second module, which none of these programs needs. */
-function program(name: string, dir: string): Buffer {
+/** The module of test/progs/NAME.wat; and its texts, one behind the other, which are to be at $data. */
+function assemble(name: string, dir: string): [module: Buffer, texts: Buffer] {
 	const texts: Buffer[] = [];
 	let size = 0;
 	const wat = readFileSync(path.join(root, `test/progs/${name}.wat`), "utf8").replace("@prelude@", () => PRELUDE).replace(/\(@text@ "(.*?)"\)/g, (_, s: string) => {
@@ -82,6 +86,12 @@ function program(name: string, dir: string): Buffer {
 	writeFileSync(from, wat);
 	const as = spawnSync(wasmAs, [from, "--enable-threads", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-reference-types", "-o", to], { encoding: "utf8" });
 	assert.equal(as.status, 0, `${name}.wat: ${as.error ?? as.stderr}`);
+	return [readFileSync(to), Buffer.concat(texts)];
+}
+
+/** A program as a file for the kernel: an ELF file in the first section, with everything but the code; the module; and last "resume", a second module, which only a program needs that goes on after it has left its stack. */
+function program(name: string, dir: string, resume: Buffer = Buffer.from("\0asm\x01\0\0\0", "latin1")): Buffer {
+	const [module, texts] = assemble(name, dir), size = texts.length;
 	const segments: [type: number, address: bigint, file: number, memory: number][] = [[1, 0n, size, size], [1, 2n ** 32n, 0, 16], [0x6474e551, 0n, 0, 65536]];
 	const elf = Buffer.alloc(64 + 56 * segments.length);
 	elf.write("\x7fELF\x02\x01\x01", "latin1");
@@ -101,8 +111,7 @@ function program(name: string, dir: string): Buffer {
 		elf.writeBigUInt64LE(BigInt(file), at + 32);
 		elf.writeBigUInt64LE(BigInt(memory), at + 40);
 	});
-	const module = readFileSync(to), magic = module.subarray(0, 8);
-	return Buffer.concat([magic, custom("linux.elf", Buffer.concat([elf, ...texts])), module.subarray(8), custom("resume", magic)]);
+	return Buffer.concat([module.subarray(0, 8), custom("linux.elf", Buffer.concat([elf, texts])), module.subarray(8), custom("resume", resume)]);
 }
 
 /** An initramfs (cpio, newc). */
@@ -127,7 +136,8 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		initrd = cpio([
 			["dev", 0o40755], ["dev/console", 0o20600, undefined, [5, 1]], ["tmp", 0o41777], ["home", 0o40755],
 			["run", 0o100755, readFileSync(path.join(dir, "run"))], ...["thief", "forks"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
-			...["plugins", "limit", "past"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
+			...["plugins", "limit", "past", "start"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
+			["late", 0o100755, program("late", dir, assemble("late.resume", dir)[0])],
 		]);
 	});
 	after(() => rmSync(dir, { recursive: true, force: true }));
@@ -171,5 +181,15 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	test("a program that is at its limit is told so, and the machine goes on", async () => {
 		const [said] = await run(["1000 /limit", "0 /plugins"], { programMiB: 64 });
 		assert.match(said!, /^ENOMEM \([23]\)$/);
+	});
+
+	test("a module with a start function is no program, and no plug-in", async () => {
+		assert.deepEqual(await run(["1000 /start", "1000 /plugins /start", "0 /plugins"]), [" (98)", "no such plug-in (1)", "its own function (0)"]);
+	});
+
+	test("nor does a program's second module get to run one", async () => {
+		const [said, next] = await run(["1000 /late", "0 /plugins"]);
+		assert.match(said!, /^ \(signal \d+\)$/);
+		assert.equal(next, "its own function (0)");
 	});
 });
