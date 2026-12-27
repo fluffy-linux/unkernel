@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (C) 2026 Pooya Parsa <pooya@pi0.io> */
 /*
- * Processes, signals, pipes and dup for a wasm32-wasi program (import module
+ * Processes, signals, pipes, dup and exec for a wasm32-wasi program (import module
  * "posix_proc_v0"): what POSIX has and WASI preview 1 lacks. This file is the
  * module's specification. It needs nothing from the host but what POSIX says,
  * so that any WASI runtime could provide it; unkernel's serveWasiPrograms()
@@ -46,6 +46,34 @@ PP_IMPORT("start_info") int32_t pp_start_info(struct pp_start_info *, uint32_t s
  * not written (it may be NULL then).
  */
 PP_IMPORT("start_cwd") int32_t pp_start_cwd(char *buf, uint32_t len, uint32_t *size);
+/*
+ * Its supplementary groups now, in no order; whether its gid is one of them
+ * is the host's. `count` gets how many there are, also with ERANGE: more than
+ * `n`, and `buf` was not written (it may be NULL then, and when there are none).
+ */
+PP_IMPORT("getgroups") int32_t pp_getgroups(uint32_t *buf, uint32_t n, uint32_t *count);
+/*
+ * The system that it runs on, as uname(): `machine` is what the system's own
+ * programs are built for, not wasm. Each ends with a NUL, cut to fit; what
+ * follows that is 0.
+ */
+struct pp_utsname {
+	char sysname[256], nodename[256], release[256], version[256], machine[256];
+};
+_Static_assert(sizeof(struct pp_utsname) == 1280, "layout");
+PP_IMPORT("uname") int32_t pp_uname(struct pp_utsname *);
+
+/*
+ * Sessions and process groups, of this program or its children: as POSIX's
+ * functions, a `pid` of 0 is this program, and a `pgid` of 0 is the process's
+ * own pid. EPERM for a new session when this program leads a process group;
+ * EACCES for the group of a child, which runs its program once pp_spawn()
+ * returned: use PP_SPAWN_SETPGROUP.
+ */
+PP_IMPORT("setsid") int32_t pp_setsid(int32_t *sid);
+PP_IMPORT("setpgid") int32_t pp_setpgid(int32_t pid, int32_t pgid);
+PP_IMPORT("getpgid") int32_t pp_getpgid(int32_t pid, int32_t *pgid);
+PP_IMPORT("getsid") int32_t pp_getsid(int32_t pid, int32_t *sid);
 
 /*
  * A new process, as posix_spawn() starts one: its pid, or why it could not
@@ -69,6 +97,12 @@ enum {
 	PP_SPAWN_SETUID = 8,     /* `uid` */
 	PP_SPAWN_SETGID = 16,    /* `gid` */
 	PP_SPAWN_SETGROUPS = 32, /* `groups` */
+	/*
+	 * As PP_SPAWN_SEARCH, but in the $PATH of `envp`, as an execvp() in the
+	 * new process with that environment would; in this program's if `envp` is
+	 * NULL or has none. With both flags, this one counts.
+	 */
+	PP_SPAWN_SEARCH_ENV = 64,
 };
 enum {
 	PP_DUP2 = 1,  /* descriptor `arg` at `fd` */
@@ -99,6 +133,23 @@ struct pp_spawn {
 _Static_assert(sizeof(struct pp_action) == 20 && sizeof(struct pp_spawn) == 64, "layout");
 _Static_assert(__builtin_offsetof(struct pp_spawn, sigmask) == 32 && __builtin_offsetof(struct pp_spawn, uid) == 48, "layout");
 PP_IMPORT("spawn") int32_t pp_spawn(const struct pp_spawn *, int32_t *pid);
+
+/*
+ * Runs `path` in this program's place, as execve(): it returns only when that
+ * failed, with why (ENOENT, EACCES, E2BIG ...), and then nothing has changed.
+ * `flags`: 0, PP_SPAWN_SEARCH or PP_SPAWN_SEARCH_ENV; `argv`, `envp` and `cwd`
+ * as in struct pp_spawn, a relative `path` from `cwd` too.
+ *
+ * The new program is the same process: its pid, parent, children, process
+ * group, session, user and groups, and its exit status is what the parent
+ * gets. It has the descriptors that a child has without actions (above): to
+ * pass on another, put it at 0, 1 or 2. Signals that this program ignores
+ * stay ignored, those it catches get their default (one not taken yet is
+ * lost), and those that were blocked when it started are blocked. All its
+ * threads end, whichever calls this. Nothing else runs in it first: flush
+ * stdio's buffers before.
+ */
+PP_IMPORT("exec") int32_t pp_exec(const char *path, const char *const *argv, const char *const *envp, const char *cwd, uint32_t flags);
 
 /*
  * Waits for a child that ended, and forgets it: as waitpid(), `pid` is that

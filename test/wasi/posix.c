@@ -480,6 +480,196 @@ static int do_ids(int root)
 	return done("ids");
 }
 
+/* This program's own session and process group. It must not lead a group at its start. */
+static int do_session(void)
+{
+	const char *nap[] = { "sleep", "30", 0 };
+	int32_t group = -1, sid = -1, v = -1;
+
+	want("its group", pp_getpgid(0, &group), 0);
+	want("by its pid", pp_getpgid(info.pid, &v), 0);
+	want("the same", v, group);
+	want("its session", pp_getsid(0, &sid), 0);
+	want("both another process's", group > 0 && group != (int)info.pid && sid != (int)info.pid, 1);
+	want("the parent's session", pp_getsid(info.ppid, &v), 0);
+	want("the same", v, sid);
+	int pid = start(nap, (struct pp_spawn){ 0 });
+	want("a child's group", pp_getpgid(pid, &v), 0);
+	want("inherited", v, group);
+	want("a child that runs its program", pp_setpgid(pid, 0), EACCES);
+	want("kill", pp_kill(pid, SIGKILL), 0);
+	want("the child", reap(pid), 1000 + SIGKILL);
+	want("a group of its own", pp_setpgid(0, 0), 0);
+	want("it", pp_getpgid(0, &v), 0);
+	want("is its pid", v, info.pid);
+	want("a session for a group's leader", pp_setsid(&v), EPERM);
+	want("back to the first", pp_setpgid(info.pid, group), 0);
+	want("a negative group", pp_setpgid(0, -1), EINVAL);
+	want("no such process", pp_getpgid(pid, &v), ESRCH);
+	want("nor its session", pp_getsid(pid, &v), ESRCH);
+	want("nor can it be moved", pp_setpgid(pid, 0), ESRCH);
+	// Not done for a bad pointer: the next one still can.
+	want("a NULL setsid", pp_setsid((int32_t *)0), EFAULT);
+	want("a session", pp_setsid(&v), 0);
+	want("is its pid", v, info.pid);
+	want("getsid", pp_getsid(0, &v), 0);
+	want("is its pid", v, info.pid);
+	want("getpgid", pp_getpgid(0, &v), 0);
+	want("is its pid", v, info.pid);
+	return done("session");
+}
+
+/* Has the supplementary groups in argv, in any order. */
+static int do_groups(int n, char **ids)
+{
+	uint32_t got[8], count = 99;
+	const uint32_t none = 0xdeadbeef;
+
+	for (int i = 0; i < 8; i++)
+		got[i] = none;
+	if (n) {
+		want("no room", pp_getgroups(0, 0, &count), ERANGE);
+		want("how many", count, n);
+		count = 99;
+		want("too little room", pp_getgroups(got, n - 1, &count), ERANGE);
+		want("how many", count, n);
+		want("not written", got[0], none);
+		want("outside the memory", pp_getgroups((uint32_t *)0xfffffffcu, 8, &count), EFAULT);
+	}
+	count = 99;
+	want("getgroups", pp_getgroups(n ? got : 0, n, &count), 0);
+	want("how many", count, n);
+	want("more room", pp_getgroups(got, ~0u, &count), 0);
+	want("how many", count, n);
+	want("no more written", got[n], none);
+	for (int i = 0; i < n; i++) {
+		int found = 0;
+		for (int j = 0; j < n; j++)
+			found += got[j] == (uint32_t)atoi(ids[i]);
+		want(ids[i], found, 1);
+	}
+	want("no count", pp_getgroups(got, 8, (uint32_t *)0), EFAULT);
+	return done("groups");
+}
+
+static int do_uname(void)
+{
+	static struct pp_utsname u;
+
+	memset(&u, 0xff, sizeof(u));
+	want("a NULL uname", pp_uname((struct pp_utsname *)0), EFAULT);
+	want("uname", pp_uname(&u), 0);
+	want("0 after a field", u.sysname[255] || u.nodename[255] || u.release[255] || u.version[255] || u.machine[255], 0);
+	printf("%s %s %s %s %s\n", u.sysname, u.nodename, u.release, u.version, u.machine);
+	return fails;
+}
+
+/* The $PATH of `envp`, for spawn and exec: kw-tool is in /tmp/w/bin alone. */
+static int do_search(void)
+{
+	const char *tool[] = { "kw-tool", 0 }, *t[] = { "true", 0 };
+	const char *path[] = { "A=1", "PATH=/nope:/etc/hostname:/tmp/w/bin", 0 }, *nopath[] = { "PATHS=/nope", 0 }, *empty[] = { "PATH=/nope:", 0 }, *noexec[] = { "PATH=/etc:/nope", 0 };
+	int32_t pid;
+	struct pp_spawn sp = { .path = "kw-tool", .argv = tool, .envp = path, .flags = PP_SPAWN_SEARCH };
+
+	want("this program's $PATH", pp_spawn(&sp, &pid), ENOENT);
+	want("the child's", run(tool, (struct pp_spawn){ .envp = path, .flags = PP_SPAWN_SEARCH_ENV }, -1), 9);
+	sp.flags = PP_SPAWN_SEARCH_ENV;
+	want("that flag alone", pp_spawn(&sp, &pid), 0);
+	want("it ran", reap(pid), 9);
+	sp.path = "/kw-tool";
+	want("a path with a slash", pp_spawn(&sp, &pid), ENOENT);
+	want("not in the child's", run(t, (struct pp_spawn){ .envp = path, .flags = PP_SPAWN_SEARCH_ENV }, -1), -ENOENT);
+	want("none there: this program's", run(t, (struct pp_spawn){ .envp = nopath, .flags = PP_SPAWN_SEARCH_ENV }, -1), 0);
+	want("no envp: this program's", run(t, (struct pp_spawn){ .flags = PP_SPAWN_SEARCH_ENV }, -1), 0);
+	want("an empty element: the cwd", run(tool, (struct pp_spawn){ .envp = empty, .cwd = "/tmp/w/bin", .flags = PP_SPAWN_SEARCH_ENV }, -1), 9);
+	const char *host[] = { "hostname", 0 };
+	want("one that may not run", run(host, (struct pp_spawn){ .envp = noexec, .flags = PP_SPAWN_SEARCH_ENV }, -1), -EACCES);
+	want("and with a uid", run(tool, (struct pp_spawn){ .envp = path, .flags = PP_SPAWN_SEARCH_ENV | PP_SPAWN_SETUID, .uid = 65534 }, -1), 9);
+	// Last: the exec.
+	want("exec, this program's", pp_exec("kw-tool", tool, path, 0, PP_SPAWN_SEARCH), ENOENT);
+	want("exec, without a flag", pp_exec("kw-tool", tool, path, 0, 0), ENOENT);
+	if (done("search"))
+		return 1;
+	fflush(stdout);
+	return pp_exec("kw-tool", tool, path, 0, PP_SPAWN_SEARCH_ENV);
+}
+
+/* Execs that fail, and the program goes on as it was. */
+static int do_noexec(void)
+{
+	const char *t[] = { "true", 0 }, *pwd[] = { "pwd", 0 }, *const *beyond = (const char *const *)0x7ffffff0;
+	static char big[1 << 20];
+
+	want("no such program", pp_exec("/nope", t, 0, 0, 0), ENOENT);
+	want("nor in $PATH", pp_exec("no-such-program", t, 0, 0, PP_SPAWN_SEARCH), ENOENT);
+	want("not a program", pp_exec("/etc/hostname", t, 0, 0, 0), EACCES);
+	want("a directory", pp_exec("/etc", t, 0, 0, 0), EACCES);
+	want("no such cwd", pp_exec("true", t, 0, "/nope", PP_SPAWN_SEARCH), ENOENT);
+	want("nor in the cwd", pp_exec("./nope", t, 0, "/etc", 0), ENOENT);
+	want("the cwd is what it was", run(pwd, (struct pp_spawn){ 0 }, -1), 0);
+	want("a flag that is none", pp_exec("true", t, 0, 0, PP_SPAWN_SETSID), EINVAL);
+	want("a NULL path", pp_exec(0, t, 0, 0, 0), EFAULT);
+	want("an argv outside the memory", pp_exec("true", beyond, 0, 0, PP_SPAWN_SEARCH), EFAULT);
+	want("an envp outside the memory", pp_exec("true", t, beyond, 0, PP_SPAWN_SEARCH), EFAULT);
+	want("a cwd outside the memory", pp_exec("true", t, 0, (const char *)beyond, PP_SPAWN_SEARCH), EFAULT);
+	memset(big, 'x', sizeof(big) - 1);
+	t[0] = big;
+	want("arguments of 1 MiB", pp_exec("true", t, 0, 0, PP_SPAWN_SEARCH), E2BIG);
+	// Its signals, descriptors and children are as before.
+	int32_t p[2];
+	char c = 0;
+	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH), 0);
+	want("pipe", pp_pipe(p), 0);
+	want("again", pp_exec("/nope", t + 1, 0, 0, 0), ENOENT);
+	want("kill itself", pp_kill(info.pid, SIGUSR1), 0);
+	want("caught", await_any(), PP_SIGBIT(SIGUSR1));
+	want("the pipe", write(p[1], "x", 1) == 1 && read(p[0], &c, 1) == 1 && c == 'x', 1);
+	want("a child", run((const char *[]){ "sh", "-c", "exit 4", 0 }, (struct pp_spawn){ 0 }, -1), 4);
+	return done("noexec");
+}
+
+/* Becomes argv ($PATH, or `cwd`), with things of its own that the new program must not have. */
+static int do_exec(char **argv, const char *cwd)
+{
+	int32_t p[2], fd = open("/etc/hostname", O_RDONLY), in[2];
+
+	want("a file", fd > 3, 1);
+	want("pipe", pp_pipe(p), 0);
+	want("dup2", pp_dup2(p[1], 30), 0);
+	// Its stdin, put there.
+	want("pipe", pp_pipe(in), 0);
+	want("write", write(in[1], "by exec\n", 8), 8);
+	want("dup2", pp_dup2(in[0], 0), 0);
+	want("signals", pp_sigaction(SIGUSR1, PP_SIG_CATCH) | pp_sigaction(SIGCHLD, PP_SIG_CATCH) | pp_sigaction(SIGUSR2, PP_SIG_IGN), 0);
+	if (fails)
+		return 99;
+	printf("pid %u\n", info.pid);
+	fflush(stdout);
+	want("exec", pp_exec(argv[0], (const char *const *)argv, 0, cwd, PP_SPAWN_SEARCH), 0);
+	return 99;
+}
+
+/* What another process sees of a program that execs: its parent waits for the pid it started. */
+static int do_execchild(void)
+{
+	const char *self[] = { "/root/work/posix.wasm", "exec", "/root/work/hello.wasm", "one", 0 };
+	const char *grep[] = { "/root/work/posix.wasm", "exec", "grep", "SigBlk", "/proc/self/status", 0 };
+
+	want("the new program's exit code", run(self, (struct pp_spawn){ 0 }, -1), 42);
+	want("blocked signals", run(grep, (struct pp_spawn){ .sigmask = PP_SIGBIT(SIGCHLD) | PP_SIGBIT(SIGUSR1) }, -1), 0);
+	// A child of its own stays one: another run of this program waits for it.
+	int pid = start((const char *[]){ "sh", "-c", "sleep 0.3; exit 6", 0 }, (struct pp_spawn){ 0 });
+	char num[16], me[16];
+	snprintf(num, sizeof(num), "%d", pid);
+	snprintf(me, sizeof(me), "%u", info.pid);
+	const char *again[] = { "/root/work/posix.wasm", "execed", me, num, 0 };
+	if (fails)
+		return 1;
+	fflush(stdout);
+	return pp_exec(again[0], again, 0, 0, 0);
+}
+
 /* Pointers and flags that do not fit: each an error, before anything was done, and the program goes on. */
 static int do_refused(void)
 {
@@ -520,7 +710,7 @@ static int do_refused(void)
 	sp.argv = beyond;
 	want("an argv outside the memory", pp_spawn(&sp, &v), EFAULT);
 	sp.argv = t;
-	sp.flags = 64;
+	sp.flags = 128;
 	want("a flag that is none", pp_spawn(&sp, &v), EINVAL);
 	sp.flags = PP_SPAWN_SEARCH;
 	struct pp_action open = { .op = PP_OPEN, .fd = 5, .arg = PP_READ };
@@ -589,6 +779,37 @@ int main(int argc, char **argv)
 		return do_ids(!strcmp(argv[2], "root"));
 	if (!strcmp(mode, "refused"))
 		return do_refused();
+	if (!strcmp(mode, "session"))
+		return do_session();
+	if (!strcmp(mode, "groups"))
+		return do_groups(argc - 2, argv + 2);
+	if (!strcmp(mode, "setgroups")) {
+		const char *self[] = { "/tmp/w/posix.wasm", "groups", "100", "200", "70000", 0 };
+		const uint32_t groups[] = { 100, 200, 70000 };
+		struct pp_spawn sp = { .flags = PP_SPAWN_SETGROUPS, .groups = groups, .n_groups = 3 };
+		want("three groups", run(self, sp, -1), 0);
+		self[2] = 0;
+		sp.n_groups = 0;
+		want("no groups", run(self, sp, -1), 0);
+		return done(mode);
+	}
+	if (!strcmp(mode, "uname"))
+		return do_uname();
+	if (!strcmp(mode, "search"))
+		return do_search();
+	if (!strcmp(mode, "noexec"))
+		return do_noexec();
+	if (!strcmp(mode, "exec"))
+		return do_exec(argv + 2, 0);
+	if (!strcmp(mode, "execin"))
+		return do_exec(argv + 3, argv[2]);
+	if (!strcmp(mode, "execchild"))
+		return do_execchild();
+	if (!strcmp(mode, "execed")) {
+		want("the same pid", info.pid, atoi(argv[2]));
+		want("the child of the program before", reap(atoi(argv[3])), 6);
+		return done("execchild");
+	}
 	if (!strcmp(mode, "waitany")) {
 		// Blocks until killed: its child outlives it.
 		start((const char *[]){ "sleep", "5", 0 }, (struct pp_spawn){ 0 });

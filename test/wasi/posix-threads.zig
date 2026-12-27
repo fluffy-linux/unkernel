@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The process module in a wasi-threads program: a thread blocked in wait()
-// holds up no other, and a signal is seen while threads run (it interrupts
-// the program's own thread only). Built as threads.zig.
+// holds up no other, a signal is seen while threads run (it interrupts
+// the program's own thread only), and a thread's exec replaces them all. Built as threads.zig.
 const std = @import("std");
 
 pub const panic = std.debug.no_panic;
@@ -27,6 +27,7 @@ const Status = extern struct { pid: i32 = -1, state: u32 = 0, value: u32 = 0 };
 const posix = struct {
     extern "posix_proc_v0" fn start_info(info: *[6]u32, size: u32, known: *u32) i32;
     extern "posix_proc_v0" fn spawn(sp: *const Spawn, pid: *i32) i32;
+    extern "posix_proc_v0" fn exec(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: u32, cwd: u32, flags: u32) i32;
     extern "posix_proc_v0" fn wait(pid: i32, flags: u32, status: *Status) i32;
     extern "posix_proc_v0" fn kill(pid: i32, sig: u32) i32;
     extern "posix_proc_v0" fn sigaction(sig: u32, how: u32) i32;
@@ -72,6 +73,16 @@ fn watcher() void {
     if (poll(sub) == .SUCCESS) taken.store(@truncate(take(1 << (usr1 - 1))), .release);
 }
 
+var pid_text: [16]u8 = undefined;
+
+/// Another program from a thread, while the main one waits: in the process's place, with its pid.
+fn execer() void {
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "[ $$ = $0 ] && echo posix threads ok; exit 3", @ptrCast(&pid_text) };
+    if (posix.exec("/nope", &argv, 0, 0, 0) != 44) return write("exec of no program\n");
+    _ = posix.exec("sh", &argv, 0, 0, 1);
+    write("exec failed\n");
+}
+
 /// Page-aligned, as std.Thread needs (threads.zig).
 var stacks: [256 << 10]u8 align(64 << 10) = undefined;
 
@@ -96,5 +107,17 @@ pub fn main() void {
     if (posix.kill(@intCast(info[0]), usr1) != 0) return write("kill failed\n");
     w.join();
     if (taken.load(.acquire) != 1 << (usr1 - 1)) return write("the thread did not see SIGUSR1\n");
-    write(if (reaped.load(.acquire) == 1) "posix threads ok\n" else "wait failed\n");
+    if (reaped.load(.acquire) != 1) return write("wait failed\n");
+    // The pid in decimal, with a NUL after it.
+    var rest = info[0];
+    var digits: usize = 1;
+    while (rest >= 10) : (rest /= 10) digits += 1;
+    rest = info[0];
+    pid_text[digits] = 0;
+    while (digits > 0) : (rest /= 10) {
+        digits -= 1;
+        pid_text[digits] = @intCast('0' + rest % 10);
+    }
+    const x = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, execer, .{}) catch return write("no third thread\n");
+    x.join();
 }

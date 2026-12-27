@@ -114,6 +114,8 @@ const R_SIGACTION = 47;
 const R_SIGTAKE = 48;
 const R_SIGFD = 49;
 const R_HAS_SYSCALL = 50;
+/** @internal Answered only when it failed: the owner takes the connection's end as its success. */
+export const R_EXEC = 51;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -149,14 +151,15 @@ export const LINUX_MODULE = "unkernel_linux_v0";
  * be served beside it; `v0` may still change without another name.
  */
 export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
-	[POSIX_MODULE, ["start_info", "start_cwd", "spawn", "wait", "kill", "sigaction", "sigtake", "sigfd", "pipe", "dup", "dup2"]],
+	[POSIX_MODULE, ["start_info", "start_cwd", "getgroups", "uname", "setsid", "setpgid", "getpgid", "getsid", "spawn", "exec", "wait", "kill", "sigaction", "sigtake", "sigfd", "pipe", "dup", "dup2"]],
 	[POSIX_FS_MODULE, ["stat", "fstat", "chmod", "fchmod", "chown", "fchown", "access", "umask", "statvfs", "fstatvfs", "mkfifo"]],
 	[LINUX_MODULE, ["syscall", "sendmsg", "recvmsg", "has_syscall"]],
 ]);
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
 const LINUX_MAX = 1 << 20;
 /** arm64's numbers of the system calls that this side makes or looks at. */
-const SYS_dup3 = 24, SYS_fcntl = 25, SYS_close = 57, SYS_pipe2 = 59, SYS_kill = 129, SYS_sendmsg = 211, SYS_recvmsg = 212, SYS_wait4 = 260;
+const SYS_dup3 = 24, SYS_fcntl = 25, SYS_close = 57, SYS_pipe2 = 59, SYS_kill = 129, SYS_setpgid = 154, SYS_getpgid = 155, SYS_getsid = 156,
+	SYS_setsid = 157, SYS_getgroups = 158, SYS_uname = 160, SYS_sendmsg = 211, SYS_recvmsg = 212, SYS_wait4 = 260;
 const F_DUPFD_CLOEXEC = 1030;
 /** ... and those of the file module. */
 const SYS_mknodat = 33, SYS_statfs = 43, SYS_fstatfs = 44, SYS_fchmod = 52, SYS_fchmodat = 53, SYS_fchownat = 54, SYS_fchown = 55, SYS_openat = 56,
@@ -168,12 +171,17 @@ const IMM = 0, IN = 1, OUT = 2;
 /** The most iovecs one message has (Linux's UIO_MAXIOV), and the size of its longest name (struct sockaddr_storage). */
 const IOV_MAX = 1024, NAME_MAX = 128;
 /**
- * struct pp_spawn's flags, which are R_SPAWN_PROC's too: all of them, those
- * that give the process a uid, gid or groups, and the groups; one that only
- * R_SPAWN_PROC has (no `envp`: kwwasi's own environment); the most groups
- * (kwwasi.c SP_*, GROUPS_MAX).
+ * struct pp_spawn's flags, which are R_SPAWN_PROC's too but for
+ * SPAWN_SEARCH_ENV (wireFlags()): all of them, the two that look for the
+ * program (exec's), those that give the process a uid, gid or groups, and the
+ * groups; two of R_SPAWN_PROC's and R_EXEC's own (no `envp`: kwwasi's own
+ * environment; SPAWN_SEARCH_ENV); the most groups (kwwasi.c SP_*, GROUPS_MAX).
  */
-const SPAWN_FLAGS = 63, SPAWN_IDS = 8 | 16 | 32, SPAWN_GROUPS = 32, SPAWN_INHERIT_ENV = 64, GROUPS_MAX = 65536;
+const SPAWN_FLAGS = 127, SPAWN_SEARCH = 1, SPAWN_SEARCH_ENV = 64, SPAWN_ENVPATH = 128, SPAWN_IDS = 8 | 16 | 32, SPAWN_GROUPS = 32, SPAWN_INHERIT_ENV = 64, GROUPS_MAX = 65536;
+const wireFlags = (flags: number, envp: number): number =>
+	(flags & ~SPAWN_SEARCH_ENV) | (flags & SPAWN_SEARCH_ENV ? SPAWN_ENVPATH : 0) | (envp ? 0 : SPAWN_INHERIT_ENV);
+/** struct utsname's fields (Linux's, 65 bytes each) and struct pp_utsname's. */
+const UTS_FIELDS = 5, UTS_LINUX = 65, UTS_FIELD = 256;
 /** struct pp_action's op that opens a path. */
 const ACTION_OPEN = 3;
 /** Linux errno values the Linux module's functions give themselves. */
@@ -1122,8 +1130,43 @@ class Program {
 				mem[buf + cwd.length] = 0;
 				return E.SUCCESS;
 			},
+			// (u32 *buf, u32 n, u32 *count): the supplementary groups, or RANGE and how many there are
+			getgroups: (buf: number, n: number, count: number) => {
+				buf >>>= 0, count >>>= 0;
+				if (!this.#inside(count, 4)) return E.FAULT;
+				const room = Math.min(n >>> 0, GROUPS_MAX);
+				const tooFew = (r: Reply) => r.err || (u32(count, this.#u32(r)), E.RANGE);
+				return then(this.#sys(SYS_getgroups, [room, room && [OUT, room * 4]]), (r) => {
+					// Linux's answer to too few does not tell how many; one to 0 does.
+					if (r.linux === EINVAL) return then(this.#sys(SYS_getgroups, [0, 0]), tooFew);
+					if (r.err) return r.err;
+					const got = this.#u32(r);
+					if (got > room) return tooFew(r);
+					if (!this.#inside(buf, got * 4)) return E.FAULT;
+					this.#u8.set(r.data.subarray(12, 12 + got * 4), buf);
+					return u32(count, got);
+				});
+			},
+			// (struct pp_utsname *)
+			uname: (out: number) => result(out >>>= 0, UTS_FIELDS * UTS_FIELD, () => this.#sys(SYS_uname, [[OUT, 390]]), (r) => {
+				const mem = this.#u8.fill(0, out, out + UTS_FIELDS * UTS_FIELD);
+				for (let i = 0; i < UTS_FIELDS; i++) {
+					const s = r.data.subarray(12 + i * UTS_LINUX, 12 + (i + 1) * UTS_LINUX), end = s.indexOf(0);
+					mem.set(end < 0 ? s : s.subarray(0, end), out + i * UTS_FIELD);
+				}
+				return E.SUCCESS;
+			}),
+			// (i32 *sid)
+			setsid: (out: number) => result(out >>>= 0, 4, () => this.#sys(SYS_setsid, []), (r) => u32(out, this.#u32(r))),
+			// (i32 pid, i32 pgid)
+			setpgid: (pid: number, pgid: number) => then(this.#sys(SYS_setpgid, [pid, pgid]), (r) => r.err),
+			// (i32 pid, i32 *pgid), (i32 pid, i32 *sid)
+			getpgid: (pid: number, out: number) => result(out >>>= 0, 4, () => this.#sys(SYS_getpgid, [pid]), (r) => u32(out, this.#u32(r))),
+			getsid: (pid: number, out: number) => result(out >>>= 0, 4, () => this.#sys(SYS_getsid, [pid]), (r) => u32(out, this.#u32(r))),
 			// (const struct pp_spawn *, i32 *pid)
 			spawn: (ptr: number, out: number) => this.#spawn(ptr >>> 0, out >>> 0),
+			// (const char *path, const char *const *argv, *const *envp, const char *cwd, u32 flags)
+			exec: (path: number, argv: number, envp: number, cwd: number, flags: number) => this.#exec(path >>> 0, argv >>> 0, envp >>> 0, cwd >>> 0, flags),
 			// (i32 pid, u32 flags: 1 do not wait, 2 stopped, 4 continued ones too, struct pp_status *: i32 pid, u32 state, u32 value)
 			wait: (pid: number, flags: number, out: number) => flags & ~7 ? E.INVAL : result(out >>>= 0, 12,
 				() => this.#sys(SYS_wait4, [pid, [OUT, 4], (flags & 3) | (flags & 4 ? 8 : 0), 0]), (r) => {
@@ -1388,9 +1431,57 @@ class Program {
 	}
 
 	/**
+	 * What reads a spawn's or exec's strings, at most LINUX_MAX bytes of them:
+	 * `room` is what is left, `bad` the errno of the first that does not fit.
+	 */
+	#execArgs() {
+		const none = new Uint8Array(1), dv = this.#dv;
+		const a = {
+			room: LINUX_MAX,
+			bad: 0,
+			/** The C string at `p`. */
+			str: (p: number): Uint8Array => {
+				const s = a.bad ? undefined : this.#cstr(p, a.room);
+				if (s) a.room -= s.length + 4;
+				else a.bad ||= this.#inside(p, a.room) ? E.TOOBIG : E.FAULT;
+				if (a.room <= 0) a.bad ||= E.TOOBIG;
+				return s ?? none;
+			},
+			/** The one at `p`, or "" for NULL. */
+			optional: (p: number): Uint8Array => p ? a.str(p) : none,
+			/** The array of them at `p`, which ends with NULL, as u32 n and strings. */
+			vector: (req: Enc, p: number): void => {
+				const list: Uint8Array[] = [];
+				for (; p && !a.bad; p += 4) {
+					if (!this.#inside(p, 4)) a.bad = E.FAULT;
+					const s = a.bad ? 0 : dv.getUint32(p, true);
+					if (!s) break;
+					list.push(a.str(s));
+				}
+				req.u32(list.length);
+				for (const s of list) req.str(s);
+			},
+		};
+		return a;
+	}
+
+	/**
+	 * Another program in this one's place (kwwasi.c, do_exec()). There is no
+	 * reply when it runs: kwwasi's connections close, and the owner ends this
+	 * worker where it waits.
+	 */
+	#exec(path: number, argv: number, envp: number, cwd: number, flags: number): Maybe<number> {
+		if (flags & ~(SPAWN_SEARCH | SPAWN_SEARCH_ENV)) return E.INVAL;
+		const a = this.#execArgs(), req = new Enc().u32(wireFlags(flags, envp)).str(a.str(path)).str(a.optional(cwd));
+		a.vector(req, argv);
+		a.vector(req, envp);
+		return a.bad || this.#simple(R_EXEC, req);
+	}
+
+	/**
 	 * struct pp_spawn: u32 path, argv, envp (0: the program's own), cwd (0:
 	 * the same), actions, n_actions, flags (1 $PATH, 2 setsid, 4 setpgroup, 8
-	 * uid, 16 gid, 32 groups), pgroup, u64 sigmask, u64 sigdefault, u32 uid,
+	 * uid, 16 gid, 32 groups, 64 envp's $PATH), pgroup, u64 sigmask, u64 sigdefault, u32 uid,
 	 * gid, groups, n_groups; an action is u32 op, fd, arg, mode, path
 	 * (kwwasi.c, do_spawn_proc()).
 	 */
@@ -1399,50 +1490,31 @@ class Program {
 		const dv = this.#dv, u32 = (i: number) => dv.getUint32(ptr + i * 4, true);
 		const envp = u32(2), nact = u32(5), flags = u32(6);
 		if (flags & ~SPAWN_FLAGS) return E.INVAL;
-		const none = new Uint8Array(1);
-		let room = LINUX_MAX, bad = 0;
-		const str = (p: number): Uint8Array => {
-			const s = bad ? undefined : this.#cstr(p, room);
-			if (s) room -= s.length + 4;
-			else bad ||= this.#inside(p, room) ? E.TOOBIG : E.FAULT;
-			if (room <= 0) bad ||= E.TOOBIG;
-			return s ?? none;
-		};
-		const vector = (req: Enc, p: number) => {
-			const list: Uint8Array[] = [];
-			for (; p && !bad; p += 4) {
-				if (!this.#inside(p, 4)) bad = E.FAULT;
-				const s = bad ? 0 : dv.getUint32(p, true);
-				if (!s) break;
-				list.push(str(s));
-			}
-			req.u32(list.length);
-			for (const s of list) req.str(s);
-		};
-		const req = new Enc().u32(flags | (envp ? 0 : SPAWN_INHERIT_ENV)).u32(u32(7)).u64(dv.getBigUint64(ptr + 32, true)).u64(dv.getBigUint64(ptr + 40, true));
-		req.str(str(u32(0))).str(u32(3) ? str(u32(3)) : none);
-		vector(req, u32(1));
-		vector(req, envp);
-		if (nact * 24 > room) bad ||= E.TOOBIG;
+		const a = this.#execArgs();
+		const req = new Enc().u32(wireFlags(flags, envp)).u32(u32(7)).u64(dv.getBigUint64(ptr + 32, true)).u64(dv.getBigUint64(ptr + 40, true));
+		req.str(a.str(u32(0))).str(a.optional(u32(3)));
+		a.vector(req, u32(1));
+		a.vector(req, envp);
+		if (nact * 24 > a.room) a.bad ||= E.TOOBIG;
 		const at = u32(4);
-		if (!bad && !this.#inside(at, nact * 20)) bad = E.FAULT;
+		if (!a.bad && !this.#inside(at, nact * 20)) a.bad = E.FAULT;
 		req.u32(nact);
-		for (let i = 0; i < nact && !bad; i++) {
-			const a = (j: number) => dv.getUint32(at + i * 20 + j * 4, true), op = a(0);
-			let arg = a(2);
+		for (let i = 0; i < nact && !a.bad; i++) {
+			const f = (j: number) => dv.getUint32(at + i * 20 + j * 4, true), op = f(0);
+			let arg = f(2);
 			if (op === ACTION_OPEN) {
 				const fl = openFlags(arg);
 				if (fl === undefined) return E.INVAL;
 				arg = fl;
 			}
-			room -= 24;
-			req.u32(op).u32(a(1)).u32(arg).u32(a(3)).str(op === ACTION_OPEN ? str(a(4)) : none);
+			a.room -= 24;
+			req.u32(op).u32(f(1)).u32(arg).u32(f(3)).str(op === ACTION_OPEN ? a.str(f(4)) : new Uint8Array(1));
 		}
-		if (bad) return bad;
+		if (a.bad) return a.bad;
 		if (flags & SPAWN_IDS) {
 			const n = flags & SPAWN_GROUPS ? u32(15) : 0;
 			if (n > GROUPS_MAX) return E.INVAL;
-			if (n * 4 > room) return E.TOOBIG;
+			if (n * 4 > a.room) return E.TOOBIG;
 			if (!this.#inside(u32(14), n * 4)) return E.FAULT;
 			req.u32(u32(12)).u32(u32(13)).u32(n);
 			for (let i = 0; i < n; i++) req.u32(dv.getUint32(u32(14) + i * 4, true));

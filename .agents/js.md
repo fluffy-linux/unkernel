@@ -1233,8 +1233,10 @@ parts that are easy to get wrong.
   - `posix_proc_v0` (`test/wasi/posix-proc.h` is its specification,
     `Program`'s `#posixCalls()` this side): `start_info` (pid, ppid, uid,
     euid, gid, egid; new fields go at the end) and `start_cwd`, as they were
-    at START, `spawn` (kwwasi's posix_spawn: argv, environment, cwd, file
-    actions, session, process group, uid, gid, groups, signal mask), `wait`,
+    at START, `getgroups`, `uname`, `setsid`, `setpgid`, `getpgid`, `getsid`,
+    `spawn` (kwwasi's posix_spawn: argv, environment, cwd, file
+    actions, session, process group, uid, gid, groups, signal mask, $PATH
+    or the new environment's), `exec` (below), `wait`,
     `kill`, `sigaction` and `sigtake` (a caught signal is a bit taken, by
     mask, at a poll point), `sigfd` (a descriptor that is readable while one
     is not taken), `pipe`, `dup` and `dup2`. The rule for it: a function
@@ -1243,9 +1245,9 @@ parts that are easy to get wrong.
     through pointers, which are checked before the request), flags and a wait
     status of its own, wasi-libc's signal numbers (its `<signal.h>`'s, which
     are arm64 Linux's too, so nothing translates them), and paths that are
-    the new process's, not a preopen's. `wait`, `kill`, `pipe`, `dup` and
-    `dup2` are R_SYSCALLs that the worker makes and whose results it turns
-    into the module's.
+    the new process's, not a preopen's. All but `spawn`, `exec` and the
+    signal calls are answered in the worker, or are R_SYSCALLs that it makes
+    and whose results it turns into the module's.
   - `posix_fs_v0` (`test/wasi/posix-fs.h` is its specification,
     `#posixFsCalls()`): `stat` and `fstat` (mode, owner, birth time), `chmod`,
     `chown`, `access`, `umask`, `statvfs`, `mkfifo`, by the same rule, all as
@@ -1281,7 +1283,13 @@ parts that are easy to get wrong.
     reports a free lock), and F_SETLKW reports no deadlock.
   - A spawned process's groups, gid and uid are set in posix_spawn's child
     right before the exec, through musl's private `__fn` of the attribute
-    (`exec_as()`): check it when the libc kwwasi is built with changes.
+    (`exec_as()`, which also does the $PATH search): check it when the libc
+    kwwasi is built with changes.
+  - `exec` (R_EXEC, `do_exec()`) is kwwasi's own execve(): there is no REPLY
+    when it succeeds, its close-on-exec connections just close, and the owner
+    (`Link.execing`) ends the program and terminates its workers as for a
+    kill, without the log line. The new program, if it is WASI too, comes as
+    a new START with the same pid. `rules[]` still refuses execve.
   - Descriptors are WASI's, number for number, in all of them; kwwasi's own are EBADF.
     `KWWASI_CWD` does not apply: descriptor 3 is "/" and paths on it are from
     "/"; the program makes relative ones absolute (`chdir()` in wasi-libc to

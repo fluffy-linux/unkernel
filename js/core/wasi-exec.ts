@@ -52,7 +52,9 @@
 // terminated. A thread that returned ("done") gives its worker back the
 // same way. When a connection ends first (kwwasi killed: Ctrl-C, SIGKILL,
 // SIGPIPE; the kernel exited or was stopped), every worker of the program
-// is terminated at once, even in the middle of a computation.
+// is terminated at once, even in the middle of a computation. So it is when
+// the program execs another (R_EXEC): kwwasi's process is the new program's
+// then, and its connections close without a REPLY.
 //
 // Snapshots: programs are not part of one. Nothing here holds up the
 // snapshot point (no VsockDevice.hostBusy, no VsockDevice.keep), so a
@@ -62,7 +64,7 @@
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
 	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
-	HOST_FUNCTIONS, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	HOST_FUNCTIONS, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
@@ -710,6 +712,8 @@ class Link {
 	name: string;
 	/** No more requests (stop()). */
 	stopped = false;
+	/** An R_EXEC is not answered: the connection's end is then its success. */
+	execing = false;
 	#writer: WritableStreamDefaultWriter<Uint8Array | string>;
 	#ctx: RunContext;
 	#broken: () => void;
@@ -825,6 +829,7 @@ class Link {
 	}
 	async #request(frame: Uint8Array, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
 		this.#ctx.stats.requests++;
+		this.execing = frame[0] === R_EXEC; // the op: a request's fits its first byte
 		this.send(frame);
 		const { h, len } = await (this.#next ?? this.#head());
 		let body: Uint8Array | null = null;
@@ -844,6 +849,7 @@ class Link {
 			this.#fail();
 			return null;
 		}
+		this.execing = false;
 		if (this.#next) this.watch();
 		return body;
 	}
@@ -1097,7 +1103,7 @@ class Program {
 		};
 		void link.conn.closed.then(() => {
 			if (this.ended || part.done) return;
-			ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
+			if (![...this.#parts].some((p) => p.link.execing)) ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
 			this.end();
 		});
 		const { module, memory: mem } = this.#compiled;

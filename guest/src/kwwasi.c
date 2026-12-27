@@ -94,8 +94,8 @@
  *   calls, with arm64's numbers and structs and negative errnos.
  *
  * For a program that imports any of them the host sends EXTEND, and then
- * takes R_SYSCALL, R_HAS_SYSCALL, R_SPAWN_PROC, R_SIGACTION, R_SIGTAKE and
- * R_SIGFD for it: one mode here, one set of descriptors and one state of
+ * takes R_SYSCALL, R_HAS_SYSCALL, R_SPAWN_PROC, R_EXEC, R_SIGACTION, R_SIGTAKE
+ * and R_SIGFD for it: one mode here, one set of descriptors and one state of
  * signals. None of this is there for a program that imports none. One
  * without the process module cannot catch a signal, so none of what is
  * said of those below happens to it.
@@ -193,6 +193,13 @@
  *   (exec_as()): the kernel refuses there what it refuses this user, and the
  *   spawn fails with that. The cwd and the file actions come before them, so
  *   with this process's rights; the $PATH search and the exec after.
+ * - An exec (do_exec()) is this process's own execve(), so the new program has
+ *   its pid, parent, children, group, session and credentials, and what is
+ *   not close-on-exec: 0, 1, 2 and the descriptors it inherited. The kernel
+ *   ends its other threads and closes every connection to the host, which
+ *   ends the program there; there is no REPLY. One that fails is answered,
+ *   and nothing has changed. SIGCHLD, blocked at the start, is blocked again
+ *   for the new program; one that was ignored has its default there.
  * - This gives the program nothing that its user lacks: this process has
  *   the caller's credentials (binfmt_misc runs it without its C flag), the
  *   guest's kernel checks each call as it would the user's own program's,
@@ -378,6 +385,7 @@ enum {
 	R_SIGTAKE = 48,   /* u64 mask -> u64 the caught signals in it that were not taken (bit n-1: signal n), u64 those left */
 	R_SIGFD = 49,     /* -> u32 fd, readable while a caught signal is not taken */
 	R_HAS_SYSCALL = 50, /* u32 nr, u32 cmd (an ioctl's or fcntl's) -> nothing, or ENOSYS: R_SYSCALL does not do it */
+	R_EXEC = 51,      /* another program in this process: do_exec() -> no REPLY but for one that failed */
 };
 
 /*
@@ -417,6 +425,8 @@ static int poll_fd(int fd)
 static int extended;
 /* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
 static _Atomic int threaded, sig_on;
+/* This process started with SIGCHLD blocked (extend()), as a program it execs is to (do_exec()). */
+static int chld_blocked;
 /* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
 static _Atomic uint64_t sig_caught, sig_pending;
 /* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()). */
@@ -1909,19 +1919,66 @@ static char *rcstr(struct req *r)
 	return s;
 }
 
-/* Who a spawned process is to be, for exec_as(): R_SPAWN_PROC's flags, and the ids they name. */
-enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 16, SP_SETGROUPS = 32, SP_INHERIT_ENV = 64, SP_ALL = 127 };
+/* R_SPAWN_PROC's flags, and R_EXEC's (SP_PATH, SP_INHERIT_ENV, SP_ENVPATH). */
+enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 16, SP_SETGROUPS = 32, SP_INHERIT_ENV = 64, SP_ENVPATH = 128, SP_ALL = 255 };
 #define SP_IDS (SP_SETUID | SP_SETGID | SP_SETGROUPS)
-struct ids {
+/* How to exec (exec_as()): with which ids, by the flags, and where to look for the program. */
+struct how {
 	uint32_t flags, uid, gid, n;
 	const uint8_t *groups;
+	const char *dirs; /* a $PATH, or NULL: the path is used as it is */
+	char *file;       /* room for the path in any of them */
 };
-static __thread const struct ids *child_ids;
+static __thread const struct how *child_how;
+
+/* Where the flags say to look for `path` (execvp()'s rules: not with a slash in it): h->dirs and h->file; an errno. */
+static int find_dirs(struct how *h, uint32_t flags, const char *path, char *const envp[])
+{
+	const char *dirs = NULL;
+
+	if (!(flags & (SP_PATH | SP_ENVPATH)) || !*path || strchr(path, '/'))
+		return 0;
+	for (; (flags & SP_ENVPATH) && !dirs && *envp; envp++)
+		if (!strncmp(*envp, "PATH=", 5))
+			dirs = *envp + 5;
+	if (!dirs)
+		dirs = getenv("PATH");
+	h->dirs = dirs ? dirs : "/usr/local/bin:/bin:/usr/bin"; /* musl's */
+	h->file = malloc(strlen(h->dirs) + strlen(path) + 2);
+	return h->file ? 0 : ENOMEM;
+}
+
+/* execve(), of the first program in h->dirs if there are any, as execvp() (an empty one is the cwd). */
+static int exec_found(const struct how *h, const char *path, char *const argv[], char *const envp[])
+{
+	int denied = 0;
+
+	if (!h->dirs)
+		return execve(path, argv, envp);
+	for (const char *p = h->dirs;; p++) {
+		size_t n = strcspn(p, ":");
+
+		memcpy(h->file, p, n);
+		h->file[n] = '/';
+		strcpy(h->file + n + (n > 0), path);
+		execve(h->file, argv, envp);
+		if (errno == EACCES)
+			denied = 1;
+		else if (errno != ENOENT && errno != ENOTDIR)
+			return -1;
+		p += n;
+		if (!*p)
+			break;
+	}
+	errno = denied ? EACCES : ENOENT;
+	return -1;
+}
 
 /*
- * The exec of posix_spawn()'s child, for one that gets other ids: musl
- * calls the attribute's __fn in execve()'s place (its posix_spawnp() is made
- * so), last in the child, and reports the error it returns as an exec's.
+ * The exec of posix_spawn()'s child, for one that gets other ids or is looked
+ * up in a $PATH: musl calls the attribute's __fn in execve()'s place (its
+ * posix_spawnp() is made so), last in the child, and reports the error it
+ * returns as an exec's.
  * The child shares this memory (CLONE_VM) while this thread waits, thread-local
  * variables too; hence system calls, as libc's setuid() would have every
  * thread of this process do it. The kernel marks this memory undumpable at
@@ -1930,7 +1987,7 @@ static __thread const struct ids *child_ids;
  */
 static int exec_as(const char *path, char *const argv[], char *const envp[])
 {
-	const struct ids *c = child_ids;
+	const struct how *c = child_how;
 
 	if ((c->flags & SP_SETGROUPS) && syscall(SYS_setgroups, c->n, c->groups))
 		return -1;
@@ -1938,13 +1995,31 @@ static int exec_as(const char *path, char *const argv[], char *const envp[])
 		return -1;
 	if ((c->flags & SP_SETUID) && syscall(SYS_setuid, c->uid))
 		return -1;
-	return c->flags & SP_PATH ? execvpe(path, argv, envp) : execve(path, argv, envp);
+	return exec_found(c, path, argv, envp);
+}
+
+/* argv and the environment, vec[0] and vec[1], each u32 n and strings used in place; the arrays are the caller's to free. An errno. */
+static int rvectors(struct req *r, char **vec[2])
+{
+	for (int i = 0; i < 2; i++) {
+		uint32_t n = ru32(r);
+
+		if (r->bad || n > (size_t)(r->end - r->p) / 4)
+			return EINVAL;
+		vec[i] = calloc(n + 1, sizeof(char *));
+		if (!vec[i])
+			return ENOMEM;
+		for (uint32_t j = 0; j < n; j++)
+			vec[i][j] = rcstr(r);
+	}
+	return r->bad ? EINVAL : 0;
 }
 
 /*
  * R_SPAWN_PROC: u32 flags (1: look the path up in $PATH, 2: a session of
  * its own, 4: set its process group, 8, 16, 32: set its uid, gid,
- * supplementary groups, 64: this process's environment), u32 pgroup, u64
+ * supplementary groups, 64: this process's environment, 128: look the path up
+ * in the $PATH of the new environment, or without one there in $PATH), u32 pgroup, u64
  * signal mask, u64 signals set to their default, string path, string cwd ("": this process's), u32 argc, strings, u32 envc, strings,
  * u32 n, then n file actions in order, each u32 op, u32 fd, u32 arg, u32
  * mode, string path (1 dup2: `arg` onto fd, 2 close fd, 3 open path at fd
@@ -1961,7 +2036,8 @@ static int do_spawn_proc(struct req *r, struct buf *out)
 	char *path = rcstr(r), *cwd = rcstr(r), **vec[2] = { 0 };
 	posix_spawn_file_actions_t fa;
 	posix_spawnattr_t at;
-	struct ids ids = { 0 };
+	char **envp;
+	struct how how = { 0 };
 	sigset_t set;
 	short fl = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
 	pid_t pid = 0;
@@ -1969,20 +2045,13 @@ static int do_spawn_proc(struct req *r, struct buf *out)
 
 	if (r->bad || r->end - r->p > LINUX_MAX)
 		return r->bad ? EINVAL : E2BIG;
-	for (int i = 0; i < 2; i++) {
-		n = ru32(r);
-		if (r->bad || n > (size_t)(r->end - r->p) / 4) {
-			free(vec[0]);
-			return EINVAL;
-		}
-		vec[i] = calloc(n + 1, sizeof(char *));
-		if (!vec[i]) {
-			free(vec[0]);
-			return ENOMEM;
-		}
-		for (uint32_t j = 0; j < n; j++)
-			vec[i][j] = rcstr(r);
+	e = rvectors(r, vec);
+	if (e) {
+		free(vec[0]);
+		free(vec[1]);
+		return e;
 	}
+	envp = flags & SP_INHERIT_ENV ? environ : vec[1];
 	posix_spawn_file_actions_init(&fa);
 	posix_spawnattr_init(&at);
 	if (*cwd)
@@ -2006,14 +2075,18 @@ static int do_spawn_proc(struct req *r, struct buf *out)
 	if (flags & ~SP_ALL)
 		e = EINVAL;
 	if (!e && !r->bad && (flags & SP_IDS)) {
-		ids.flags = flags;
-		ids.uid = ru32(r);
-		ids.gid = ru32(r);
-		ids.n = ru32(r);
-		ids.groups = r->p;
-		if (ids.n > GROUPS_MAX || ids.n * 4ull > (size_t)(r->end - r->p))
+		how.flags = flags;
+		how.uid = ru32(r);
+		how.gid = ru32(r);
+		how.n = ru32(r);
+		how.groups = r->p;
+		if (how.n > GROUPS_MAX || how.n * 4ull > (size_t)(r->end - r->p))
 			e = EINVAL;
-		child_ids = &ids;
+	}
+	if (!e && !r->bad)
+		e = find_dirs(&how, flags, path, envp);
+	if (how.flags || how.dirs) {
+		child_how = &how;
 		at.__fn = (void *)exec_as;
 	}
 	if (flags & SP_SETSID)
@@ -2029,14 +2102,66 @@ static int do_spawn_proc(struct req *r, struct buf *out)
 	memcpy(&set, &dfl, sizeof(dfl));
 	posix_spawnattr_setsigdefault(&at, &set);
 	if (!e && !r->bad)
-		e = ((flags & SP_PATH) && !(flags & SP_IDS) ? posix_spawnp : posix_spawn)(&pid, path, &fa, &at, vec[0], flags & SP_INHERIT_ENV ? environ : vec[1]);
+		e = posix_spawn(&pid, path, &fa, &at, vec[0], envp);
 	if (!e && !r->bad)
 		bu32(out, pid);
 	posix_spawn_file_actions_destroy(&fa);
 	posix_spawnattr_destroy(&at);
+	free(how.file);
 	free(vec[0]);
 	free(vec[1]);
 	return r->bad ? EINVAL : e;
+}
+
+/* Block or unblock SIGCHLD in this thread. */
+static void mask_chld(int how)
+{
+	sigset_t chld;
+
+	sigemptyset(&chld);
+	sigaddset(&chld, SIGCHLD);
+	pthread_sigmask(how, &chld, NULL);
+}
+
+/*
+ * R_EXEC: u32 flags (1, 64 and 128 of R_SPAWN_PROC's), string path, string
+ * cwd ("": this process's), u32 argc, strings, u32 envc, strings. Returns
+ * only when it failed: the errno, with the cwd as it was.
+ */
+static int do_exec(struct req *r)
+{
+	extern char **environ;
+	uint32_t flags = ru32(r);
+	char *path = rcstr(r), *cwd = rcstr(r), **vec[2] = { 0 }, **envp;
+	struct how how = { 0 };
+	int back = -1, e;
+
+	if (r->bad || r->end - r->p > LINUX_MAX)
+		return r->bad ? EINVAL : E2BIG;
+	e = rvectors(r, vec);
+	envp = flags & SP_INHERIT_ENV ? environ : vec[1];
+	if (!e && (flags & ~(SP_PATH | SP_INHERIT_ENV | SP_ENVPATH)))
+		e = EINVAL;
+	if (!e)
+		e = find_dirs(&how, flags, path, envp);
+	if (!e && *cwd && ((back = open(".", O_PATH | O_CLOEXEC)) < 0 || chdir(cwd) < 0))
+		e = errno;
+	if (!e) {
+		if (chld_blocked)
+			mask_chld(SIG_BLOCK);
+		exec_found(&how, path, vec[0], envp);
+		e = errno;
+		if (chld_blocked)
+			mask_chld(SIG_UNBLOCK);
+	}
+	if (back >= 0) {
+		(void)!fchdir(back);
+		close(back);
+	}
+	free(how.file);
+	free(vec[0]);
+	free(vec[1]);
+	return e;
 }
 
 /* R_SIGACTION: what a signal does: its default, nothing, or a bit that R_SIGTAKE gives. */
@@ -2123,7 +2248,7 @@ static int do_sigfd(int *fd)
 static void extend(void)
 {
 	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
-	sigset_t chld;
+	sigset_t old;
 
 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
 	own[sig_ev] = 1;
@@ -2134,9 +2259,9 @@ static void extend(void)
 	forget_kind(3);
 	sigaction(SIGCHLD, &sa, NULL);
 	/* It may have been started with SIGCHLD blocked, and do_wait4() waits for the handler. */
-	sigemptyset(&chld);
-	sigaddset(&chld, SIGCHLD);
-	sigprocmask(SIG_UNBLOCK, &chld, NULL);
+	pthread_sigmask(SIG_SETMASK, NULL, &old);
+	chld_blocked = sigismember(&old, SIGCHLD) == 1;
+	mask_chld(SIG_UNBLOCK);
 }
 
 /* Does a WASI request name a descriptor of kwwasi's own? It is the first word of all but some, the second too of those with two. R_POLL has a list (poll_fd()). */
@@ -2262,7 +2387,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		int dirfd = ru32(r), fl = flags_from_wire(ru32(r)), fd;
 		char *path = rrest(r, owned);
 
-		/* Close-on-exec, which WASI cannot ask for: only R_SPAWN_PROC execs, and its child gets what the program names. */
+		/* Close-on-exec, which WASI cannot ask for: R_SPAWN_PROC's child gets what the program names, and R_EXEC's program what this one inherited. */
 		fd = openat(resolve(dirfd, path, fl & O_CREAT), path, fl | O_CLOEXEC, 0666);
 		if (fd < 0) {
 			e = errno;
@@ -2520,6 +2645,9 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	}
 	case R_SPAWN_PROC:
 		e = do_spawn_proc(r, out);
+		break;
+	case R_EXEC:
+		e = do_exec(r);
 		break;
 	case R_SIGACTION: {
 		uint32_t sig = ru32(r), how = ru32(r);

@@ -21,7 +21,7 @@
 // ones inherited from busybox nc), wasi-threads (file I/O in several
 // threads, one blocked on stdin beside them, proc_exit and a trap in a
 // thread, kills; on --messages a clean refusal), the process module (posix.c:
-// identity, spawn, wait, kill, signals, pipes, uids, what is refused;
+// identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, what is refused;
 // posix-threads.zig), the file module (posix-fs.c: modes, owners, paths, the
 // umask, file systems, FIFOs), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
@@ -98,7 +98,11 @@ writeFileSync(path.join(dir, "host.mjs"), `export default (ctx) => ({
 writeFileSync(path.join(dir, "partial.mjs"), "export default () => ({ add: (a, b) => a + b });\n");
 
 const mounts = () => ({ "/mnt/kw": { fs: nodeFs(dir), readOnly: true } });
-const hostLog = (m: string) => process.stderr.write(`${m}\n`);
+const hostLogged: string[] = [];
+const hostLog = (m: string) => {
+	hostLogged.push(m);
+	process.stderr.write(`${m}\n`);
+};
 const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: mounts() });
 const serve = (v: typeof vm, opts: { idleWorkers?: number; imports?: Record<string, URL> } = {}) => serveWasiPrograms(v.vsock!, { log: hostLog, sharedMemory: !messages, ...opts });
 let wasi = serve(vm);
@@ -691,7 +695,52 @@ async function posixChecks() {
 		{ stdout: /^1000 1001 1001 100 200\n1000 1001 1001\n0 1001 .*\nas nobody\nids ok\n$/, code: 0 });
 	await check("posix: ... refused to another user", `su nobody -s /bin/sh -c "/tmp/w/posix.wasm ids user"`,
 		{ stdout: /^65534 .*\nids ok\n$/, code: 0 });
-	if (!messages) await check("posix: with threads, one waiting for a child, the main one for a signal, then a thread for one", "/root/work/posix-threads.wasm", { stdout: "posix threads ok\n", code: 0 });
+	await check("posix: its own session and process group", `${posix} session; echo $?`, { stdout: "session ok\n0\n", code: 0 });
+	await check("posix: supplementary groups", `${posix} setgroups`, { stdout: "groups ok\ngroups ok\nsetgroups ok\n", code: 0 });
+	await check("posix: uname", `${posix} uname > /tmp/w/uname && uname -snrvm | cmp - /tmp/w/uname`, { stdout: "", code: 0 });
+	await check("posix: spawn and exec look in envp's $PATH",
+		`mkdir -p /tmp/w/bin && printf '#!/bin/sh\necho tool $A; exit 9\n' > /tmp/w/bin/kw-tool && chmod 755 /tmp/w/bin /tmp/w/bin/kw-tool && ${posix} search`,
+		{ stdout: "tool 1\ntool 1\ntool\ntool 1\nsearch ok\ntool 1\n", code: 9 });
+	await execChecks(posix);
+	if (!messages) {
+		const logged = hostLogged.length;
+		await check("posix: with threads, one waiting for a child, the main one for a signal, then a thread for one; exec in a thread", "/root/work/posix-threads.wasm", { stdout: "posix threads ok\n", code: 3 });
+		await execQuiet("a threaded program", logged);
+	}
+}
+
+/** The workers of a program that made an exec are gone, without a word in the host's log since `logged`. */
+async function execQuiet(what: string, logged: number) {
+	await until(quiet, 2000, "the worker of a program that execed to end");
+	assert.deepEqual(hostLogged.slice(logged), [], `the host's log after an exec by ${what}`);
+	console.log(`ok   ... and the host ended ${what} that made an exec without a complaint`);
+}
+
+/** pp_exec(): what the new program is and has, seen from outside. */
+async function execChecks(posix: string) {
+	const logged = hostLogged.length, { failed: failures } = wasi.stats;
+	await check("posix: exec that fails leaves the program as it was", `cd /usr/lib && ${posix} noexec`, { stdout: "/usr/lib\nnoexec ok\n", code: 0 });
+	// $! is the process that the shell started; an inherited descriptor (5) stays, those opened (a file, pipes, "/") do not.
+	await check("posix: exec of a native program: its pid, exit code, stdin, descriptors, environment",
+		`cd /usr/lib && KW_X=kept ${posix} exec sh -c 'echo "pid $$ $KW_X"; cat; pwd; cd /proc/self/fd && echo *; exit 7' 5< /etc/hostname > /tmp/w/x & p=$!; wait $p; rc=$?; sed "s/pid $p/pid P/" /tmp/w/x; exit $rc`,
+		{ stdout: "pid P\npid P kept\nby exec\n/usr/lib\n0 1 2 3 5\n", code: 7 });
+	await check("posix: exec with a cwd, a path from there", `cd / && cp /bin/busybox /tmp/w/bin/pwd && ${posix} execin /tmp/w/bin ./pwd | sed 1d`, { stdout: "/tmp/w/bin\n", code: 0 });
+	await check("posix: exec: ignored signals stay so, caught ones do not", `${posix} exec grep -E 'Sig(Blk|Ign|Cgt)' /proc/self/status | sed 1d`,
+		{ stdout: /^SigBlk:\t0{16}\nSigIgn:\t0{13}8[0-9a-f]{2}\nSigCgt:\t0{16}\n$/, code: 0 });
+	await check("posix: exec of another WASI program, a child's exec, blocked signals and children kept", `cd / && ${posix} execchild`,
+		{ stdout: /^pid \d+\nargv\[0\]=\/root\/work\/hello\.wasm\nargv\[1\]=one\nKW_GREETING=\(unset\)\ngetcwd=\/\npid \d+\nSigBlk:\t0{11}10200\nexecchild ok\n$/, code: 0 });
+	// The program's worker ends with the exec, not with the process.
+	const { started } = wasi.stats; // it may run for less than a poll of `running`
+	let ended = false;
+	const t = performance.now(), run = sh(`${posix} exec sleep 3`).finally(() => (ended = true));
+	await until(() => wasi.stats.started > started, 2000, "the program to start");
+	await until(quiet, 2000, "the worker of a program that execed to end");
+	assert.ok(!ended, "the new program runs on without a worker");
+	const r = await run, ms = performance.now() - t;
+	assert.ok(r.exitCode === 0 && ms >= 2900, `exec sleep 3: exit ${r.exitCode} after ${ms} ms`);
+	await check("posix: a signal kills the new program", `timeout -s TERM 1 ${posix} exec sleep 30; echo $?`, { stdout: /^pid \d+\n143\n$/, code: 0 });
+	await execQuiet("a program", logged);
+	assert.equal(wasi.stats.failed, failures, "an exec is no failure");
 }
 
 /**
@@ -867,7 +916,9 @@ async function kwwasiLinuxChecks() {
 		await ask("a spawn with no ids where its flags promise them", spawnAs(32), 22);
 		await ask("a spawn with 2^30 groups and none there", spawnAs(32, 0, 0, 0x40000000), 22);
 		await ask("a spawn with more groups than its bytes", spawnAs(32, 0, 0, 3, 1, 2), 22);
-		await ask("a spawn with an unknown flag", spawnAs(128, 0, 0, 0), 22);
+		await ask("a spawn with an unknown flag", spawnAs(256, 0, 0, 0), 22);
+		await ask("an exec with nothing but its flags", frame(51, 1), 22);
+		await ask("an exec with more arguments than its bytes", frame(51, 0, 1, 0x00000100, 0x00000000, 9), 22);
 		await ask("a spawn as another, of no program", spawnAs(56, 1, 1, 1, 1), 2);
 		await ask("getpid after them", frame(SYSCALL, getpid, 0), 0);
 		void w.write(frame(3, 5)); // EXIT
