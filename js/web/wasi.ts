@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The guest's WASI programs in browsers (core/wasi-exec.ts): each in a
 // module Web Worker running web-wasi-entry.ts, started by the owner of
-// vm.vsock (the page's thread, or the thread that runs the kernel inline).
+// vm.vsock (the page's thread, or the thread that runs the kernel inline),
+// or by the kernel's thread for the programs whose calls the kernel does
+// (Platform.spawnWasi, core/prog-serve.ts).
 // A cross-origin isolated page passes requests through a SharedArrayBuffer
 // (no JSPI needed); any other needs JSPI in workers. The counterpart of
 // js/node/wasi.ts.
@@ -11,7 +13,7 @@
 // "module" })` on the entry file. `pnpm build` (build.config.ts, WORKERS)
 // replaces the URL below (the expression must appear exactly once in this
 // file) with inlineWasiUrl(code): a Blob URL, revoked once the worker has
-// started.
+// started, in the web entry and inside the inlined kernel worker.
 
 import type { Vsock } from "../core/vsock.ts";
 import { serveWasiProgramsWith, type WasiExecOptions, type WasiExecServer } from "../core/wasi-exec.ts";

@@ -73,8 +73,9 @@ parts that are easy to get wrong.
   worker starts the CPUs. The WASI program workers (`js/node/wasi-entry.ts`
   started by `js/node/wasi.ts`, `js/web/web-wasi-entry.ts` started by
   `js/web/wasi.ts`; WASI programs, below) are inlined the same way, into
-  the Node entries and the web entry, and no dist file may mention
-  `wasi-entry`.
+  the Node entries, the web entry and both kernel workers (which start the
+  programs whose calls the kernel does, `KWWASI_RUN=serve`), and no dist
+  file may mention `wasi-entry`.
 - Test the built package with `node dist/cli.mjs` and
   `UNKERNEL_DIST=1 node --test test/api.test.ts`, which imports the package
   by its own name.
@@ -1357,12 +1358,14 @@ parts that are easy to get wrong.
   so kwwasi's own descriptors are gone in the program; descriptor 3 and
   KWWASI_TCPLISTEN's, close-on-exec for a spawned child's sake, are not so
   during RUN (`keep_open()`).
-- `KWWASI_RUN=serve` (for tests; on Node, inline, with one CPU; `serve-only`:
-  as `direct-only`) runs the
+- `KWWASI_RUN=serve` (for tests; inline and in worker mode, with one CPU;
+  not yet run in a browser; `serve-only`: as `direct-only`) runs the
   program, compiled as it is, in a worker of the host, while its guest
   process does its system calls in the kernel (KWPROG_IOC_SERVE). The worker
-  has a copy of the shim, `prog-hop-shim.wat`, that posts each call in a
-  small shared memory (`prog-worker.ts`, where its layout is); the kernel's
+  is started by the kernel's thread (`Platform.spawnWasi`), so in worker mode
+  it is a nested one of the kernel worker, and no call passes the owner's
+  thread. It has a copy of the shim, `prog-hop-shim.wat`, that posts each
+  call in a small shared memory (`prog-worker.ts`, where its layout is); the kernel's
   thread hears a bell, a shared word, when the kernel reads its clock or is
   idle, and copies what the call names of the window (`prog-serve.ts`). A
   new call in that shim must name what the kernel reads and writes (`$in0`,

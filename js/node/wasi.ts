@@ -2,13 +2,16 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The guest's WASI programs on Node (core/wasi-exec.ts): each in a
 // worker_threads Worker running wasi-entry.ts, started by the owner of
-// vm.vsock. serveWasiPrograms() is core's with this spawner, which also
+// vm.vsock, or by the kernel's thread for the programs whose calls the
+// kernel does (Platform.spawnWasi, core/prog-serve.ts).
+// serveWasiPrograms() is core's with this spawner, which also
 // gives each worker's CPU time (worker.cpuUsage(), for threaded programs'
 // process clock).
 //
 // From source, Node starts the worker from wasi-entry.ts itself. `pnpm
 // build` (build.config.ts, WORKERS) replaces the URL below (it must appear
-// exactly once in this file) with a data: URL of the bundled entry.
+// exactly once in this file) with a data: URL of the bundled entry, in the
+// dist entries and inside the inlined kernel worker.
 
 import { Worker } from "node:worker_threads";
 import type { Vsock } from "../core/vsock.ts";

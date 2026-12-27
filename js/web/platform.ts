@@ -20,6 +20,7 @@ import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB } from "./memory.ts";
 import { spawnWebCpu, webCpuBlock } from "./cpu.ts";
 import { webDevices } from "./devices.ts";
 import { loadTailscale } from "../core/tailscale-load.ts";
+import { spawnWebWasi } from "./wasi.ts";
 import { spawnWebWorker } from "./worker.ts";
 
 export function webPlatform(defaultKernel: URL, gl?: GlModuleSource, vk?: VkPlatform): Platform {
@@ -33,6 +34,7 @@ export function webPlatform(defaultKernel: URL, gl?: GlModuleSource, vk?: VkPlat
 		defaultMemoryFallbackMiB: [...DEFAULT_MEMORY_FALLBACK_MIB],
 		spawnWorker: spawnWebWorker,
 		spawnCpu: spawnWebCpu,
+		spawnWasi: spawnWebWasi,
 		whyNoCpus: () => webCpuBlock(),
 		absoluteUrl: (src) => new URL(src, location.href).href,
 		devices: webDevices,
