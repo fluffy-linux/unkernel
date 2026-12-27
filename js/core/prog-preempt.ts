@@ -154,11 +154,20 @@ const LOOP_CODE = 48;
 const MAX_STATE = 1 << 21;
 /** Elements of all tables together, and of all segments: V8 copies or makes them in one go, some within its heap. */
 const MAX_ELEMENTS = 1 << 18;
-/** Bytes of each section before the code: instantiation evaluates them in this thread. */
+/** Bytes of each section but the code, the data and custom ones: instantiation evaluates them in this thread. */
 const MAX_HEAD = 1 << 21;
-const MAX_IMPORTS = 1000, MAX_EXPORTS = 10000, MAX_MEMORIES = 8;
+const MAX_IMPORTS = 1000, MAX_EXPORTS = 10000, MAX_MEMORIES = 8, MAX_TABLES = 1000, MAX_SECTIONS = 1000;
+/** Bytes of one constant expression. */
+const MAX_EXPRESSION = 1 << 16;
+/** Locals of a function, its parameters among them; engines take no more. */
+const MAX_LOCALS = 50000;
+/** Helpers for memory.fill, .copy and .init: one for each memory, pair of memories and segment there is in the code. Programs need two. */
+const MAX_BULK = 1000;
 /** Values of an exception, which is an object of V8's heap. */
 const MAX_TAG_VALUES = 8;
+
+/** The rewriter lets others run after so many bytes, and copies as many in one go. */
+const STEP = 1 << 16, PART = 1 << 20;
 
 const I32 = 0x7f, VOID = 0x40;
 /** The constant 0 of each number type. */
@@ -230,6 +239,26 @@ class Out {
 	}
 	end(start: number): void {
 		this.u32At(start - 5, this.n - start);
+	}
+}
+
+/** Much output, in buffers of about PART: a single one would be copied in one go each time it grows. */
+class Parts {
+	out = new Out(4096);
+	full: Out[] = [];
+	/** The buffer for what comes next, all of which goes there. */
+	next(): Out {
+		if (this.out.n >= PART) {
+			this.full.push(this.out);
+			this.out = new Out(PART + (PART >> 2));
+		}
+		return this.out;
+	}
+	all(): Out[] {
+		return [...this.full, this.out];
+	}
+	size(): number {
+		return this.all().reduce((n, o) => n + o.n, 0);
 	}
 }
 
@@ -422,11 +451,14 @@ SIMD_POPS.fill(2, 0x58, 0x5c);
 
 class Rewriter {
 	b: Uint8Array;
-	out: Out;
+	/** The code as it becomes, and where the function goes that is rewritten; in the end where all goes. */
+	code = new Parts();
+	out = this.code.out;
 	s = new Scan();
-	/** Parameters of each type, and results; -1: not a function's. */
+	/** How many parameters each type has, and results. */
 	params: number[] = [];
-	paramTypes: number[][] = [];
+	/** Where those of a type are. */
+	paramsAt: number[] = [];
 	results: number[] = [];
 	memories: MemoryType[] = [];
 	tables = 0;
@@ -438,8 +470,8 @@ class Rewriter {
 	/** Imported functions, and each function's type. */
 	imported = 0;
 	types: number[] = [];
-	/** Functions whose address is taken. */
-	taken = new Set<number>();
+	/** Functions whose address is taken: 1. */
+	taken = new Uint8Array(0);
 	entry = -1;
 	start = -1;
 	/** Bodies of the helpers, in order; indexes from `helpers` on. */
@@ -454,7 +486,6 @@ class Rewriter {
 	constructor(bytes: Uint8Array, command: boolean) {
 		this.b = bytes;
 		this.command = command;
-		this.out = new Out(bytes.length + (bytes.length >> 2) + 4096);
 	}
 
 	/** The end of a LEB128 number. */
@@ -508,7 +539,7 @@ class Rewriter {
 		this.#limits("table");
 		if (flags > 1) refuse("a shared table", limits);
 		const rest = this.#p;
-		this.tables++;
+		if (++this.tables > MAX_TABLES) refuse("too many tables", at);
 		const initial = this.#number(limits + 1);
 		return { at, limits, rest, end: rest, initial, maximum: flags ? this.#number(this.skip(limits + 1)) : 0xffffffff };
 	}
@@ -517,54 +548,72 @@ class Rewriter {
 		if (this.memories.length > MAX_MEMORIES) refuse("too many memories", this.#p);
 	}
 
-	#types(): void {
-		const subtype = (): void => {
-			let form = this.#u8();
-			if (form === 0x50 || form === 0x4f) {
-				for (let n = this.#u32(); n; n--) this.#u32();
-				form = this.#u8();
-			}
-			if (form !== 0x60) refuse(form === 0x5f || form === 0x5e ? "a struct or array type" : `an unknown type 0x${form.toString(16)}`, this.#p - 1);
+	/** Where run() yielded last. */
+	#paused = 0;
+	/** Is it time to yield, at `p`? */
+	#due(p: number): boolean {
+		if (p >= this.#paused && p - this.#paused < STEP) return false;
+		this.#paused = p;
+		return true;
+	}
+	/** So many entries as the number says that comes first: `one` reads each, and returns how many more there are than that. */
+	*#entries(one: () => number | void): Generator<void, void> {
+		for (let n = this.#u32(); n > 0; n--) {
+			n += one() ?? 0;
+			if (this.#due(this.#p)) yield;
+		}
+	}
+	/** A constant expression. */
+	#expression(limit: number): void {
+		this.#p = this.scan(this.#p, Math.min(limit, this.#p + MAX_EXPRESSION));
+	}
+
+	#type(): number | void {
+		let form = this.#u8();
+		if (form === 0x4e) return this.#u32(); // a group of so many
+		if (form === 0x50 || form === 0x4f) {
+			for (let n = this.#u32(); n; n--) this.#u32();
+			form = this.#u8();
+		}
+		if (form !== 0x60) refuse(form === 0x5f || form === 0x5e ? "a struct or array type" : `an unknown type 0x${form.toString(16)}`, this.#p - 1);
+		for (const counts of [this.params, this.results]) {
 			const n = this.#u32();
-			const types: number[] = [];
-			for (let i = 0; i < n; i++) {
-				types.push(this.b[this.#p]!);
-				this.#valueType();
-			}
-			this.paramTypes.push(types);
-			const results = this.#u32();
-			for (let i = 0; i < results; i++) this.#valueType();
-			this.params.push(n);
-			this.results.push(results);
-		};
-		for (let n = this.#u32(); n; n--) {
-			if (this.b[this.#p] === 0x4e) {
-				this.#p++;
-				for (let m = this.#u32(); m; m--) subtype();
-			} else subtype();
+			if (counts === this.params) this.paramsAt.push(this.#p);
+			for (let i = 0; i < n; i++) this.#valueType();
+			counts.push(n);
 		}
 	}
 
-	#imports(): void {
-		for (let n = this.#u32(); n; n--) {
-			for (let i = 0; i < 2; i++) {
-				const len = this.#u32();
-				this.#p += len;
-			}
-			const kind = this.#u8();
-			if (kind === 0) {
-				this.types.push(this.#u32());
-				this.imported++;
-			} else if (kind === 1) this.#table();
-			else if (kind === 2) this.#memory();
-			else if (kind === 3) {
-				this.#valueType();
-				this.#u8();
-				this.globals++;
-			} else if (kind === 4) {
-				this.#tag();
-			} else refuse(`an unknown import kind ${kind}`, this.#p - 1);
+	#import(): void {
+		for (let i = 0; i < 2; i++) {
+			const len = this.#u32();
+			this.#p += len;
 		}
+		const kind = this.#u8();
+		if (kind === 0) {
+			this.types.push(this.#u32());
+			this.imported++;
+		} else if (kind === 1) this.#table();
+		else if (kind === 2) this.#memory();
+		else if (kind === 3) {
+			this.#valueType();
+			this.#u8();
+			this.globals++;
+		} else if (kind === 4) this.#tag();
+		else refuse(`an unknown import kind ${kind}`, this.#p - 1);
+	}
+
+	/** A table of the module's own, perhaps with what its elements are at first. */
+	#ownTable(limit: number): void {
+		const init = this.b[this.#p] === 0x40, from = this.#p;
+		if (init) this.#p += 2;
+		const t = this.#table();
+		if (init) {
+			this.#expression(limit);
+			t.end = this.#p;
+		}
+		t.at = from;
+		this.ownTables.push(t);
 	}
 
 	#tag(): void {
@@ -573,49 +622,42 @@ class Rewriter {
 	}
 
 	/** Element segments: the functions in them, and how many elements. */
-	#segments(limit: number): void {
+	*#segments(limit: number): Generator<void, void> {
 		for (let n = this.#u32(); n; n--) {
 			const flags = this.#u32();
 			if (flags > 7) refuse(`unknown element flags ${flags}`, this.#p);
 			if (!(flags & 1)) {
 				if (flags & 2) this.#u32();
-				this.#p = this.scan(this.#p, limit);
+				this.#expression(limit);
 			}
 			if (flags & 3) {
 				if (flags & 4) this.#valueType();
 				else this.#u8();
 			}
-			const count = this.#u32();
-			if ((this.elements += count) > MAX_ELEMENTS) refuse("too many table elements", this.#p);
-			for (let i = 0; i < count; i++) {
-				if (flags & 4) this.#p = this.scan(this.#p, limit);
-				else this.taken.add(this.#u32());
-			}
+			if ((this.elements += this.#number(this.#p)) > MAX_ELEMENTS) refuse("too many table elements", this.#p);
+			yield* this.#entries(flags & 4 ? () => this.#expression(limit) : () => { this.taken[this.#u32()] = 1; });
+			if (this.#due(this.#p)) yield;
 		}
 	}
 
-	#globals(limit: number): void {
-		for (let n = this.#u32(); n; n--) {
-			const at = this.#p, type = this.b[at] === 0x63 || this.b[at] === 0x64 ? this.b[at + 1] : this.b[at];
-			if (type === 0x69 || type === 0x74) refuse("a global that holds an exception", at);
-			this.#valueType();
-			this.#u8();
-			this.globals++;
-			this.#p = this.scan(this.#p, limit);
-		}
+	#global(limit: number): void {
+		const at = this.#p, type = this.b[at] === 0x63 || this.b[at] === 0x64 ? this.b[at + 1] : this.b[at];
+		if (type === 0x69 || type === 0x74) refuse("a global that holds an exception", at);
+		this.#valueType();
+		this.#u8();
+		this.globals++;
+		this.#expression(limit);
 	}
 
-	#exports(): void {
-		for (let n = this.#u32(); n; n--) {
-			const len = this.#u32(), at = this.#p;
-			this.#p += len;
-			const kind = this.#u8(), index = this.#u32();
-			if (kind === 0 && len === 6 && String.fromCharCode(...this.b.subarray(at, at + 6)) === "_start") this.entry = index;
-		}
+	#export(): void {
+		const len = this.#u32(), at = this.#p;
+		this.#p += len;
+		const kind = this.#u8(), index = this.#u32();
+		if (kind === 0 && len === 6 && String.fromCharCode(...this.b.subarray(at, at + 6)) === "_start") this.entry = index;
 	}
 
 	/** Of each loop of the code, in order: its calls pay for each turn if they can (1; the first scan's guess); and how many the current scan has met. */
-	calling: number[] = [];
+	calling = new Uint8Array(1024);
 	met = 0;
 	/** Functions that poll the first time they are entered. */
 	fresh = new Uint8Array(0);
@@ -625,10 +667,9 @@ class Rewriter {
 	nest = -1;
 	/** The locals surely written so far in this turn of the nest, in order, and where in that each was last. */
 	written: number[] = [];
-	writtenAt = new Int32Array(1024);
+	writtenAt = new Int32Array(MAX_LOCALS);
 
 	#write(x: number): void {
-		if (x >= this.writtenAt.length) this.writtenAt = new Int32Array(Math.max(this.locals, 1024));
 		this.writtenAt[x] = this.written.push(x) - 1;
 	}
 	/** Which loops of the nest take local `x`, which is read, over from the turn before? A few more or less only cost time. */
@@ -773,6 +814,7 @@ class Rewriter {
 						run++;
 						total++;
 						weight = 0;
+						if (this.met === this.calling.length) this.calling = more(this.calling);
 						k.order[depth] = this.met++;
 						const kind = known ? this.calling[k.order[depth]!]! : 0;
 						// Without a call the counter is cheaper, and what it shares with the loops around it.
@@ -974,7 +1016,7 @@ class Rewriter {
 					weight = 1 + ACCESS_WEIGHT;
 					break;
 				case 0xd2: // ref.func
-					this.taken.add(this.#number(p));
+					this.taken[this.#number(p)] = 1;
 					p = this.skip(p);
 					weight = CALL_WEIGHT;
 					break;
@@ -1080,7 +1122,7 @@ class Rewriter {
 			prev = op;
 			prevAt = at;
 		}
-		return refuse("a function without an end", p);
+		return refuse("code without an end", p);
 	}
 
 	/** Functions called directly, those of each function after the other's; known before `rest` is. */
@@ -1107,9 +1149,9 @@ class Rewriter {
 	*#weigh(code: { body: number; end: number; count: number }): Generator<void, void> {
 		this.met = 0;
 		const n = code.count, first = new Int32Array(n + 1), weight = new Float64Array(n), loops = new Uint8Array(n);
-		const rest = new Int32Array(n), price = new Int32Array(n), chain = new Int32Array(n), pays = new Int32Array(n), cut = new Uint8Array(n), indirect = new Uint8Array(n), taken = new Uint8Array(n);
+		const rest = new Int32Array(n), price = new Int32Array(n), chain = new Int32Array(n), pays = new Int32Array(n), cut = new Uint8Array(n), indirect = new Uint8Array(n), taken = this.taken.subarray(this.imported);
 		const size = new Uint32Array(n), sizes = new Uint32Array(LARGE + 1), fresh = new Uint8Array(n);
-		let p = code.body, pause = p;
+		let p = code.body;
 		for (let i = 0; i < n; i++) {
 			const [at, limit] = this.#locals(p, i), met = this.met;
 			if (this.scan(at, limit, this.prelude) !== limit) refuse("instructions after a function's end", limit);
@@ -1120,10 +1162,7 @@ class Rewriter {
 			size[i] = limit - at + (this.met - met) * LOOP_CODE;
 			if (size[i]! <= LARGE) sizes[size[i]!]!++;
 			first[i + 1] = this.calleeCount;
-			if (p - pause > 65536) {
-				pause = p;
-				yield;
-			}
+			if (this.#due(p)) yield;
 		}
 		if (p !== code.end) refuse("the code section is malformed", p);
 		// The smallest go without paying for their compilation: they are what is called most.
@@ -1132,7 +1171,6 @@ class Rewriter {
 		for (let i = 0; i < n; i++) if (size[i]! >= most) fresh[i] = 1;
 		// Depth first, callees before callers. 1: being looked at, 2: known.
 		const state = new Uint8Array(n), stack = new Int32Array(n), next = new Int32Array(n);
-		for (const f of this.taken) if (f >= this.imported) taken[f - this.imported] = 1;
 		let steps = 0;
 		for (let root = 0; root < n; root++) {
 			if (state[root]) continue;
@@ -1276,6 +1314,7 @@ class Rewriter {
 		let i = this.bulk.get(key);
 		if (i !== undefined) return i;
 		if (this.helpers < 0) refuse("a memory instruction in a constant expression", this.#p);
+		if (this.bulk.size === MAX_BULK) refuse("memory instructions for too many segments or memories", this.#p);
 		// (d, s, n), s the byte for a fill; n becomes what is left.
 		const D = 0, S = 1, N = 2, fill = from < 0 && data < 0;
 		const call = fill ? [0xfc, 0x0b, ...uleb(to)] : data < 0 ? [0xfc, 0x0a, ...uleb(to), ...uleb(from)] : [0xfc, 0x08, ...uleb(data), ...uleb(to)];
@@ -1334,12 +1373,12 @@ class Rewriter {
 	}
 
 	/** Branch hints (metadata.code.branch_hint), and of how many functions. */
-	hints = new Out(4096);
+	hints = new Parts();
 	hinted = 0;
 	/** The `if` at this offset of the function is hardly ever taken. */
 	#unlikely(offset: number): void {
-		this.hints.u32(offset);
-		this.hints.put(1, 0);
+		this.hints.out.u32(offset);
+		this.hints.out.put(1, 0);
 	}
 
 	/** Of the body at `p`, its size included: where its code starts, and its end. Sets `locals`. */
@@ -1351,7 +1390,7 @@ class Rewriter {
 		this.groups = this.#u32();
 		this.declsAt = this.#p;
 		const type = this.types[this.imported + index] ?? -1;
-		this.localParams = this.paramTypes[type] ?? [];
+		this.type = type;
 		this.typed = false;
 		this.returns = this.results[type] ?? 0;
 		this.locals = this.params[type] ?? -1;
@@ -1360,7 +1399,7 @@ class Rewriter {
 		let slots = 0;
 		for (let i = 0; i < this.groups; i++) {
 			const n = this.#u32();
-			this.locals += n;
+			if ((this.locals += n) > MAX_LOCALS) refuse("too many locals", this.#p);
 			slots += this.b[this.#p] === 0x7b ? 2 * n : n;
 			this.#valueType();
 		}
@@ -1373,7 +1412,7 @@ class Rewriter {
 	locals = 0;
 	/** How many results it has. */
 	returns = 0;
-	localParams: number[] = [];
+	type = 0;
 	/** What it costs to clear the locals. */
 	prelude = 0;
 
@@ -1429,14 +1468,17 @@ class Rewriter {
 	spare = new Map<number, number[]>();
 
 	/** The types of the locals of the function whose #locals() were read last, once #typeLocals() found them (`typed`). */
-	localTypes = new Uint8Array(1024);
+	localTypes = new Uint8Array(MAX_LOCALS);
 	typed = false;
 	#typeLocals(): void {
-		if (this.locals > this.localTypes.length) this.localTypes = new Uint8Array(this.locals);
-		this.localTypes.set(this.localParams);
-		const was = this.#p;
+		const was = this.#p, params = this.params[this.type]!;
+		this.#p = this.paramsAt[this.type]!;
+		for (let i = 0; i < params; i++) {
+			this.localTypes[i] = this.b[this.#p]!;
+			this.#valueType();
+		}
 		this.#p = this.declsAt;
-		for (let i = 0, n = this.localParams.length; i < this.groups; i++) {
+		for (let i = 0, n = params; i < this.groups; i++) {
 			const from = n;
 			n += this.#u32();
 			this.localTypes.fill(this.b[this.#p]!, from, n);
@@ -1448,7 +1490,7 @@ class Rewriter {
 
 	/** One body, its size included, from `p`; returns its end. */
 	#body(p: number, index: number): number {
-		const { b, out, s, hints } = this;
+		const { b, s } = this, out = this.out = this.code.next(), hints = this.hints.next();
 		const [code, limit] = this.#locals(p, index), { locals } = this;
 		this.leaves = this.pays[index] ? REST : this.rest![index]!;
 		this.scan(code, limit, this.prelude);
@@ -1511,6 +1553,7 @@ class Rewriter {
 				out.op(0x21, locals);
 				if (saved) out.put(...saved[1]);
 				out.put(0x0b);
+				if (out.n - at > MAX_REWRITTEN) break; // before more of them take long
 				out.copy(b, header, from);
 				out.op(0x20, locals);
 				out.put(0x41, 0, 0x48);
@@ -1536,12 +1579,11 @@ class Rewriter {
 		return limit;
 	}
 
-	/** Yields after every so many bytes of code. */
+	/** Yields now and then. */
 	*run(): Generator<void, Uint8Array<ArrayBuffer>> {
-		const { b, out } = this;
+		const { b } = this;
 		const magic = [0, 97, 115, 109, 1, 0, 0, 0];
 		if (b.length < 8 || magic.some((x, i) => b[i] !== x)) refuse("no WebAssembly 1 header", 0);
-		out.copy(b, 0, 8);
 		// First everything that comes before the code: indexes must be known.
 		const sections: { id: number; at: number; end: number; count: number; body: number }[] = [];
 		let last = 0;
@@ -1554,106 +1596,116 @@ class Rewriter {
 				const rank = RANK[id] ?? refuse(`an unknown section ${id}`, p);
 				if (rank <= last) refuse(`section ${id} out of order`, p);
 				last = rank;
-				if (id < 10 && size > MAX_HEAD) refuse(`section ${id} is too large`, p);
+				if (id !== 10 && id !== 11 && size > MAX_HEAD) refuse(`section ${id} is too large`, p);
 				s.count = this.#u32(); // the start section's function, too
 				s.body = this.#p;
 				this.#p = at;
 				if ((id === 2 && s.count > MAX_IMPORTS) || (id === 7 && s.count > MAX_EXPORTS)) refuse("too many imports or exports", p);
-				if (id === 1) this.#types();
-				else if (id === 2) this.#imports();
-				else if (id === 3) for (let n = this.#u32(); n; n--) this.types.push(this.#u32());
-				else if (id === 4) for (let n = this.#u32(); n; n--) {
-					const init = this.b[this.#p] === 0x40, from = this.#p;
-					if (init) this.#p += 2;
-					const t = this.#table();
-					if (init) t.end = this.#p = this.scan(this.#p, end);
-					t.at = from;
-					this.ownTables.push(t);
-				} else if (id === 5) for (let n = this.#u32(); n; n--) this.#memory();
-				else if (id === 6) this.#globals(end);
-				else if (id === 7) this.#exports();
+				if (id === 1) yield* this.#entries(() => this.#type());
+				else if (id === 2) yield* this.#entries(() => this.#import());
+				else if (id === 3) yield* this.#entries(() => { this.types.push(this.#u32()); });
+				else if (id === 4) yield* this.#entries(() => this.#ownTable(end));
+				else if (id === 5) yield* this.#entries(() => this.#memory());
+				else if (id === 6) yield* this.#entries(() => this.#global(end));
+				else if (id === 7) yield* this.#entries(() => this.#export());
 				else if (id === 8) this.start = s.count;
-				else if (id === 9) this.#segments(end);
-				else if (id === 13) for (let n = this.#u32(); n; n--) this.#tag();
+				else if (id === 9) yield* this.#segments(end);
+				else if (id === 13) yield* this.#entries(() => this.#tag());
 				else this.#p = end;
 				if (id !== 8 && this.#p !== end) refuse(`section ${id} is malformed`, at);
+				if (id === 2 || id === 3) this.taken = new Uint8Array(this.types.length);
 			}
-			sections.push(s);
+			if (sections.push(s) > MAX_SECTIONS) refuse("too many sections", p);
 			p = end;
 		}
 		this.#prepare();
 
-		const name = (s: string): number[] => [s.length, ...[...s].map((c) => c.charCodeAt(0))];
 		// The helpers for bulk operations are not known before the code: the code first, on its own.
-		const head = this.out, code = sections.find((s) => s.id === 10);
+		const code = sections.find((s) => s.id === 10);
 		if (!code) return refuse("no functions", b.length);
 		if (code.count !== this.types.length - this.imported) refuse("not as many functions as bodies", code.at);
-		this.out = new Out((code.end - code.at) * 1.3 + 4096);
 		yield* this.#weigh(code);
 		let p = code.body;
-		for (let i = 0, pause = p; i < code.count; i++) {
+		for (let i = 0; i < code.count; i++) {
 			p = this.#body(p, i);
-			if (p - pause > 65536) {
-				pause = p;
-				yield;
-			}
+			if (this.#due(p)) yield;
 		}
+		const helpers = this.code.next();
 		for (const h of this.bodies) {
-			this.out.u32(h.body.length);
-			this.out.put(...h.body);
+			helpers.u32(h.body.length);
+			helpers.put(...h.body);
 		}
-		const bodies = this.out;
-		this.out = head;
 
+		const name = (s: string): number[] => [s.length, ...[...s].map((c) => c.charCodeAt(0))];
 		/** What is added to a section: entries, and how many. */
 		const added = new Map<number, [number, number[]]>([
 			[1, [5, [0x60, 0, 0, 0x60, 0, 1, I32, 0x60, 1, I32, 1, I32, 0x60, 3, I32, I32, I32, 0, 0x60, 1, I32, 0]]],
 			[3, [this.bodies.length, this.bodies.flatMap((h) => uleb(h.type))]],
 			[4, [1, [0x70, 1, 1, 1]]],
-			[6, [1 + this.payers + this.spares.length, [...Array.from({ length: 1 + this.payers }, (_, i) => [I32, 1, ...constant(i ? 1 : 0), 0x0b]).flat(), ...this.spares.flatMap((type) => [type, 1, ...ZERO[type]!, 0x0b])]]],
+			[6, [1 + this.payers + this.spares.length, [I32, 1, ...constant(0), 0x0b]]], // and #flags()
 			[7, [2, [...name(ENTRY_EXPORT), 0, ...uleb(this.main), ...name(REFUEL_EXPORT), 1, ...uleb(this.tables)]]],
 		]);
-		const tables = this.#limited();
-		const emit = (id: number, from?: { at: number; end: number; count: number; body: number }): void => {
-			const [n, entries] = added.get(id)!;
-			added.delete(id);
-			head.put(id);
-			const at = head.begin();
-			head.u32((from?.count ?? 0) + n);
-			if (from && id === 4) head.put(...tables);
-			else if (from) head.copy(b, from.body, from.end);
-			for (const x of entries) head.put(x);
-			head.end(at);
-		};
+		const out = this.out = new Out(b.length + this.code.size() + this.hints.size() + this.payers * 5 + STEP);
+		out.copy(b, 0, 8);
 		for (const s of sections) {
-			if (s.id) for (const id of [...added.keys()]) if (RANK[id]! < RANK[s.id]!) emit(id);
-			if (added.has(s.id)) emit(s.id, s);
-			else if (s.id === 10) {
-				head.put(0);
-				let at = head.begin();
-				head.put(...name("metadata.code.branch_hint"));
-				head.u32(this.hinted);
-				head.copy(this.hints.b, 0, this.hints.n);
-				head.end(at);
-				head.put(10);
-				at = head.begin();
-				head.u32(s.count + this.bodies.length);
-				head.copy(bodies.b, 0, bodies.n);
-				head.end(at);
-			} else if (s.id !== 8 && !(s.id === 0 && this.#moved(s))) {
-				head.put(s.id);
-				head.u32(s.end - s.at);
-				head.copy(b, s.at, s.end);
+			for (const [id, [n, entries]] of added) {
+				if (!s.id || RANK[id]! > RANK[s.id]!) continue;
+				const from = s.id === id ? s : undefined;
+				added.delete(id);
+				out.put(id);
+				const at = out.begin();
+				out.u32((from?.count ?? 0) + n);
+				if (from && id === 4) this.#limited();
+				else if (from) yield* this.#copied(b, from.body, from.end);
+				out.put(...entries);
+				if (id === 6) yield* this.#flags();
+				out.end(at);
+			}
+			if (s.id === 10) {
+				out.put(0);
+				let at = out.begin();
+				out.put(...name("metadata.code.branch_hint"));
+				out.u32(this.hinted);
+				for (const o of this.hints.all()) yield* this.#copied(o.b, 0, o.n);
+				out.end(at);
+				out.put(10);
+				at = out.begin();
+				out.u32(s.count + this.bodies.length);
+				for (const o of this.code.all()) yield* this.#copied(o.b, 0, o.n);
+				out.end(at);
+			} else if (![1, 3, 4, 6, 7, 8].includes(s.id) && /* those are there now, and the start function is called by the entry */ !(s.id === 0 && this.#moved(s))) {
+				out.put(s.id);
+				out.u32(s.end - s.at);
+				yield* this.#copied(b, s.at, s.end);
 			}
 		}
-		return head.b.subarray(0, head.n);
+		return out.b.subarray(0, out.n);
+	}
+
+	*#copied(from: Uint8Array, at: number, end: number): Generator<void, void> {
+		for (; at < end; at += PART) {
+			this.out.copy(from, at, Math.min(at + PART, end));
+			yield;
+		}
+	}
+	/** The globals after $fuel. */
+	*#flags(): Generator<void, void> {
+		for (let i = 0; i < this.payers; i++) {
+			this.out.put(I32, 1, 0x41, 1, 0x0b);
+			if (!(i & 0xffff)) yield;
+		}
+		for (const type of this.spares) this.out.put(type, 1, ...ZERO[type]!, 0x0b);
 	}
 
 	/** The module's tables, none of which can grow so that all together have more than MAX_ELEMENTS. */
-	#limited(): number[] {
-		const { b, ownTables } = this, left = MAX_ELEMENTS - ownTables.reduce((n, t) => n + t.initial, 0);
+	#limited(): void {
+		const { b, out, ownTables } = this, left = MAX_ELEMENTS - ownTables.reduce((n, t) => n + t.initial, 0);
 		if (left < 0) refuse("tables that are too large", ownTables[0]!.at);
-		return ownTables.flatMap((t) => [...b.subarray(t.at, t.limits), 1, ...uleb(t.initial), ...uleb(Math.min(t.maximum, t.initial + Math.floor(left / ownTables.length))), ...b.subarray(t.rest, t.end)]);
+		for (const t of ownTables) {
+			out.copy(b, t.at, t.limits);
+			out.put(1, ...uleb(t.initial), ...uleb(Math.min(t.maximum, t.initial + Math.floor(left / ownTables.length))));
+			out.copy(b, t.rest, t.end);
+		}
 	}
 
 	/** A custom section about offsets in functions, which are others now: hints, so the engine does without. */
@@ -1706,7 +1758,8 @@ function compilingValidates(): boolean {
  */
 export async function compilePreemptible(bytes: Uint8Array<ArrayBuffer>, pause: () => Promise<void>, compile = (own: Uint8Array<ArrayBuffer>) => WebAssembly.compile(own)): Promise<WebAssembly.Module> {
 	const valid = WebAssembly.compile(bytes); // off this thread, and hardly more than its validation: functions are compiled when they run
-	valid.catch(() => {});
+	let invalid = false;
+	valid.catch(() => (invalid = true));
 	const run = new Rewriter(bytes, true).run();
 	for (let t = performance.now();;) {
 		const r = run.next();
@@ -1717,6 +1770,7 @@ export async function compilePreemptible(bytes: Uint8Array<ArrayBuffer>, pause: 
 		}
 		if (performance.now() - t > 4) {
 			await pause();
+			if (invalid) await valid; // throws: nothing more is done for it
 			t = performance.now();
 		}
 	}

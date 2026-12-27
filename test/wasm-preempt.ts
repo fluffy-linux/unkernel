@@ -29,7 +29,7 @@ import { fileURLToPath } from "node:url";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { compilePreemptible, ENTRY_EXPORT, makePreemptible, REFUEL_EXPORT, UnsupportedModule } from "../js/core/prog-preempt.ts";
 import { progFuelWasm } from "../js/core/prog-shim.ts";
-import { attacks, build, num, QUIET, QUIET_LIMIT, wander } from "./wasi/attacks.ts";
+import { attacks, build, inits, join, num, QUIET, QUIET_LIMIT, times, uleb, wander } from "./wasi/attacks.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bin = (name: string) => path.join(root, "vendor/toolchain/binaryen/bin", name);
@@ -364,6 +364,55 @@ check("random control flow never works for long without a poll", () => {
 });
 
 const worst = Number(process.env.WORST ?? 40);
+
+/** Rewrites it as the host does: the ms of the longest step, and how many there were (or those until it was refused). */
+async function steps(bytes: Uint8Array<ArrayBuffer>): Promise<{ longest: number; steps: number; error?: unknown }> {
+	let longest = 0, steps = 1, error: unknown, last = performance.now();
+	const step = () => (longest = Math.max(longest, performance.now() - last));
+	try {
+		await compilePreemptible(bytes, async () => {
+			step();
+			steps++;
+			await new Promise((resolve) => setImmediate(resolve));
+			last = performance.now();
+		}, async () => (step(), last = Infinity, lift));
+	} catch (e) { error = e; }
+	return { longest, steps, error };
+}
+{
+	const large = (id: number, ...body: (number[] | Uint8Array)[]) => join([id], uleb(join(...body).length), ...body);
+	const parts = { 1: large(1, [1, 0x60, 0, 0]), 3: section(3, 1, 0), 7: section(7, 1, ...str("_start"), 0, 0), 10: section(10, 1, 2, 0, 0x0b) };
+	const module = (own: Record<number, number[] | Uint8Array>) => join([0, 97, 115, 109, 1, 0, 0, 0], ...Object.values({ ...parts, ...own }));
+	const type = [0x60, 0, 0], many = 600000;
+	const modules: Record<string, Uint8Array<ArrayBuffer>> = {
+		types: module({ 1: large(1, uleb(many), times(many, type)) }), "types in a group": module({ 1: large(1, [2, ...type, 0x4e], uleb(many), times(many, type)) }),
+		globals: module({ 6: large(6, uleb(400000), times(400000, [0x7f, 0, 0x41, 0, 0x0b])) }), "element expressions": module({ 9: large(9, [1, 5, 0x70], uleb(1 << 18), times(1 << 18, [0xd2, 0, 0x0b])) }),
+		"functions that poll at first": module({ 3: large(3, uleb(500000), new Uint8Array(500000)), 10: large(10, uleb(500000), times(500000, [22, 0, ...Array(20).fill(1), 0x0b])) }),
+	};
+	const took: string[] = [], late: string[] = [];
+	for (const [name, bytes] of Object.entries(modules)) {
+		const r = await steps(bytes);
+		took.push(`${name} ${r.longest.toFixed(0)}`);
+		if (r.error || r.longest > worst) late.push(`${name}: ${r.error ?? `${r.longest.toFixed(0)} ms`}`);
+	}
+	check("a module that declares much is read in short steps", () => {
+		assert.deepEqual(late, []);
+		return `ms of the longest: ${took.join(", ")}`;
+	});
+	// The second function is not valid; much comes after it.
+	const functions = 100, body = join(uleb(400002), [0], new Uint8Array(400000).fill(1), [0x0b]);
+	const endless = (second: number[]) => module({ 3: large(3, [functions], new Uint8Array(functions)), 10: large(10, [functions, 2, 0, 0x0b], second, ...Array<Uint8Array>(functions - 2).fill(body)) });
+	const valid = await steps(endless([3, 0, 1, 0x0b])), not = await steps(endless([3, 0, 0x1a, 0x0b]));
+	check("nothing more is done for a module once the engine has refused it", () => {
+		assert.equal(valid.error, undefined);
+		assert.ok(not.error instanceof WebAssembly.CompileError, `${not.error}`);
+		assert.ok(not.steps < valid.steps / 2, `${not.steps} steps, ${valid.steps} for a valid one`);
+	});
+}
+check("memory.init of as many segments as there may be", () => {
+	assert.equal(same(build({ empty: 1000, funcs: [{ code: inits(1000) }] }), 1000).log[0], "_start: undefined");
+});
+
 for (const [i, { name, refused }] of attacks.entries()) {
 	const worker = new Worker(fileURLToPath(import.meta.url), { workerData: i });
 	const got = await new Promise<number | string>((resolve) => {

@@ -1425,7 +1425,11 @@ parts that are easy to get wrong.
   array types (V8's own heap), tables and globals of `exnref`; and beyond
   the limits at the file's top: tables of 2^18 elements together, a function
   of 512 KiB (768 as rewritten), locals and operands times branches (Liftoff's time to compile
-  one, in this thread, when it is first called), sections before the code.
+  one, in this thread, when it is first called), sections before the code,
+  and whatever makes the rewriter keep more than the module is long: tables,
+  sections, memory instructions with a helper of their own (1000 each). It
+  yields every 64 KiB, before the code too, and stops at the next pause when
+  the engine has refused the module; only a function is read in one go.
   An opcode that a new V8 accepts is refused until the tables have it;
   `test/wasm-preempt.ts` lists those.
 - The module as it was must be found valid by the engine too

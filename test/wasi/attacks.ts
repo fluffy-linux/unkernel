@@ -13,7 +13,7 @@ const GET = 0x20, SET = 0x21, TEE = 0x22, GSET = 0x24, LOAD = 0x28, STORE8 = 0x3
 const EQZ = 0x45, ADD = 0x6a, SUB = 0x6b, MUL = 0x6c, DIV = 0x6e, AND = 0x71, SHL = 0x74, NULL = 0xd0;
 
 type Bytes = number[] | Uint8Array;
-const uleb = (v: number): number[] => {
+export const uleb = (v: number): number[] => {
 	const r: number[] = [];
 	for (; v > 127; v = Math.floor(v / 128)) r.push((v % 128) | 128);
 	return [...r, v];
@@ -33,9 +33,9 @@ const cat = (parts: Bytes[]): Uint8Array<ArrayBuffer> => {
 	}
 	return out;
 };
-const join = (...parts: Bytes[]): Uint8Array<ArrayBuffer> => cat(parts);
+export const join = (...parts: Bytes[]): Uint8Array<ArrayBuffer> => cat(parts);
 /** `code`, n times. */
-const times = (n: number, code: Bytes): Uint8Array<ArrayBuffer> => {
+export const times = (n: number, code: Bytes): Uint8Array<ArrayBuffer> => {
 	const out = new Uint8Array(n * code.length);
 	for (let i = 0; i < n; i++) out.set(code, i * code.length);
 	return out;
@@ -62,6 +62,8 @@ interface Module {
 	elems?: Bytes[];
 	/** One passive segment's length. */
 	data?: number;
+	/** How many more there are, all empty. */
+	empty?: number;
 	tags?: number[];
 	start?: number;
 }
@@ -85,13 +87,14 @@ export function build(m: Module): Uint8Array<ArrayBuffer> {
 	section(7, 2 + (m.exports?.length ?? 0), str("_start"), [0, imports.length], str("memory"), [2, 0], ...(m.exports ?? []));
 	if (m.start !== undefined) section(8, undefined, uleb(m.start));
 	if (m.elems) section(9, m.elems.length, ...m.elems);
-	if (m.data !== undefined) section(12, 1);
+	const empty = m.empty ?? 0, segments = empty + (m.data === undefined ? 0 : 1);
+	if (segments) section(12, segments);
 	const bodies = m.funcs.flatMap((f): Bytes[] => {
 		const locals = [f.locals?.length ?? 0, ...(f.locals ?? []).flatMap(([n, t]) => [...uleb(n), t])];
 		return [uleb(locals.length + f.code.length + 1), locals, f.code, [END]];
 	});
 	section(10, m.funcs.length, cat(bodies));
-	if (m.data !== undefined) section(11, 1, [1], uleb(m.data), new Uint8Array(m.data).map((_, i) => i * 7 + (i >> 8)));
+	if (segments) section(11, segments, ...(m.data === undefined ? [] : [[1], uleb(m.data), new Uint8Array(m.data).map((_, i) => i * 7 + (i >> 8))]), times(empty, [1, 0]));
 	return join(...parts);
 }
 /** loop: `code`, for ever. */
@@ -202,6 +205,9 @@ const simple = (name: string, code: () => Bytes, more: Partial<Module> = {}, loc
 /** Of the added index `i`, which the module as written does not have. */
 const invalid = (name: string, code: Bytes, more: Partial<Module> = {}): Attack => attack(name, () => build({ funcs: [{ locals: [[4, I32]], code }], ...more }), true);
 
+/** memory.init of nothing from each of `n` segments, of a length that is not constant. */
+export const inits = (n: number): Bytes => join(...Array.from({ length: n }, (_, i) => [...num(0), ...num(0), ...num(0), 0x01, 0xfc, 0x08, ...uleb(i), 0]));
+
 const nest = (depth: number, turns: number, inner: Bytes): Bytes => {
 	let code = inner;
 	for (let i = 0; i < depth; i++) code = repeat(i, turns, code);
@@ -279,7 +285,7 @@ export const attacks: Attack[] = [
 		{ type: 3, code: join([BLOCK, VOID, LOOP, VOID, LOOP, VOID], misses(20), [GET, 0, ...num(1), BR_TABLE, 2, 0, 1, 2, END, END, END, GET, 0]) }] })),
 	// Branches out of such a loop that take values along, and are never taken: what ran before them must be paid all the same.
 	...([["br_if", I32, [...num(7), ...num(0), BR_IF, 1]], ["br_on_null", I32, [...num(7), ...num(1), 0xfb, 0x1c, BR_ON_NULL, 1, DROP]], ["br_on_non_null", I31REF, [NULL, I31REF, BR_ON_NON_NULL, 1, NULL, I31REF]],
-		["br_on_cast", I31REF, [NULL, ANYREF, 0xfb, 0x18, 1, 1, ANYREF, I31REF]], ["br_on_cast_fail", ANYREF, [...num(1), 0xfb, 0x1c, 0xfb, 0x19, 1, 1, ANYREF, I31REF]]] as const).map(([name, type, branch]) =>
+		["br_on_cast", I31REF, [NULL, ANYREF, 0xfb, 0x18, 1, 1, ANYREF, I31REF]], ["br_on_cast_fail", ANYREF, [...num(1), 0xfb, 0x1c, 0xfb, 0x19, 1, 1, ANYREF, I31REF]]] as [string, number, number[]][]).map(([name, type, branch]) =>
 		simple(`a loop with a ${name} out of it that takes a value along`, () => join(chaseSetup, fast, [BLOCK, type, LOOP, VOID], misses(490), branch, [DROP, BR, 0, END, 0x00, END, DROP]), { pages: PAGES })),
 	attack("... by a br_if that would return it", () => build({ pages: PAGES, funcs: [{ locals: [[2, I32]], code: join(chaseSetup, fast, [CALL, 1, DROP]) },
 		{ type: 2, locals: [[1, I32]], code: join([LOOP, VOID], misses(490), [...num(7), ...num(0), BR_IF, 1, DROP, BR, 0, END, 0x00]) }] })),
@@ -306,6 +312,11 @@ export const attacks: Attack[] = [
 	attack("array.new of 100 MB", () => build({ types: [[0x5e, 0x78, 1]], funcs: [{ code: forever([...num(100000000), 0xfb, 7, 4, DROP]) }] }), true),
 	attack("9 memories", () => join(build({ funcs: [{ code: forever([]) }] }).subarray(0, 8), [1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 5, 19, 9, ...Array.from({ length: 9 }, () => [0, 1]).flat(), 7, 19, 2, ...str("_start"), 0, 0, ...str("memory"), 2, 0, 10, 9, 1, 7, 0, 3, 64, 12, 0, 11, 11]), true),
 	attack("20000 exports", () => build({ funcs: [{ code: forever([]) }], exports: Array.from({ length: 20000 }, (_, i) => [...str(`f${i}`), 0, 0]) }), true),
+	attack("1001 tables", () => build({ tables: Array.from({ length: 1001 }, () => funcTable(0)), funcs: [{ code: forever([]) }] }), true),
+	attack("a million custom sections", () => join(build({ funcs: [{ code: forever([]) }] }), times(1000000, [0, 1, 0])), true),
+	attack("memory.init of 1001 segments, each with a helper of its own", () => build({ empty: 1001, funcs: [{ code: inits(1001) }] }), true),
+	attack("a function with 4 billion locals", () => build({ funcs: [{ locals: [[0xffffff00, I32]], code: forever([...num(0), SET, ...uleb(0xfffffe00)]) }] }), true),
+	attack("a constant expression of 1 MB", () => build({ globals: [join([I32, 0], num(0), times(300000, [...num(1), ADD]), [END])], funcs: [{ code: forever([]) }] }), true),
 	attack("a function that V8 takes 2 s to compile", () => build({ funcs: [{ locals: [[49000, I32]], code: join(times(10000, [BLOCK, VOID, ...num(0), BR_IF, 0, END]), forever([])) }] }), true),
 	attack("... with operands instead of locals", () => build({ funcs: [{ code: join(times(49000, num(0)), times(10000, [BLOCK, VOID, ...num(0), BR_IF, 0, END]), forever([])) }] }), true),
 	attack("a constant expression of 20 MB", () => build({ globals: [join([I32, 0], num(0), times(6000000, [...num(1), ADD]), [END])], funcs: [{ code: forever([]) }] }), true),
