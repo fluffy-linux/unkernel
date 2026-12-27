@@ -10,7 +10,7 @@ const I32 = 0x7f, V128 = 0x7b, FUNCREF = 0x70, EXNREF = 0x69, VOID = 0x40;
 const BLOCK = 0x02, LOOP = 0x03, IF = 0x04, ELSE = 0x05, TRY = 0x06, CATCH_ALL = 0x19, THROW = 0x08, RETHROW = 0x09, END = 0x0b, BR = 0x0c, BR_IF = 0x0d, BR_TABLE = 0x0e;
 const CALL = 0x10, CALL_INDIRECT = 0x11, RETURN_CALL = 0x12, RETURN_CALL_INDIRECT = 0x13, CALL_REF = 0x14, RETURN_CALL_REF = 0x15, DROP = 0x1a;
 const GET = 0x20, SET = 0x21, TEE = 0x22, GSET = 0x24, LOAD = 0x28, STORE8 = 0x3a, GROW = 0x40, CONST = 0x41;
-const EQZ = 0x45, ADD = 0x6a, SUB = 0x6b, MUL = 0x6c, DIV = 0x6e, AND = 0x71;
+const EQZ = 0x45, ADD = 0x6a, SUB = 0x6b, MUL = 0x6c, DIV = 0x6e, AND = 0x71, SHL = 0x74;
 
 type Bytes = number[] | Uint8Array;
 const uleb = (v: number): number[] => {
@@ -103,9 +103,13 @@ const repeat = (l: number, n: number, ...code: Bytes[]): Uint8Array<ArrayBuffer>
 const active = (from: number, n: number): Bytes => join([0], num(0), [END], uleb(n), cat(Array.from({ length: n }, (_, i) => uleb(from + i))));
 const funcTable = (n: number, max = n): number[] => [FUNCREF, 1, ...uleb(n), ...uleb(max)];
 
-/** Chained loads, each of which misses the TLB and the caches: *p = (p * a + b), written before. */
-const PAGES = 16384, MASK = PAGES * 65536 - 4;
-const chaseSetup = repeat(1, 262143, [GET, 1, ...num(4096), MUL, GET, 1, ...num(0x1f35 * 4096), MUL, ...num(64 * 61), ADD, ...num(MASK), AND, 0x36, 2, 0]);
+/**
+ * Chained loads, each of which misses the TLB and the caches: written before, one line in each 4 KiB
+ * of 1 GiB, in the order of i = i * 7989 + 12345 (mod 2^18), which goes through all of them. It starts at 0.
+ */
+const PAGES = 16384, LINES = 262144;
+const line = (i: number[]): number[] => [...i, ...num(12), SHL, ...i, ...num(63), AND, ...num(6), SHL, ADD];
+const chaseSetup = repeat(1, LINES, line([GET, 1, ...num(LINES - 1), AND]), line([GET, 1, ...num(7989), MUL, ...num(12345), ADD, ...num(LINES - 1), AND]), [0x36, 2, 0]);
 /** p = local 0. 9 bytes and 6 instructions each. */
 const miss = [GET, 0, LOAD, 2, 0, TEE, 0, DROP];
 /** The densest: a load of a load of a load. */
