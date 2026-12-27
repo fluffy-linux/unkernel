@@ -90,8 +90,8 @@ with one floor: an image from before kwbox does not boot on a base with it
 
 - `/usr/bin/kwbox`: the guest tools kwtty, kw9p, kwvsock, kwshm, kwwasi,
   kwcmd and vtest-bridge as one program, `kwbox TOOL ARGS` (Guest tools,
-  below), with `/usr/lib/kw/kwwasi` and `/usr/lib/kw/kwprog` (binfmt_misc's
-  interpreter, one or the other, links to it). The image must not carry them:
+  below), with `/usr/lib/kw/kwwasi` (a link to it, binfmt_misc's
+  interpreter for `.wasm` files). The image must not carry them:
   kwtty's protocol belongs to the SDK shipped with the kernel. `glimmer` is not in the layer: every distro
   build compiles it into its image (`install_common`, guest/lib/stage.sh),
   so the base shell has none.
