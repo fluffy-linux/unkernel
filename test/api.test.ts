@@ -436,7 +436,7 @@ console.log(stdout.trim());
 	});
 
 	// Workers inherit --input-type too, and Node refuses to load one from a URL under it (js/node/exec-argv.ts).
-	test("under node --input-type=module -e: the kernel worker, its CPU workers and a WASI program's worker start",
+	test("under node --input-type=module -e: the kernel worker, its CPU workers and the workers of WASI programs, by the kernel and by the connection, start",
 		{ skip: !kernelHasVsock && "the kernel under test has no vsock" }, async () => {
 		const cpus = testCpus ?? (hasSmpPatch ? 2 : 1);
 		// A module with a memory and an empty _start.
@@ -444,14 +444,14 @@ console.log(stdout.trim());
 		const script = `const { createKernel, serveWasiPrograms } = await import(${JSON.stringify(import.meta.resolve(spec))});
 const vm = await createKernel({ worker: true, kernel: process.env.KERNEL || undefined, cpus: ${cpus}, log: () => {} });
 serveWasiPrograms(vm.vsock);
-const r = await vm.exec("sh", ["-c", ${JSON.stringify(`nproc; printf '${wasm}' > /tmp/e.wasm; chmod +x /tmp/e.wasm; KWWASI_RUN=vsock /tmp/e.wasm; echo "wasi $?"`)}], { user: "root" });
+const r = await vm.exec("sh", ["-c", ${JSON.stringify(`nproc; printf '${wasm}' > /tmp/e.wasm; chmod +x /tmp/e.wasm; for r in direct-only vsock; do KWWASI_RUN=$r /tmp/e.wasm; echo "wasi $?"; done`)}], { user: "root" });
 await vm.stop();
 console.log(r.stdout + r.stderr);
 `;
 		const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
 			timeout: 120_000, env: { ...process.env, KERNEL: testKernel ?? "" },
 		});
-		assert.equal(stdout.trim(), `${cpus}\nwasi 0`);
+		assert.equal(stdout.trim(), `${cpus}\nwasi 0\nwasi 0`);
 	});
 
 	test("CLI: a kernel worker that fails while the SMP kernel is still made from the bundle is a failed boot",

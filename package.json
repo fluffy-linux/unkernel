@@ -66,6 +66,7 @@
     "test:wasi": "node test/wasi-node.ts",
     "test:wasm-programs": "node --expose-gc test/wasm-programs.ts",
     "test:wasm-programs-kill": "node --expose-gc test/wasm-programs-kill.ts",
+    "test:wasm-programs-smp": "node test/wasm-programs-smp.ts",
     "test:wasm-programs-stress": "node --expose-gc test/wasm-programs-stress.ts",
     "test:wasm-programs-matrix": "node test/wasm-programs-matrix.ts",
     "test:api": "node --test test/api.test.ts",
