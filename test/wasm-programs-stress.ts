@@ -68,6 +68,8 @@ const report = (name: string, bad: unknown) => {
 	if (bad) failed++;
 	console.log(bad ? `FAIL ${name}: ${(bad as Error)?.message ?? bad}` : `ok   ${name}`);
 };
+/** This process's memory (MiB). Not with >>, which has 32 bits: 4 GiB would be nothing, 2 to 4 less than nothing. */
+const rss = () => Math.round(process.memoryUsage.rss() / 2 ** 20);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function sh(cmd: string, seconds = 120) {
 	let timer: NodeJS.Timeout | undefined;
@@ -158,13 +160,16 @@ try {
 		clean(`${many} at a time`, before, await left());
 		// Each of these has up to 4 GiB, of which it writes a byte in every 64 KiB.
 		before = await left();
+		const had = rss();
 		await check("memories of 4 GiB, five at a time", "for i in 1 2 3 4 5; do $W/hostile.wasm max & done; wait", "65536 pages\n".repeat(5));
 		clean("those", before, await left());
 		// No worker that had such a memory waits for the next program with it: nobody calls its V8's gc().
-		const rss = () => process.memoryUsage.rss() >> 20, had = rss();
 		await check("two more, one after another", "$W/hostile.wasm max; $W/hostile.wasm max", "65536 pages\n".repeat(2));
-		for (const t = performance.now(); rss() > had + 100 && performance.now() - t < 5000;) await sleep(50);
-		report("... whose memory the host has back at once", rss() > had + 100 && `${rss() - had} MiB more`);
+		const t1 = performance.now();
+		let more: number;
+		while ((more = rss() - had) > 100 && performance.now() - t1 < 5000) await sleep(5);
+		report("... whose memory the host has back at once", more > 100 && `${more} MiB more after 5 s`);
+		console.log(`     after ${Math.round(performance.now() - t1)} ms`);
 	}
 	if (rounds > 1) clean(`${rounds} rounds`, start, await left());
 
@@ -230,9 +235,9 @@ try {
 
 	// Loaded and never run, by nobody: 256 MiB of modules, and twice as many programs as may run.
 	for (const [mib, taken] of [[8, 31], [0, 128]] as const) {
-		const before = process.memoryUsage.rss();
+		const before = rss();
 		await check(`nobody loads modules of ${mib} MiB without end: ${taken} are taken`, `cp $W/load /tmp/load; rm -f /tmp/p /tmp/o; mkfifo /tmp/p; exec 5<> /tmp/p; su nobody -s /bin/sh -c 'exec /tmp/load 200 ${mib}' < /tmp/p > /tmp/o & until [ -s /tmp/o ]; do sleep 0.1; done; cat /tmp/o`, `${taken}: Out of memory\n`);
-		const mibs = (process.memoryUsage.rss() - before) >> 20;
+		const mibs = rss() - before;
 		console.log(`     the host has ${mibs} MiB more`);
 		// Those modules, the cache's 128 MiB and 128 MiB on their way.
 		report("... which cost the host no more than them", mibs > taken * mib + 384 && `${mibs} MiB`);
