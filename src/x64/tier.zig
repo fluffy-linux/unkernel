@@ -512,13 +512,22 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 // The first instruction may begin in a shadow or with RF
                 // set; compiled code stops after an op that leaves either.
                 c.beginInstruction(s);
-                const jl = @min(left, jc.max_jl);
-                const ret = jc.enter(cpu, blk, x, jl);
-                // The module that returned (with chaining, maybe not blk's):
-                // noteExit compares it with the target's, as chainOut does.
-                xs = jc.lastSlot(cpu);
-                left = left - jl + (ret >> 8);
-                blk = jc.lastBlock(cpu);
+                var jl: u64 = undefined;
+                var ret: u64 = undefined;
+                var entered = blk;
+                while (true) {
+                    jl = @min(left, jc.max_jl);
+                    ret = jc.enter(cpu, entered, x, jl);
+                    // The module that returned (with chaining, maybe not blk's):
+                    // noteExit compares it with the target's, as chainOut does.
+                    xs = jc.lastSlot(cpu);
+                    left = left - jl + (ret >> 8);
+                    blk = jc.lastBlock(cpu);
+                    if (ret & 0xff != jc.code_retry) break;
+                    if (kwemu.stats_on) jit.C.countNext(cpu, jit.C.countExit(cpu, blk, jc.code_retry), blk, blk, xs);
+                    left -= blk.ninsn;
+                    entered = blk;
+                }
                 first_op = arena + cpu.opIndex(blk.op);
                 const code: u32 = @intCast(ret & 0xff);
                 if (kwemu.stats_on) {
@@ -546,11 +555,13 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                     continue;
                 }
                 jc.handedBack(cpu);
+                jc.ivHandBack(cpu, xs, blk, jc.missedOp(cpu, code), false);
                 jc.spanHandBack(cpu, xs, blk, code, cpu.icount +% (start - left), true);
                 o = first_op + code;
                 cap = 0;
             } else if (blk.jx.st != jc.never) {
                 cap = @min(left, blk.jx.st / jit.C.count_rate);
+                jc.ivEnter(blk, jit.selfLoop, first_op);
             }
         }
 
@@ -560,7 +571,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const res = opexec.runOps(o, first_op, raw_base, regs, cpu, blk_va, vpage, blk.ninsn, cap);
         const passes = cap - res.left;
         left -= passes;
-        if (native and passes != 0) jc.loopDone(blk, passes * jit.C.count_rate);
+        if (native and passes != 0) {
+            if (blk.jx.st != jc.never and blk.jx.st < jc.compiled and blk.jx.hits != jc.iv_not_loop) jc.ivCount(blk, 0, passes);
+            jc.loopDone(blk, passes * jit.C.count_rate);
+        }
 
         if (res.next == .done) {
             if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .decoded, blk_va);

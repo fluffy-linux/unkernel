@@ -303,7 +303,7 @@ pub const iv_not_loop: u32 = 0xffff_fc00;
 pub inline fn ivEnter(b: *Block, comptime is_loop: anytype, ops: anytype) void {
     const h = b.jx.hits;
     if (h == iv_not_loop) return;
-    if (h == 0 and !is_loop(ops[b.n - 1], b)) {
+    if (h == 0 and !is_loop(ops[b.ninsn - 1], b)) {
         b.jx.hits = iv_not_loop;
         return;
     }

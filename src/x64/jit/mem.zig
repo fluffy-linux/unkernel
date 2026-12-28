@@ -61,6 +61,12 @@ pub const Ext = struct {
     narrow: u16 = 0,
     /// The registers of the region's slots.
     rg_bases: u16 = 0,
+    /// Self-loop page-window groups (`ivPlan`, `loopHead`).
+    iv: [cm.n_iv]IvGroup = @splat(.{}),
+    n_iv: u8 = 0,
+    iv_sites: u64 = 0,
+    iv_slot: [max_plan_ops]u8 = @splat(0xff),
+    fill_exit: bool = false,
     tmp: Tmp = undefined,
 };
 
@@ -134,7 +140,7 @@ fn access(e: *Emit, a: ?Op, at: At, segment: u8, size: u64, writing: bool, align
 
 fn accessAt(e: *Emit, a: ?Op, stack: i64, at: At, segment: u8, size: u64, writing: bool, align_mask: u64) u64 {
     const p: Plan = if (e.x.mem.planned and at.k < max_plan_ops) e.x.mem.plan[at.k] else .{};
-    if (p.mode == .normal or align_mask != 0) {
+    if (p.mode == .normal or p.mode == .iv_use or align_mask != 0) {
         if (a) |o| emitVaRaw(e, o, cm.l_va) else emitStackVa(e, stack);
     }
     segmentCheck(e, at, segment, size, writing);
@@ -150,7 +156,19 @@ fn accessAt(e: *Emit, a: ?Op, stack: i64, at: At, segment: u8, size: u64, writin
     }
     switch (p.mode) {
         .normal => {
-            e.tlbCheck(at.k, at.pc, if (writing) jc.tlb_w_off else jc.tlb_r_off, size);
+            if (!writing and !e.x.is_compat and align_mask == 0 and e.table and size >= 16 and size <= jc.split_max) {
+                e.tlbCheckSplit(at.k, at.pc, size);
+            } else {
+                e.tlbCheck(at.k, at.pc, if (writing) jc.tlb_w_off else jc.tlb_r_off, size);
+            }
+            return 0;
+        },
+        .iv_use => {
+            e.get(cm.l_va);
+            e.addr();
+            e.get(cm.l_iv + @as(u32, p.slot));
+            e.addr();
+            e.op(if (e.mem32) W.i32_add else W.i64_add);
             return 0;
         },
         .head => {
@@ -217,6 +235,8 @@ fn sharedCheck(e: *Emit, k: usize, pc: u64, write: bool, page: bool, span: u16) 
 /// Before anything of a module is emitted.
 pub fn beginModule(e: *Emit, cpu: *kwemu.Cpu, b: *const kwemu.Block, rg: ?*const jc.Region) void {
     e.x.mem.narrow = 0;
+    e.x.mem.fill_exit = false;
+    e.x.mem.iv_sites = 0;
     for (0..if (rg) |r| r.n else 1) |m| {
         const pc = if (rg) |r| r.block(m).pc else b.pc;
         if (jc.narrowChecks(cpu, pc)) e.x.mem.narrow |= @as(u16, 1) << @intCast(m);
@@ -321,6 +341,8 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     _ = o;
     e.x.mem.planned = false;
     e.x.mem.n_pre = 0;
+    e.x.mem.n_iv = 0;
+    e.x.mem.iv_slot = @splat(0xff);
 }
 
 pub fn sync(e: *Emit) void {
@@ -1401,7 +1423,29 @@ const max_span_hoist: i64 = 128;
 /// Region slots; the rest are left to self-loop members' preheaders.
 const max_rg_hoist = cm.n_hoist - 2;
 
-const Mode = enum(u3) { normal, head, use, hoist_use, rg_head, rg_use };
+const Mode = enum(u3) { normal, head, use, hoist_use, rg_head, rg_use, iv_use };
+
+const max_iv_terms = 3;
+const max_iv_span: i64 = 255;
+
+const Aff = struct {
+    known: bool = false,
+    n: u8 = 0,
+    reg: [max_iv_terms]u8 = @splat(0),
+    sh: [max_iv_terms]u8 = @splat(0),
+    c: u64 = 0,
+};
+
+const IvGroup = struct {
+    is_write: bool = false,
+    vload: bool = false,
+    n: u8 = 0,
+    reg: [max_iv_terms]u8 = @splat(0),
+    sh: [max_iv_terms]u8 = @splat(0),
+    c: u64 = 0,
+    span: u8 = 0,
+    stride: i64 = 0,
+};
 
 /// A loop-invariant range: register `base` (at the loop's or member's
 /// start; 16: none, `off` is a page's address) plus `off`, `span` + 1
@@ -1476,6 +1520,7 @@ const Tmp = struct {
     nodes: [max_plan_ops]Node,
     clusters: [max_clusters]Cluster,
     cands: [max_cands]Hoist,
+    vals: [16]Aff,
 };
 
 const max_cands = 16;
@@ -1534,6 +1579,7 @@ fn descOf(o: Op, pc: u64, compat: bool) ?Desc {
             break :blk operandDesc(o, compat, n, o.h == .store_v);
         },
         .vec_m => operandDesc(ops.vecMemAddress(o, next, compat), compat, ops.vecMemBytes(o), false),
+        .fma => if (o.aux & 0x80 != 0) operandDesc(ops.immediateMemAddress(o, next, compat), compat, ops.fmaBytes(o), false) else null,
         .mmx => if (ops.mmxIsMem(o)) operandDesc(o, compat, ops.mmxMemBytes(o), ops.mmxMemWrites(o)) else null,
         .push_r => .{ .base = state.RSP, .disp = -@as(i64, o.sz >> 3), .size = o.sz >> 3, .write = true },
         .pop_r => .{ .base = state.RSP, .disp = 0, .size = o.sz >> 3, .write = false },
@@ -1616,7 +1662,7 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
     const n = @min(o.len, max_plan_ops);
     const own = narrow(e);
     const in_rg_loop = if (own) false else if (e.rg) |rg| ext.n_rg != 0 and ext.rg_in_loop & (@as(u16, 1) << @intCast(rg.cur)) != 0 else false;
-    if (n < 2 and ext.n_pre == 0 and !in_rg_loop) return;
+    if (n < 2 and ext.n_pre == 0 and ext.n_iv == 0 and !in_rg_loop) return;
     var rg_seen: u8 = 0;
     const compat = jit.branch.isCompatBlock(b);
     const t = &ext.tmp;
@@ -1640,7 +1686,9 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
             rg_seen = 0;
             continue;
         }
-        if (descOf(op, pc, compat)) |d| {
+        if (ext.iv_slot[k] != 0xff) {
+            ext.plan[k] = .{ .mode = .iv_use, .slot = ext.iv_slot[k] };
+        } else if (descOf(op, pc, compat)) |d| {
             if (hoistPlan(ext, syms, d, compat, in_rg_loop, &rg_seen)) |hp| {
                 ext.plan[k] = hp;
             } else if (d.base == 16) {
@@ -1928,10 +1976,475 @@ pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
         stepSym(syms, op, compat, &next_id);
         if (op.h == .jcc_side) side +|= 1;
     }
-    if (n_cand == 0) return;
-    ext.n_pre = pick(ext, t.cands[0..n_cand], ext.n_rg, cm.n_hoist);
-    if (builtin.is_test) hoist_count.pre += ext.n_pre;
-    for (0..ext.n_pre) |i| hoistCheck(e, @intCast(ext.n_rg + i), 0, b.pc);
+    if (n_cand != 0) {
+        ext.n_pre = pick(ext, t.cands[0..n_cand], ext.n_rg, cm.n_hoist);
+        if (builtin.is_test) hoist_count.pre += ext.n_pre;
+        for (0..ext.n_pre) |i| hoistCheck(e, @intCast(ext.n_rg + i), 0, b.pc);
+    }
+    ivPlan(e, b, o);
+}
+
+// ---- self-loop page windows (as src/a64/jit/mem.zig ivPlan) ----------------
+
+const IvAccess = struct {
+    base: u8,
+    index: u8,
+    scale: u2,
+    disp: i64,
+    size: u8,
+    write: bool,
+    vload: bool,
+};
+
+fn ivOperand(a: Op, compat: bool, size: u64, write: bool, vload: bool) ?IvAccess {
+    if ((a.aux & (ops.mem_fs | ops.mem_gs)) != 0) return null;
+    if (size == 0 or size > max_iv_span) return null;
+    const addr32 = (a.e & 0x80) != 0;
+    if (addr32 and !compat) return null;
+    const base_raw: u8 = a.e & 0x1f;
+    const base: u8 = if (base_raw < 16) base_raw else 16;
+    const index: u8 = if (ops.memIndex(a)) |idx| idx else 16;
+    const scale: u2 = if (index < 16) @truncate((a.e >> 5) & 3) else 0;
+    if (base == 16 and index == 16) return null;
+    return .{
+        .base = base,
+        .index = index,
+        .scale = scale,
+        .disp = if (compat) sext32(a.imm) else @bitCast(a.imm),
+        .size = @intCast(size),
+        .write = write,
+        .vload = vload,
+    };
+}
+
+fn ivAccessOf(o: Op, pc: u64, compat: bool) ?IvAccess {
+    const next = jit.branch.stripKey(pc) +% o.len;
+    return switch (o.h) {
+        .load_u, .load_s => ivOperand(o, compat, @as(u64, 1) << @as(u2, @truncate(o.aux >> 6)), false, false),
+        .store_r => ivOperand(o, compat, @as(u64, 1) << @as(u2, @truncate(o.aux >> 6)), true, false),
+        .store_i => ivOperand(ops.immediateMemAddress(o, next, compat), compat, o.sz >> 3, true, false),
+        .alu_m, .mul_m, .cmov_m, .mulx_m, .bscan_m => ivOperand(o, compat, o.sz >> 3, false, false),
+        .bit_m => ivOperand(ops.immediateMemAddress(o, next, compat), compat, o.sz >> 3, false, false),
+        .imul_m => ivOperand(if (o.aux & 0x80 != 0) ops.immediateMemAddress(o, next, compat) else o, compat, o.sz >> 3, false, false),
+        .setcc_m => ivOperand(o, compat, 1, true, false),
+        .alu_mem => blk: {
+            const kind: u3 = @truncate(o.d >> 5);
+            const write = o.aux & 0x40 == 0 and kind != 7;
+            break :blk ivOperand(ops.aluMemAddress(o, next, compat), compat, o.sz >> 3, write, false);
+        },
+        .unary_m => ivOperand(o, compat, o.sz >> 3, true, false),
+        .load_v, .store_v => blk: {
+            const nsc: u64 = o.sz & (if (o.h == .load_v) @as(u8, 0x0f) else 0x3f);
+            const n: u64 = if (nsc == 4 or nsc == 8) nsc else if ((o.sz & 0x3f) == 32) 32 else 16;
+            break :blk ivOperand(o, compat, n, o.h == .store_v, o.h == .load_v);
+        },
+        .vec_m => ivOperand(ops.vecMemAddress(o, next, compat), compat, ops.vecMemBytes(o), false, true),
+        .fma => if (o.aux & 0x80 != 0) ivOperand(ops.immediateMemAddress(o, next, compat), compat, ops.fmaBytes(o), false, true) else null,
+        .mmx => if (ops.mmxIsMem(o)) ivOperand(o, compat, ops.mmxMemBytes(o), ops.mmxMemWrites(o), !ops.mmxMemWrites(o)) else null,
+        .push_r => .{ .base = state.RSP, .index = 16, .scale = 0, .disp = -@as(i64, o.sz >> 3), .size = o.sz >> 3, .write = true, .vload = false },
+        .pop_r => .{ .base = state.RSP, .index = 16, .scale = 0, .disp = 0, .size = o.sz >> 3, .write = false, .vload = false },
+        else => null,
+    };
+}
+
+fn affReg(r: u8) Aff {
+    return .{ .known = true, .n = 1, .reg = .{ r, 0, 0 } };
+}
+fn affConst(v: u64) Aff {
+    return .{ .known = true, .c = v };
+}
+fn affAdd(a: Aff, b: Aff) Aff {
+    if (!a.known or !b.known or a.n + b.n > max_iv_terms) return .{};
+    var r = a;
+    for (0..b.n) |i| {
+        r.reg[r.n] = b.reg[i];
+        r.sh[r.n] = b.sh[i];
+        r.n += 1;
+    }
+    r.c = a.c +% b.c;
+    return r;
+}
+fn affShl(a: Aff, s: u8) Aff {
+    if (!a.known or s >= 64) return .{};
+    var r = a;
+    for (0..r.n) |i| {
+        if (@as(u16, r.sh[i]) + s >= 64) return .{};
+        r.sh[i] += s;
+    }
+    r.c = a.c << @intCast(s);
+    return r;
+}
+fn affSort(a: *Aff) void {
+    var i: usize = 1;
+    while (i < a.n) : (i += 1) {
+        var j = i;
+        while (j > 0 and (@as(u16, a.reg[j]) << 8 | a.sh[j]) < (@as(u16, a.reg[j - 1]) << 8 | a.sh[j - 1])) : (j -= 1) {
+            std.mem.swap(u8, &a.reg[j], &a.reg[j - 1]);
+            std.mem.swap(u8, &a.sh[j], &a.sh[j - 1]);
+        }
+    }
+}
+
+fn ivStep(vals: *[16]Aff, o: Op, compat: bool) void {
+    const full: u8 = if (compat) 32 else 64;
+    switch (o.h) {
+        .nop => return,
+        .mov_rr => if (o.d < 16 and o.e < 16 and (o.sz == 64 or o.sz == full)) {
+            vals[o.d] = vals[o.e];
+            return;
+        },
+        .mov_ri => if (o.d < 16 and (o.sz == 64 or o.sz == 32)) {
+            vals[o.d] = affConst(if (o.sz == 32) o.imm & 0xffff_ffff else o.imm);
+            return;
+        },
+        .alu_ri => if (o.d < 16 and (o.aux == 0 or o.aux == 5) and (o.sz == 64 or o.sz == full)) {
+            const imm: i64 = if (o.sz == 64) @bitCast(o.imm) else sext32(o.imm);
+            vals[o.d] = affAdd(vals[o.d], affConst(@bitCast(if (o.aux == 0) imm else -%imm)));
+            return;
+        },
+        .alu_rr => if (o.d < 16 and o.e < 16 and o.aux == 0 and (o.sz == 64 or o.sz == full)) {
+            vals[o.d] = affAdd(vals[o.d], vals[o.e]);
+            return;
+        },
+        .inc_dec_r => if (o.d < 16 and (o.sz == 64 or o.sz == full)) {
+            vals[o.d] = affAdd(vals[o.d], affConst(@bitCast(@as(i64, if (o.aux != 0) -1 else 1))));
+            return;
+        },
+        .lea_m => if (o.d < 16 and o.sz == full and (compat or o.e & 0x80 == 0)) {
+            const base: u8 = o.e & 0x1f;
+            const disp: i64 = if (compat) sext32(o.imm) else @bitCast(o.imm);
+            var a: Aff = affConst(@bitCast(disp));
+            if (base < 16) a = affAdd(a, vals[base]);
+            if (ops.memIndex(o)) |idx| a = affAdd(a, affShl(vals[idx], @truncate((o.e >> 5) & 3)));
+            vals[o.d] = a;
+            return;
+        },
+        .push_r, .push_m => {
+            vals[state.RSP] = affAdd(vals[state.RSP], affConst(@bitCast(-@as(i64, o.sz >> 3))));
+            return;
+        },
+        .pop_r => {
+            vals[state.RSP] = affAdd(vals[state.RSP], affConst(o.sz >> 3));
+            if (o.d < 16) vals[o.d] = .{};
+            return;
+        },
+        else => {},
+    }
+    const wm = jit.usage(o).write;
+    for (0..16) |r| {
+        if (wm & (@as(u16, 1) << @intCast(r)) != 0) vals[r] = .{};
+    }
+}
+
+fn ivAddr(vals: *const [16]Aff, ia: IvAccess) Aff {
+    var a: Aff = affConst(@bitCast(ia.disp));
+    if (ia.base < 16) a = affAdd(a, vals[ia.base]);
+    if (ia.index < 16) a = affAdd(a, affShl(vals[ia.index], ia.scale));
+    return a;
+}
+
+fn ivTrips(e: *Emit, b: *const kwemu.Block) ?u64 {
+    const st = &e.cpu().priv.jit;
+    const f = jc.ivFields(st, b.pc);
+    const s = b.jx.st;
+    const entries = b.jx.hits & 1023;
+    if (s != jc.never and s < jc.compiled and entries >= 2) {
+        const trips = @min(jc.iv_passes - 1, (b.jx.hits >> 10) / entries / @max(1, b.ninsn));
+        jc.ivEntry(st, b.pc).* = jc.ivKey(b.pc) | (f & (jc.iv_no | jc.iv_force)) | trips;
+        return trips;
+    }
+    if (f & jc.iv_passes != jc.iv_passes) return f & jc.iv_passes;
+    return null;
+}
+
+/// Self-loop page windows: finds accesses before the first side exit whose
+/// address moves by a constant stride per pass and groups them (at most
+/// `cm.n_iv` groups, merging nearby offsets on the same base+index terms up to
+/// `max_iv_span` bytes).
+fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
+    const ext = &e.x.mem;
+    ext.n_iv = 0;
+    ext.iv_slot = @splat(0xff);
+    const n = @min(o.len, max_plan_ops);
+    if (n == 0 or e.v2) return;
+    for (o[0..n]) |op| if (barrier(e, op)) return;
+    const jst = &e.cpu().priv.jit;
+    if (jc.ivFields(jst, b.pc) & jc.iv_no != 0) return;
+    const compat = jit.branch.isCompatBlock(b);
+    const trips = ivTrips(e, b);
+
+    const t = &ext.tmp;
+    const vals = &t.vals;
+    for (0..16) |r| vals[r] = affReg(@intCast(r));
+    var written: u16 = 0;
+    for (o[0..n]) |op| {
+        written |= jit.usage(op).write;
+        ivStep(vals, op, compat);
+    }
+    var delta: [16]i64 = @splat(0);
+    var delta_known: u16 = 0;
+    for (0..16) |r| {
+        const v = vals[r];
+        const bit = @as(u16, 1) << @intCast(r);
+        if (written & bit == 0) {
+            delta_known |= bit;
+        } else if (v.known and v.n == 1 and v.reg[0] == r and v.sh[0] == 0) {
+            delta[r] = if (compat) sext32(v.c) else @bitCast(v.c);
+            delta_known |= bit;
+        }
+    }
+
+    // Track loop-invariant hoisted ops so ivPlan leaves them to hoist_use.
+    const syms = &t.syms;
+    for (0..16) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
+    var next_id: u16 = 16;
+    const in_rg_loop = if (narrow(e)) false else if (e.rg) |rg| ext.n_rg != 0 and ext.rg_in_loop & (@as(u16, 1) << @intCast(rg.cur)) != 0 else false;
+    var rg_seen: u8 = 0;
+
+    for (0..16) |r| vals[r] = affReg(@intCast(r));
+    const groups = &ext.iv;
+    var ng: usize = 0;
+    var slots: [max_plan_ops]u8 = @splat(0xff);
+    var pc = b.pc;
+    for (o[0..n], 0..) |op, k| {
+        if (op.h == .jcc_side) break;
+        defer {
+            ivStep(vals, op, compat);
+            stepSym(syms, op, compat, &next_id);
+            pc = jit.nextPc(op, pc);
+        }
+        if (descOf(op, pc, compat)) |d| {
+            if (hoistPlan(ext, syms, d, compat, in_rg_loop, &rg_seen) != null) continue;
+        }
+        const ia = ivAccessOf(op, pc, compat) orelse continue;
+        var a = ivAddr(vals, ia);
+        if (!a.known or a.n == 0) continue;
+        var stride: i64 = 0;
+        var ok = true;
+        for (0..a.n) |i| {
+            if (delta_known & (@as(u16, 1) << @intCast(a.reg[i])) == 0) {
+                ok = false;
+                break;
+            }
+            const d = delta[a.reg[i]];
+            const sh = a.sh[i];
+            if (sh >= 16 or d > 2048 or d < -2048) {
+                ok = false;
+                break;
+            }
+            stride +%= d << @intCast(sh);
+        }
+        if (!ok or stride == 0 or stride > 2048 or stride < -2048) continue;
+        affSort(&a);
+        var gi: ?usize = null;
+        for (groups[0..ng], 0..) |*g, i| {
+            if (g.n != a.n) continue;
+            if (!std.mem.eql(u8, g.reg[0..g.n], a.reg[0..a.n]) or !std.mem.eql(u8, g.sh[0..g.n], a.sh[0..a.n])) continue;
+            if (a.c != g.c) continue;
+            g.span = @max(g.span, ia.size);
+            g.is_write = g.is_write or ia.write;
+            g.vload = !g.is_write and (g.vload or ia.vload);
+            gi = i;
+            break;
+        }
+        if (gi == null) {
+            if (ng == cm.n_iv) continue;
+            groups[ng] = .{
+                .is_write = ia.write,
+                .vload = !ia.write and ia.vload,
+                .n = a.n,
+                .reg = a.reg,
+                .sh = a.sh,
+                .c = a.c,
+                .span = ia.size,
+                .stride = stride,
+            };
+            gi = ng;
+            ng += 1;
+        }
+        slots[k] = @intCast(gi.?);
+    }
+    if (ng == 0) return;
+    const f = jc.ivFields(jst, b.pc);
+    if (f & jc.iv_force == 0) if (trips) |tr| if (tr < jc.iv_trip_min) {
+        if (e.rg == null) for (0..n) |k| {
+            if (slots[k] != 0xff) ext.iv_sites |= @as(u64, 1) << @intCast(k);
+        };
+        return;
+    };
+    ext.n_iv = @intCast(ng);
+    ext.iv_slot = slots;
+    e.k64(0);
+    e.set(cm.l_iv_cnt);
+}
+
+const fill_key_off = jc.jit_off + @offsetOf(jc.State, "fill_key");
+
+fn clearFillKey(e: *Emit) void {
+    e.get(jc.l_cpu);
+    e.addr();
+    e.k64(0);
+    e.mem(W.i64_store, 3, fill_key_off);
+}
+
+fn ivFlag(e: *Emit) void {
+    e.get(jc.l_cpu);
+    e.addr();
+    e.k32(1);
+    e.mem(W.i32_store, 2, jc.jit_off + @offsetOf(jc.State, "iv_flag"));
+}
+
+pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
+    const ng = e.x.mem.n_iv;
+    if (ng == 0) return;
+    e.x.is_compat = jit.branch.isCompatBlock(b);
+    const saved_lazy = e.x.alu.lazy;
+    if (e.x.flags.enabled) e.x.alu.lazy = .{ .kind = .dynamic };
+    defer e.x.alu.lazy = saved_lazy;
+
+    const l_min: u32 = cm.l_t;
+    const l_n: u32 = cm.l_t + 1;
+    e.get(cm.l_iv_cnt);
+    e.k64(2);
+    e.op(W.i64_lt_u);
+    e.open(W.@"if", W.void_t);
+    e.k64(1 << 40);
+    e.set(l_min);
+    for (e.x.mem.iv[0..ng], 0..) |g, gi| {
+        for (0..g.n) |i| {
+            e.get(cm.localGpr(g.reg[i]));
+            if (g.sh[i] != 0) {
+                e.k64(g.sh[i]);
+                e.op(W.i64_shl);
+            }
+            if (i > 0) e.op(W.i64_add);
+        }
+        if (g.c != 0) {
+            e.k64(g.c);
+            e.op(W.i64_add);
+        }
+        if (e.x.is_compat) {
+            e.k64(0xffff_ffff);
+            e.op(W.i64_and);
+        }
+        e.set(cm.l_va);
+        const tlb_off: u64 = if (g.is_write) jc.tlb_w_off else jc.tlb_r_off;
+        e.tlbProbe(tlb_off, g.span);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        if (e.rg != null) {
+            e.handBack(0, b.pc);
+        } else if (e.table) {
+            const key: u64 = b.pc << 4 | 8 | gi;
+            e.get(jc.l_cpu);
+            e.addr();
+            e.mem(W.i64_load, 3, fill_key_off);
+            e.k64(key);
+            e.op(W.i64_sub);
+            e.k64(8 - gi);
+            e.op(W.i64_lt_u);
+            e.open(W.@"if", W.void_t);
+            ivFlag(e);
+            e.handBack(0, b.pc);
+            e.close();
+            e.get(jc.l_cpu);
+            e.addr();
+            e.k64(key);
+            e.mem(W.i64_store, 3, fill_key_off);
+            e.get(jc.l_jl);
+            e.k64(b.ninsn);
+            e.op(W.i64_add);
+            e.set(jc.l_jl);
+            e.get(cm.l_va);
+            e.set(cm.l_fill_va);
+            e.k64(@as(u64, g.span) | (@as(u64, @intFromBool(g.is_write)) << 8) | (@as(u64, @intFromBool(g.vload)) << 9) | (@as(u64, b.ninsn) << 16));
+            e.set(cm.l_fill);
+            e.exit(b.pc, jc.code_retry);
+            e.brExit();
+            e.x.mem.fill_exit = true;
+        } else {
+            e.handBack(0, b.pc);
+        }
+        e.close();
+        if (e.mem32) {
+            e.get(cm.l_e32);
+        } else {
+            e.get(cm.l_e);
+            e.addr();
+        }
+        e.mem(W.i64_load, 3, e.tlbAt(tlb_off) + 8);
+        e.set(cm.l_iv + @as(u32, @intCast(gi)));
+        if (g.stride == 0) continue;
+        const step: u64 = @abs(g.stride);
+        if (g.stride > 0) {
+            e.k64(4096 - @as(u64, g.span));
+            e.get(cm.l_va);
+            e.k64(4095);
+            e.op(W.i64_and);
+            e.op(W.i64_sub);
+        } else {
+            e.get(cm.l_va);
+            e.k64(4095);
+            e.op(W.i64_and);
+        }
+        if (std.math.isPowerOfTwo(step)) {
+            if (step > 1) {
+                e.k64(@as(u64, std.math.log2_int(u64, step)));
+                e.op(W.i64_shr_u);
+            }
+        } else {
+            e.k64(step);
+            e.op(W.i64_div_u);
+        }
+        e.k64(1);
+        e.op(W.i64_add);
+        e.tee(l_n);
+        e.get(l_min);
+        e.get(l_n);
+        e.get(l_min);
+        e.op(W.i64_lt_u);
+        e.op(W.select);
+        e.set(l_min);
+    }
+    e.get(l_min);
+    e.set(cm.l_iv_cnt);
+    if (e.table) clearFillKey(e);
+    e.op(W.@"else");
+    e.get(cm.l_iv_cnt);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.set(cm.l_iv_cnt);
+    e.close();
+}
+
+pub fn fillExit(e: *Emit) void {
+    if (!e.x.mem.fill_exit) return;
+    e.get(cm.l_fill);
+    e.op(W.i32_wrap);
+    e.open(W.@"if", W.void_t);
+    e.get(jc.l_x);
+    e.get(jc.l_cpu);
+    e.get(cm.l_fill_va);
+    e.get(cm.l_fill);
+    e.k64(0x3ff);
+    e.op(W.i64_and);
+    e.callTable(@intFromPtr(&kwemu.Cpu.jitWindowFill));
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    e.get(jc.l_jl);
+    e.get(cm.l_fill);
+    e.k64(16);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_sub);
+    e.set(jc.l_jl);
+    e.k64(0);
+    e.set(cm.l_code);
+    e.close();
+    e.close();
+}
+
+pub fn ivSites(e: *const Emit) u64 {
+    return e.x.mem.iv_sites;
 }
 
 /// A v1 region (before its members): its hoist slots, for the ranges that

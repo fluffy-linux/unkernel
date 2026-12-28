@@ -8056,3 +8056,128 @@ test "x64 jit: revalidation sees a change of any byte of a block, and of none ar
         }
     };
 }
+
+test "x64 jit: self-loop page windows keep strided loads, stores, faults and code-page stores exact" {
+    // Scenarios:
+    // 0: positive stride +24 (non-power-of-two) across writable page boundary
+    // 1: negative stride -24 across writable page boundary
+    // 2: positive stride running into an unmapped second page (#PF read)
+    // 3: positive stride running into a read-only second page (#PF write)
+    // 4: store into the loop's own code page (SMC must take effect)
+    // 5: compat-mode 4 GiB wraparound across 0xffff_f000 -> 0x0
+    for ([_]bool{ false, true }) |compat| for (0..6) |scenario| {
+        if (scenario == 5 and !compat) continue;
+        // loop: mov eax, [rbx+rcx*1]; add eax, [rsi]; mov [rbx+rcx*1], eax;
+        // add/sub rcx, 24; add/sub rsi, 8; dec edi; jnz loop; int3
+        const neg = scenario == 1;
+        var code: [48]u8 = undefined;
+        var n: usize = 0;
+        const head = [_]u8{
+            0x8b, 0x04, 0x0b, // mov eax, [rbx+rcx]
+            0x03, 0x06, // add eax, [rsi]
+            0x89, 0x04, 0x0b, // mov [rbx+rcx], eax
+        };
+        @memcpy(code[n..][0..head.len], &head);
+        n += head.len;
+        if (!compat) {
+            code[n] = 0x48; // REX.W
+            n += 1;
+        }
+        code[n..][0..3].* = .{ 0x83, if (neg) 0xe9 else 0xc1, 24 }; // add/sub rcx, 24
+        n += 3;
+        if (!compat) {
+            code[n] = 0x48; // REX.W
+            n += 1;
+        }
+        code[n..][0..3].* = .{ 0x83, if (neg) 0xee else 0xc6, 8 }; // add/sub rsi, 8
+        n += 3;
+        code[n..][0..3].* = .{ 0xff, 0xcf, 0x75 }; // dec edi; jnz loop
+        n += 3;
+        code[n] = @bitCast(@as(i8, @intCast(-@as(isize, @intCast(n + 1)))));
+        code[n + 1] = 0xcc;
+        n += 2;
+
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, code[0..n]);
+            const p0 = m.mapPage(0x20000, PTE_R | PTE_W);
+            for (p0, 0..) |*x, i| x.* = @truncate(i *% 5 +% 1);
+            switch (scenario) {
+                0, 1 => {
+                    const p1 = m.mapPage(0x21000, PTE_R | PTE_W);
+                    for (p1, 0..) |*x, i| x.* = @truncate(i *% 9 +% 2);
+                },
+                2 => {}, // unmapped 0x21000
+                3 => {
+                    const p1 = m.mapPage(0x21000, PTE_R);
+                    for (p1, 0..) |*x, i| x.* = @truncate(i *% 9 +% 2);
+                },
+                4 => _ = m.mapPage(0x10000, PTE_W), // writable code page
+                5 => {
+                    _ = m.mapPage(0xffff_f000, PTE_R | PTE_W);
+                    _ = m.mapPage(0, PTE_R | PTE_W);
+                },
+                else => {},
+            }
+            const s0 = m.mapPage(0x30000, PTE_R);
+            for (s0, 0..) |*x, i| x.* = @truncate(i *% 3 +% 7);
+            const s1 = m.mapPage(0x31000, PTE_R);
+            for (s1, 0..) |*x, i| x.* = @truncate(i *% 11 +% 4);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RBX] = switch (scenario) {
+                0, 2, 3 => 0x20e00,
+                1 => 0x20f00,
+                4 => 0x10100,
+                5 => 0xffff_ff00,
+                else => 0x20000,
+            };
+            m.regs.gpr[state.RCX] = if (neg) 0x300 else 0;
+            m.regs.gpr[state.RSI] = if (neg) 0x31100 else 0x30f00;
+            m.regs.gpr[state.RDI] = 48;
+        }
+        const a = ms[0].run(10000);
+        const b = ms[1].runRef(10000);
+        errdefer std.debug.print("iv loop compat={} scenario={} event={}\n", .{ compat, scenario, a });
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (a == kw.KW_EV_FAULT) try t.expectEqual(ms[1].cpu.ev.access, ms[0].cpu.ev.access);
+        if (scenario == 2 or scenario == 3) try t.expectEqual(@as(u32, kw.KW_EV_FAULT), a) else try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        if (jc.enabled) {
+            try t.expect(jitStats(&ms[0]).compiles != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    };
+}
+
+test "x64 jit: unaligned vector loads crossing page ends stay compiled through tlbCheckSplit" {
+    // loop: vmovdqu ymm0, [rbx]; vpaddq ymm1, ymm1, ymm0; add rbx, 32; dec ecx; jnz loop; int3
+    const code = [_]u8{
+        0xc5, 0xfe, 0x6f, 0x03, // vmovdqu ymm0, [rbx]
+        0xc5, 0xf5, 0xd4, 0xc8, // vpaddq ymm1, ymm1, ymm0
+        0x48, 0x83, 0xc3, 0x20, // add rbx, 32
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf0, // jnz loop
+        0xcc,
+    };
+    for ([_]bool{ true, false }) |mapped_next| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &code);
+            const p0 = m.mapPage(0x20000, PTE_R);
+            for (p0, 0..) |*x, i| x.* = @truncate(i *% 7 +% 3);
+            if (mapped_next) {
+                const p1 = m.mapPage(0x21000, PTE_R);
+                for (p1, 0..) |*x, i| x.* = @truncate(i *% 13 +% 9);
+            }
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RBX] = 0x20f15; // unaligned: straddles 0x21000
+            m.regs.gpr[state.RCX] = 16;
+        }
+        const a = ms[0].run(4000);
+        const b = ms[1].runRef(4000);
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        try t.expectEqual(if (mapped_next) @as(u32, kw.KW_EV_BREAKPOINT) else @as(u32, kw.KW_EV_FAULT), a);
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
