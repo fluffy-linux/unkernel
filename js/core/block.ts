@@ -1482,13 +1482,6 @@ export interface HttpBaseOptions {
 	/** Fetch granularity (power of two), default 256 KiB. */
 	chunkSize?: number;
 	/**
-	 * What was read stays in memory up to this size, default 32 MiB, or all
-	 * that a prefetch brings, if that is more; then what was used longest ago
-	 * goes. The guest keeps what it reads itself, and the browser's caches
-	 * have it as well.
-	 */
-	keep?: number;
-	/**
 	 * Largest Range request after the prefetch, default 4 MiB. With
 	 * `cacheTurns` it is also the size of the aligned blocks that each have
 	 * a URL of their own (a block is floor(maxRequest / chunkSize) chunks):
@@ -1601,10 +1594,8 @@ export class HttpBase implements DiskBase {
 	identity = "";
 	chunkSize = 0;
 	maxChunks = 0;
-	/** Chunk index -> data, the one used longest ago first. */
+	/** Chunk index -> data. */
 	chunks: Map<number, Uint8Array> = new Map();
-	/** Most chunks there (HttpBaseOptions.keep). */
-	#keep = Infinity;
 	/** Chunk index -> fetch in flight (a prefetched chunk: until its bytes arrived). */
 	pending: Map<number, Promise<void>> = new Map();
 	/** The background tier's chunks [c0, c1) and what starts it, until the first read in them (HttpBaseOptions.background). */
@@ -1625,7 +1616,7 @@ export class HttpBase implements DiskBase {
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
 	 * background tier waits for its turn (HttpBaseOptions.background).
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, keep = 32 * 1024 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log }: HttpBaseOptions = {}): Promise<HttpBase> {
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
@@ -1663,8 +1654,6 @@ export class HttpBase implements DiskBase {
 		const boot = n > 0 ? b.#prefetch(n, validator) : Promise.resolve();
 		const bg = background === false || (prefetch === false && background === undefined) ? 0
 			: Math.min(b.size, Math.max(0, background ?? b.header?.background ?? 0));
-		// (A read of the largest request, and what is read ahead of it, have to fit.)
-		b.#keep = Math.max(Math.ceil(Math.max(keep, n, bg) / chunkSize), 4 * b.maxChunks);
 		if (bg > n) void b.#background(n, bg, validator, boot);
 		return b;
 	}
@@ -1685,13 +1674,7 @@ export class HttpBase implements DiskBase {
 			runStart = -1;
 		};
 		for (let c = c0; c <= c1; c++) {
-			const has = this.chunks.get(c);
-			if (has) {
-				this.chunks.delete(c);
-				this.chunks.set(c, has);
-				flushRun(c);
-				continue;
-			}
+			if (this.chunks.has(c)) { flushRun(c); continue; }
 			const p = this.pending.get(c);
 			if (p) { flushRun(c); waits.push(p); continue; }
 			if (runStart < 0) runStart = c;
@@ -1939,10 +1922,6 @@ export class HttpBase implements DiskBase {
 			data = full;
 		}
 		this.chunks.set(c, data);
-		for (const old of this.chunks.keys()) {
-			if (this.chunks.size <= this.#keep) break;
-			this.chunks.delete(old);
-		}
 	}
 
 	/**
