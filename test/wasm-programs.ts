@@ -321,11 +321,11 @@ async function checks() {
 	await limited();
 }
 
-/** A program that waits in read(), or computes without a call; its pid in $p. */
-const WAITS = "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; S cat.wasm < /tmp/p & p=$!; started $p; sleep 0.05;";
+/** A program that waits in read(), and writes to /tmp/o, or computes without a call; its pid in $p. */
+const WAITS = "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; S cat.wasm < /tmp/p > /tmp/o & p=$!; waits $p;";
 const COMPUTES = "S loop.wasm 1000000000000 & p=$!; started $p;";
-/** Its status, and that it was gone at once: within half a second, however long this host lets the shell wait. */
-const ENDED = "read a x < /proc/uptime; wait $p; s=$?; read b x < /proc/uptime; echo $s; [ $((${b%.*}${b#*.} - ${a%.*}${a#*.})) -lt 50 ] || echo late: $a $b; [ ! -e /proc/$p ] || echo still there";
+/** Its status, and that it was gone at once: within half a second, or on a loaded host 20 times what an aarch64 process takes. */
+const ENDED = "up() { read u x < /proc/uptime; echo $((${u%.*}${u#*.})); }; a=$(up); wait $p; s=$?; b=$(($(up) - a)); echo $s; [ $b -lt 50 ] || { sleep 1000 & q=$!; a=$(up); kill -9 $q; wait $q; a=$(($(up) - a)); [ $b -lt $((20 * a)) ] || echo late: $b, not $a; }; [ ! -e /proc/$p ] || echo still there";
 
 async function signals() {
 	for (const [what, start] of [["waits in read()", WAITS], ["computes", COMPUTES]] as const) {
@@ -337,10 +337,12 @@ async function signals() {
 		"rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; (S catch.wasm) < /tmp/p > /tmp/out & p=$!; started $p; echo x >&5; sleep 0.1; kill -9 $p; " + ENDED + "; cat /tmp/out", { stdout: "137\n" });
 	await check("SIGPIPE: its default action", "{ (S cat.wasm /dev/zero); echo $? >&2; } | head -c 10 | wc -c", { stdout: "10\n", stderr: /^(Broken pipe\n)?141\n$/ });
 	await check("... ignored by the caller: EPIPE", "trap '' PIPE; { (S cat.wasm /dev/zero); echo $? >&2; } | true", { stderr: /cat.wasm: .*Broken pipe\n1\n$/ });
-	await check("signals that are ignored change nothing", `trap '' USR1; ${WAITS} for i in 1 2 3; do kill -CHLD $p; kill -WINCH $p; kill -USR1 $p; done; echo data >&5; sleep 0.1; kill $p; wait $p; echo $?`, { stdout: "data\n143\n" });
-	await check("SIGSTOP and SIGCONT while it waits in read()", `${WAITS} kill -STOP $p; sleep 0.1; grep State /proc/$p/status; echo data >&5; sleep 0.2; echo stopped; kill -CONT $p; sleep 0.2; kill $p; wait $p; echo $?`,
-		{ stdout: "State:\tT (stopped)\nstopped\ndata\n143\n" });
-	await check("SIGKILL of a stopped one", `${WAITS} kill -STOP $p; sleep 0.05; kill -KILL $p; ${ENDED}; ${COMPUTES} kill -STOP $p; sleep 0.05; kill -KILL $p; ${ENDED}`, { stdout: "137\n137\n" });
+	await check("signals that are ignored change nothing", `trap '' USR1; ${WAITS} for i in 1 2 3; do kill -CHLD $p; kill -WINCH $p; kill -USR1 $p; done; echo data >&5; got /tmp/o; kill $p; wait $p; echo $?`, { stdout: "data\n143\n" });
+	await check("... and nothing of what one computes", "trap '' USR1; (S loop.wasm 1000000000) > /tmp/want; (S loop.wasm 1000000000) > /tmp/got & p=$!; started $p; for i in 1 2 3 4 5 6 7 8 9 10; do kill -CHLD $p; kill -WINCH $p; kill -USR1 $p; done; " +
+		"cut -d' ' -f1 /proc/$p/syscall; wait $p; echo $?; cmp /tmp/want /tmp/got", { stdout: "-1\n0\n" });
+	await check("SIGSTOP and SIGCONT while it waits in read()", `${WAITS} kill -STOP $p; stopped $p; echo data >&5; sleep 0.2; cat /tmp/o; echo stopped; kill -CONT $p; got /tmp/o; kill $p; wait $p; echo $?`,
+		{ stdout: "stopped\ndata\n143\n" });
+	await check("SIGKILL of a stopped one", `${WAITS} kill -STOP $p; stopped $p; kill -KILL $p; ${ENDED}; ${COMPUTES} kill -STOP $p; stopped $p; kill -KILL $p; ${ENDED}`, { stdout: "137\n137\n" });
 	try {
 		// Stopped before it is done, for longer than it needs: then it only has to be told that its last write() worked.
 		const { stdout, stderr } = await sh("up() { read u x < /proc/uptime; echo $((${u%.*}${u#*.})); }; a=$(up); (S loop.wasm 1000000000) > /tmp/want; b=$(up); (S loop.wasm 1000000000) > /tmp/got & p=$!; started $p; kill -STOP $p; " +
@@ -375,7 +377,7 @@ async function signals() {
 		"rm -f /tmp/p; mkfifo /tmp/p; seq 200 > /tmp/want; (S cat.wasm) < /tmp/p > /tmp/got & p=$!; exec 6> /tmp/p; started $p; for i in $(seq 200); do echo $i >&6; case $i in *[05]|*[27]) kill -STOP $p; sleep 0.002; kill -CONT $p;; esac; done; exec 6>&-; wait $p; echo $?; cmp /tmp/want /tmp/got", { stdout: "0\n" });
 	await check("a program that calls without a pause, stopped and traced all the while",
 		"(S calls.wasm write 200000) > /tmp/got & p=$!; started $p; n=0; while kill -STOP $p 2> /dev/null; do kill -CONT $p; n=$((n+1)); [ $((n%10)) != 0 ] || $W/tracer attach $p > /dev/null 2>&1; [ $n -lt 300 ] || break; done; wait $p; echo $?; wc -c < /tmp/got; [ $n -gt 10 ] || echo only $n", { stdout: "0\n200000\n" });
-	await check("a write() to a full pipe, stopped", "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; (S calls.wasm copy 300000) < /dev/zero > /tmp/p & p=$!; started $p; sleep 0.1; for i in 1 2 3 4 5; do kill -STOP $p; sleep 0.01; kill -CONT $p; sleep 0.01; done; head -c 1000000 <&5 | tr -d '\\0' | wc -c; kill -9 $p; wait $p; echo $?", { stdout: "0\n137\n" });
+	await check("a write() to a full pipe, stopped", "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; (S calls.wasm copy 300000) < /dev/zero > /tmp/p & p=$!; waits $p; for i in 1 2 3 4 5; do kill -STOP $p; sleep 0.01; kill -CONT $p; sleep 0.01; done; head -c 1000000 <&5 | tr -d '\\0' | wc -c; kill -9 $p; wait $p; echo $?", { stdout: "0\n137\n" });
 	await workersLeft("the stops");
 }
 
@@ -425,7 +427,7 @@ async function terminal() {
 async function tracing() {
 	await check("ptrace from the start: its system calls", "KWWASI_RUN=direct-only $W/tracer run $W/kwwasi $W/cat.wasm cat.wasm /etc/hostname | tail -4", { stdout: /^openat\(\/etc\/hostname\)\n\S+\nexit_group\(0\)\nexit 0\n$/ });
 	await check("... of a trap", "KWWASI_RUN=direct-only $W/tracer run $W/kwwasi $W/prog.wasm prog.wasm trap | tail -2", { stdout: "exit_group(134)\nexit 134\n" });
-	await check("attached while it waits in read(): it goes on after", `${WAITS} $W/tracer attach $p; echo data >&5; sleep 0.1; kill $p; wait $p; echo $?`, { stdout: "attached: stopped\nin system call 63\ndetached\ndata\n143\n" });
+	await check("attached while it waits in read(): it goes on after", `${WAITS} $W/tracer attach $p; echo data >&5; got /tmp/o; kill $p; wait $p; echo $?`, { stdout: "attached: stopped\nin system call 63\ndetached\ndata\n143\n" });
 	await check("attached while it computes: it goes on after", "(S loop.wasm 300000000) > /tmp/want; (S loop.wasm 300000000) > /tmp/got & p=$!; started $p; $W/tracer attach $p | head -1; wait $p; echo $?; cmp /tmp/want /tmp/got", { stdout: "attached: stopped\n0\n" });
 	// execve, rt_sigreturn, rt_sigaction, munmap: only that process may end. 1000: no such call.
 	for (const nr of [221, 139, 134, 215, 1000])

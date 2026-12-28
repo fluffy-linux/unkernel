@@ -151,7 +151,7 @@ try {
 		// The host runs 64 at a time (ProgServer), and Chromium has address space for 125 memories in a process.
 		const many = 60;
 		await check(`${many} at a time, all waiting, then all going on`,
-			`mkfifo /tmp/p; exec 5<> /tmp/p; w=; i=0; while [ $i -lt ${many} ]; do $W/calls.wasm copy 1 < /tmp/p > /tmp/o.$i & w="$w $!"; i=$((i+1)); done; waits $w; pidof calls.wasm | wc -w; head -c 4000 /dev/zero | tr '\\0' x >&5; sleep 0.5; ` +
+			`mkfifo /tmp/p; exec 5<> /tmp/p; w=; i=0; while [ $i -lt ${many} ]; do $W/calls.wasm copy 1 < /tmp/p > /tmp/o.$i & w="$w $!"; i=$((i+1)); done; waits $w; pidof calls.wasm | wc -w; head -c 4000 /dev/zero | tr '\\0' x >&5; n=0; until [ $(cat /tmp/o.* | wc -c) = 4000 ] || [ $n = 200 ]; do n=$((n+1)); sleep 0.1; done; ` +
 			"cat /tmp/o.* | wc -c; exec 5>&-; kill -9 $(jobs -p) 2> /dev/null; wait; rm /tmp/p /tmp/o.*", `${many}\n4000\n`);
 		clean(`${many} at a time`, before, await left());
 		// Each of these has up to 4 GiB, of which it writes a byte in every 64 KiB.
@@ -168,9 +168,9 @@ try {
 
 	// The guest out of memory: the OOM killer called by sysrq, since a guest that really runs out may first thrash for
 	// minutes, whatever runs in it.
-	const oom = (adj: number, other: number) => `mkfifo /tmp/p; exec 5<> /tmp/p; $W/cat.wasm < /tmp/p & p=$!; sleep 100 & q=$!; waits $p; echo ${adj} > /proc/$p/oom_score_adj; echo ${other} > /proc/$q/oom_score_adj; echo f > /proc/sysrq-trigger; sleep 0.3;`;
+	const oom = (adj: number, other: number) => `mkfifo /tmp/p; exec 5<> /tmp/p; $W/cat.wasm < /tmp/p > /tmp/o & p=$!; sleep 100 & q=$!; waits $p; echo ${adj} > /proc/$p/oom_score_adj; echo ${other} > /proc/$q/oom_score_adj; echo f > /proc/sysrq-trigger; sleep 0.3;`;
 	await check("the OOM killer takes a program that waits", `${oom(1000, 0)} wait $p; echo $?; kill $q; rm /tmp/p`, "137\n");
-	await check("... or another process, and the program goes on", `${oom(-1000, 1000)} wait $q; echo $?; echo data >&5; sleep 0.1; kill $p; wait $p; echo $?; rm /tmp/p`, "137\ndata\n143\n");
+	await check("... or another process, and the program goes on", `${oom(-1000, 1000)} wait $q; echo $?; echo data >&5; got /tmp/o; kill $p; wait $p; echo $?; rm /tmp/p`, "137\ndata\n143\n");
 	await check("a program fills a file system: an error",
 		"mount -t tmpfs -o size=200m t /mnt; $W/calls.wasm copy 1000000 < /dev/zero > /mnt/x; echo $?; wc -c < /mnt/x; umount /mnt", "1\n209715200\n");
 
@@ -224,7 +224,7 @@ try {
 	}
 
 	// What a shell sees.
-	await check("a killed parent, an orphan that goes on", "rm -f /tmp/pid; mkfifo /tmp/p; sh -c '$0/cat.wasm < /tmp/p > /tmp/o & echo $! > /tmp/pid; exec sleep 100' $W & p=$!; exec 5<> /tmp/p; until [ -s /tmp/pid ]; do sleep 0.01; done; waits $(cat /tmp/pid); kill -9 $p; wait $p 2>/dev/null; echo orphan >&5; sleep 0.1; cat /tmp/o; kill -9 $(cat /tmp/pid); rm /tmp/p /tmp/o", /orphan\n$/);
+	await check("a killed parent, an orphan that goes on", "rm -f /tmp/pid; mkfifo /tmp/p; sh -c '$0/cat.wasm < /tmp/p > /tmp/o & echo $! > /tmp/pid; exec sleep 100' $W & p=$!; exec 5<> /tmp/p; until [ -s /tmp/pid ]; do sleep 0.01; done; waits $(cat /tmp/pid); kill -9 $p; wait $p 2>/dev/null; echo orphan >&5; got /tmp/o; kill -9 $(cat /tmp/pid); rm /tmp/p /tmp/o", /orphan\n$/);
 
 	// A terminal, and a shell's job control on it.
 	const pty: Pty = await vm.spawn("sh", ["-i"], { user: "root", cwd: "/tmp" });

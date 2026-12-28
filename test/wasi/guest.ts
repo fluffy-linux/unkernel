@@ -7,7 +7,10 @@
 //                    has "/" or the cwd at descriptor 3 only once it holds its
 //                    own ones, from 512 on, which the kernel closes when it
 //                    enters the program (KWPROG_IOC_RUN)
-//   waits PID...     ... and sleeps in a system call
+//   waits PID...     ... and is in a system call (a program that computes
+//                    sleeps too, its process: the call's number is -1 then)
+//   stopped PID      ... is stopped by a signal
+//   got FILE         wait until there is something in FILE, and print it
 //
 // After 20 s they say so on stdout, for the check to fail, and return 1.
 export const STARTED = `
@@ -30,11 +33,26 @@ export const STARTED = `
 		for p; do
 			started $p || return 1
 			n=0
-			until grep -q '^State:.S' /proc/$p/status; do
+			until grep -q '^[0-9]' /proc/$p/syscall; do
 				[ $((n+=1)) -lt 2000 ] || { echo "$p does not wait"; return 1; }
 				sleep 0.01
 			done
 		done
+	}
+	stopped() {
+		local n=0
+		until grep -q '^State:.T' /proc/$1/status; do
+			[ $((n+=1)) -lt 2000 ] || { echo "$1 does not stop"; return 1; }
+			sleep 0.01
+		done
+	}
+	got() {
+		local n=0
+		until [ -s $1 ]; do
+			[ $((n+=1)) -lt 2000 ] || { echo "nothing in $1"; return 1; }
+			sleep 0.01
+		done
+		cat $1
 	}
 `;
 
