@@ -276,4 +276,8 @@ pub const S = struct {
     pub const i64x2_eq = 0xd6;
     pub const i64x2_gt_s = 0xd9;
     pub const i64x2_extmul_low_i32x4_u = 0xde;
+    pub const f32x4_relaxed_madd = 0x105;
+    pub const f32x4_relaxed_nmadd = 0x106;
+    pub const f64x2_relaxed_madd = 0x107;
+    pub const f64x2_relaxed_nmadd = 0x108;
 };

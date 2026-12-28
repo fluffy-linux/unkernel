@@ -72,6 +72,10 @@ pub const EmitExt = struct {
     stale: Stale = .{},
     is_compat: bool = false,
     raw_off: u16 = 0,
+    /// FP entry check level (`fpBegin`/`fpEntry`): 0 none, 1 PE set (default
+    /// RNE, all masked, DAZ/FTZ clear), 2 all six MXCSR flags set.
+    fp_level: u8 = 0,
+    fp_checked: bool = false,
     alu: alu.Ext = .{},
     flags: flags.Ext = .{},
     mem: mem.Ext = .{},
@@ -559,6 +563,7 @@ pub fn blockUse(o: []const Op) Use {
 pub fn beginMember(e: *Emit, o: []const Op) void {
     e.x.stale = .{};
     e.x.raw_off = 0;
+    e.x.fp_checked = false;
     alu.beginMember(e, o);
     mem.beginMember(e, o);
     branch.beginMember(e, o);
@@ -759,7 +764,107 @@ pub const selfLoop = branch.selfLoop;
 pub const loopPreheader = mem.loopPreheader;
 
 pub fn beginModule(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region) void {
+    e.x.fp_level = 0;
+    e.x.fp_checked = false;
     mem.beginModule(e, cpu, b, rg);
+}
+
+const mxcsr_off: u64 = @offsetOf(state.Regs, "mxcsr");
+
+fn unwrapCross(cpu: *Cpu, b: *const Block, o: Op) Op {
+    return if (o.h == .cross) ops(cpu, b).ptr[o.e] else o;
+}
+
+/// Ops that can change MXCSR controls or clear sticky flags, which a module
+/// with FP entry checks must not contain.
+fn writesFpEnv(cpu: *Cpu, b: *const Block, o0: Op) bool {
+    const o = unwrapCross(cpu, b, o0);
+    return switch (o.h) {
+        .generic => true,
+        .vec_h => O.vh.F.of(o).k == .ldmxcsr,
+        else => false,
+    };
+}
+
+fn fpCheckedInner(o: Op) bool {
+    return switch (o.h) {
+        .fma => jc.fma_ok,
+        .vec_op => (o.sz & 0x3f) == @intFromEnum(O.VecKind.fp_s),
+        .vec_x => blk: {
+            const k: O.VecXKind = @enumFromInt(o.sz & 0x3f);
+            break :blk k == .fsqrt or k == .fcvtsi;
+        },
+        .vec_f => blk: {
+            const k = O.vf.kind(o);
+            break :blk k == .arith or k == .sqrt;
+        },
+        .vec_m => fpCheckedInner(O.vecMemOp(o, 0)),
+        else => false,
+    };
+}
+
+fn fpChecked(cpu: *Cpu, b: *const Block, o: Op) bool {
+    return fpCheckedInner(unwrapCross(cpu, b, o));
+}
+
+/// The FP level that the running guest's MXCSR allows: 2 if all six sticky
+/// flags are set (0x3f), 1 if PE is set (0x20), with default RNE rounding,
+/// all exceptions masked, DAZ and FTZ clear; else 0.
+pub fn fpStateLevel(cpu: *Cpu) u8 {
+    if (!jc.simd_ok or cpu.priv.jit.run_regs == 0) return 0;
+    const regs: *const state.Regs = @ptrFromInt(@as(usize, @intCast(cpu.priv.jit.run_regs)));
+    if ((regs.mxcsr & 0xffe0) != 0x1fa0) return 0;
+    return if ((regs.mxcsr & 0x003f) == 0x003f) 2 else 1;
+}
+
+pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
+    e.x.fp_level = 0;
+    if (!e.simd) return;
+    const st = &cpu.priv.jit;
+    var level = fpStateLevel(cpu);
+    var can = false;
+    const n = if (rg) |r| r.n else 1;
+    for (0..n) |m| {
+        const blk = if (rg) |r| r.block(m) else b;
+        level = jc.fpCapped(cpu, blk.pc, level, &st.fp_emit_hold);
+        for (ops(cpu, blk)) |o| {
+            if (writesFpEnv(cpu, blk, o)) return;
+            can = can or fpChecked(cpu, blk, o);
+        }
+    }
+    if (can) {
+        e.x.fp_level = level;
+        st.fp_emit_level = level;
+    }
+    st.fp_emit_can = can;
+}
+
+pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
+    e.x.fp_checked = false;
+    if (e.x.fp_level == 0) return;
+    for (o) |x| {
+        if (fpChecked(e.cpu(), b, x)) break;
+    } else return;
+    e.x.is_compat = branch.isCompatBlock(b);
+    e.x.fp_checked = true;
+    const mask: i32 = if (e.x.fp_level == 2) 0xffff else 0xffe0;
+    const want: i32 = if (e.x.fp_level == 2) 0x1fbf else 0x1fa0;
+    cm.xAddr(e);
+    e.mem(W.i32_load, 2, mxcsr_off);
+    e.k32(mask);
+    e.op(W.i32_and);
+    e.k32(want);
+    e.op(W.i32_ne);
+    e.open(W.@"if", W.void_t);
+    fpFail(e, jc.fp_fail_entry);
+    e.handBack(0, b.pc);
+    e.close();
+}
+
+pub fn fpFail(e: *Emit, what: i32) void {
+    const off = e.cpuAddr(jc.jit_off + @offsetOf(jc.State, "fp_flag"));
+    e.k32(what);
+    e.mem(W.i32_store, 2, off);
 }
 
 pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
