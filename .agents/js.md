@@ -1386,8 +1386,11 @@ parts that are easy to get wrong.
   help: a program that computes between its calls, and a host whose cores are
   busy, where the thread that is waited for gets the waiting one's core only
   once that sleeps (without it a call took as long as the look: 50 us with
-  50). Off by default: it was not measured in browsers or on a host with few
-  cores. Numbers: status.md.
+  50). `ProgServer` decides at a program's start, and only then: no looks,
+  without a word, where `navigator.hardwareConcurrency` is missing or at most the
+  guest's CPUs plus the programs that run plus 1. The task looks with interrupts
+  off, so with one CPU a timer is late by up to `spinUs` (at most 1 ms). Off by
+  default: it was not measured in browsers or on a host with few cores. Numbers: status.md.
 - With one CPU a buffer is copied twice, program to mirror to kernel, since
   the kernel's own copies cannot reach the mirror. A host call per page from
   `copy_from_user()` instead would save 0 to 1 µs of the 7 to 11 that 64 KiB

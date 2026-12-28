@@ -295,7 +295,9 @@ export interface CreateKernelOptions {
 	 * so many microseconds before they sleep, as long as that is not in vain: a
 	 * call then takes 0.3 to 0.8 us instead of 2.5, on a host with idle cores,
 	 * for a program that makes one call after another, and both cores are busy
-	 * meanwhile.
+	 * meanwhile. Not for a program that starts while the host has no more cores
+	 * than the guest has CPUs and programs and one more, or does not say
+	 * (navigator.hardwareConcurrency).
 	 */
 	wasmPrograms?: boolean | { max?: number; spinUs?: number };
 	/**
