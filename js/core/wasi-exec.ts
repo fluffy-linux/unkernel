@@ -409,6 +409,27 @@ export function importedMemory(b: Uint8Array, each?: (i: WebAssembly.ModuleImpor
 	}
 	return found;
 }
+/** At most this many imports and exports: WebAssembly.Module.imports() and exports() list them on this thread, 2.5 ms for as many (Node 24, 2026-12-28). */
+const LISTED_MAX = 20000;
+/** Why a module has too many to list, or undefined: from the counts at its sections' starts, of a module's first bytes too. @internal */
+export function tooMany(b: Uint8Array): string | undefined {
+	let at = 8;
+	const leb = () => {
+		let v = 0;
+		for (let shift = 0, c = 0x80; c & 0x80 && at < b.length; shift += 7) v += ((c = b[at++]!) & 0x7f) * 2 ** shift;
+		return v;
+	};
+	while (at < b.length) {
+		const id = b[at++], size = leb(), end = at + size;
+		if (id === 2 || id === 7) {
+			const n = leb(), what = id === 2 ? "imports" : "exports";
+			if (n > LISTED_MAX) return `it has ${n} ${what}, more than ${LISTED_MAX}`;
+			if (id === 7) return undefined; // the last one
+		}
+		at = end;
+	}
+	return undefined;
+}
 const IMPORT_KINDS: WebAssembly.ImportExportKind[] = ["function", "table", "memory", "global", "tag" as WebAssembly.ImportExportKind];
 
 /**
@@ -506,13 +527,14 @@ export class ModuleCache {
 		const had = this.#touch(key);
 		if (had) return { key, module: had.module };
 		let memory: MemoryImport | undefined;
+		const why = tooMany(bytes);
 		try {
-			memory = importedMemory(bytes);
+			if (!why) memory = importedMemory(bytes);
 		} catch {
 			// not a valid module: compile() says why
 		}
 		const e: { module: Promise<Compiled>; bytes: number; compiled?: Compiled } = {
-			module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => (e.compiled = { module, memory })), bytes: bytes.length,
+			module: (why ? Promise.reject(new Error(why)) : WebAssembly.compile(bytes as BufferSource)).then((module): Compiled => (e.compiled = { module, memory })), bytes: bytes.length,
 		};
 		e.module.catch(() => {
 			if (this.#modules.get(key) === e) this.#drop(key);

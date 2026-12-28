@@ -50,6 +50,8 @@ interface Module {
 	/** The first is _start; the others follow. */
 	funcs: Func[];
 	types?: number[][];
+	/** The import section's count and entries; they shift the functions. */
+	imports?: [number, Bytes];
 	pages?: number;
 	tables?: number[][];
 	globals?: Bytes[];
@@ -68,12 +70,13 @@ function build(m: Module): Uint8Array<ArrayBuffer> {
 	};
 	const types = [...BASE_TYPES, ...(m.types ?? [])];
 	section(1, types.length, ...types);
+	if (m.imports) section(2, ...m.imports);
 	section(3, m.funcs.length, cat(m.funcs.map((f) => uleb(f.type ?? 0))));
 	if (m.tables) section(4, m.tables.length, ...m.tables);
 	section(5, 1, [0, ...uleb(m.pages ?? 1)]);
 	if (m.tags) section(13, m.tags.length, ...m.tags.map((t) => [0, t]));
 	if (m.globals) section(6, m.globals.length, ...m.globals);
-	section(7, 2 + (m.exports?.length ?? 0), str("_start"), [0, 0], str("memory"), [2, 0], ...(m.exports ?? []));
+	section(7, 2 + (m.exports?.length ?? 0), str("_start"), [0, 0], str("memory"), [2, 0], cat(m.exports ?? []));
 	if (m.start !== undefined) section(8, undefined, uleb(m.start));
 	if (m.elems) section(9, m.elems.length, ...m.elems);
 	const bodies = m.funcs.flatMap((f): Bytes[] => {
@@ -96,13 +99,15 @@ const funcTable = (n: number, max = n): number[] => [FUNCREF, 1, ...uleb(n), ...
 
 export interface Attack {
 	name: string;
-	/** Not a module that the engine takes. */
+	/** Not a module that the engine or this host takes. */
 	refused?: boolean;
 	module: () => Uint8Array<ArrayBuffer>;
 }
 const attack = (name: string, module: () => Uint8Array<ArrayBuffer>, refused = false): Attack => ({ name, module, refused });
 const simple = (name: string, code: () => Bytes, more: Partial<Module> = {}): Attack =>
 	attack(name, () => build({ funcs: [{ locals: [[2, I32]], code: code() }], ...more }));
+
+const exported = (n: number): number[][] => Array.from({ length: n }, (_, i) => [...str(`f${i}`), 0, 0]);
 
 export const attacks: Attack[] = [
 	// For ever.
@@ -128,6 +133,9 @@ export const attacks: Attack[] = [
 	attack("a function of 7 MB", () => build({ funcs: [{ locals: [[1, I32]], code: forever(times(1000000, [GET, 0, ...num(3), MUL, SET, 0])) }] })),
 	attack("a constant expression of 20 MB", () => build({ globals: [join([I32, 0], num(0), times(6000000, [...num(1), ADD]), [END])], funcs: [{ code: forever([]) }] })),
 	attack("a million custom sections", () => join(build({ funcs: [{ code: forever([]) }] }), times(1000000, [0, 1, 0]))),
-	attack("20000 exports", () => build({ funcs: [{ code: forever([]) }], exports: Array.from({ length: 20000 }, (_, i) => [...str(`f${i}`), 0, 0]) })),
+	attack("20000 exports", () => build({ funcs: [{ code: forever([]) }], exports: exported(19998) })),
+	// Listing them would take this thread's time (tooMany() in js/core/wasi-exec.ts).
+	attack("999000 exports", () => build({ funcs: [{ code: forever([]) }], exports: exported(998998) }), true),
+	attack("500000 imports", () => build({ funcs: [{ code: forever([]) }], imports: [500000, times(500000, [...str("wasi_snapshot_preview1"), ...str("sched_yield"), 0, 0])] }), true),
 	attack("a function with 4 billion locals", () => build({ funcs: [{ locals: [[0xffffff00, I32]], code: forever([]) }] }), true),
 ];

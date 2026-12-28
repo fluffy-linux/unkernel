@@ -1446,6 +1446,12 @@ parts that are easy to get wrong.
   identity (`wasm_prog_lookup`). A module whose first chunk (256 KiB) names an
   import that is not here is refused at that chunk; one whose imports go on
   after it, or that is refused for something else, is sent whole each time.
+- A module with more than 20000 imports or exports is refused, here and over the
+  connection, by the counts at its sections' starts (`tooMany()`):
+  `WebAssembly.Module.exports()` of 999000 takes this thread for 130 ms, and the
+  guest with it. `WebAssembly.compile()` itself holds the thread that calls it
+  for up to 26 ms (a constant expression of 20 MB; code or data of 60 MB: 6 ms),
+  the hash of 60 MB for 6 ms, joining its chunks for 4 (Node 24, 2026-12-28).
 - Any user can send modules, and compiling one takes several times its size:
   `ProgHost` compiles one after another (those up to 1 MiB beside the larger
   ones, which they would wait for), drops what is freed meanwhile, and

@@ -16,7 +16,7 @@
 
 import { ProgServer } from "./prog-serve.ts";
 import { isProvided, shimBytes } from "./prog-worker.ts";
-import { type Compiled, importedMemory, ModuleCache, wasiSharedChannelAvailable } from "./wasi-exec.ts";
+import { type Compiled, importedMemory, ModuleCache, tooMany, wasiSharedChannelAvailable } from "./wasi-exec.ts";
 import { WASI_MEMORY } from "./wasi-common.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 
@@ -69,7 +69,8 @@ const unfitMemory = (memory: Compiled["memory"]): string | undefined =>
 
 /** Why a module cannot run here, as far as its first bytes tell: before it is all taken from the guest and compiled. */
 function unfitStart(bytes: Uint8Array): string | undefined {
-	let why: string | undefined;
+	let why = tooMany(bytes);
+	if (why) return why;
 	try {
 		const memory = importedMemory(bytes, (i) => (why ??= foreign(i)));
 		return why ?? unfitMemory(memory);
