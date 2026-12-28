@@ -128,6 +128,14 @@ export const own = (base64: string): WebAssembly.Module => new WebAssembly.Modul
 export const words = (e: unknown): string => String((e as Error)?.message ?? e);
 export const constant = (value: "i32" | "i64", v: number | bigint) => new WebAssembly.Global({ value }, v as never);
 export const variable = (value: "i32" | "i64") => new WebAssembly.Global({ value, mutable: true }, (value === "i64" ? 0n : 0) as never);
+
+/**
+ * What a program can import: these, and nothing else of JavaScript's. From an
+ * object with a prototype it could import "constructor", and from that again:
+ * that is the function that makes a function of a text, in this host.
+ */
+export const only = (imports: Record<string, unknown>): WebAssembly.Imports => Object.assign(Object.create(null), imports);
+
 /** The most pages that one program's memory can have. (Not all 65536: so every size in bytes is a number of 32 bits.) */
 export const most = (programMiB = 4096): number => Math.min(programMiB * 16, 65535);
 
@@ -484,8 +492,8 @@ export class ProgHost {
 		}
 		const more = table + functions - s.table.length, base = last ? last.base + last.places : 0;
 		if (more > 0) s.table.grow(Math.max(more, s.table.length)); // twice as large at least: V8 makes a copy for every instance each time
-		const imports = { ...s.common, __memory_base: constant("i64", memory), __table_base: constant("i64", BigInt(table)), __table_base32: constant("i32", table), __resume_base: constant("i32", base) };
-		const exports = new WebAssembly.Instance(file.module, { env: imports, linux: { syscall: s.shim.syscall } } as WebAssembly.Imports).exports;
+		const imports = only({ ...s.common, __memory_base: constant("i64", memory), __table_base: constant("i64", BigInt(table)), __table_base32: constant("i32", table), __resume_base: constant("i32", base) });
+		const exports = new WebAssembly.Instance(file.module, only({ env: imports, linux: only({ syscall: s.shim.syscall }) })).exports;
 		(exports["kw_prog:refuel"] as WebAssembly.Table).set(0, s.shim.poll);
 		s.used = s.parts.push({ file, memory, table, functions, base, places: (exports["resume.places"] as WebAssembly.Global).value as number, imports, exports });
 		return table;
@@ -529,7 +537,7 @@ export class ProgHost {
 			if (!part.ready) {
 				part.ready = true;
 				part.file.resume ??= compile(part.file.second);
-				new WebAssembly.Instance(part.file.resume, { env: part.imports, program: part.exports } as WebAssembly.Imports);
+				new WebAssembly.Instance(part.file.resume, only({ env: part.imports, program: part.exports }));
 			}
 			if ((number & 65535) === 0 && place < part.base + 2) break;
 			if (size < 8) break;

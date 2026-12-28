@@ -140,7 +140,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		initrd = cpio([
 			["dev", 0o40755], ["dev/console", 0o20600, undefined, [5, 1]], ["home", 0o40755], ["mnt", 0o40755], ["proc", 0o40755], ["tmp", 0o41777],
 			["run", 0o100755, readFileSync(path.join(dir, "run"))], ...["thief", "forks"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
-			...["plugins", "limit", "past", "spin", "start"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
+			...["plugins", "limit", "past", "spin", "start", "grabs"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
 			["late", 0o100755, program("late", dir, assemble("late.resume", dir)[0])],
 		]);
 	});
@@ -234,6 +234,12 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		const [said, next] = await run(["1000 /late", "0 /plugins"]);
 		assert.match(said!, /^ \(signal \d+\)$/);
 		assert.equal(next, "its own function (0)");
+	});
+
+	test("a program gets nothing of its host's JavaScript, and no plug-in does", async () => {
+		const [said, ...others] = await run(["1000 /grabs", "1000 /plugins /grabs", "0 /plugins"]);
+		assert.match(said!, /^ \((98|signal 9)\)$/); // (with several CPUs its instance is made when execve() can't fail any more)
+		assert.deepEqual(others, ["no such plug-in (1)", "its own function (0)"]);
 	});
 
 	// (js/web/prog-store.ts. Its names are what a mount's source says: the sha256 of the image.)

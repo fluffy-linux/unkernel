@@ -23,7 +23,7 @@
 // No function of this file is ever between a program and the kernel: JSPI
 // cannot suspend a stack with a JavaScript frame on it.
 
-import { SIGABRT, SIGILL, SIGNALS, compile, constant, most, own, variable, words } from "./prog.ts";
+import { SIGABRT, SIGILL, SIGNALS, compile, constant, most, only, own, variable, words } from "./prog.ts";
 import { collect, collectNow, thread } from "./prog-clock.ts";
 import { progPagesWasm } from "./prog-shim.ts";
 import { progsEnterWasm, progsMemoryWasm, progsShimWasm } from "./progs-shim.ts";
@@ -487,8 +487,8 @@ export class ProgsHost {
 			}
 			const last = s.parts[i - 1], base = last ? last.base + last.places : 0, more = table + functions - s.table.length;
 			if (more > 0) s.table.grow(Math.max(more, s.table.length)); // (each time V8 copies it for every instance)
-			const imports = { ...s.common, __memory_base: constant("i64", BigInt(memory)), __table_base: constant("i64", BigInt(table)), __table_base32: constant("i32", table), __resume_base: constant("i32", base) };
-			const exports = new WebAssembly.Instance(modules.module, { env: imports, linux: { syscall: s.shim.syscall } } as WebAssembly.Imports).exports;
+			const imports = only({ ...s.common, __memory_base: constant("i64", BigInt(memory)), __table_base: constant("i64", BigInt(table)), __table_base32: constant("i32", table), __resume_base: constant("i32", base) });
+			const exports = new WebAssembly.Instance(modules.module, only({ env: imports, linux: only({ syscall: s.shim.syscall }) })).exports;
 			(exports["kw_prog:refuel"] as WebAssembly.Table).set(0, s.shim.poll);
 			s.parts.push({ file, memory, table, functions, modules, base, places: (exports["resume.places"] as WebAssembly.Global).value as number, imports, exports });
 		}
@@ -532,7 +532,7 @@ export class ProgsHost {
 					this.#make(`resume ${part.file}`, { file: part.file, resume });
 				}
 				if (s.resumes.length < part.base + part.places) s.resumes.grow(part.base + part.places - s.resumes.length);
-				new WebAssembly.Instance(f.resume!, { env: part.imports, program: part.exports } as WebAssembly.Imports);
+				new WebAssembly.Instance(f.resume!, only({ env: part.imports, program: part.exports }));
 			}
 			if ((number & 65535) === 0 && place < part.base + 2) break;
 			if (size < 8) break;
