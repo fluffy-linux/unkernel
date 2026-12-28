@@ -155,8 +155,21 @@ fn accessAt(e: *Emit, a: ?Op, stack: i64, at: At, segment: u8, size: u64, writin
         },
         .head => {
             const h = e.x.mem.head[p.cluster];
-            if (h.base < 16) {
-                e.get(cm.localGpr(h.base));
+            if (h.base < 16 or h.index < 16) {
+                var has_term = false;
+                if (h.base < 16) {
+                    e.get(cm.localGpr(h.base));
+                    has_term = true;
+                }
+                if (h.index < 16) {
+                    e.get(cm.localGpr(h.index));
+                    if (h.scale != 0) {
+                        e.k64(h.scale);
+                        e.op(W.i64_shl);
+                    }
+                    if (has_term) e.op(W.i64_add);
+                    has_term = true;
+                }
                 if (h.off != 0) {
                     e.k64(@bitCast(h.off));
                     e.op(W.i64_add);
@@ -167,7 +180,7 @@ fn accessAt(e: *Emit, a: ?Op, stack: i64, at: At, segment: u8, size: u64, writin
                 }
             } else e.k64(@bitCast(h.off));
             e.set(cm.l_va);
-            sharedCheck(e, at.k, at.pc, p.write, h.base == 16, h.span);
+            sharedCheck(e, at.k, at.pc, p.write, h.base == 16 and h.index == 16, h.span);
             if (e.mem32) e.op(W.i64_ext_u);
             e.tee(cm.l_tlb + p.slot);
             e.addr();
@@ -1422,10 +1435,15 @@ const Plan = struct {
     delta: u16 = 0,
 };
 
-/// A cluster head's range: register `base` (16: none, `off` is the
-/// address) plus `off`, `span` + 1 bytes.
+const no_root: u16 = 0xffff;
+
+/// A cluster head's range: register `base` (16: none) plus optional scaled
+/// `index` (16: none) plus `off` (both 16: `off` is the constant address),
+/// `span` + 1 bytes.
 const Head = struct {
     base: u8 = 16,
+    index: u8 = 16,
+    scale: u2 = 0,
     off: i64 = 0,
     span: u16 = 0,
 };
@@ -1447,10 +1465,13 @@ const Node = struct {
     seg: u8 = 0,
     epoch: u8 = 0,
     base: u8 = 16,
-    root: u16 = 0,
-    /// The base register's offset from its root before the op.
+    index: u8 = 16,
+    scale: u2 = 0,
+    root: u16 = no_root,
+    idx_root: u16 = no_root,
+    /// The register term's offset from its symbolic root(s) before the op.
     base_off: i64 = 0,
-    /// The access's offset from the root.
+    /// The access's offset from the symbolic root(s).
     eff_off: i64 = 0,
     const_addr: u64 = 0,
     cluster: u8 = 0xff,
@@ -1461,7 +1482,9 @@ const Cluster = struct {
     seg: u8 = 0,
     write: bool = false,
     is_const: bool = false,
-    root: u16 = 0,
+    scale: u2 = 0,
+    root: u16 = no_root,
+    idx_root: u16 = no_root,
     const_page: u64 = 0,
     min_off: i64 = 0,
     max_off: i64 = 0,
@@ -1480,10 +1503,13 @@ const Tmp = struct {
 
 const max_cands = 16;
 
-/// What an op accesses: `base` (16: a constant address `addr`) plus `disp`,
-/// `size` bytes, a write or a read.
+/// What an op accesses: `base` (16: none) plus optional scaled `index`
+/// (16: none) plus `disp` (both 16: constant address `addr`), `size` bytes,
+/// a write or a read.
 const Desc = struct {
     base: u8,
+    index: u8 = 16,
+    scale: u2 = 0,
     disp: i64,
     addr: u64 = 0,
     size: u8,
@@ -1501,15 +1527,28 @@ fn sext32(v: u64) i64 {
 /// The address of memory operand `a` as a Desc, if it can be clustered.
 fn operandDesc(a: Op, compat: bool, size: u64, write: bool) ?Desc {
     if ((a.aux & (ops.mem_fs | ops.mem_gs)) != 0) return null;
-    if (ops.memIndex(a) != null) return null;
     const addr32 = (a.e & 0x80) != 0;
     if (addr32 and !compat) return null;
-    const base: u8 = a.e & 0x1f;
-    if (base >= 16) {
+    var base: u8 = a.e & 0x1f;
+    if (base >= 16) base = 16;
+    var index: u8 = if (ops.memIndex(a)) |idx| idx else 16;
+    const scale: u2 = if (index < 16) @truncate((a.e >> 5) & 3) else 0;
+    if (base == 16 and index < 16 and scale == 0) {
+        base = index;
+        index = 16;
+    }
+    if (base == 16 and index == 16) {
         const addr = if (compat) a.imm & 0xffff_ffff else a.imm;
         return .{ .base = 16, .disp = 0, .addr = addr, .size = @intCast(size), .write = write };
     }
-    return .{ .base = base, .disp = if (compat) sext32(a.imm) else @bitCast(a.imm), .size = @intCast(size), .write = write };
+    return .{
+        .base = base,
+        .index = index,
+        .scale = scale,
+        .disp = if (compat) sext32(a.imm) else @bitCast(a.imm),
+        .size = @intCast(size),
+        .write = write,
+    };
 }
 
 fn descOf(o: Op, pc: u64, compat: bool) ?Desc {
@@ -1591,6 +1630,10 @@ fn stepSym(syms: *[16]Sym, o: Op, compat: bool, next_id: *u16) void {
             addSym(syms, o.d, syms[o.d], if (o.aux == 0) imm else -imm, compat, next_id);
             return;
         },
+        .inc_dec_r => if (o.d < 16 and (o.sz == 64 or o.sz == full)) {
+            addSym(syms, o.d, syms[o.d], if (o.aux != 0) -1 else 1, compat, next_id);
+            return;
+        },
         .push_r, .push_m => {
             addSym(syms, state.RSP, syms[state.RSP], -@as(i64, o.sz >> 3), compat, next_id);
             return;
@@ -1643,23 +1686,73 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
         if (descOf(op, pc, compat)) |d| {
             if (hoistPlan(ext, syms, d, compat, in_rg_loop, &rg_seen)) |hp| {
                 ext.plan[k] = hp;
-            } else if (d.base == 16) {
+            } else if (d.base == 16 and d.index == 16) {
                 if ((d.addr & 0xfff) + d.size <= 4096) {
                     nodes[k] = .{ .eligible = true, .write = d.write, .is_const = true, .size = d.size, .seg = seg, .epoch = epoch, .const_addr = d.addr };
                     mem_count += 1;
                 }
             } else {
-                const sv = syms[d.base];
-                if (sv.kind == .constant) {
-                    const v = sv.val +% @as(u64, @bitCast(d.disp));
+                const base_sym: ?Sym = if (d.base < 16) syms[d.base] else null;
+                const idx_sym: ?Sym = if (d.index < 16) syms[d.index] else null;
+                const base_is_reg = base_sym != null and base_sym.?.kind == .reg_off;
+                const idx_is_reg = idx_sym != null and idx_sym.?.kind == .reg_off;
+                if (!base_is_reg and !idx_is_reg) {
+                    const bv: u64 = if (base_sym) |s| s.val else 0;
+                    const iv: u64 = if (idx_sym) |s| s.val << d.scale else 0;
+                    const v = bv +% iv +% @as(u64, @bitCast(d.disp));
                     const addr = if (compat) v & 0xffff_ffff else v;
                     if ((addr & 0xfff) + d.size <= 4096) {
                         nodes[k] = .{ .eligible = true, .write = d.write, .is_const = true, .size = d.size, .seg = seg, .epoch = epoch, .const_addr = addr };
                         mem_count += 1;
                     }
-                } else if (inRange(d.disp) and inRange(sv.off + d.disp)) {
-                    nodes[k] = .{ .eligible = true, .write = d.write, .size = d.size, .seg = seg, .epoch = epoch, .base = d.base, .root = sv.root, .base_off = sv.off, .eff_off = sv.off + d.disp };
-                    mem_count += 1;
+                } else if (base_is_reg and !idx_is_reg) {
+                    const sv = base_sym.?;
+                    const iv: u64 = if (idx_sym) |s| s.val << d.scale else 0;
+                    const disp_u = iv +% @as(u64, @bitCast(d.disp));
+                    const disp: i64 = if (compat) sext32(disp_u) else @bitCast(disp_u);
+                    if (inRange(disp) and inRange(sv.off + disp)) {
+                        nodes[k] = .{ .eligible = true, .write = d.write, .size = d.size, .seg = seg, .epoch = epoch, .base = d.base, .root = sv.root, .base_off = sv.off, .eff_off = sv.off + disp };
+                        mem_count += 1;
+                    }
+                } else if (!base_is_reg and idx_is_reg) {
+                    const isv = idx_sym.?;
+                    const max_i = max_sym_off >> d.scale;
+                    if (isv.off >= -max_i and isv.off <= max_i) {
+                        const idx_off = isv.off << d.scale;
+                        const bv: u64 = if (base_sym) |s| s.val else 0;
+                        const disp_u = bv +% @as(u64, @bitCast(d.disp));
+                        const disp: i64 = if (compat) sext32(disp_u) else @bitCast(disp_u);
+                        if (inRange(disp) and inRange(idx_off + disp)) {
+                            nodes[k] = .{ .eligible = true, .write = d.write, .size = d.size, .seg = seg, .epoch = epoch, .index = d.index, .scale = d.scale, .idx_root = isv.root, .base_off = idx_off, .eff_off = idx_off + disp };
+                            mem_count += 1;
+                        }
+                    }
+                } else {
+                    const bsv = base_sym.?;
+                    const isv = idx_sym.?;
+                    const max_i = max_sym_off >> d.scale;
+                    if (isv.off >= -max_i and isv.off <= max_i) {
+                        const idx_off = isv.off << d.scale;
+                        const sym_off = bsv.off + idx_off;
+                        if (inRange(sym_off) and inRange(d.disp) and inRange(sym_off + d.disp)) {
+                            const swap = d.scale == 0 and bsv.root > isv.root;
+                            nodes[k] = .{
+                                .eligible = true,
+                                .write = d.write,
+                                .size = d.size,
+                                .seg = seg,
+                                .epoch = epoch,
+                                .base = d.base,
+                                .index = d.index,
+                                .scale = d.scale,
+                                .root = if (swap) isv.root else bsv.root,
+                                .idx_root = if (swap) bsv.root else isv.root,
+                                .base_off = sym_off,
+                                .eff_off = sym_off + d.disp,
+                            };
+                            mem_count += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1684,7 +1777,7 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
             if (nd.is_const) {
                 if ((nd.const_addr >> 12) != c.const_page) continue;
             } else {
-                if (nd.root != c.root) continue;
+                if (nd.root != c.root or nd.idx_root != c.idx_root or nd.scale != c.scale) continue;
                 const end = nd.eff_off + @as(i64, nd.size) - 1;
                 const lo = @min(c.min_off, nd.eff_off);
                 const hi = @max(c.max_off, end);
@@ -1712,7 +1805,9 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
                 .seg = nd.seg,
                 .write = nd.write,
                 .is_const = nd.is_const,
+                .scale = nd.scale,
                 .root = nd.root,
+                .idx_root = nd.idx_root,
                 .const_page = nd.const_addr >> 12,
                 .min_off = nd.eff_off,
                 .max_off = nd.eff_off + @as(i64, nd.size) - 1,
@@ -1740,7 +1835,7 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
             ext.head[heads] = if (c.is_const)
                 .{ .base = 16, .off = @bitCast(c.const_page << 12), .span = 0xfff }
             else
-                .{ .base = nodes[fk].base, .off = c.min_off - nodes[fk].base_off, .span = @intCast(c.max_off - c.min_off) };
+                .{ .base = nodes[fk].base, .index = nodes[fk].index, .scale = nodes[fk].scale, .off = c.min_off - nodes[fk].base_off, .span = @intCast(c.max_off - c.min_off) };
             head_of[ci] = @intCast(heads);
             heads += 1;
             break;
@@ -1840,6 +1935,7 @@ fn hoistPlan(ext: *Ext, syms: *const [16]Sym, d: Desc, compat: bool, in_rg_loop:
 /// the member's or pass's start) plus an offset, or a constant page (base
 /// 16, off its address) the access does not leave.
 fn rangeOf(syms: *const [16]Sym, d: Desc, compat: bool) ?struct { base: u8, off: i64 } {
+    if (d.index < 16) return null;
     const addr: u64 = if (d.base == 16) d.addr else blk: {
         const sv = syms[d.base];
         if (sv.kind == .reg_off) {
