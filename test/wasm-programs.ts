@@ -82,6 +82,8 @@ const OTHERS: [module: string, name: string, type: number[]][] = [
 	["prog", "memory", [2, 0, 1]], ["tramp", "table", [1, 0x70, 0, 1]], ["window", "pa", [3, 0x7f, 0]], ["args", "pa", [3, 0x7f, 0]], ["env", "table", [1, 0x70, 0, 1]],
 	["env", "memory", [2, 3, 1, 128, 128, 4]], ["env", "memory", [0, 0]], ["env", "tag", [4, 0, 0]], ["kw_prog", "constructor", [0, 0]], ["kw_prog", "memory", [2, 0, 1]],
 	["wasi_snapshot_preview1", "table", [1, 0x70, 0, 1]], ["wasi_snapshot_preview1", "memory", [2, 0, 1]], ["wasi_snapshot_preview1", "broken", [3, 0x7f, 1]],
+	// Functions that WASI has not: no JavaScript function answers for them (js/core/prog.ts, foreign()).
+	...["no_such_call", "toString", "table", "fd_seek0"].map((name): [string, string, number[]] => ["wasi_snapshot_preview1", name, [0, 0]]), ["wasi_unstable", "sock_accept", [0, 0]], ["wasi_unstable", "constructor", [0, 0]], ["constructor", "name", [0, 0]],
 ];
 const text = (s: string) => [s.length, ...Buffer.from(s)];
 /** Each imports one of those; _start is empty. */

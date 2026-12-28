@@ -15,9 +15,9 @@
 // program through wasi-exec.ts, which also has the messages about it.
 
 import { ProgServer } from "./prog-serve.ts";
-import { shimBytes } from "./prog-worker.ts";
+import { isProvided, shimBytes } from "./prog-worker.ts";
 import { type Compiled, importedMemory, ModuleCache, wasiSharedChannelAvailable } from "./wasi-exec.ts";
-import { WASI_MEMORY, WASI_MODULES } from "./wasi-common.ts";
+import { WASI_MEMORY } from "./wasi-common.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 
 const ENOENT = -2, ENOEXEC = -8, ENOMEM = -12, ENODEV = -19, EINVAL = -22, EINPROGRESS = -115;
@@ -53,9 +53,13 @@ export interface ProgStats {
 	idle: number;
 }
 
-/** Why a program cannot have an import here (over kwwasi's connection it may), or undefined. */
+/**
+ * Why a program cannot have an import here (over kwwasi's connection it may), or undefined. A WASI function that there
+ * is not is no exception: what answered ENOSYS for it would be a JavaScript function of a type that the program
+ * chooses, whose wrapper nothing keeps (shimImports()).
+ */
 function foreign({ module, name, kind }: WebAssembly.ModuleImportDescriptor): string | undefined {
-	const known = kind === "function" ? WASI_MODULES.includes(module)
+	const known = kind === "function" ? isProvided(module, name)
 		: kind === "memory" && module === WASI_MEMORY.module && name === WASI_MEMORY.name;
 	return known ? undefined : `it imports ${module}.${name}`;
 }

@@ -36,7 +36,7 @@
 // Universal: no node: imports, no DOM.
 
 import { progKeepWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
-import { endedBy, threadCpuUs, WASI_MEMORY, WASI_MODULES } from "./wasi-common.ts";
+import { endedBy, threadCpuUs, WASI_MEMORY } from "./wasi-common.ts";
 
 /**
  * @internal The channel, in bytes. Int32 REQ and REP, each in a cache line of
@@ -96,7 +96,6 @@ export interface DirectStart {
 }
 
 const ENOEXEC = 8, ENOMEM = 12;
-const WASI_ENOSYS = 52;
 /** @internal The exit status of a program that trapped, as kwwasi's. */
 export const TRAP_STATUS = 134;
 /** At most this much of a trap's message (bytes). */
@@ -132,6 +131,27 @@ export const shimBytes = (): Uint8Array<ArrayBuffer> => unbase64(progShimWasm);
 /** @internal prog-keep.wat. */
 export const keepBytes = (): Uint8Array<ArrayBuffer> => unbase64(progKeepWasm);
 let tramp: WebAssembly.Module | undefined, shim: WebAssembly.Module | undefined;
+const trampModule = (): WebAssembly.Module => (tramp ??= new WebAssembly.Module(unbase64(progTrampWasm)));
+
+/**
+ * Prog-tramp.wat's functions by the module and the name that a program imports:
+ * preview 1's, and preview 0's, whose own variants end in "0"; it has no sock_accept.
+ */
+function wasiImports<T>(all: Map<string, T>): Record<string, Map<string, T>> {
+	const p1 = new Map<string, T>(), p0 = new Map<string, T>();
+	for (const [name, fn] of all) {
+		if (name.endsWith("0") || name === "table") continue;
+		p1.set(name, fn);
+		if (name !== "sock_accept") p0.set(name, all.get(`${name}0`) ?? fn);
+	}
+	return { wasi_snapshot_preview1: p1, wasi_unstable: p0 };
+}
+let provided: ReturnType<typeof wasiImports> | undefined;
+/** @internal Whether a program can import that function here. */
+export function isProvided(module: string, name: string): boolean {
+	provided ??= wasiImports(new Map(WebAssembly.Module.exports(trampModule()).map((e) => [e.name, true])));
+	return Object.hasOwn(provided, module) && provided[module]!.has(name);
+}
 
 /** How many waits a spinner goes without a look after one in vain: first, and at most. */
 const SKIP_MIN = 8, SKIP_MAX = 1024;
@@ -263,16 +283,8 @@ export function runDirect(start: DirectStart): void {
 	const cpu0 = threadCpuUs?.() ?? 0, time0 = performance.now();
 	let run: () => void, broken: WebAssembly.Global;
 	try {
-		const { table, ...all } = new WebAssembly.Instance((tramp ??= new WebAssembly.Module(unbase64(progTrampWasm)))).exports;
-		// Preview 1, and preview 0, whose own variants end in "0"; it has no sock_accept.
-		// Without Object.prototype: a module may import any name.
-		const wasi: Record<string, Record<string, WebAssembly.ImportValue>> = { wasi_snapshot_preview1: Object.create(null), wasi_unstable: Object.create(null) };
-		for (const [name, fn] of Object.entries(all)) {
-			if (name.endsWith("0")) continue;
-			wasi.wasi_snapshot_preview1![name] = fn as WebAssembly.ImportValue;
-			if (name !== "sock_accept") wasi.wasi_unstable![name] = (all[`${name}0`] ?? fn) as WebAssembly.ImportValue;
-		}
-		for (const i of WebAssembly.Module.imports(module)) if (WASI_MODULES.includes(i.module)) wasi[i.module]![i.name] ??= () => WASI_ENOSYS;
+		const { table, ...all } = new WebAssembly.Instance(trampModule()).exports;
+		const wasi = Object.fromEntries(Object.entries(wasiImports(new Map(Object.entries(all)))).map(([module, fns]) => [module, Object.fromEntries(fns)]));
 		const imported = memoryType && new WebAssembly.Memory(memoryType);
 		const program = new WebAssembly.Instance(module, {
 			...wasi,

@@ -186,7 +186,7 @@ try {
 	await moduleChecks();
 	await clockChecks();
 	await check("preview 0 (wasi_unstable): fd_seek's whence, filestat, poll_oneoff", "cd / && /root/work/p0.wasm", { stdout: "p0 ok\n", code: 0 });
-	await check("WASI functions no host has, named as Object.prototype's: ENOSYS", "/root/work/names.wasm", { stdout: "52 52 52 52\n", code: 0 });
+	await check("WASI functions no host has, named as Object.prototype's: ENOSYS", "/root/work/names.wasm", { stdout: "52 52 52 52\n", code: 0, worker: true });
 	await socketChecks();
 	await threadChecks();
 	await linuxChecks();

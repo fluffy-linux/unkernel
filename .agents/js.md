@@ -1338,8 +1338,9 @@ parts that are easy to get wrong.
 - The carrier is kwwasi (`direct()` in `guest/src/kwwasi.c`), with all its
   knobs, and takes this path where the device is; `KWWASI_RUN=vsock` in a
   program's environment selects the connection. A program that LOAD or RUN
-  refuses (threads, any import but WASI's, so the Linux module and an
-  embedder's too, no memory, no device) takes the connection without a word,
+  refuses (threads, any import but WASI's functions, so the Linux module and an
+  embedder's too, and a name that WASI does not have, which is ENOSYS there,
+  no memory, no device) takes the connection without a word,
   if `serveWasiPrograms()` is there; `KWWASI_RUN=direct-only` makes that an
   error. A guest resumed from a snapshot has the device it had; where it is
   not offered now, the host refuses every module. `guest/src/kwprog.c` is a
@@ -1424,7 +1425,8 @@ parts that are easy to get wrong.
   build takes from the shim's) that has those of the shim's imports in use, with
   which none of 80 failed (2026-12-28). `shimImports()` (`prog-worker.ts`) makes
   the functions for both, and no program or shim is given another JavaScript
-  function: any guest user could then end the host's process. Programs over
+  function: any guest user could then end the host's process. So a module that
+  imports a WASI function that does not exist is refused at LOAD. Programs over
   the connection have no such thing.
 - The program's imports are the exports of `prog-tramp.wat`, which call the
   shim (`prog-shim.wat`) through a table: the program needs the shim's
