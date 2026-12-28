@@ -772,8 +772,19 @@ async function restored(of: string) {
 	const bad: string[] = [];
 	for (const n of NAMES) {
 		const rc = await got(`${n}.rc`), err = await got(`${n}.err`);
-		// Those two may have been between two programs. A pipeline's status is that of cmp, which finds the copy too short.
-		if ((n === "copy" && rc === "0\n" && !err) || (n === "pipe" && (rc === "0\n" ? /^(0\n)*$/.test(err) : rc === "99\n" && LOST.test(err.replace(/^(0\n)*|126\n(cmp: .*\n)?$/g, ""))))) continue;
+		// These two may have been between two programs.
+		if (n === "copy" && rc === "0\n" && !err) continue;
+		if (n === "pipe") {
+			// Its program's status is in .err, after its words; the pipeline's is that of cmp: 99 if the copy is too short.
+			const [, lost, short] = /^(?:0\n)*(?:(kwwasi: [^\n]*\n)126\n(cmp: [^\n]*\n)?)?(?:0\n)*$/.exec(err) ?? [];
+			if (/^(0\n)*$/.test(err) && rc === "0\n") continue;
+			if (lost && same(lost, words) && rc === "99\n") continue;
+			// The snapshot came after its last write() and before its end: cmp has all of the file, and the shell goes on.
+			if (lost && same(lost, words) && !short && rc === "0\n") {
+				console.log(`     ${of}: the pipe's program had written all of its file, and was lost before its end`);
+				continue;
+			}
+		}
 		if (rc !== "126\n" || !same(err, words)) bad.push(`${n}: ${JSON.stringify([rc, err])}, not ${JSON.stringify(words)}`);
 	}
 	report(`${of}: all the programs that ran ended with 126 and the same words, in ${took} ms`, bad.length ? bad.join(", ") : undefined);
