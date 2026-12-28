@@ -496,12 +496,13 @@ export class WasiHost {
 					w.writeEvents(out, nevents, now);
 					return ERRNO.SUCCESS;
 				}
-				// Events that arrived through a poller: handled, so do not wait (maybe no event at all, as after a wake).
-				if (k.poller?.idle()) {
+				if (k.prog.server.hear()) {
 					w.writeEvents(out, nevents, w.ready(subs));
 					return ERRNO.SUCCESS;
 				}
-				if (k.prog.server.hear()) {
+				// Events that arrived through a poller: handled, so do not wait (maybe no event at all, as after a wake).
+				// The last check: from here on the poller takes this thread for idle, until awake().
+				if (k.poller?.idle()) {
 					w.writeEvents(out, nevents, w.ready(subs));
 					return ERRNO.SUCCESS;
 				}
