@@ -37,26 +37,26 @@ may go on the engine's stack.  A snapshot is refused while one runs.
 
 For one CPU so far.  kernel/prog.c tells the whole story at its top.
 ---
- arch/wasm/Kconfig                   |  16 +
+ arch/wasm/Kconfig                   |  21 +
  arch/wasm/Makefile                  |   8 +-
  arch/wasm/include/asm/futex.h       |  66 ++-
  arch/wasm/include/asm/mmu.h         |   3 +
  arch/wasm/include/asm/mmu_context.h |  47 +-
  arch/wasm/include/asm/processor.h   |  12 +
  arch/wasm/include/asm/prog.h        |  97 ++++
- arch/wasm/include/asm/progs.h       | 170 +++++++
+ arch/wasm/include/asm/progs.h       | 170 ++++++
  arch/wasm/include/asm/uaccess.h     |  10 +-
  arch/wasm/kernel/Makefile           |   1 +
- arch/wasm/kernel/binfmt_wasm.c      | 754 ++++++++++++++++++++++++++++
+ arch/wasm/kernel/binfmt_wasm.c      | 768 ++++++++++++++++++++++++++++
  arch/wasm/kernel/entry.S            |  25 +
  arch/wasm/kernel/park.c             |  24 +
  arch/wasm/kernel/process.c          |  21 +-
- arch/wasm/kernel/prog.c             | 562 +++++++++++++++++++++
+ arch/wasm/kernel/prog.c             | 562 ++++++++++++++++++++
  arch/wasm/kernel/traps.c            | 120 ++++-
  arch/wasm/mm/fault.c                |   6 +
  fs/proc/array.c                     |   3 +
  mm/gup.c                            |  13 +
- 19 files changed, 1927 insertions(+), 31 deletions(-)
+ 19 files changed, 1946 insertions(+), 31 deletions(-)
  create mode 100644 arch/wasm/include/asm/prog.h
  create mode 100644 arch/wasm/include/asm/progs.h
  create mode 100644 arch/wasm/kernel/binfmt_wasm.c
@@ -65,7 +65,7 @@ For one CPU so far.  kernel/prog.c tells the whole story at its top.
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -77,6 +77,22 @@ config SMP
+@@ -77,6 +77,27 @@ config SMP
  config KW_PARK
  	def_bool y
  
@@ -84,6 +84,11 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 +	  leave something behind is not used again. A program is the system's
 +	  own, and spared all this, if it lies on a filesystem that is mounted
 +	  read-only and that only root can mount.
++
++	  "kw.trust" on the kernel's command line makes all programs the
++	  system's own. Only a test machine sets it, which runs what was built
++	  just now from a filesystem that it can write to: with it any user
++	  can hold a CPU for ever, or have other users run their code.
 +
  config 64BIT
  	def_bool y
@@ -647,7 +652,7 @@ diff --git a/arch/wasm/kernel/binfmt_wasm.c b/arch/wasm/kernel/binfmt_wasm.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/binfmt_wasm.c
-@@ -0,0 +1,754 @@
+@@ -0,0 +1,768 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * WebAssembly programs (prog.c tells the whole story): their files, and their
@@ -747,6 +752,19 @@ new file mode 100644
 +}
 +
 +/*
++ * "kw.trust": all files are the system's own (below). Only a test machine sets
++ * it, which runs what was built just now from a filesystem that it can write to.
++ */
++static bool kw_prog_trust __ro_after_init;
++static int __init kw_prog_trust_param(char *arg)
++{
++	kw_prog_trust = true;
++	pr_notice("programs: every file is trusted (kw.trust)\n");
++	return 0;
++}
++early_param("kw.trust", kw_prog_trust_param);
++
++/*
 + * Is @file the system's own, as root has installed it: in an image that nobody
 + * can write to, and that nobody else can have mounted? (Users may mount some
 + * filesystems in a namespace of their own, or with a server of their own.) Such
@@ -758,7 +776,8 @@ new file mode 100644
 +{
 +	struct super_block *sb = file_inode(file)->i_sb;
 +
-+	return sb_rdonly(sb) && sb->s_user_ns == &init_user_ns && !(sb->s_type->fs_flags & FS_USERNS_MOUNT);
++	return kw_prog_trust ||
++	       (sb_rdonly(sb) && sb->s_user_ns == &init_user_ns && !(sb->s_type->fs_flags & FS_USERNS_MOUNT));
 +}
 +
 +/* The host needs several times as much memory as a file has bytes to look through it: a user's may have so many. */

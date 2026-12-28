@@ -151,7 +151,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	after(() => rmSync(dir, { recursive: true, force: true }));
 
 	/** What each line's program said (test/progs/run.c), and its status. `saved`: before the first one the machine is saved, and goes on as another. `took` gets the ms that each took, `all` the lines that the machine wrote. */
-	async function run(lines: string[], { platform, saved, took, all, ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform>; saved?: boolean; took?: number[]; all?: string[] } = {}): Promise<string[]> {
+	async function run(lines: string[], { platform, saved, took, all, append = "", ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform>; saved?: boolean; took?: number[]; all?: string[]; append?: string } = {}): Promise<string[]> {
 		let text = "";
 		const start = async (o: Partial<CreateKernelOptions>) => {
 			const vm = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, ...o, ...opts });
@@ -159,7 +159,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 			vm.onOutput((b) => { text += decoder.decode(b, { stream: true }); });
 			return vm;
 		};
-		let vm = await start({ initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256 });
+		let vm = await start({ initrd, cmdline: `console=hvc0 rdinit=/run ${append} -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256 });
 		if (saved) {
 			for (const end = Date.now() + 60000; !text.includes("run: waits") && Date.now() < end; ) await sleep(20);
 			vm = await start({ restore: await vm.snapshot({ stop: true }) });
@@ -322,6 +322,12 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		await Promise.race([vm.exited, sleep(60000, undefined, { ref: false })]); // (it ends, and with it the machine)
 		await vm.stop().catch(() => {});
 		assert.match(text, /its own function/);
+		assert.equal(made.length, 0);
+	});
+
+	test("on a machine that trusts all files (kw.trust) they are the system's own", async (t) => {
+		const made = instances(t);
+		assert.deepEqual(await run(["1000 /tmp/counts", "1000 /tmp/counts"], { append: "kw.trust" }), ["for the first time (0)", "again (0)"]);
 		assert.equal(made.length, 0);
 	});
 
