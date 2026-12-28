@@ -44,7 +44,7 @@ struct kwprog_args {
 	char strings[];
 };
 struct kwprog_run {
-	uint32_t id, flags, event, reserved[5];
+	uint32_t id, flags, reserved[6];
 };
 #define KWPROG_SCRATCH_MIN 65536
 #define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)

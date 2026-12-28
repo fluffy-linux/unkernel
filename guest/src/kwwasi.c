@@ -2593,7 +2593,7 @@ struct kwprog_args {
 };
 enum { KWPROG_CWD_OFF, KWPROG_CWD_AUTO_WARN, KWPROG_CWD_AUTO, KWPROG_CWD_ROOT, KWPROG_CWD_CWD };
 struct kwprog_run {
-	uint32_t id, flags, event, reserved[5];
+	uint32_t id, flags, reserved[6];
 };
 #define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)
 #define KWPROG_IOC_RUN _IOWR(0xBC, 0x01, struct kwprog_run)

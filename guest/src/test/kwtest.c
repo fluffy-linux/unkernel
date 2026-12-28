@@ -3549,7 +3549,7 @@ static void kwprog_checks(void)
 	};
 	/* include/uapi/linux/kwprog.h */
 	struct { int32_t fd; uint32_t flags; uint64_t window; uint32_t window_len, id; } load = { 0 }, first;
-	struct { uint32_t id, flags, event, reserved[5]; } prog = { 0 };
+	struct { uint32_t id, flags, reserved[6]; } prog = { 0 };
 	const unsigned long LOAD = 0xc018bc00, RUN = 0xc020bc01;
 	struct rlimit old, none;
 	int minor = misc_minor("kwprog"), dev, dev2, made, r, e, again, run;

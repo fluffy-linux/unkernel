@@ -55,11 +55,11 @@ Without a host that offers it nothing is registered.
  arch/wasm/include/asm/kwprog.h                |   46 +
  arch/wasm/include/asm/processor.h             |    5 +
  arch/wasm/kernel/Makefile                     |    1 +
- arch/wasm/kernel/kwprog.c                     | 1305 +++++++++++++++++
+ arch/wasm/kernel/kwprog.c                     | 1303 +++++++++++++++++
  arch/wasm/kernel/process.c                    |   11 +
  arch/wasm/kernel/traps.c                      |   67 +-
- include/uapi/linux/kwprog.h                   |   87 ++
- 10 files changed, 1521 insertions(+), 16 deletions(-)
+ include/uapi/linux/kwprog.h                   |   86 ++
+ 10 files changed, 1518 insertions(+), 16 deletions(-)
  create mode 100644 arch/wasm/include/asm/kwprog.h
  create mode 100644 arch/wasm/kernel/kwprog.c
  create mode 100644 include/uapi/linux/kwprog.h
@@ -197,7 +197,7 @@ diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -0,0 +1,1305 @@
+@@ -0,0 +1,1303 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwprog: WebAssembly programs in threads of the host's.
@@ -1375,8 +1375,6 @@ new file mode 100644
 +			return -EFAULT;
 +		if (run.flags || memchr_inv(run.reserved, 0, sizeof(run.reserved)))
 +			return -EINVAL;
-+		if (put_user(0, &((struct kwprog_run __user *)arg)->event))
-+			return -EFAULT;
 +		if (mutex_lock_interruptible(&pf->lock))
 +			return -ERESTARTSYS;
 +		ret = kw_prog_enter(pf->prog, run.id);
@@ -1656,7 +1654,7 @@ diff --git a/include/uapi/linux/kwprog.h b/include/uapi/linux/kwprog.h
 new file mode 100644
 --- /dev/null
 +++ b/include/uapi/linux/kwprog.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,86 @@
 +/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 +/*
 + * kwprog: run a WebAssembly program of the guest in a thread of the host's,
@@ -1719,8 +1717,7 @@ new file mode 100644
 +struct kwprog_run {
 +	__u32 id;		/* in */
 +	__u32 flags;		/* in: 0 */
-+	__u32 event;		/* out: 0 */
-+	__u32 reserved[5];	/* 0 */
++	__u32 reserved[6];	/* 0 */
 +};
 +
 +#define KWPROG_IOC_MAGIC	0xBC
