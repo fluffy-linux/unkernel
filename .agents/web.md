@@ -2846,5 +2846,5 @@ web/test/autosuspend.test.ts web/test/stats.test.ts`).
   and Playwright's WebKit 27.2 have (2026-12-25; Safari itself not tried). A
   Chromium process has address space for 125 memories, the kernel's one of
   them; a program has one, and with one CPU its worker another. The tests
-  above have not been run in a browser since the kernel serves programs in
-  workers (2026-12-27).
+  above have not been run in a browser with the programs that the kernel serves
+  in workers (2026-12-28).

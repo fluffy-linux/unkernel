@@ -49,6 +49,10 @@ medians of 5 interleaved runs, 1 GiB of guest memory; device / device with
 | 1000 small files, as a compiler reads and writes them | 197 / 76 / 644 | 144 / 51 / 704 | 173 / 68 / 987 | 140 / 53 / 993 |
 | 100 x hello.wasm in a shell loop | 77 / 71 / 87 | 72 / 68 / 80 | 69 / 68 / 78 | 68 / 62 / 78 |
 
+A call that does nothing (`sched_yield()`), without / with `spinUs: 20` on an idle
+host: 2.3 / 0.65 µs with 1 CPU, 2.3 / 0.25 µs with 2 (2026-12-28, inline, same
+host, load average 3).
+
 `spinUs` on a busy host (inline, 2 CPUs, without / with `spinUs: 20`, that
 many busy threads beside it on 32): SQLite's inserts 1358 / 401 with 14 and
 2180 / 595 with 30; the 1000 files 188 / 56, 376 / 120, and 654 / 601 with 40;
@@ -66,9 +70,14 @@ beside a shell's (2026-12-27).
 
 Open: threads, the Linux module and an embedder's imports, which only the
 connection has; browsers (the tests of web.md, Browser tests, have not been
-run since programs moved to workers, on any engine); whether `spinUs` should
-be on by default (above); a kill of a program in a loop of `memory.grow` or
-`array.new`, whose thread V8 does not stop (js.md). A guest that runs out of
+run with programs in workers, on any engine); whether `spinUs` should
+be on by default (not measured in browsers, nor on a host with few cores);
+threads that V8 cannot terminate, in a loop of `memory.grow`, `array.new` or
+large `memory.fill`s, which compute on after their program was killed (js.md);
+V8's double free of import wrappers on Node 24, which may end the host's process:
+`ProgServer` keeps those of the shim's functions, but not those of anything else
+in the process that instantiates one module in several threads, the workers of
+programs over the connection included, and it relies on how V8 shares them (js.md). A guest that runs out of
 memory may thrash for minutes before its OOM killer acts, whatever runs in it.
 
 WASI programs on the host's engine (prototype; js.md, WASI programs):
