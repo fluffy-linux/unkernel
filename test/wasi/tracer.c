@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// A guest program (aarch64) for test/wasm-programs-stress.ts: ptrace on a
+// A guest program (aarch64) for test/wasm-programs.ts: ptrace on a
 // program that kwprog runs.
 //   tracer run CMD [ARG...]      trace CMD from its start (PTRACE_SYSCALL):
 //                                prints its openat and exit_group stops as

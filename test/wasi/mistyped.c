@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Imports a WASI function with another type than it has, which only the
-// engine finds, when it links the program to others' wasm functions: on its
-// task's stack it is refused after it was compiled (KWPROG_IOC_RUN), in a
-// worker, where a JavaScript function takes any arguments, it runs. Says
+// engine finds, when it links the program to the shim's wasm functions: the
+// device refuses it after it was compiled (KWPROG_IOC_RUN), over kwwasi's
+// connection, where a JavaScript function takes any arguments, it runs. Says
 // "ready" and waits for the end of its stdin.
 #include <stdint.h>
 #include <unistd.h>

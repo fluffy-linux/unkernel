@@ -200,7 +200,7 @@
     (if (i64.ge_s (local.get $r) (i64.const 0)) (then (return (i32.const 0))))
     (if (i64.lt_s (local.get $r) (i64.const -255)) (then (return (i32.const 29))))
     (call $wasi_errno (i32.wrap_i64 (i64.sub (i64.const 0) (local.get $r)))))
-  ;; $wasi_errno, from wasi-program.ts's table (prog-shim.build.mjs).
+  ;; $wasi_errno, from wasi-common.ts's table (prog-shim.build.mjs).
   ;;@errnos@
   (func $fd64 (param $fd i32) (result i64) (i64.extend_i32_s (local.get $fd)))
   ;; An address in the window for a system call.

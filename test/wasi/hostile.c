@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// A wasm32-wasi test program for kwprog (test/wasm-programs.ts) that calls
+// A wasm32-wasi test program for kwprog (test/wasm-programs-stress.ts) that calls
 // WASI with arguments no C library would pass. Run it in a scratch directory
 // with stdin, stdout as /dev/null for "fuzz".
 //   hostile.wasm edge          pointers and lengths at and beyond the end of
