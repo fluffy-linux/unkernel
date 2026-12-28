@@ -468,7 +468,6 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				codeCacheMiB: spec.codeCacheMiB,
 				cpus: spec.cpus,
 				consoleRing: spec.console,
-				endsThread: true,
 				flushOutput: flush,
 				consoleSize: spec.consoleSize,
 				restore,

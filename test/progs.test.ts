@@ -23,9 +23,10 @@ import type { KernelHandle, KernelInstance, Platform } from "../js/core/instance
 import { collectNow } from "../js/core/prog-clock.ts";
 import { ENTRY_EXPORT } from "../js/core/prog-preempt.ts";
 import { bundledKernelUrl, type CreateKernelOptions } from "../js/node.ts";
-import { spawnNodeCpu } from "../js/node/cpu.ts";
 import { nodePlatform } from "../js/node/platform.ts";
 import { spawnNodeWorker } from "../js/node/worker.ts";
+import { spawnWebWorker } from "../js/web/worker.ts";
+import { page } from "./web-worker.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : fileURLToPath(bundledKernelUrl);
@@ -154,16 +155,17 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	});
 	after(() => rmSync(dir, { recursive: true, force: true }));
 
-	/** What each line's program said (test/progs/run.c), and its status. `saved`: before the first one the machine is saved, and goes on as another. `took` gets the ms that each took, `all` the lines that the machine wrote. */
-	async function run(lines: string[], { platform, saved, took, all, append = "", ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform>; saved?: boolean; took?: number[]; all?: string[]; append?: string } = {}): Promise<string[]> {
+	/** What each line's program said (test/progs/run.c), and its status. `saved`: before the first one the machine is saved, and goes on as another. `took` gets the ms that each took, `all` the lines that the machine wrote. For `busy` ms this thread does nothing else. */
+	async function run(lines: string[], { platform, saved, took, all, append = "", busy, ...opts }: Partial<CreateKernelOptions> & { worker?: true; platform?: Partial<Platform>; saved?: boolean; took?: number[]; all?: string[]; append?: string; busy?: number } = {}): Promise<string[]> {
 		let text = "";
 		const start = async (o: Partial<CreateKernelOptions>) => {
-			const vm = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, ...o, ...opts });
+			const vm: KernelHandle = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, ...o, ...opts });
 			const decoder = new TextDecoder();
 			vm.onOutput((b) => { text += decoder.decode(b, { stream: true }); });
 			return vm;
 		};
 		let vm = await start({ initrd, cmdline: `console=hvc0 rdinit=/run ${append} -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256 });
+		if (busy) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, busy);
 		if (saved) {
 			for (const end = Date.now() + 60000; !text.includes("run: waits") && Date.now() < end; ) await sleep(20);
 			vm = await start({ restore: await vm.snapshot({ stop: true }) });
@@ -352,7 +354,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	const compute = ["& 0 /spin on", "&1 1000 /tmp/spin on"];
 
 	/** The machine as its last line begins to wait ("wait N"). */
-	async function waits(t: TestContext, lines: string[], platform: Partial<Platform>, opts: { worker?: true; shm?: true; endsThread?: boolean } = {}): Promise<KernelHandle> {
+	async function waits(t: TestContext, lines: string[], platform: Partial<Platform>, opts: { worker?: true; shm?: true } = {}): Promise<KernelHandle> {
 		let text = "";
 		const vm: KernelHandle = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256, ...opts });
 		t.after(() => vm.stop());
@@ -440,16 +442,30 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		assert.deepEqual(had.map((ref) => ref.deref()), [undefined, undefined]);
 	});
 
-	test("a kernel ends the threads that it started, but not if its own ends next, and with it those", several, async (t) => {
-		for (const endsThread of [false, true]) {
-			const ended: number[] = [], vm = await waits(t, ["wait 1000"], { spawnCpu(init) {
-				const cpu = spawnNodeCpu(init);
-				t.after(() => cpu.terminate());
-				return { ...cpu, terminate() { ended.push(init.cpu); } };
-			} }, { endsThread });
-			await vm.stop();
-			await sleep(1);
-			assert.deepEqual(ended, endsThread ? [] : Array.from({ length: cpus - 1 }, (_, i) => i + 1));
-		}
+	// In a browser the page has the workers of a kernel that runs in one of them (js/web/spare.ts).
+
+	/** A machine as a page has it. */
+	const web = { worker: true, platform: { spawnWorker: spawnWebWorker } } as const;
+	const names = ["unkernel", "unkernel-clock", "unkernel-flush", ...Array.from({ length: cpus - 1 }, (_, i) => `unkernel-cpu${i + 1}`)];
+
+	test("a page starts all workers of its machine itself, and ends them", async (t) => {
+		const workers = page(t);
+		assert.deepEqual(await run([...(cpus > 1 ? ["&1 1000 /tmp/hogs loop"] : []), "0 /plugins", "1000 /tmp/hogs LOOP"], web), [...(cpus > 1 ? [" (signal 9)"] : []), "its own function (0)", " (signal 14)"]);
+		assert.deepEqual(workers.names, names);
+		for (const late = Date.now() + 20000; workers.running() && Date.now() < late; ) await sleep(5);
+		assert.equal(workers.running(), 0);
+	});
+
+	test("the first program does not wait for a page that is busy", async (t) => {
+		const took: number[] = [];
+		page(t);
+		assert.deepEqual(await run(["0 /plugins"], { ...web, took, busy: 6000 }), ["its own function (0)"]);
+		assert.ok(took[0]! < 1000, `it took ${took} ms`);
+	});
+
+	test("a worker that does not start is replaced, as long as it is spare, and when it is in use", several, async (t) => {
+		const workers = page(t, "unkernel-cpu1", 2);
+		assert.deepEqual(await run(["&1 0 /plugins", "0 /plugins"], web), ["its own function (0)", "its own function (0)"]);
+		assert.deepEqual(workers.names, [...names, "unkernel-cpu1", "unkernel-cpu1"]);
 	});
 });

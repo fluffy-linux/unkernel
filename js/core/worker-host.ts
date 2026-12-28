@@ -38,7 +38,7 @@ import { CameraBridge, FrameClient, RemoteEvdev, SoundBridge, SoundInBridge } fr
 import { SharedOwner, newSharedControl, sharedMemoryAvailable, type KernelTransport } from "./worker-shared.ts";
 import type { CreateKernelOptions, InstanceStats, KernelHandle, Platform, BootProgress, VsockOption } from "./instance.ts";
 import type { ExitResult } from "./kernel.ts";
-import { stopCpus, type Cpus } from "./cpu.ts";
+import { MAX_CPUS, stopCpus, type Cpus } from "./cpu.ts";
 import type { ProfileReport } from "./profile.ts";
 import { moduleIsMemory64 } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BootFailStage, type KernelSource } from "./load.ts";
@@ -1284,7 +1284,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	// (the source's compressed formats, read after createKernel awaited its prepare(); the worker's kernel offers them)
 	const cameraCodecs = typeof opts.camera === "object" ? cameraSourceCodecs(opts.camera) : [];
 	const cameraChunks = shared && cameraCodecs.length ? createChunkRing() : undefined;
-	const endpoint = platform.spawnWorker!();
+	const endpoint = platform.spawnWorker!(Math.min(opts.cpus ?? 1, MAX_CPUS));
 	const vm = new WorkerKernel(endpoint, {
 		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError,
 		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,

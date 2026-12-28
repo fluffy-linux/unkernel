@@ -14,6 +14,8 @@
 
 import { collect } from "../core/prog-clock.ts";
 import type { WorkerEndpoint } from "../core/worker-protocol.ts";
+import { webCpuBlock } from "./cpu.ts";
+import { startSpares } from "./spare.ts";
 
 let blobUrl: string | undefined;
 
@@ -23,7 +25,7 @@ export function inlineWorkerUrl(code: string): URL {
 	return new URL(blobUrl);
 }
 
-export function spawnWebWorker(): WorkerEndpoint {
+export function spawnWebWorker(cpus = 1): WorkerEndpoint {
 	blobUrl = undefined;
 	const w = new Worker(new URL("./web-worker-entry.ts", import.meta.url), { type: "module", name: "unkernel" });
 	const url = blobUrl as string | undefined;
@@ -32,6 +34,7 @@ export function spawnWebWorker(): WorkerEndpoint {
 	};
 	w.addEventListener("message", revoke, { once: true });
 	w.addEventListener("error", revoke, { once: true });
+	const endSpares = startSpares(w, webCpuBlock({ worker: true }) ? 1 : cpus);
 	return {
 		post: (msg, transfer) => w.postMessage(msg, transfer ?? []),
 		listen(h) {
@@ -43,7 +46,10 @@ export function spawnWebWorker(): WorkerEndpoint {
 				h.error(new Error(e.message || "the kernel worker failed to start (its script did not load, or threw before it ran)"));
 			});
 		},
-		terminate: () => w.terminate(),
+		terminate() {
+			w.terminate();
+			endSpares();
+		},
 		collect,
 	};
 }

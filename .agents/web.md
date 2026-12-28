@@ -2086,7 +2086,7 @@ other options.
   (streaming compile; the UP bundle is not fetched) and boots in worker
   mode (`cfg.worker` is set, not `?worker=1`; Settings shows the Worker
   thread box ticked and disabled, keeping its own value for one CPU), with
-  `cpus`; the kernel worker starts the other CPUs as nested Web Workers.
+  `cpus`; the page starts the other CPUs' workers too (js.md, CPU threads).
   The download starts only after the suspended session was offered
   (below), since the answer picks the kernel. The SMP bundle is a hashed
   `/assets/` file like the UP one: the service worker (scope `/vm/`) never
@@ -2803,8 +2803,7 @@ web/test/autosuspend.test.ts web/test/stats.test.ts`).
 ## Engines
 
 - Several CPUs need, besides JSPI in every worker: cross-origin
-  isolation, nested dedicated workers (Chrome, Firefox, Safari 15.5+),
-  `Atomics.waitAsync` (Chrome 87+, Safari 16.4+; check Firefox) and
+  isolation, `Atomics.waitAsync` (Chrome 87+, Safari 16.4+; check Firefox) and
   posting a `WebAssembly.Module` and a shared `WebAssembly.Memory` to a
   worker. Only Chromium has run it (Several CPUs).
 - JSPI (`WebAssembly.Suspending`/`promising`) is required: Chrome/Edge

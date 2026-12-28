@@ -83,7 +83,7 @@ export interface Thread {
 export function thread(source: string): Thread {
 	type Node = { getBuiltinModule?: (name: string) => { Worker: new (source: string, options: object) => Thread } };
 	const node = (globalThis as { process?: Node }).process?.getBuiltinModule?.("node:worker_threads");
-	return node ? new node.Worker(source, { eval: true }) : new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+	return node ? new node.Worker(source, { eval: true }) : new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })), { name: "unkernel-clock" });
 }
 
 /**

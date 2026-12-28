@@ -320,7 +320,7 @@ Open:
      nothing switches `kw_spin_unfair=` by itself. Bare `cpu_relax()`
      loops (seqcount retries) do not take the timer.
    - Browsers (2026-11-17; js.md, CPU threads; web.md, Several CPUs):
-     `js/web/cpu.ts` starts each CPU as a Web Worker, nested in worker
+     `js/web/cpu.ts` starts each CPU as a Web Worker, for worker
      mode's kernel worker (CPU 0 must be able to block, so not on a
      page's main thread), and the page has a CPUs option (`?cpus=N`, the
      suggested count by default in worker mode) that loads the SMP bundle only then and falls back to

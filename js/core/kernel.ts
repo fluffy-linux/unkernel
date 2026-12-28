@@ -288,14 +288,6 @@ export interface KernelConfig {
 	 */
 	consoleRing?: SharedArrayBuffer;
 	/**
-	 * This thread is ended right after the kernel's exit (worker mode), and
-	 * with it the threads that it started: so they are left to that. Chrome
-	 * (158) can lose a worker that its parent ends just before it is ended
-	 * itself; then the parent waits for that for ever, and keeps all its
-	 * memory.
-	 */
-	endsThread?: boolean;
-	/**
 	 * When this host reads the ring: called after console output was
 	 * written from inside the kernel's clock import (the kernel runs on), so
 	 * that a host which batches `write` until the kernel suspends can send it
@@ -632,8 +624,7 @@ export class Kernel {
 			this.shm.close();
 			const cpus = this.allCpus;
 			if (cpus) stopCpus(cpus);
-			this.prog.stop(opts.endsThread);
-			if (opts.endsThread) return;
+			this.prog.stop();
 			for (const c of this.secondaries) c.terminate();
 			for (const c of this.standby.values()) c.ep.terminate();
 			this.standby.clear();

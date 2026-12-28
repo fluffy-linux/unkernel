@@ -6,8 +6,9 @@
 // worker (worker mode's kernel worker, or a worker the caller runs the
 // kernel in): CPU 0 blocks in memory.atomic.wait32 while it waits for
 // another CPU, which traps on a browser's main thread (webCpuBlocker()).
-// The CPU workers are nested workers of that thread, and each gets the
-// compiled module and the shared memory in its first message.
+// The CPU workers are nested workers of that thread, or in worker mode the
+// page's (spare.ts), and each gets the compiled module and the shared
+// memory in its first message.
 //
 // From source (the page's Vite build, Vite's dev server) the worker is
 // `new Worker(new URL(...), { type: "module" })` on the entry file, which

@@ -221,10 +221,10 @@ export class ProgsHost {
 	/** (The kernel tells the clock itself.) */
 	idle(): void {}
 	awake(): void {}
-	/** (As ProgHost's.) All CPUs are to stop (cpu.ts, stopCpus()), so programs that compute call their kernel now. */
-	stop(leave?: boolean): void {
+	/** All CPUs are to stop (cpu.ts, stopCpus()), so programs that compute call their kernel now. */
+	stop(): void {
 		for (const { keeper } of this.#places.values()) (keeper.kick as (cpus: number) => void)(-1);
-		if (!leave) this.#clock?.stop();
+		this.#clock?.stop();
 		for (const port of this.#peers.values()) port.close();
 	}
 

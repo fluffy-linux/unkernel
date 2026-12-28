@@ -435,8 +435,6 @@ export interface CreateKernelOptions {
 	 * owner reads (KernelConfig.consoleRing; console-ring.ts).
 	 */
 	consoleRing?: SharedArrayBuffer;
-	/** @internal KernelConfig.endsThread (worker mode). */
-	endsThread?: boolean;
 	/** @internal KernelConfig.flushOutput (the worker's batched "output" messages). */
 	flushOutput?: () => void;
 }
@@ -553,8 +551,8 @@ export interface Platform {
 	defaultMemoryFallbackMiB?: number[];
 	/** KernelConfig.programMiB. */
 	defaultProgramMiB?: () => number;
-	/** Start a worker running serveKernel() (worker-serve.ts); without it there is no worker mode. */
-	spawnWorker?: () => WorkerEndpoint;
+	/** Start a worker running serveKernel() (worker-serve.ts), for a kernel on so many CPUs; without it there is no worker mode. */
+	spawnWorker?: (cpus: number) => WorkerEndpoint;
 	/** Start a thread running a secondary CPU of an SMP kernel (cpu.ts, runCpu()); without it the kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
 	/** Why spawnCpu cannot work on the kernel's thread (browsers: no cross-origin isolation, a main thread), or undefined. */
@@ -1438,7 +1436,6 @@ export async function bootLocalKernel(
 			whyNoCpus: platform.whyNoCpus,
 			programsStore: opts.programsStore && platform.openPrograms ? (ready) => platform.openPrograms!(opts.programsStore!, ready, log) : undefined,
 			consoleRing: opts.consoleRing,
-			endsThread: opts.endsThread,
 			flushOutput: opts.flushOutput,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
 			spawnSampler: platform.spawnSampler,

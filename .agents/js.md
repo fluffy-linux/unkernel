@@ -71,7 +71,9 @@ parts that are easy to get wrong.
   `cpu-entry`. Each CPU worker is inlined into its platform's kernel
   worker bundle too (`nested` in WORKERS), since in worker mode that
   worker starts the CPUs. So is the data disk's flusher
-  (`js/web/opfs-flush-entry.ts`, started by `js/web/opfs.ts`). The WASI program workers (`js/node/wasi-entry.ts`
+  (`js/web/opfs-flush-entry.ts`, started by `js/web/opfs.ts`); the spare
+  workers (`js/web/web-spare-entry.ts`, started by `js/web/spare.ts`; CPU
+  threads, below) are in the web entry only. The WASI program workers (`js/node/wasi-entry.ts`
   started by `js/node/wasi.ts`, `js/web/web-wasi-entry.ts` started by
   `js/web/wasi.ts`; WASI programs, below) are inlined the same way, into
   the Node entries and the web entry, and no dist file may mention
@@ -876,14 +878,19 @@ parts that are easy to get wrong.
   event loop. One that blocks in the kernel, as an idle CPU does, or that
   computes ends by force after 2 s (Chrome 158), and until then the machine
   keeps its memory.
-- In worker mode the kernel ends no thread itself (`KernelConfig.endsThread`):
-  its own ends next and takes them along. Chrome 158 can lose a worker that
-  its parent ends just before it is ended itself; the parent then waits for
-  it for ever, and keeps its memory, the machine's. In a page that did only
-  that, 60 times with 6 workers each, 222 of the 420 threads stayed, and none
-  when the parent left them alone (2026-12-28). On a busy computer Chrome
-  loses one now and then in that case too, also at a mere reload; it lost
-  none that were the page's own.
+- In a browser's worker mode no worker has a worker of its own: the page
+  starts them all (`js/web/spare.ts`), and to the kernel's worker, which
+  uses them, that looks like `new Worker()` (`web-worker-entry.ts`). Chrome
+  158 can lose a worker of a worker if both end at about the same time; the
+  other one then waits for it for ever, and keeps its memory, the machine's.
+  In a page that did only that, 60 times with 6 workers each, 222 of the 420
+  threads stayed. With two processors for Chrome one in 7 to 10 reloads of a
+  page with a machine lost it, also if the page ended nothing itself. Of the
+  page's own workers it lost none (2026-12-28: 200 reloads).
+  The kernel must not wait for a busy page, so the page starts what a
+  machine needs together with the kernel's worker, each with a port to that:
+  they are spare until it sends them their script's URL. Any more (one that
+  failed, a second data disk's flusher) it asks the page for.
 - When the owner ends the kernel's worker without an exit of the kernel (it
   failed or does not answer, or `terminate()`: a page that is left), it
   stops the CPUs itself (`"irq-share"`). At any end it lets go of the
@@ -1040,9 +1047,9 @@ parts that are easy to get wrong.
 - Browsers (`js/web/cpu.ts`, `web-cpu-entry.ts`; `webPlatform` and the
   web kernel worker pass `spawnWebCpu` and `webCpuBlocker`): each CPU is
   a module Web Worker (`unkernel-cpu<n>`) running the same `runCpu()`,
-  started by the kernel's own thread, so in worker mode the CPU workers
-  are nested workers of the kernel worker (Chrome, Firefox and Safari
-  15.5+ have nested dedicated workers). The init message carries the
+  started by the kernel's own thread. In worker mode that one gets them from
+  the page (above); a kernel in a worker of the caller's own has nested
+  workers (Chrome, Firefox and Safari 15.5+ have them). The init message carries the
   compiled Module and the shared `WebAssembly.Memory` (both
   structured-cloneable; the memory only where the page is cross-origin
   isolated). `webCpuBlocker()` is why a thread cannot run CPUs: no
@@ -1061,7 +1068,7 @@ parts that are easy to get wrong.
   headless Chromium (2026-11-17) a nested worker that read its parent's
   latest clock value and then its own found its own later by 5 µs at the
   median and at the minimum (the timers' resolution in an isolated page),
-  never earlier. From source, Vite bundles the nested worker
+  never earlier. From source, Vite bundles the CPU's worker
   (dev server and build); the dist inlines it as a Blob URL
   (`inlineCpuUrl()`, revoked at the first message). The page (web.md,
   Several CPUs) is the only browser user so far.
