@@ -309,10 +309,11 @@ fn indirectTargets(e: *Emit, rg: *Region, ret: bool) void {
     if (n == 0) return;
     // Every leaf transfers to its member with the flags deferred
     // (`syncTransfer`): do that once here, for all of them; the path that
-    // leaves the region (no member matched) syncs from the state before.
+    // leaves the region (no member matched) also uses the deferred state
+    // materialized in the epilogue.
     const saved = jit.syncIndirect(e);
     targetTree(e, rg, ordered[0..n]);
-    e.x.alu = saved;
+    if (!e.x.flags.enabled) e.x.alu = saved;
 }
 
 fn targetTree(e: *Emit, rg: *Region, members: []const usize) void {

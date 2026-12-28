@@ -578,7 +578,25 @@ pub fn beginCheckedEntry(e: *Emit, m: usize) void {
 
 pub fn sync(e: *Emit) void {
     if (e.x.stale.any()) reload(e);
-    alu.sync(e);
+    if (e.x.flags.enabled and (e.x.alu.lazy.kind == .dynamic or e.x.alu.lazy.kind == .exact))
+        flags.deferState(e)
+    else
+        alu.sync(e);
+    mem.sync(e);
+    branch.sync(e);
+    vec.sync(e);
+}
+
+/// Exit sync: cold paths (hand-backs and checked-entry stops) defer static
+/// lazy flags to the single epilogue materializer to keep cold arms tiny;
+/// hot static exits stay inline so chained transfers avoid a helper call.
+pub fn syncExit(e: *Emit, code: u64) void {
+    if (e.x.stale.any()) reload(e);
+    const cold = code < jc.code_done or code == jc.code_done_stop;
+    if (e.x.flags.enabled and (cold or e.x.alu.lazy.kind == .dynamic or e.x.alu.lazy.kind == .exact))
+        flags.deferState(e)
+    else
+        alu.sync(e);
     mem.sync(e);
     branch.sync(e);
     vec.sync(e);
@@ -742,7 +760,10 @@ pub fn epilogue(e: *Emit, use: Use) void {
             if (use.vwrite & (@as(u16, 1) << @intCast(n)) != 0) cm.storeV(e, @intCast(n));
         }
     }
-    if (use.flags_write) store(e, W.i64_store, 3, cm.rflags_off, cm.l_rflags);
+    if (use.flags_write) {
+        if (e.x.flags.enabled) flags.materialise(e);
+        store(e, W.i64_store, 3, cm.rflags_off, cm.l_rflags);
+    }
 }
 
 pub fn storePc(e: *Emit) void {

@@ -2004,7 +2004,7 @@ pub fn Jit(comptime I: type) type {
             /// with `brExit`, or fall through to it at the block's end).
             pub fn exit(e: *Emit, npc: u64, code: u64) void {
                 e.site = 0;
-                I.sync(e);
+                if (@hasDecl(I, "syncExit")) I.syncExit(e, code) else I.sync(e);
                 e.k64(npc);
                 e.set(I.l_npc);
                 e.k64(code);
