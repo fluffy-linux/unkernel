@@ -290,9 +290,14 @@ export interface CreateKernelOptions {
 	 * Linux module, a host without SharedArrayBuffer, which the log says) goes
 	 * to serveWasiPrograms(), if that is there, as does a program with
 	 * KWWASI_RUN=vsock in its environment. Default true; false: no device, and
-	 * every program needs serveWasiPrograms().
+	 * every program needs serveWasiPrograms(). With `spinUs` (up to 1000,
+	 * default 0) a program and the kernel look for each other's next step for
+	 * so many microseconds before they sleep, as long as that is not in vain: a
+	 * call then takes 0.3 to 0.8 us instead of 2.5, on a host with idle cores,
+	 * for a program that makes one call after another, and both cores are busy
+	 * meanwhile.
 	 */
-	wasmPrograms?: boolean | { max?: number };
+	wasmPrograms?: boolean | { max?: number; spinUs?: number };
 	/**
 	 * Serial ports (kwserial, serial.ts): the guest gets /dev/ttyACM0 to
 	 * ttyACM3 (or `ports` of them), and `serial` on the instance attaches a
@@ -1311,7 +1316,8 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 		throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m.path).join(", ")}), which do not resume with vsock.raw`);
 	const mountsWhy = opts.restore && !raw && snapshotMountMismatch(savedMounts, mounts);
 	if (mountsWhy) throw new BootError("boot", `snapshot: ${mountsWhy}`);
-	const max = typeof opts.wasmPrograms === "object" ? opts.wasmPrograms.max : undefined;
+	const { max, spinUs } = typeof opts.wasmPrograms === "object" ? opts.wasmPrograms : {};
+	if (spinUs !== undefined && !(Number.isInteger(spinUs) && spinUs >= 0 && spinUs <= 1000)) throw new BootError("boot", `wasmPrograms: spinUs is ${spinUs}, not a number of microseconds up to 1000`);
 	if (max !== undefined && !(Number.isInteger(max) && max > 0)) throw new BootError("boot", `wasmPrograms: max is ${max}, not a number of programs (false: no device)`);
 	return { options: opts, vopt, raw, mounts, commands, progress, log: opts.log ?? ((m) => console.error(m)) };
 }

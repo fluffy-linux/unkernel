@@ -1373,6 +1373,16 @@ parts that are easy to get wrong.
   and `Kernel.sharedClock()`). `date -s` shows at once. While the clock is
   slewed, and in a time namespace, a reading is a call. CPU time always is:
   only the task knows its own.
+- Most of a call is two wake-ups of threads. With `wasmPrograms: { spinUs }`
+  each side looks for the other before it sleeps (`spinner()` in
+  prog-worker.ts; `kw_prog_spin()` in kwprog.c, only while its task is the
+  only one to run on that CPU), and after a look in vain not for the next 8 waits, then
+  16, up to 1024. That is what keeps it harmless where it does not help: a
+  program that computes between its calls, and a host whose cores are busy,
+  where the thread that is waited for gets the waiting one's core only once
+  that sleeps (without it a call took as long as the look: 50 us with 50). Off by
+  default: with 30 of 32 threads busy it gains nothing, and it was not measured
+  in browsers. Numbers: status.md.
 - The guest process is as any other between two calls and in them (signals,
   stops, a tracer, restarts, moves between CPUs, park cycles); its end
   terminates the worker. What differs: SIGSTOP does not stop the program from

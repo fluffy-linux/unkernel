@@ -87,6 +87,8 @@ export interface DirectStart {
 	clock: number;
 	/** What makes performance.now() the kernel's clocksource: its thread's timeOrigin, and a Float64 to add (ms). */
 	clocksource: { timeOrigin: number; offset: SharedArrayBuffer };
+	/** How long to look for an answer before the thread sleeps (us). */
+	spinUs: number;
 	/** What of the window is the shim's, here and in the process. */
 	window: { pa: number; va: bigint; len: number };
 	/** struct kwprog_args (uapi/linux/kwprog.h); `pa`: its strings. */
@@ -131,6 +133,35 @@ export const shimBytes = (): Uint8Array<ArrayBuffer> => unbase64(progShimWasm);
 export const keepBytes = (): Uint8Array<ArrayBuffer> => unbase64(progKeepWasm);
 let tramp: WebAssembly.Module | undefined, shim: WebAssembly.Module | undefined;
 
+/** How many waits a spinner goes without a look after one in vain: first, and at most. */
+const SKIP_MIN = 8, SKIP_MAX = 1024;
+const pause = (Atomics as { pause?: () => void }).pause ?? (() => {});
+/**
+ * Look for up to `max` ms until `value()` is `n`; false: go to sleep. Less and
+ * less often while that is in vain: the call takes long, or the host's cores are
+ * busy, where the thread that is to answer may wait for this one's. kwprog.c's
+ * kw_prog_spin() is its like.
+ */
+function spinner(max: number, value: () => number): (n: number) => boolean {
+	let skip = 0, penalty = SKIP_MIN;
+	return (n) => {
+		if (skip) {
+			skip--;
+			return false;
+		}
+		const end = performance.now() + max;
+		for (let i = 1; value() !== n; i++) {
+			pause();
+			if (i % 16 || performance.now() < end) continue;
+			skip = penalty;
+			penalty = Math.min(SKIP_MAX, 2 * penalty);
+			return false;
+		}
+		penalty = Math.max(SKIP_MIN, penalty / 2);
+		return true;
+	};
+}
+
 const constant = (value: number | bigint): WebAssembly.Global =>
 	new WebAssembly.Global({ value: typeof value === "bigint" ? "i64" : "i32" } as WebAssembly.GlobalDescriptor, value);
 
@@ -172,7 +203,9 @@ export function runDirect(start: DirectStart): void {
 	const shut = () => !!gate && Atomics.load(gate, 0) === SHUT;
 	/** The last call is posted: what is left of the program only unwinds, and `memory` is not to be touched. */
 	let ended = false;
+	const spin = start.spinUs ? spinner(start.spinUs / 1000, () => Atomics.load(ctl, rep)) : undefined;
 	const settle = (n: number) => {
+		if (spin?.(n)) return;
 		for (let at; (at = Atomics.load(ctl, rep)) !== n;) Atomics.wait(ctl, rep, at);
 	};
 	/** Outside until call `n` is answered: by then the pages may be another's, which it reads, and SHUT the gate. */

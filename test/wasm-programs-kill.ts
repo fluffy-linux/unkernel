@@ -8,6 +8,7 @@
 //   node [--expose-gc] test/wasm-programs-kill.ts [--worker] [KILLS]
 //   KILLS                       how many programs (default 2000)
 //   UNKERNEL_TEST_CPUS=n ...    CPUs (default 4)
+//   UNKERNEL_TEST_SPIN_US=n ... wasmPrograms.spinUs
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts.
 //     With a kernel that has CONFIG_PAGE_POISONING (the shipped ones do not)
 //     every page is checked, when it is taken again, for writes since it was
@@ -50,6 +51,7 @@ const report = (name: string, bad?: unknown) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const all = new Threads(worker), hostLog: string[] = [];
 const vm = await createKernel({
+	wasmPrograms: { spinUs: Number(process.env.UNKERNEL_TEST_SPIN_US) || 0 },
 	kernel, distro, worker, cpus, cmdline: "console=hvc0 rdinit=/init page_poison=1", log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } },
 });
 async function sh(cmd: string, seconds = 60): Promise<string> {

@@ -11,6 +11,7 @@
 //   --bench      instead: what a call costs and what files copy at, next to programs over kwwasi's
 //                connection (KWWASI_RUN=vsock), by turns in one guest
 //   UNKERNEL_TEST_CPUS=n ...   CPUs (default 1; with more, the SMP kernel)
+//   UNKERNEL_TEST_SPIN_US=n ...   wasmPrograms.spinUs
 //   UNKERNEL_DIST=1 ...   the built package (pnpm build) instead of the sources
 //   UNKERNEL_TEST_KERNEL=path ...   another bundle instead of the bundled kernel
 //   UNKERNEL_TEST_DISTRO_DIR=dir    where alpine.erofs is (default vendor/build/distro)
@@ -97,7 +98,8 @@ writeFileSync(path.join(dir, "own.wasm"), Uint8Array.from([0, 97, 115, 109, 1, 0
 
 const all = new Threads(worker), threads = all.live;
 const hostLog: string[] = [];
-const boot = (restore?: KernelSnapshot, wasmPrograms: CreateKernelOptions["wasmPrograms"] = true) => createKernel({
+const spin = { spinUs: Number(process.env.UNKERNEL_TEST_SPIN_US) || 0 };
+const boot = (restore?: KernelSnapshot, wasmPrograms: CreateKernelOptions["wasmPrograms"] = spin) => createKernel({
 	kernel, distro, worker, cpus, log: (m: string) => hostLog.push(m), mounts: { "/mnt/kw": { fs: nodeFs(dir), readOnly: true } }, restore, wasmPrograms,
 });
 let vm = await boot();
@@ -178,7 +180,7 @@ function clean(after: string, a: Left, b: Left) {
 /** What the kernel sends the host is bounded: modules not compiled yet, and it takes more once they are freed. */
 function pendingCheck() {
 	const chunk = 8 << 20, memory = { buffer: new ArrayBuffer(chunk) } as WebAssembly.Memory;
-	const host = new ProgHost({ memory: () => memory, log: () => {}, enabled: true, supported: () => true, raise: () => {}, clockOffset: () => new Float64Array(1), spawnWasi: () => { throw new Error("nothing is started here"); } });
+	const host = new ProgHost({ memory: () => memory, log: () => {}, enabled: true, supported: () => true, raise: () => {}, clockOffset: () => new Float64Array(1), cpus: 1, spawnWasi: () => { throw new Error("nothing is started here"); } });
 	const { wasm_prog_compile: send, wasm_prog_free: free } = host.imports() as Record<string, (...a: unknown[]) => number>;
 	let taken = 0;
 	while (taken < 100 && !send!(1 + taken % 4, 0n, BigInt(chunk), 1)) taken++;
@@ -572,7 +574,9 @@ async function off() {
 async function limited() {
 	for (const max of [0, -1, 1.5, NaN, "2" as unknown as number])
 		report(`max: ${typeof max} ${max} is an error`, await boot(undefined, { max }).then((k) => k.stop().then(() => "it booted"), (e: Error) => /wasmPrograms: max is/.test(e.message) ? undefined : e));
-	vm = await boot(undefined, { max: 2 });
+	for (const spinUs of [-1, 0.5, 1001, NaN])
+		report(`spinUs: ${spinUs} is an error`, await boot(undefined, { spinUs }).then((k) => k.stop().then(() => "it booted"), (e: Error) => /wasmPrograms: spinUs is/.test(e.message) ? undefined : e));
+	vm = await boot(undefined, { ...spin, max: 2 });
 	wasi = serveWasiPrograms(vm.vsock!);
 	await sh("cp -r /mnt/kw /root/w; mkfifo /tmp/p; for i in 1 2; do (S cat.wasm <> /tmp/p) > /dev/null 2>&1 & done; started $!; echo $! > /tmp/pid");
 	await settles("max: 2: two run", () => stats().running === 2, stats);

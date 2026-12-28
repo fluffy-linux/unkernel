@@ -78,8 +78,10 @@ export interface ProgHostOptions {
 	memory: () => WebAssembly.Memory;
 	log: (msg: string) => void;
 	enabled: boolean | undefined;
-	/** Programs at a time (ProgServerOptions). */
+	/** ProgServerOptions'. */
 	max?: number;
+	spinUs?: number;
+	cpus: number;
 	/** The kernel has a 32-bit memory, which the shim is made for. */
 	supported: () => boolean;
 	/** Raise WASM_IRQ_PROG. */
@@ -113,7 +115,7 @@ export class ProgHost {
 	constructor(opts: ProgHostOptions) {
 		this.#opts = opts;
 		this.server = new ProgServer({
-			memory: opts.memory, log: opts.log, spawn: opts.spawnWasi, max: opts.max,
+			memory: opts.memory, log: opts.log, spawn: opts.spawnWasi, max: opts.max, spinUs: opts.spinUs, cpus: opts.cpus,
 			compiled: (id) => this.#progs.get(id)?.compiled, raise: () => opts.raiseCall?.(), clockOffset: opts.clockOffset,
 		});
 	}

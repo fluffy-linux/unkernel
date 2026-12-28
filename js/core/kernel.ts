@@ -214,8 +214,8 @@ export interface KernelConfig {
 	 * place. Default false: the kernel registers nothing.
 	 */
 	shm?: boolean;
-	/** Offer kwprog (prog.ts): WebAssembly programs whose system calls the kernel does; at most `max` at a time. Default false: no device. */
-	wasmPrograms?: boolean | { max?: number };
+	/** Offer kwprog (prog.ts): WebAssembly programs whose system calls the kernel does; at most `max` at a time; `spinUs`: CreateKernelOptions. Default false: no device. */
+	wasmPrograms?: boolean | { max?: number; spinUs?: number };
 	/** Start a worker for such a program (Platform.spawnWasi, prog-serve.ts); without it there is no device. */
 	spawnWasi?: () => WasiProgramEndpoint;
 	/**
@@ -599,7 +599,7 @@ export class Kernel {
 			driver: WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_driver_shm_init"),
 		});
 		this.prog = new ProgHost({
-			enabled: !!opts.wasmPrograms, max: typeof opts.wasmPrograms === "object" ? opts.wasmPrograms.max : undefined,
+			enabled: !!opts.wasmPrograms, ...(typeof opts.wasmPrograms === "object" ? opts.wasmPrograms : {}), cpus: opts.cpus ?? 1,
 			memory: () => this.memory, supported: () => !this.memory64, log: this.log, spawnWasi: opts.spawnWasi,
 			raise: () => this.raiseIrq(IRQ_PROG), raiseCall: () => this.raiseIrq(IRQ_PROG_CALL), clockOffset: () => this.sharedClock(),
 		});

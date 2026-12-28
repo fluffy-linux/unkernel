@@ -89,6 +89,10 @@ export interface ProgServerOptions {
 	raise: () => void;
 	/** What is added to performance.now() for the guest's monotonic clock (Kernel.sharedClock()). */
 	clockOffset: () => Float64Array;
+	/** How long a program and its task look for the other before they sleep (us); default 0. */
+	spinUs?: number;
+	/** CPUs of the guest, each a thread. */
+	cpus: number;
 	/** Programs at a time; one more is an error, ENOMEM. Default RUNNING_MAX. Twice as many threads, with those of ended programs. */
 	max?: number;
 }
@@ -342,18 +346,21 @@ export class ProgServer {
 					this.#opts.raise();
 				},
 			};
+			// Not where a thread that looks takes the core of the one it looks for.
+			const cores = (globalThis as { navigator?: { hardwareConcurrency?: number } }).navigator?.hardwareConcurrency ?? 0;
+			const spinUs = cores > this.#opts.cpus + this.#served.size + 1 ? this.#opts.spinUs ?? 0 : 0;
 			const start: DirectStart = {
 				t: "start-direct", module: compiled.module,
 				...(compiled.memory && { memoryType: { initial: compiled.memory.initial, ...(compiled.memory.maximum === undefined ? {} : { maximum: compiled.memory.maximum }) } }),
 				name: s.name,
 				memory, channel, ...(shared ? { gate: s.gate!.buffer as SharedArrayBuffer } : { bell: this.bell!.buffer as SharedArrayBuffer }),
-				clock: shared || !clock ? clock : CLOCK, clocksource: { timeOrigin: performance.timeOrigin, offset: this.#opts.clockOffset().buffer as SharedArrayBuffer },
+				spinUs, clock: shared || !clock ? clock : CLOCK, clocksource: { timeOrigin: performance.timeOrigin, offset: this.#opts.clockOffset().buffer as SharedArrayBuffer },
 				window: { pa: s.at, va: s.va, len: s.len },
 				args: { pa: at + ARGS_HEADER, argc, argvLen, envc, envLen, cwd: cwd <= 4 ? cwd : 0 },
 			};
 			worker.ep.post(start);
 			this.#served.set(id, s);
-			return 0;
+			return spinUs;
 		} catch (e) {
 			if (worker) this.#pool.release(worker, false);
 			this.#opts.log(`[prog] cannot start a worker for the program: ${(e as Error)?.message ?? e}`);
