@@ -6,7 +6,8 @@
   registrations, the Cache API, IndexedDB, localStorage, sessionStorage),
   for a page that is stuck on stale state. The persistent data disk
   (IndexedDB kwdisk:kwdata-v1 and the OPFS directory kwdisk/kwdata-v1) is
-  kept unless its box is ticked; nothing else in OPFS is touched.
+  kept unless its box is ticked; else only the files of its exports (OPFS
+  kwexport) go there.
   Close other tabs of the page first: an open tab holds its databases.
 -->
 <html lang="en">
@@ -86,6 +87,10 @@ async function reset(wipeDisk) {
 		if (!n && !names.includes(DATA_DISK)) log("IndexedDB: none");
 	});
 	await step("OPFS", async () => {
+		try {
+			await (await navigator.storage.getDirectory()).removeEntry("kwexport", { recursive: true });
+			log("OPFS kwexport: deleted (files of the data disk's exports)");
+		} catch { /* none, or no OPFS */ }
 		if (!wipeDisk) return log("OPFS: kept (the data disk)");
 		if (!navigator.storage || !navigator.storage.getDirectory) return log("OPFS: not available here");
 		let dir;

@@ -51,7 +51,8 @@
 // differs, since the restored kernel's caches would not match it.
 
 import type { Kernel } from "./kernel.ts";
-import { isZeroBlock, kwsparseHeader, type KwsparseImage } from "./kwsparse.ts";
+import { DiskExport, EXPORT_SPAN } from "./disk-export.ts";
+import { isZeroBlock, type KwsparseImage } from "./kwsparse.ts";
 
 export const IRQ_BLOCK = 3;
 
@@ -497,7 +498,7 @@ export interface DiskBase {
 	snapshotIdentity?(): string;
 	/** The base reads as all zeros (ZeroBase): discarding a block deletes its record instead of storing zeros. */
 	zero?: boolean;
-	/** Block indices with content, ascending (SparseBase; used by exportParts). */
+	/** Block indices with content, ascending (SparseBase; used by exportTo). */
 	keys?(): number[];
 	read(off: number, len: number): MaybePromise<Uint8Array>;
 	/**
@@ -1050,6 +1051,11 @@ export class CowDisk implements BlockDevice {
 	}
 
 	write(off: number, views: Uint8Array[]): MaybePromise<unknown> {
+		if (this.#export.running) return this.#export.before(off, views.reduce((n, v) => n + v.length, 0)).then(() => this.#write(off, views));
+		return this.#write(off, views);
+	}
+
+	#write(off: number, views: Uint8Array[]): MaybePromise<unknown> {
 		this.#touch();
 		let len = 0;
 		for (const v of views) len += v.length;
@@ -1193,10 +1199,16 @@ export class CowDisk implements BlockDevice {
 	}
 
 	discard(off: number, len: number): MaybePromise<unknown> {
-		return this.writeZeroes(off, len);
+		if (this.#export.running) return this.#export.discard(off, len);
+		return this.#writeZeroes(off, len);
 	}
 
 	writeZeroes(off: number, len: number): MaybePromise<unknown> {
+		if (this.#export.running) return this.#export.before(off, len).then(() => this.#writeZeroes(off, len));
+		return this.#writeZeroes(off, len);
+	}
+
+	#writeZeroes(off: number, len: number): MaybePromise<unknown> {
 		this.#touch();
 		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
 		return this.#serial(b0, b1, () => {
@@ -1324,6 +1336,7 @@ export class CowDisk implements BlockDevice {
 		if (!(overlay instanceof Map)) throw new Error("invalid snapshot disk overlay");
 		if (this.store) throw new Error("forkable snapshots require an in-memory CowDisk without a store");
 		if (this.busy.size) throw new Error("a write to the disk is in flight");
+		if (this.#export.busy) throw new Error("the disk is being exported");
 		const blocks = new Map<number, Uint8Array>();
 		for (const [b, v] of overlay) {
 			if (!Number.isSafeInteger(b) || b < 0 || b * BLOCK >= this.size || !(v instanceof Uint8Array) || (v.length !== BLOCK && v.length !== 0))
@@ -1380,10 +1393,12 @@ export class CowDisk implements BlockDevice {
 	/** Stop saving to the store (before replacing or clearing it); the running kernel's further writes stay in memory. */
 	detach(): void {
 		this.saveDisabled = true;
+		void this.#export.stop(new Error("the disk was detached"));
 	}
 
 	/** Drop all local changes (memory and persisted). Only while the kernel is not running. */
 	async reset(): Promise<void> {
+		if (this.#export.busy) await this.#export.stop(new Error("the disk was reset"));
 		this.mem.clear();
 		this.dirty.clear();
 		this.stored.clear();
@@ -1394,39 +1409,35 @@ export class CowDisk implements BlockDevice {
 
 	// --- export --------------------------------------------------------------
 
+	#export = new DiskExport({
+		size: () => this.size,
+		settled: () => Promise.all(this.busy.values()),
+		spans: () => [...new Set([...(this.base.keys?.() ?? []), ...this.stored, ...this.mem.keys()].map((b) => Math.floor(b / EXPORT_SPAN)))].sort((a, b) => a - b),
+		read: (b, buf) => this.#readNow(b, buf),
+		discard: (off, len) => this.#sealed || this.#writeZeroes(off, len), // (a snapshot relies on a sealed disk)
+	});
+
 	/**
-	 * The disk's current content as a kwsparse image (uncompressed), in
-	 * parts (Blobs, so a browser can keep large exports out of the JS heap;
-	 * gzipBlob() compresses them). Reads the store in batches. The base must
-	 * be a ZeroBase or a SparseBase.
+	 * Write the disk's content, as it is now, to `out` as a kwsparse image
+	 * (uncompressed; CompressionStream can stand between): the header, then
+	 * at most 1 MiB at a time, while the guest goes on (disk-export.ts). The
+	 * base must be a ZeroBase or a SparseBase.
 	 */
-	async exportParts({ batch = 256 }: { batch?: number } = {}): Promise<{ size: number; blocks: number; parts: BlobPart[] }> {
+	async exportTo(out: WritableStream<Uint8Array>): Promise<{ size: number; blocks: number }> {
 		if (!this.base.zero && !this.base.keys) throw new Error("export needs a zero or sparse base");
-		const keys = new Set([...(this.base.keys?.() ?? []), ...this.stored, ...this.mem.keys()]);
-		const sorted = [...keys].sort((a, b) => a - b);
-		const indices: number[] = [], parts: BlobPart[] = [];
-		for (let i = 0; i < sorted.length; i += batch) {
-			const part = sorted.slice(i, i + batch);
-			const vals = new Map<number, Uint8Array>();
-			const fromStore: number[] = [];
-			for (const b of part) {
-				const m = this.mem.get(b);
-				if (m) vals.set(b, m === ZERO ? m : m.slice());
-				else if (this.stored.has(b)) fromStore.push(b);
-				else vals.set(b, this.base.read(b * BLOCK, BLOCK) as Uint8Array); // zero or sparse: synchronous
-			}
-			if (fromStore.length) for (const [b, v] of await this.#load(fromStore)) vals.set(b, v);
-			const list: Uint8Array<ArrayBuffer>[] = [];
-			for (const b of part) {
-				const v = vals.get(b);
-				if (!v || v === ZERO || !v.length || isZeroBlock(v)) continue;
-				indices.push(b);
-				list.push(v as Uint8Array<ArrayBuffer>);
-			}
-			if (list.length) parts.push(new Blob(list));
+		return { size: this.size, blocks: await this.#export.run(out) };
+	}
+
+	/** Blocks from `b` on as they are now, into `buf` (all zeros). */
+	async #readNow(b: number, buf: Uint8Array): Promise<void> {
+		const fromStore: number[] = [];
+		for (let i = 0; i < buf.length; i += BLOCK) {
+			const n = b + i / BLOCK, m = this.mem.get(n);
+			if (m) buf.set(m, i);
+			else if (this.stored.has(n)) fromStore.push(n);
+			else if (!this.base.zero && n * BLOCK < this.size) buf.set(this.base.read(n * BLOCK, Math.min(BLOCK, this.size - n * BLOCK)) as Uint8Array, i); // sparse: synchronous
 		}
-		const head = kwsparseHeader(this.size, BLOCK, indices) as Uint8Array<ArrayBuffer>;
-		return { size: this.size, blocks: indices.length, parts: [head, ...parts] };
+		if (fromStore.length) for (const [n, v] of await this.#load(fromStore)) buf.set(v, (n - b) * BLOCK);
 	}
 }
 
@@ -2123,7 +2134,7 @@ export class HttpBase implements DiskBase {
 			throw e;
 		} finally {
 			release();
-			for (const c of [...settle.keys()]) done(c);
+			for (const c of [...settle.keys()]) done(c, this.chunks.get(c));
 		}
 	}
 }

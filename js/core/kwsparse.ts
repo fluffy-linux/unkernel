@@ -196,7 +196,7 @@ export async function openKwsparse(image: Blob): Promise<{ size: number; blockSi
 }
 
 /**
- * gzip parts (e.g. CowDisk.exportParts()) with CompressionStream into a
+ * gzip parts (kwsparseHeader() and blocks) with CompressionStream into a
  * Blob. The output is not byte-for-byte reproducible across engines; the
  * build tool uses zlib for that.
  */

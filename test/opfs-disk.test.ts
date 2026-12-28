@@ -14,7 +14,7 @@ import { gzipSync } from "node:zlib";
 import { CowDisk, ZeroBase, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { decodeKwsparse, encodeKwsparse } from "../js/core/kwsparse.ts";
 import { DiskInUseError, OPFS_EXTENT, OpfsDisk, decodeHeader, encodeHeaderSlot, type OpfsDiskDir, type OpfsHeader, type OpfsSyncFile } from "../js/core/opfs-disk.ts";
-import { FakeIdb, assertSame } from "./disk-helpers.ts";
+import { FakeIdb, assertSame, exportBesideWrites, random } from "./disk-helpers.ts";
 import { until } from "./net-helpers.ts";
 import { DATA_DISK_FENCE, fencedIdentity, importDataDisk, isFencedIdentity, openDataDisk } from "../js/web/disk.ts";
 import { opfsDir } from "../js/web/opfs.ts";
@@ -572,9 +572,8 @@ test("export: kwsparse of the blocks that are not all zeros; import replaces the
 	const d = await openDataDisk({ backend: "opfs", dir, template: t.bytes, ...quiet });
 	await d.write(E + 2 * B, [fill(6)]);
 	await d.writeZeroes(B, B); // block 1 becomes zeros inside the file
-	const { parts, blocks, size } = await d.exportParts();
+	const { img, blocks, size } = await exported(d);
 	assert.equal(size, t.size);
-	const img = decodeKwsparse(new Uint8Array(await new Blob(parts).arrayBuffer()));
 	assert.deepEqual(img.indices, [0, 3, E / B + 2, (2 * E) / B + 5]);
 	assert.equal(blocks, 4);
 	assert.deepEqual(img.block(2), fill(6));
@@ -591,6 +590,106 @@ test("export: kwsparse of the blocks that are not all zeros; import replaces the
 	assert.deepEqual(await rd(back, 7 * B, B), fill(7));
 	assert.deepEqual(dir.extents(), [0]);
 	back.close();
+});
+
+/** What a disk's exportTo() writes: the size of each piece, and the image. */
+async function exported(d: OpfsDisk) {
+	const pieces: Uint8Array[] = [];
+	const r = await d.exportTo(new WritableStream({ write: (p) => { pieces.push(p); } }));
+	return { ...r, pieces: pieces.map((p) => p.length), img: decodeKwsparse(Uint8Array.from(Buffer.concat(pieces))) };
+}
+
+test("export: the header, then at most 1 MiB at a time; the guest writes, discards whole extents, flushes and is suspended meanwhile", async () => {
+	const { dir, d } = await fresh(3 * E + 7 * B);
+	const all = Uint8Array.from({ length: d.size }, (_, i) => (i * 7 + (i >> 12)) & 255 || 1);
+	await d.write(0, [all]);
+	const { pieces, img, blocks } = await exported(d);
+	assert.equal(blocks, 3 * E / B + 7);
+	assert.deepEqual(pieces, [24 + 8 * blocks, ...Array(24).fill(MiB), 7 * B]);
+	assertSame(img.data, all, "the image");
+
+	/** Export it, running `meanwhile` once the header has come. */
+	const beside = async (meanwhile: () => Promise<unknown>) => {
+		const seen: Uint8Array[] = [];
+		const { promise: held, resolve: go } = Promise.withResolvers<void>();
+		const done = d.exportTo(new WritableStream({ write: (p) => { seen.push(p); return held; } }));
+		await until(() => seen.length > 0);
+		await meanwhile();
+		go();
+		await done;
+		return decodeKwsparse(Buffer.concat(seen)).data;
+	};
+	assertSame(await beside(async () => {
+		await Promise.all([d.write(B, [fill(9)]), d.discard(E, E), d.writeZeroes(2 * E + 5, 3 * B), d.write(E + 3 * B, [fill(8)])]);
+		await d.flush();
+		assertSame(dir.files.get("e1")!.durable.subarray(3 * B, 4 * B), fill(8), "saved during the export");
+	}), all, "the image");
+	all.fill(9, B, 2 * B);
+	all.fill(0, E, 2 * E).fill(8, E + 3 * B, E + 4 * B);
+	all.fill(0, 2 * E + 5, 2 * E + 5 + 3 * B);
+	assertSame(await rd(d, 0, d.size), all, "the disk, with the discard done");
+	// A machine that is suspended meanwhile finds its disk as it was: a discard is given up.
+	await beside(async () => {
+		await d.discard(0, E);
+		assert.equal(d.snapshotSeal().state.gen, d.gen);
+	});
+	const { gen } = d;
+	assertSame(await rd(d, 0, d.size), all, "the sealed disk");
+	assert.equal(d.gen, gen);
+	d.close();
+	await assert.rejects(exported(d), /detached/);
+});
+
+test("export: detach() ends it; a seal does not mind its reads", async () => {
+	const { dir, d } = await fresh(64 * MiB, { maxOpen: 1 });
+	await d.write(0, [fill(1)]);
+	await d.write(E, [fill(2)]);
+	await d.flush();
+	dir.holdOpens = true;
+	const done = d.exportTo(new WritableStream()); // waits for extent 0's file
+	await until(() => dir.pending.length > 0);
+	assert.equal(d.snapshotSeal().state.gen, d.gen);
+	const gone = d.detach();
+	dir.releaseAll();
+	await assert.rejects(done, /detached/);
+	await gone;
+	assert.ok([...dir.files.values()].every((f) => !f.open), "no handle left open");
+
+	const { d: d2 } = await fresh();
+	await d2.write(0, [fill(1)]);
+	let begun = false;
+	const stuck = d2.exportTo(new WritableStream({ write: () => { begun = true; return new Promise(() => {}); } }));
+	await until(() => begun);
+	await d2.detach();
+	await assert.rejects(stuck, /detached/, "also while its stream takes nothing more");
+
+	const { dir: dir3, d: d3 } = await fresh(3 * E, { maxOpen: 1 });
+	for (const x of [0, 1, 2]) await d3.write(x * E, [fill(1), fill(2)]);
+	const ends = d3.exportTo(new WritableStream({ write: async () => { await d3.discard(E, B); }, close: () => { dir3.holdOpens = true; } }));
+	await ends;
+	assert.equal(dir3.pending.length, 1, "the discard waits for its file");
+	assert.equal(d3.snapshotSeal().state.gen, d3.gen, "nor what the export does last");
+	dir3.releaseAll();
+	dir3.holdOpens = false;
+	assertSame(await rd(d3, E, 2 * B), Buffer.concat([fill(0), fill(2)]), "the discard is done");
+	begun = false;
+	const open = d3.exportTo(new WritableStream({ write: () => { begun = true; return new Promise(() => {}); } }));
+	await until(() => begun);
+	d3.close();
+	await assert.rejects(open, /closed/);
+});
+
+test("export: random writes, discards and flushes beside it: each image is the disk as it was when its export began, whatever the extents' size", async () => {
+	const rnd = random(7);
+	for (let round = 0; round < 32; round++) {
+		const dir = new FakeDir(), size = 5 * MiB, extent = [E, MiB, 100 * B, 300 * B][round % 4]!;
+		const meta = await dir.open("meta", true);
+		meta.write(encodeHeaderSlot({ v: 1, seq: 1, identity: "x", size, extent, uid: "u", gen: 0, complete: true }), { at: 4096 });
+		meta.close();
+		const d = await OpfsDisk.open(dir, { name: "kwdisk:test", maxOpen: 2, ...quiet });
+		await exportBesideWrites(d, new Uint8Array(size), rnd, `round ${round}, extents of ${extent}`);
+		d.close();
+	}
 });
 
 test("import: a file is read a batch at a time, and a damaged one leaves the saved disk as it is", async () => {

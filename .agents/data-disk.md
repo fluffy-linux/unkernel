@@ -224,7 +224,12 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
   opens neither store for use (it reads their headers for the migration
   below and fences the IndexedDB copy; a page worker copies it and removes
   its blocks).
-  Export asks the worker for the parts. Import and
+  Export has the worker write the disk into a stream of the page's
+  (`exportDisk()`), which compresses it into a file in OPFS
+  (`kwexport/<time>`, `web/src/data.ts`) for the browser to download. The
+  file goes a minute later, or at a load once it is ten minutes old. The
+  image is of the moment the export starts, and the guest goes on
+  meanwhile (`js/core/disk-export.ts`). Import and
   reset first ask the worker to detach the disk (stop its saves, wait for
   the one in flight, close its connection; an OpfsDisk lets its requests
   finish, flushes and closes every handle, and later requests fail), and
@@ -293,10 +298,9 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
   never claims the disk) is the way to save a machine with its data disk.
 - The page calls `sync()` when it is hidden (unless it suspends at once
   then, which seals the disks; web.md, Suspend and resume), on `pagehide`
-  and before Reboot. Export, import and reset (`KW.exportData()`, `importData()`,
-  `resetData()`) first stop the running disk's saves and refuse while
-  another tab holds the lock. `/reset.html`'s data disk box removes both
-  stores.
+  and before Reboot. Import and reset (`KW.importData()`, `resetData()`)
+  first stop the running disk's saves and refuse while another tab holds
+  the lock. `/reset.html`'s data disk box removes both stores.
 
 ## Known limits
 
@@ -309,6 +313,10 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
 - Set-aside directories (`discarded-*`) are never deleted automatically.
 - There is no e2fsck in the base. After an unclean stop, the journal is
   replayed on the next mount.
-- An export of the data disk is held in memory as a whole.
+- Without OPFS (plain http, some private windows), or when the quota has
+  no room for it, the compressed export is put together in memory.
+- During an export, once the guest has overwritten 64 MiB that the export
+  has yet to read, its writes wait until it has got past some of that:
+  `sync()` may time out meanwhile, and Suspend is refused.
 - Without a data disk the changes are in RAM (a tmpfs upper), so `apk
   add` must fit in it.

@@ -8,7 +8,7 @@
 // reset, and the jobs on the OPFS disk that need a worker of their own
 // (runDataJob(): data-worker.ts). boot.ts calls attachDataDisk() inline and
 // wires the rest to KW.*.
-import { DATA_DISK_NAME, dataDiskInfo, gzipBlob, importDataDisk, openDataDisk, resetDataDisk, type CowDisk, type DataDiskBackend, type DataDiskInfo } from "./sdk.ts";
+import { DATA_DISK_NAME, dataDiskInfo, importDataDisk, openDataDisk, resetDataDisk, type CowDisk, type DataDiskBackend, type DataDiskInfo } from "./sdk.ts";
 import type { DataJob, DataJobMessage } from "./data-worker.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -195,23 +195,95 @@ export function runDataJob<T>(job: DataJob, { onProgress, log }: { onProgress?: 
 /** Remove the OPFS data disk (its directory; DiskInUseError while a worker has it open). */
 export const resetOpfsDataDisk = (): Promise<void> => resetDataDisk({ backend: "opfs" });
 
-/** Download the disk's current content as a .kwsparse.gz file. */
-export async function exportDataDisk(disk: CowDisk): Promise<{ name: string; blocks: number; bytes: number }> {
-	const { parts, blocks } = await disk.exportParts();
-	return downloadKwsparse(parts, blocks);
+/** The OPFS directory of the files that exports are put together in, each named by its time. */
+const EXPORTS = "kwexport";
+/** What such a file leaves of the quota for the guest's writes: one that fails makes its file system read-only. */
+const SPARE = 64 * 1048576;
+
+/**
+ * Remove an export's file, or at load all that are older than ten minutes:
+ * nothing tells when the browser has finished a download, and a younger
+ * one may still be under way.
+ */
+export async function dropExports(name?: string): Promise<void> {
+	try {
+		const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(EXPORTS);
+		if (name !== undefined) await dir.removeEntry(name);
+		else for await (const n of dir.keys()) if (Number.parseFloat(n) < Date.now() - 600_000) await dir.removeEntry(n);
+	} catch {} // none, or no OPFS
 }
 
-/** Download kwsparse parts (CowDisk.exportParts(), here or from the kernel worker) as a .kwsparse.gz file. */
-export async function downloadKwsparse(parts: BlobPart[], blocks: number): Promise<{ name: string; blocks: number; bytes: number }> {
-	const blob = await gzipBlob(parts);
+/**
+ * Joins chunks to 1 MiB (CompressionStream's are 16 KiB in Chrome, and
+ * every write to a file waits for the browser's answer) and counts them.
+ */
+function joinChunks(count: (bytes: number) => void): TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>> {
+	let buf = new Uint8Array(1048576), n = 0;
+	return new TransformStream({
+		transform(chunk, c) {
+			count(chunk.length);
+			for (let o = 0; o < chunk.length;) {
+				const part = chunk.subarray(o, o + buf.length - n);
+				buf.set(part, n);
+				n += part.length;
+				o += part.length;
+				if (n < buf.length) continue;
+				c.enqueue(buf);
+				buf = new Uint8Array(buf.length);
+				n = 0;
+			}
+		},
+		flush(c) { c.enqueue(buf.subarray(0, n)); },
+	});
+}
+
+/**
+ * `bytes`, at most `most` of them, as a file in OPFS, never in memory as a
+ * whole; as a Blob where the quota has no room for that (the page tells a
+ * user whose quota is full to export the disk) or there is no OPFS (plain
+ * http, some private windows).
+ */
+async function toFile(name: string, bytes: ReadableStream<Uint8Array<ArrayBuffer>>, most: number): Promise<Blob> {
+	let file: FileSystemFileHandle, out: FileSystemWritableFileStream | undefined;
+	try {
+		file = await (await (await navigator.storage.getDirectory()).getDirectoryHandle(EXPORTS, { create: true })).getFileHandle(name, { create: true });
+		out = await file.createWritable();
+		// Refused if there is no room (navigator.storage.estimate() does not tell: Chrome always says 10 GiB).
+		await out.truncate(most + SPARE);
+		await out.truncate(most);
+	} catch {
+		await out?.abort().catch(() => {});
+		void dropExports(name);
+		return new Response(bytes).blob();
+	}
+	let size = 0;
+	await bytes.pipeThrough(joinChunks((n) => { size += n; })).pipeTo(out, { preventClose: true });
+	await out.truncate(size);
+	await out.close();
+	return file.getFile();
+}
+
+/**
+ * Download the kwsparse image that `write` writes (CowDisk.exportTo(), or
+ * from the kernel worker WorkerKernel.exportDisk()) as a .kwsparse.gz file.
+ * The disk holds `stored` bytes.
+ */
+export async function downloadKwsparse(write: (out: WritableStream<Uint8Array>) => Promise<{ blocks: number }>, stored: number): Promise<{ name: string; blocks: number; bytes: number }> {
 	const name = `kwdata-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.kwsparse.gz`;
+	const temp = `${Date.now()}-${Math.random()}`;
+	const gz = new CompressionStream("gzip");
+	// (What does not compress grows a little, and the header names each block.)
+	const [blob, { blocks }] = await Promise.all([toFile(temp, gz.readable, Math.ceil(stored * 1.01) + 1048576), write(gz.writable as WritableStream<Uint8Array>)]);
 	const a = document.createElement("a");
 	a.href = URL.createObjectURL(blob);
 	a.download = name;
 	document.body.append(a);
 	a.click();
 	a.remove();
-	setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+	setTimeout(() => {
+		URL.revokeObjectURL(a.href);
+		void dropExports(temp);
+	}, 60000);
 	return { name, blocks, bytes: blob.size };
 }
 

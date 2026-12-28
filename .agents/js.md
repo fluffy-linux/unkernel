@@ -641,8 +641,9 @@ parts that are easy to get wrong.
   crash is a 255 "fatal" exit. `detachDisk(i)` stops disk `i`'s saves,
   waits for the one in flight and closes its store, so the owner may then
   write the store (an OpfsDisk: its requests in flight finish, its files are
-  flushed and closed, later requests fail); `exportDisk(i)` returns
-  `exportParts()` (CowDisk or OpfsDisk).
+  flushed and closed, later requests fail); `exportDisk(i, stream)`
+  writes disk `i` to a stream (`exportTo()` of the CowDisk or OpfsDisk in
+  the worker), a few pieces ahead of what the stream took.
 - Snapshots in worker mode: the 9p servers run on the owner, which the
   worker's snapshot point cannot save, so a snapshot with anything
   mounted goes the way of `commit`: `WorkerKernel.snapshot()` without a

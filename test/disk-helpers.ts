@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Toushun
-// Helpers of the disk tests: comparing large content, and an IndexedDB in
-// memory.
+// Helpers of the disk tests: comparing large content, a disk that is written
+// at random while it is exported, and an IndexedDB in memory.
 import assert from "node:assert/strict";
+import type { CowDisk } from "../js/core/block.ts";
+import { decodeKwsparse } from "../js/core/kwsparse.ts";
+import type { OpfsDisk } from "../js/core/opfs-disk.ts";
 
 /** The same bytes? (assert.deepEqual() takes minutes and gigabytes to tell how megabytes differ.) */
 export function assertSame(got: Uint8Array, want: Uint8Array, what: string): void {
@@ -14,6 +17,40 @@ export function assertSame(got: Uint8Array, want: Uint8Array, what: string): voi
 /** Pseudorandom integers below n, the same in every run. */
 export function random(seed: number): (n: number) => number {
 	return (n) => (seed = (seed * 48271) % 2147483647) % n;
+}
+
+/**
+ * Write to `d` (whose content is `now`), discard and flush at random, then
+ * export it while that goes on: the image must be the disk as it was when
+ * the export began, and the disk what was written. (A block that is
+ * discarded during an export and then written in part keeps its other
+ * parts: with discards it is whole blocks here, as from the guest.)
+ */
+export async function exportBesideWrites(d: CowDisk | OpfsDisk, now: Uint8Array, rnd: (n: number) => number, what: string): Promise<void> {
+	const tick = () => new Promise((r) => setTimeout(r));
+	const unit = rnd(2) ? 4096 : 512;
+	const touch = (): unknown => {
+		const off = rnd(now.length / unit) * unit, len = Math.min(now.length - off, (1 + rnd((rnd(8) ? 24576 : 2048000) / unit)) * unit), v = rnd(256);
+		const op = rnd(8);
+		if (op === 0) return d.flush();
+		now.fill(op < 3 ? 0 : v, off, off + len);
+		if (op > 2) return d.write(off, [new Uint8Array(len).fill(v)]);
+		return unit === 512 ? d.writeZeroes(off, len) : d.discard(off, len);
+	};
+	for (let i = 0; i < 20; i++) await touch();
+	const before = now.slice(), pieces: Uint8Array[] = [], going: unknown[] = [];
+	const done = d.exportTo(new WritableStream({ write: async (p) => { pieces.push(p.slice()); for (let i = rnd(4); i--;) await tick(); } }));
+	for (let i = 0; i < 40; i++) {
+		going.push(touch());
+		if (rnd(3) === 0) await tick();
+	}
+	await Promise.all([done, ...going]);
+	const img = decodeKwsparse(Uint8Array.from(Buffer.concat(pieces))), got = new Uint8Array(now.length);
+	img.indices.forEach((b, i) => got.set(img.block(i), b * img.blockSize));
+	assertSame(got, before, `${what}, the image`);
+	const disk = new Uint8Array(now.length);
+	await d.read(0, [disk]);
+	assertSame(disk, now, `${what}, the disk`);
 }
 
 type Stores = Record<string, Map<IDBValidKey, unknown>>;
