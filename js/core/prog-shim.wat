@@ -17,6 +17,9 @@
   (import "program" "memory" (memory $p 1 65536 shared))
   (import "kernel" "kw_prog_syscall" (func $kw_prog_syscall (param i64 i64 i64 i64 i64 i64 i64 i64 i64) (result i64)))
   (import "kernel" "kw_prog_poll" (func $kw_prog_poll (param i64 i64) (result i64)))
+  (import "kernel" "kw_prog_yield" (func $kw_prog_yield))
+  ;; The clock's own words (prog-clock.ts): that at 16 says that the slice is over.
+  (import "clock" "memory" (memory $c 1 1 shared))
   ;; Where the kernel says which stack pointer and thread pointer the program goes on with: its tasks take turns with these globals.
   (import "kernel" "registers" (global $registers i32))
   ;; The process whose code runs, or 0 while the kernel's does: so the host knows whose a trap was.
@@ -128,6 +131,34 @@
     (call $back (local.get $r))
     (global.set $sp (i64.add (global.get $sp) (i64.const 128)))
     (select (i32.const 0x80000000) (i32.const 0) (i64.eq (local.get $r) (i64.const 0x8000000000000000))))
+  ;; A program that a user brought has used up its fuel (prog-preempt.ts), wherever it is in its code: it gets new one, and
+  ;; if the slice is over, the kernel has its turn first. Another task of this process may run then, while this one is just
+  ;; leaving its stack, or building it again: so all that they share stays as it was.
+  (func (export "refuel") (result i32)
+    (local $s i64) (local $t i64) (local $l i32) (local $f i32) (local $a i32) (local $n i32)
+    (if (i32.eqz (i32.load $c (i32.const 16))) (then (return (i32.const @FUEL@))))
+    (call $room (i32.const @DEPTH@))
+    (i32.store $c (i32.const 16) (i32.const 0))
+    (local.set $s (global.get $sp))
+    (local.set $t (global.get $tp))
+    (local.set $l (global.get $leaving))
+    (local.set $f (global.get $frame))
+    (local.set $a (global.get $asks))
+    (local.set $n (global.get $landing))
+    (global.set $running (i32.const 0))
+    (block $ok
+      (block $dropped
+        (try_table (catch_all $dropped) (call $kw_prog_yield))
+        (br $ok))
+      (unreachable))
+    (global.set $running (global.get $self))
+    (global.set $sp (local.get $s))
+    (global.set $tp (local.get $t))
+    (global.set $leaving (local.get $l))
+    (global.set $frame (local.get $f))
+    (global.set $asks (local.get $a))
+    (global.set $landing (local.get $n))
+    (i32.const @FUEL@))
   (func $back (param $r i64)
     (global.set $sp (i64.load $k (global.get $registers)))
     (global.set $tp (i64.load $k offset=8 (global.get $registers)))

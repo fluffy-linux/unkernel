@@ -118,10 +118,10 @@ const ALL = 1 << 21;
 const MAX_UNPAID_CODE = 1500000, COMPILE = 400, LARGE = 2048;
 
 // Limits. What is beyond them runs in a worker (wasi-exec.ts).
-/** Bytes of one function: V8 compiles it when it is first called, in this thread. */
-const MAX_FUNCTION = 1 << 19;
+/** Bytes of one function: V8 compiles it when it is first called, in this thread. (Mesa, librsvg and HarfBuzz have half as many, and for that long, 0.2 s, nothing else runs.) */
+const MAX_FUNCTION = 1 << 21;
 /** The same: V8's baseline compiler copies its whole state (locals and operands) wherever paths part or meet. */
-const MAX_STATE = 1 << 21;
+const MAX_STATE = 1 << 24;
 /** Elements of all tables together, and of all segments: V8 copies or makes them in one go, some within its heap. */
 const MAX_ELEMENTS = 1 << 18;
 /** Bytes of each section before the code: instantiation evaluates them in this thread. */
@@ -352,7 +352,7 @@ for (const [from, to] of [[0x0d, 0x0e], [0x17, 0x17], [0x1a, 0x1a], [0x1c, 0x1c]
 	[0xe4, 0xeb], [0xf0, 0xf7]] as const) SIMD_POPS.fill(1, from, to + 1);
 SIMD_POPS.fill(2, 0x58, 0x5c);
 
-class Rewriter {
+export class Rewriter {
 	b: Uint8Array;
 	out: Out;
 	s = new Scan();
@@ -381,6 +381,8 @@ class Rewriter {
 
 	/** A program, or any module: the entry is its start function alone. */
 	command: boolean;
+	/** Its code can change what stays when all its calls have returned: a table, a memory's size, a segment. (prog-user.ts) */
+	changes = false;
 
 	constructor(bytes: Uint8Array, command: boolean) {
 		this.b = bytes;
@@ -809,6 +811,7 @@ class Rewriter {
 					while (b[p++]! & 128);
 					break;
 				case 0x25: case 0x26: // table.get, table.set
+					if (op === 0x26) this.changes = true;
 					p = this.skip(p);
 					weight = 1 + ACCESS_WEIGHT;
 					break;
@@ -821,6 +824,7 @@ class Rewriter {
 					p = this.#heapType(p);
 					break;
 				case 0x40: // memory.grow
+					this.changes = true;
 					p = this.skip(p);
 					s.add(at, at, Edit.Spend, ALL);
 					break;
@@ -1077,7 +1081,16 @@ class Rewriter {
 			this.popped = -1;
 			return first;
 		}
-		if (sub === 0x09 || sub === 0x0d) return first; // data.drop, elem.drop
+		if (sub === 0x09 || sub === 0x0d) { // data.drop, elem.drop
+			this.changes = true;
+			return first;
+		}
+		if (sub > 0x0b) { // table.init, .copy, .grow, .fill
+			this.changes = true;
+			// The host's tables have the functions of many modules: they are too large for this.
+			const imported = this.tables - this.ownTables.length;
+			if ((sub !== 0x0c && this.#number(p) < imported) || (sub <= 0x0e && this.#number(first) < imported)) refuse("an instruction for many places of an imported table", at);
+		}
 		const end = sub === 0x0b || sub === 0x0f || sub === 0x11 ? first : this.skip(first);
 		this.popped = sub === 0x0f ? 1 : 3;
 		if (sub === 0x0f) s.add(at, at, Edit.Spend, ALL); // table.grow: copies all of it
@@ -1395,7 +1408,7 @@ class Rewriter {
 			head.u32((from?.count ?? 0) + n);
 			if (from && id === 4) head.put(...tables);
 			else if (from) head.copy(b, from.body, from.end);
-			for (const x of entries) head.put(x);
+			head.copy(Uint8Array.from(entries), 0, entries.length);
 			head.end(at);
 		};
 		for (const s of sections) {

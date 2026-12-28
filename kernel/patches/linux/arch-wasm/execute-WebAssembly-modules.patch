@@ -37,26 +37,26 @@ may go on the engine's stack.  A snapshot is refused while one runs.
 
 For one CPU so far.  kernel/prog.c tells the whole story at its top.
 ---
- arch/wasm/Kconfig                   |  10 +
- arch/wasm/Makefile                  |   7 +-
+ arch/wasm/Kconfig                   |  16 +
+ arch/wasm/Makefile                  |   8 +-
  arch/wasm/include/asm/futex.h       |  66 ++-
- arch/wasm/include/asm/mmu.h         |   4 +
+ arch/wasm/include/asm/mmu.h         |   3 +
  arch/wasm/include/asm/mmu_context.h |  47 +-
  arch/wasm/include/asm/processor.h   |  12 +
- arch/wasm/include/asm/prog.h        |  96 ++++
- arch/wasm/include/asm/progs.h       | 159 ++++++
+ arch/wasm/include/asm/prog.h        |  97 ++++
+ arch/wasm/include/asm/progs.h       | 170 +++++++
  arch/wasm/include/asm/uaccess.h     |  10 +-
  arch/wasm/kernel/Makefile           |   1 +
- arch/wasm/kernel/binfmt_wasm.c      | 734 ++++++++++++++++++++++++++++
+ arch/wasm/kernel/binfmt_wasm.c      | 754 ++++++++++++++++++++++++++++
  arch/wasm/kernel/entry.S            |  25 +
  arch/wasm/kernel/park.c             |  24 +
  arch/wasm/kernel/process.c          |  21 +-
- arch/wasm/kernel/prog.c             | 518 ++++++++++++++++++++
- arch/wasm/kernel/traps.c            |  92 +++-
+ arch/wasm/kernel/prog.c             | 562 +++++++++++++++++++++
+ arch/wasm/kernel/traps.c            | 120 ++++-
  arch/wasm/mm/fault.c                |   6 +
  fs/proc/array.c                     |   3 +
  mm/gup.c                            |  13 +
- 19 files changed, 1820 insertions(+), 28 deletions(-)
+ 19 files changed, 1927 insertions(+), 31 deletions(-)
  create mode 100644 arch/wasm/include/asm/prog.h
  create mode 100644 arch/wasm/include/asm/progs.h
  create mode 100644 arch/wasm/kernel/binfmt_wasm.c
@@ -65,7 +65,7 @@ For one CPU so far.  kernel/prog.c tells the whole story at its top.
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -77,6 +77,16 @@ config SMP
+@@ -77,6 +77,22 @@ config SMP
  config KW_PARK
  	def_bool y
  
@@ -78,6 +78,12 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 +	  execve() of a WebAssembly module: the host's engine runs it, on its
 +	  task's own stack and in a memory of its own, and its system calls
 +	  are calls of this kernel (arch/wasm/kernel/binfmt_wasm.c).
++
++	  The host changes a program that a user brings before it runs it, so
++	  that it can always be interrupted, and compiled code that could
++	  leave something behind is not used again. A program is the system's
++	  own, and spared all this, if it lies on a filesystem that is mounted
++	  read-only and that only root can mount.
 +
  config 64BIT
  	def_bool y
@@ -95,12 +101,13 @@ diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
  # guards the data segments of a shared memory, and the counters of a kwemu
  # built with stats. kw_abi_version is for the build tools, which read the
  # number it returns from the module.
-@@ -42,6 +43,10 @@ LDFLAGS_vmlinux += --export-table
+@@ -42,6 +43,11 @@ LDFLAGS_vmlinux += --export-table
  LDFLAGS_vmlinux += --export=_start --export=ret_from_fork --export=kw_resume
  LDFLAGS_vmlinux += --export=wasm_host_irqs --export=linux_banner
  LDFLAGS_vmlinux += --export=_end --export=kw_prof
 +LDFLAGS_vmlinux += --export-if-defined=kw_prog_syscall
 +LDFLAGS_vmlinux += --export-if-defined=kw_prog_poll
++LDFLAGS_vmlinux += --export-if-defined=kw_prog_yield
 +LDFLAGS_vmlinux += --export-if-defined=kw_prog_fault
 +LDFLAGS_vmlinux += --export-if-defined=kw_prog_registers
  LDFLAGS_vmlinux += --export-if-defined=kw_secondary_entry
@@ -212,13 +219,12 @@ diff --git a/arch/wasm/include/asm/futex.h b/arch/wasm/include/asm/futex.h
 diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
 --- a/arch/wasm/include/asm/mmu.h
 +++ b/arch/wasm/include/asm/mmu.h
-@@ -5,6 +5,10 @@
+@@ -5,6 +5,9 @@
  
  typedef struct {
  	unsigned long sigpage;	/* user address of the rt_sigreturn trampoline */
 +#ifdef CONFIG_BINFMT_WASM
 +	int prog;		/* the WebAssembly program whose memory this is (asm/prog.h) */
-+	bool prog_foreign;	/* code ran in it that the system does not come with (kw_prog_installed()) */
 +#endif
  } mm_context_t;
  
@@ -313,7 +319,7 @@ diff --git a/arch/wasm/include/asm/prog.h b/arch/wasm/include/asm/prog.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/prog.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,97 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * WebAssembly programs (kernel/prog.c, whose top tells the whole story): what
@@ -370,6 +376,7 @@ new file mode 100644
 +void kw_syscall_enter(struct pt_regs *regs);
 +void kw_syscall(struct pt_regs *regs);
 +void kw_slice_check(struct pt_regs *regs);
++void kw_slice_yield(struct pt_regs *regs);
 +#else
 +static inline void kw_prog_run(struct pt_regs *regs) { }
 +static inline int kw_prog_clone(struct task_struct *p, const struct kernel_clone_args *args) { return 0; }
@@ -414,7 +421,7 @@ diff --git a/arch/wasm/include/asm/progs.h b/arch/wasm/include/asm/progs.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/progs.h
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,170 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * WebAssembly programs: what the files that run them (kernel/prog.c,
@@ -455,16 +462,28 @@ new file mode 100644
 + * A number for a file. > 0: the host has its module, from the last time that
 + * it was used. < 0: the module of -number has to be sent, piece by piece.
 + * 0: no memory. (@id is NULL: it cannot be told from others.)
++ *
++ * @user: a user has brought it (kw_prog_installed() says no). The host changes
++ * such a module, so that it can be interrupted wherever it is, and looks whether
++ * it could change anything that outlives its process (js/core/prog-user.ts).
 + */
 +#ifdef CONFIG_SMP
-+int wasm_prog_file(const struct kw_prog_file *id, struct file *file);
++int wasm_prog_file(const struct kw_prog_file *id, bool user, struct file *file);
 +#else
-+int __wasm_prog_file(const struct kw_prog_file *id)
++int __wasm_prog_file(const struct kw_prog_file *id, bool user)
 +	__unkernel_import(wasm_prog_file);
-+#define wasm_prog_file(id, file)	__wasm_prog_file(id)
++#define wasm_prog_file(id, user, file)	__wasm_prog_file(id, user)
 +#endif
 +void wasm_prog_send(int file, const void *bytes, unsigned long len)
 +	__prog_import(wasm_prog_send);
++/*
++ * All of @file was sent; for several CPUs but its second module, whose bytes
++ * begin at @second. The host compiles it: for that this kernel stands still for
++ * 2 to 3 ms for each MB. 0, or why it is no program. -EBUSY: a user's takes much
++ * longer, and is done bit by bit, or by the host's other threads: ask again.
++ */
++int wasm_prog_sent(int file, loff_t second)
++	__prog_import(wasm_prog_sent);
 +/* The number is not used any more. */
 +void wasm_prog_close(int file)
 +	__prog_import(wasm_prog_close);
@@ -473,8 +492,6 @@ new file mode 100644
 + * A new process, with a memory of @pages pages, all zero. Its number, > 0, or
 + * an error. @file will be its first one: the host may still have the memory
 + * and the instances of a process that has ended and began with that file too.
-+ * A file's module is compiled when it is used first, here or below: this
-+ * kernel stands still for 2 to 3 ms for each MB.
 + */
 +int wasm_prog_new(unsigned long pages, int file)
 +	__prog_import(wasm_prog_new);
@@ -494,10 +511,10 @@ new file mode 100644
 +/*
 + * The host forgets @prog. What is still on its tasks' stacks never runs again.
 + * The next process that begins with the same files may get its instances, but
-+ * not if @foreign: code that a user brought could have put functions of its own
-+ * in their table, for the next one to call.
++ * not if code that a user brought could have put functions of its own in their
++ * table, for the next one to call.
 + */
-+void wasm_prog_free(int prog, bool foreign)
++void wasm_prog_free(int prog)
 +	__prog_import(wasm_prog_free);
 +/* The most pages that one program's memory can have. */
 +unsigned long wasm_prog_most(void)
@@ -528,6 +545,7 @@ new file mode 100644
 +	u32 user;		/* it is in it; for the clock */
 +	u32 sent, got;		/* messages to its host's thread, and those that have arrived */
 +	u64 irqs;		/* the address of its word of pending interrupts */
++	u32 tick;		/* the clock: its slice is over (for a user's program, which can change the word that it looks at) */
 +} __aligned(128);
 +extern struct kw_prog_cpu kw_prog_cpus[];
 +
@@ -536,10 +554,10 @@ new file mode 100644
 +	return READ_ONCE(kw_prog_cpus[cpu].sent) != READ_ONCE(kw_prog_cpus[cpu].got);
 +}
 +
-+/* All of @file was sent but its second module, whose bytes begin at @second. 0, or why it is no program. */
-+int wasm_prog_sent(int file, loff_t second);
-+/* Send that too, from @from, or if it is NULL from the file that was opened. */
++/* Send its second module too, from @from, or if it is NULL from the file that was opened. */
 +int kw_prog_second(int file, struct file *from);
++/* Code ran in @prog that could have changed more than its memory. */
++void kw_prog_spoil(int prog);
 +bool kw_prog_behind(int prog);
 +bool kw_prog_behind_on(int prog, int cpu);
 +int kw_prog_thread_cpu(struct task_struct *p);
@@ -562,8 +580,8 @@ new file mode 100644
 +	__unkernel_import(wasm_prog_kick);
 +#else
 +static inline bool kw_prog_mail_due(int cpu) { return false; }
-+static inline int wasm_prog_sent(int file, loff_t second) { return 0; }
 +static inline int kw_prog_second(int file, struct file *from) { return 0; }
++static inline void kw_prog_spoil(int prog) { }
 +static inline bool kw_prog_behind(int prog) { return false; }
 +static inline int kw_prog_ready(int prog) { return 0; }
 +static inline void kw_prog_switch(int prog) { }
@@ -629,7 +647,7 @@ diff --git a/arch/wasm/kernel/binfmt_wasm.c b/arch/wasm/kernel/binfmt_wasm.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/binfmt_wasm.c
-@@ -0,0 +1,734 @@
+@@ -0,0 +1,754 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * WebAssembly programs (prog.c tells the whole story): their files, and their
@@ -650,6 +668,7 @@ new file mode 100644
 +
 +#include <linux/binfmts.h>
 +#include <linux/cred.h>
++#include <linux/delay.h>
 +#include <linux/elf.h>
 +#include <linux/file.h>
 +#include <linux/fs.h>
@@ -669,6 +688,7 @@ new file mode 100644
 +#include <linux/timekeeping.h>
 +#include <linux/uaccess.h>
 +#include <asm/progs.h>
++#include <asm/tlbflush.h>
 +#include <asm/wasm.h>
 +#include "../../../fs/mount.h"
 +
@@ -730,8 +750,9 @@ new file mode 100644
 + * Is @file the system's own, as root has installed it: in an image that nobody
 + * can write to, and that nobody else can have mounted? (Users may mount some
 + * filesystems in a namespace of their own, or with a server of their own.) Such
-+ * code changes nothing but its process's memory, as the linker has made it so.
-+ * Of other code nobody knows that.
++ * code looks at the clock wherever it could compute for long, and changes
++ * nothing but its process's memory, as the linker has made it so. Of other code
++ * nobody knows that.
 + */
 +bool kw_prog_installed(struct file *file)
 +{
@@ -740,14 +761,23 @@ new file mode 100644
 +	return sb_rdonly(sb) && sb->s_user_ns == &init_user_ns && !(sb->s_type->fs_flags & FS_USERNS_MOUNT);
 +}
 +
-+/* What @file has from @pos to @end (or to where it ends before that) to the host. */
++/* The host needs several times as much memory as a file has bytes to look through it: a user's may have so many. */
++#define KW_PROG_LARGEST		SZ_64M
++
++/* What @file has from @pos to @end (or to where it ends now, if that is before) to the host. */
 +int kw_prog_send(struct file *file, int number, loff_t pos, loff_t end)
 +{
 +	/* The most that the allocator always finds in one piece: a program must not fail to start because the memory is in many. */
 +	const size_t size = PAGE_SIZE << PAGE_ALLOC_COSTLY_ORDER;
-+	void *buf = kmalloc(size, GFP_KERNEL);
 +	ssize_t n = -ENOMEM;
++	void *buf;
 +
++	end = min(end, i_size_read(file_inode(file)));
++	if (end - pos > KW_PROG_LARGEST && !kw_prog_installed(file)) {
++		pr_info_ratelimited("%pD cannot run: a user's program can have %d MB at most\n", file, KW_PROG_LARGEST / SZ_1M);
++		return -EFBIG;
++	}
++	buf = kmalloc(size, GFP_KERNEL);
 +	while (buf && (n = kernel_read(file, buf, min_t(loff_t, size, end - pos), &pos)) > 0) {
 +		wasm_prog_send(number, buf, n);
 +		cond_resched();
@@ -784,9 +814,11 @@ new file mode 100644
 +static loff_t kw_prog_second_at(struct file *file, loff_t *first, loff_t *second)
 +{
 +	loff_t size = i_size_read(file_inode(file)), at = 8;
++	int sections = 0;
 +	u8 b[24];
 +
-+	while (at < size) {
++	/* (Our linker makes some twenty.) */
++	while (at < size && ++sections <= 1000) {
 +		loff_t pos = at;
 +		ssize_t n = kernel_read(file, b, sizeof(b), &pos);
 +		const u8 *p = b + 1, *end = b + n, *name;
@@ -807,7 +839,8 @@ new file mode 100644
 +		}
 +		at = next;
 +	}
-+	pr_info_ratelimited("%pD cannot run: it has no section \"resume\" at its end: it cannot leave its stack\n", file);
++	pr_info_ratelimited("%pD cannot run: %s\n", file, at < size ? "it has too many sections" :
++			    "it has no section \"resume\" at its end: it cannot leave its stack");
 +	return -ENOEXEC;
 +}
 +
@@ -849,12 +882,15 @@ new file mode 100644
 +/* The host has the module of @file, from before or from now on: its number for the file. wasm_prog_close() has to follow, also after an error, if there is a number. */
 +static int kw_prog_module(struct file *file, int *number)
 +{
++	/* (What the kernel starts itself, init above all, root has chosen.) */
++	bool user = current->mm && !kw_prog_installed(file);
++	loff_t first = 8, at = MAX_LFS_FILESIZE, second = 0, pos = 0;
++	unsigned int wait = 20;		/* us */
 +	struct kw_prog_file id;
-+	loff_t at, first, second, pos = 0;
 +	u8 magic[4];
 +	int err;
 +
-+	*number = wasm_prog_file(kw_prog_identify(file, &id) ? &id : NULL, file);
++	*number = wasm_prog_file(kw_prog_identify(file, &id) ? &id : NULL, user, file);
 +	if (*number > 0)
 +		return 0;
 +	if (!*number)
@@ -862,14 +898,22 @@ new file mode 100644
 +	*number = -*number;
 +	if (kernel_read(file, magic, sizeof(magic), &pos) != sizeof(magic) || memcmp(magic, "\0asm", sizeof(magic)))
 +		return -ENOEXEC;
-+	if (!IS_ENABLED(CONFIG_SMP))
-+		return kw_prog_send(file, *number, 0, MAX_LFS_FILESIZE);
-+
-+	at = kw_prog_second_at(file, &first, &second);
++	if (IS_ENABLED(CONFIG_SMP))
++		at = kw_prog_second_at(file, &first, &second);
 +	if (at < 0)
 +		return at;
-+	err = kw_prog_send(file, *number, 0, 8) ?: kw_prog_send(file, *number, first, at) ?:
-+	      kw_prog_told(file, wasm_prog_sent(*number, second));
++	err = kw_prog_send(file, *number, 0, 8) ?: kw_prog_send(file, *number, first, at);
++	if (err)
++		return err;
++	while ((err = wasm_prog_sent(*number, second)) == -EBUSY) {
++		if (fatal_signal_pending(current))
++			return -EINTR;
++		/* (Its other threads tell it that they are done in its event loop.) */
++		kw_yield_to_host();
++		usleep_range(wait, 2 * wait);
++		wait = min(2 * wait, 1000);
++	}
++	kw_prog_told(file, err);
 +	/* (What can be written to could be something else later.) */
 +	if (!err && !sb_rdonly(file_inode(file)->i_sb))
 +		err = kw_prog_second(*number, file);
@@ -992,12 +1036,8 @@ new file mode 100644
 +	if (table != -1)
 +		return -EINVAL;
 +	ret = kw_prog_open(fd_file(f), &im);
-+	if (!ret) {
-+		/* (Before: even an instance that fails can have changed the table.) */
-+		if (!kw_prog_installed(im.file))
-+			WRITE_ONCE(current->mm->context.prog_foreign, true);
++	if (!ret)
 +		ret = kw_prog_told(im.file, wasm_prog_instance(kw_prog(current->mm), im.number, memory, -1, im.functions));
-+	}
 +	kw_prog_close(&im);
 +	return ret;
 +}
@@ -1112,7 +1152,6 @@ new file mode 100644
 +	if (prog < 0)
 +		return prog;
 +	mm->context.prog = prog;
-+	mm->context.prog_foreign = READ_ONCE(oldmm->context.prog_foreign);
 +	kw_prog_count(mm, mm->brk);
 +	return 0;
 +}
@@ -1121,7 +1160,7 @@ new file mode 100644
 +{
 +	if (!kw_prog(mm))
 +		return;
-+	wasm_prog_free(kw_prog(mm), mm->context.prog_foreign);
++	wasm_prog_free(kw_prog(mm));
 +	mm->context.prog = 0;
 +	kw_prog_count(mm, -mm->brk);
 +}
@@ -1310,7 +1349,6 @@ new file mode 100644
 +		goto out;
 +	/* From here on it goes with the mm, whatever happens. */
 +	bprm->mm->context.prog = prog;
-+	bprm->mm->context.prog_foreign = !kw_prog_installed(program.file) || (interpreter && !kw_prog_installed(interpreter));
 +	kw_prog_extend(bprm->mm, size);
 +
 +	/* Places in the table: none has number 0, which is NULL. */
@@ -1524,7 +1562,7 @@ diff --git a/arch/wasm/kernel/prog.c b/arch/wasm/kernel/prog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/prog.c
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,562 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Programs that are WebAssembly modules, beside arm64's ELF files. kwemu runs
@@ -1584,6 +1622,14 @@ new file mode 100644
 + * sets again and again, and calls kw_prog_poll() if it is set. Interrupts are
 + * taken, and the program is preempted, there and after its system calls.
 + *
++ * That is the linker's work, and a program can also be one that it did not make,
++ * or that clears that word. So the host changes the files that a user brings
++ * (binfmt_wasm.c says which are the system's own): they pay for all that they do,
++ * and when they have paid so much, and the clock says so, call kw_prog_yield().
++ * They can be anywhere then. So others have their turn, and it can be killed; but
++ * it cannot leave its stack there, nor can its signal handlers run: that waits
++ * until it looks at the word, or makes a system call.
++ *
 + * Several CPUs (progs.c). Each has a thread of the host's, and that its own
 + * instances, table and shim for a process, on the one memory; "the process"
 + * above is then the process on one CPU. While a program is on its task's stack
@@ -1599,8 +1645,9 @@ new file mode 100644
 + * as long as all else in a fork. So nothing of the one may reach the other. The
 + * memory is cleared. The function table is as those files have made it, if
 + * nobody wrote to it since; and the system's files (kw_prog_installed()) have no
-+ * instruction that does. Of a file that a user brings nobody knows that: where
-+ * such code ran, only the memory is used again.
++ * instruction that does. In a file that a user brings the host looks for one,
++ * and for all else that would stay: where such code ran, only the memory is used
++ * again.
 + */
 +
 +#include <linux/entry-common.h>
@@ -1656,8 +1703,9 @@ new file mode 100644
 +	__unkernel_import(wasm_prog_call);
 +/*
 + * Host import: makes ready what the frames at @sp need to be entered. 1: it is.
-+ * 0: these are no frames. < 0: it needs the second module of file number -it,
-+ * which has not been sent, or is on its way.
++ * 2: too, but that is code of a user's that could change more than its memory.
++ * 0: it cannot be. < 0: it needs the second module of file number -it, which has
++ * not been sent, or is on its way.
 + */
 +int wasm_prog_resume(int prog, unsigned long sp)
 +	__unkernel_import(wasm_prog_resume);
@@ -1698,12 +1746,25 @@ new file mode 100644
 +	while ((ready = wasm_prog_resume(prog, sp)) < 0 && !err) {
 +		local_irq_enable();
 +		err = kw_prog_second(-ready, NULL);
-+		if (!err && wasm_prog_resume(prog, sp) < 0)
-+			kw_yield_to_host();	/* another CPU has sent it */
++		if (!err && wasm_prog_resume(prog, sp) < 0) {
++			/* Another CPU has sent it; or a user has brought it, and the host has more to do. */
++			kw_yield_to_host();
++			cond_resched();
++			if (fatal_signal_pending(current))
++				err = -EINTR;
++		}
 +		local_irq_disable();
 +	}
++	if (ready != 1)
++		kw_prog_spoil(prog);
 +	if (err && !fatal_signal_pending(current))
 +		pr_info_ratelimited("%s[%d]: a file cannot be read: %d\n", current->comm, task_pid_nr(current), err);
++	if (!err && !ready) {
++		char why[160];
++
++		wasm_prog_why(why, sizeof(why));
++		pr_info_ratelimited("%s[%d] cannot go on: %s\n", current->comm, task_pid_nr(current), why);
++	}
 +	if (err || !ready)
 +		kw_prog_end(regs, SIGSEGV);
 +}
@@ -1996,6 +2057,27 @@ new file mode 100644
 +}
 +
 +/*
++ * Exported: a program that a user brought has used up what it had paid for, and
++ * the clock says that its slice is over, or another CPU wants something of this
++ * one. It is anywhere in its code, perhaps just leaving its stack or building it
++ * again: so this is as if it had made a system call that does nothing, and what
++ * would change its registers stays pending.
++ */
++void kw_prog_yield(void);
++void kw_prog_yield(void)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++	local_irq_disable();
++	kw_slice_yield(regs);
++	if (__fatal_signal_pending(current))
++		kw_prog_end(regs, SIGKILL);
++	/* (Another thread may have got the process a library meanwhile, or copy it.) */
++	kw_prog_instances(regs);
++	kw_prog_irq_enable();
++}
++
++/*
 + * The registers of a new task of the program that runs (copy_thread()). With a
 + * stack of its own it begins at the function whose address is the first word
 + * there. Without one it is fork's child, which goes on where its parent is, at
@@ -2093,9 +2175,34 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  	syscall_exit_to_user_mode(regs);
  }
  
-@@ -237,11 +244,67 @@ static u64 do_user_interrupt(struct pt_regs *regs)
- 	kw_prof_user_tick();
+@@ -209,8 +216,12 @@ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
  	irqentry_exit_to_user_mode(regs);
+ }
+ 
+-/* Returns its clock reading if it took no interrupt, else 0. */
+-static u64 do_user_interrupt(struct pt_regs *regs)
++/*
++ * Returns its clock reading if it took no interrupt, else 0. @work: with all
++ * that there is to do on the way back to user mode; else no more of it than a
++ * reschedule.
++ */
++static u64 do_user_interrupt(struct pt_regs *regs, bool work)
+ {
+ 	u64 now = wasm_cpu_clock_get_monotonic();
+ 	bool yield = kw_yield_due(now);
+@@ -235,13 +246,87 @@ static u64 do_user_interrupt(struct pt_regs *regs)
+ 	took = wasm_poll_irqs(regs);
+ 	/* A time sample of user code, which needs task context (prof.c). */
+ 	kw_prof_user_tick();
+-	irqentry_exit_to_user_mode(regs);
++	if (work) {
++		irqentry_exit_to_user_mode(regs);
++	} else {
++		local_irq_enable();
++		cond_resched();
++		local_irq_disable();
++		exit_to_user_mode();
++	}
  
 -	if (yield && IS_ENABLED(CONFIG_SMP))
 +	if (IS_ENABLED(CONFIG_SMP) && (yield || kw_prog_mail_due(raw_smp_processor_id())))
@@ -2109,12 +2216,11 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +	cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
 +}
 +
-+/* The slice ended: interrupts, the host's turn, a reschedule, signals; then the next slice. */
-+void kw_slice_end(struct pt_regs *regs)
++static void do_slice_end(struct pt_regs *regs, bool work)
 +{
 +	struct kw_cpu *cpu = wasm_kw_cpu;
 +	unsigned long switches = current->nvcsw + current->nivcsw;
-+	u64 now = do_user_interrupt(regs);
++	u64 now = do_user_interrupt(regs, work);
 +
 +	/* Another task's slice may have run meanwhile: not measured across the refill. */
 +	this_cpu_ptr(&kw_slice)->measuring = false;
@@ -2127,8 +2233,20 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +	kw_slice_cut(cpu, current->nvcsw + current->nivcsw == switches ? now : 0);
 +}
 +
++/* The slice ended: interrupts, the host's turn, a reschedule, signals; then the next slice. */
++void kw_slice_end(struct pt_regs *regs)
++{
++	do_slice_end(regs, true);
++}
++
 +#ifdef CONFIG_BINFMT_WASM
-+/* What a WebAssembly program (prog.c) uses of all this: its system calls are charged to the slice too, */
++/* The same without signals and whatever else would change regs, for a WebAssembly program that is where it cannot take that (kw_prog_yield()). */
++void kw_slice_yield(struct pt_regs *regs)
++{
++	do_slice_end(regs, false);
++}
++
++/* What else such a program uses of all this: its system calls are charged to the slice too, */
 +void kw_syscall_enter(struct pt_regs *regs)
 +{
 +	kw_charge_entry(wasm_kw_cpu);
@@ -2162,7 +2280,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  void __noreturn user_mode_loop(struct pt_regs *regs)
  {
  	struct kw_cpu *cpu = wasm_kw_cpu;
-@@ -251,6 +314,10 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -251,6 +336,10 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		u64 prof_rest, step_rest = 0;
  		bool prof, step;
  
@@ -2173,7 +2291,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  		regs->cause = PT_CAUSE_NONE;
  
  		/*
-@@ -332,9 +399,8 @@ resume:
+@@ -332,9 +421,8 @@ resume:
  			}
  		}
  
@@ -2184,7 +2302,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  
  		switch (ev) {
  		case KW_EV_SYSCALL:
-@@ -353,21 +419,9 @@ resume:
+@@ -353,21 +441,9 @@ resume:
  			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
  			break;
  		case KW_EV_BUDGET:

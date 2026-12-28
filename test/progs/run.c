@@ -3,13 +3,17 @@
 // is a line to run: a number, the user and group that runs it, and a program with its arguments. It
 // says for each "run: NUMBER: WHAT IT WROTE (its status)" and how long it took, then powers off.
 // "SOURCE:PROGRAM" is the program from a file system of its own that was mounted from SOURCE (mounted()).
+// Lines that begin with "&" run beside the next one that doesn't, and are killed after that; with "&1" on CPU 1.
+// "ro DIR" and "rw DIR" change how the file system there is mounted.
 //
-// All run on CPU 0, one after the other, so that the memory of one is there for the next. The root
+// All others run on CPU 0, one after the other, so that the memory of one is there for the next. The root
 // file system is made read-only first, as a distribution's packages are; /tmp stays writable, with
-// what the test put into /home.
+// what the test put into /home, and so does /dev, which is of a kind that only root can mount, with one of it.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,25 +78,27 @@ static long now(void) // ms
 	return t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-static void run(int number, char *line)
-{
-	long start = now();
-	char *argv[16], said[512], *file;
-	int ends[2], status, n = 0;
-	size_t have = 0;
-	ssize_t got;
-	pid_t pid;
+struct program { int number, says; long start; pid_t pid; };
 
-	for (char *word = strtok(line, " "); word && n < 15; word = strtok(NULL, " "))
+static struct program start(int number, char *line)
+{
+	struct program p = { .number = number, .start = now() };
+	int ends[2], n = 0, other = line[0] == '&' && line[1] == '1';
+	char *argv[16], *file;
+	cpu_set_t cpu;
+
+	for (char *word = strtok(line + 2 * other, " &"); word && n < 15; word = strtok(NULL, " "))
 		argv[n++] = word;
 	argv[n] = NULL;
-	if (n < 2 || pipe(ends))
-		return;
-	pid = fork();
-	if (!pid) {
+	if (n < 2 || pipe2(ends, O_CLOEXEC))
+		exit(1);
+	p.pid = fork();
+	if (!p.pid) {
 		dup2(ends[1], 1);
-		close(ends[0]);
-		close(ends[1]);
+		CPU_ZERO(&cpu);
+		CPU_SET(other, &cpu);
+		if (sched_setaffinity(0, sizeof cpu, &cpu))
+			perror("sched_setaffinity");
 		if (setgid(atoi(argv[0])) || setuid(atoi(argv[0])))
 			_exit(99);
 		file = strchr(argv[1], ':');
@@ -105,22 +111,38 @@ static void run(int number, char *line)
 		_exit(98);
 	}
 	close(ends[1]);
-	while (have < sizeof said - 1 && (got = read(ends[0], said + have, sizeof said - 1 - have)) > 0)
+	p.says = ends[0];
+	return p;
+}
+
+static void end(struct program p)
+{
+	char said[512];
+	size_t have = 0;
+	ssize_t got;
+	int status;
+
+	while (have < sizeof said - 1 && (got = read(p.says, said + have, sizeof said - 1 - have)) > 0)
 		have += got;
 	said[have] = 0;
 	said[strcspn(said, "\n")] = 0;
-	close(ends[0]);
-	waitpid(pid, &status, 0);
+	close(p.says);
+	waitpid(p.pid, &status, 0);
 	if (WIFSIGNALED(status))
-		printf("run: %d: %s (signal %d)\n", number, said, WTERMSIG(status));
+		printf("run: %d: %s (signal %d)\n", p.number, said, WTERMSIG(status));
 	else
-		printf("run: %d: %s (%d)\n", number, said, WEXITSTATUS(status));
-	printf("run: %d took %ld ms\n", number, now() - start);
+		printf("run: %d: %s (%d)\n", p.number, said, WEXITSTATUS(status));
+	printf("run: %d took %ld ms\n", p.number, now() - p.start);
 }
 
 int main(int argc, char **argv)
 {
+	struct program beside[16];
+	int count = 0;
+	struct dirent *e;
+	char from[300], to[300];
 	cpu_set_t one;
+	DIR *home;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	CPU_ZERO(&one);
@@ -128,15 +150,38 @@ int main(int argc, char **argv)
 	sched_setaffinity(0, sizeof one, &one);
 	mount("proc", "/proc", "proc", 0, NULL);
 	mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
-	copy("/home/thief", "/tmp/thief");
-	copy("/home/forks", "/tmp/forks");
+	for (home = opendir("/home"); (e = readdir(home)); ) {
+		if (e->d_name[0] == '.')
+			continue;
+		snprintf(from, sizeof from, "/home/%s", e->d_name);
+		snprintf(to, sizeof to, "/tmp/%s", e->d_name);
+		copy(from, to);
+		if (!strcmp(e->d_name, "large") && truncate(to, 65 << 20))
+			perror(to);
+	}
+	closedir(home);
+	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+	copy("/home/counts", "/dev/counts");
 	if (mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL))
 		perror("run: read-only root");
 	/* A file that has just changed could do so again: the kernel keeps nothing of it. */
 	printf("run: waits\n");
 	sleep(3);
-	for (int i = 1; i < argc; i++)
-		run(i, argv[i]);
+	for (int i = 1; i < argc; i++) {
+		if (argv[i][0] == 'r') {
+			if (mount(NULL, argv[i] + 3, NULL, MS_REMOUNT | (argv[i][1] == 'o' ? MS_RDONLY : 0), NULL))
+				perror(argv[i]);
+			printf("run: %d: \n", i);
+			continue;
+		}
+		if (argv[i][0] == '&' && count < 16) {
+			beside[count++] = start(i, argv[i]);
+			continue;
+		}
+		end(start(i, argv[i]));
+		for (; count; end(beside[count]))
+			kill(beside[--count].pid, SIGKILL);
+	}
 	printf("run: done\n");
 	reboot(RB_POWER_OFF);
 	return 0;

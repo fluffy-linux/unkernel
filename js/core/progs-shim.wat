@@ -16,8 +16,10 @@
   (import "kernel" "memory" (memory $k 1 65536 shared))
   (import "kernel" "kw_prog_syscall" (func $kw_prog_syscall (param i64 i64 i64 i64 i64 i64 i64 i64 i64) (result i64)))
   (import "kernel" "kw_prog_poll" (func $kw_prog_poll (param i64 i64) (result i64)))
+  (import "kernel" "kw_prog_yield" (func $kw_prog_yield))
   ;; struct kw_prog_cpu of all CPUs, 128 bytes each, and of this one: the stack pointer and the thread pointer that the program goes on with
-  ;; (its tasks take turns with these globals), at 16 the program that the CPU runs, at 20 whether it is in its user mode.
+  ;; (its tasks take turns with these globals), at 16 the program that the CPU runs, at 20 whether it is in its user mode, at 40 whether the
+  ;; clock says that the slice is over.
   (import "kernel" "cpus" (global $cpus i32))
   (import "kernel" "cpu" (global $cpu i32))
   ;; This CPU's word of pending interrupts, and its bit in the word that programs look at.
@@ -148,6 +150,37 @@
     (call $back (local.get $r))
     (global.set $sp (i64.add (global.get $sp) (i64.const 128)))
     (select (i32.const 0x80000000) (i32.const 0) (i64.eq (local.get $r) (i64.const 0x8000000000000000))))
+  ;; A program that a user brought has used up its fuel (prog-preempt.ts), wherever it is in its code: it gets new one, and
+  ;; if the slice is over, or somebody wants to interrupt this CPU, the kernel has its turn first. Another task of this
+  ;; process may run then, while this one is just leaving its stack, or building it again: so all that they share here stays
+  ;; as it was. What the kernel has to leave to a look, a signal's handler above all, the next one sees to.
+  (func (export "refuel") (result i32)
+    (local $s i64) (local $t i64) (local $l i32) (local $f i32) (local $a i32) (local $n i32)
+    (if (i32.eqz (i32.or (i32.load $k offset=40 (global.get $cpu)) (i32.atomic.load $k (global.get $irqs))))
+      (then (return (i32.const @FUEL@))))
+    (call $room (i32.const @DEPTH@))
+    (i32.store $k offset=40 (global.get $cpu) (i32.const 0))
+    (local.set $s (global.get $sp))
+    (local.set $t (global.get $tp))
+    (local.set $l (global.get $leaving))
+    (local.set $f (global.get $frame))
+    (local.set $a (global.get $asks))
+    (local.set $n (global.get $landing))
+    (call $to_kernel)
+    (block $ok
+      (block $dropped
+        (try_table (catch_all $dropped) (call $kw_prog_yield))
+        (br $ok))
+      (unreachable))
+    (call $to_program)
+    (drop (i32.atomic.rmw.or $p (i32.const 16) (global.get $me)))
+    (global.set $sp (local.get $s))
+    (global.set $tp (local.get $t))
+    (global.set $leaving (local.get $l))
+    (global.set $frame (local.get $f))
+    (global.set $asks (local.get $a))
+    (global.set $landing (local.get $n))
+    (i32.const @FUEL@))
   ;; Does CPU $cpu run this program?
   (func $runs (param $cpu i32) (result i32)
     (i32.eq (i32.atomic.load $k offset=16 (i32.add (global.get $cpus) (i32.shl (local.get $cpu) (i32.const 7)))) (global.get $self)))

@@ -25,6 +25,8 @@ const wasmAs = args[0] ?? path.join(here, "../../vendor/toolchain/binaryen/bin/w
 // checks that they fit, whenever the function is entered.
 const ROOM_LOCALS = 512;
 const ROOM_DEPTH = Number(process.env.KW_PROG_ROOM_DEPTH ?? 8);
+// What a user's program (prog-preempt.ts) gets at a time: so many simple instructions, 20 us and more.
+const FUEL = 1 << 16;
 const each = (f) => Array.from({ length: ROOM_LOCALS }, (_, i) => f(i)).join("\n");
 const room = `(func $room (param $n i32) ${each((i) => `(local $v${i} v128)`)}
   (if (global.get $never) (then
@@ -44,7 +46,7 @@ const zero = (name) => `(func $zero_${name} (param $at i32) (result i32) (local 
 
 const dir = mkdtempSync(path.join(tmpdir(), "prog-shim-"));
 function assemble(name) {
-	const wat = readFileSync(path.join(here, name), "utf8").replace(";;@room@", room).replace(/;;@zero (\w+)@/g, (_, name) => zero(name)).replaceAll("@DEPTH@", String(ROOM_DEPTH - 1));
+	const wat = readFileSync(path.join(here, name), "utf8").replace(";;@room@", room).replace(/;;@zero (\w+)@/g, (_, name) => zero(name)).replaceAll("@DEPTH@", String(ROOM_DEPTH - 1)).replaceAll("@FUEL@", String(FUEL));
 	writeFileSync(path.join(dir, "in.wat"), wat);
 	execFileSync(wasmAs, [path.join(dir, "in.wat"), "--enable-simd", "--enable-mutable-globals", "--enable-bulk-memory",
 		"--enable-multimemory", "--enable-exception-handling", "--enable-reference-types", "--enable-threads", "-o", path.join(dir, "out.wasm")]);
@@ -65,6 +67,9 @@ export const progPagesWasm =${assemble("prog-pages.wat")};
 
 /** @internal The module between a process and the kernel (prog-shim.wat), base64. */
 export const progShimWasm =${assemble("prog-shim.wat")};
+
+/** @internal What a user's program gets at a time (prog-preempt.ts). */
+export const FUEL = ${FUEL};
 `,
 	"progs-shim.ts": `${head("progs-enter.wat, progs-memory.wat and progs-shim.wat")}
 /** @internal What the kernel calls (progs-enter.wat), base64. */

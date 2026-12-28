@@ -8,7 +8,7 @@
 //   UNKERNEL_TEST_CPUS=N   the machine's CPUs, with an SMP kernel (vendor/build/kernel-smp's; default 1)
 //   WASM_AS=path           wasm-as (default: vendor/toolchain/binaryen's)
 //   ZIG=path               zig for the guest's init (default: zig on PATH)
-import test, { after, before, describe } from "node:test";
+import test, { after, before, describe, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import threads, { type WorkerOptions } from "node:worker_threads";
@@ -19,6 +19,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createKernelOn } from "../js/core/create-kernel.ts";
 import type { Platform } from "../js/core/instance.ts";
+import { ENTRY_EXPORT } from "../js/core/prog-preempt.ts";
 import { bundledKernelUrl, type CreateKernelOptions } from "../js/node.ts";
 import { nodePlatform } from "../js/node/platform.ts";
 
@@ -88,7 +89,7 @@ function assemble(name: string, dir: string): [module: Buffer, texts: Buffer] {
 	});
 	const from = path.join(dir, `${name}.wat`), to = path.join(dir, `${name}.wasm`);
 	writeFileSync(from, wat);
-	const as = spawnSync(wasmAs, [from, "--enable-threads", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-reference-types", "-o", to], { encoding: "utf8" });
+	const as = spawnSync(wasmAs, [from, "--enable-threads", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-reference-types", "--enable-tail-call", "-o", to], { encoding: "utf8" });
 	assert.equal(as.status, 0, `${name}.wat: ${as.error ?? as.stderr}`);
 	return [readFileSync(to), Buffer.concat(texts)];
 }
@@ -139,15 +140,18 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		assert.equal(cc.status, 0, `building run: ${cc.error ?? cc.stderr}`);
 		initrd = cpio([
 			["dev", 0o40755], ["dev/console", 0o20600, undefined, [5, 1]], ["home", 0o40755], ["mnt", 0o40755], ["proc", 0o40755], ["tmp", 0o41777],
-			["run", 0o100755, readFileSync(path.join(dir, "run"))], ...["thief", "forks"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
+			["run", 0o100755, readFileSync(path.join(dir, "run"))],
 			...["plugins", "limit", "past", "spin", "start", "grabs"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
 			["late", 0o100755, program("late", dir, assemble("late.resume", dir)[0])],
+			...["thief", "forks", "plugins", "counts", "waits", "copies"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
+			["home/large", 0o100755, program("plugins", dir)], // run.c makes it so
+			...[["hogs", "hogs.resume"], ["greedy", "hogs.greedy"]].map(([name, second]): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program("hogs", dir, assemble(second!, dir)[0])]),
 		]);
 	});
 	after(() => rmSync(dir, { recursive: true, force: true }));
 
-	/** What each line's program said (test/progs/run.c), and its status. `saved`: before the first one the machine is saved, and goes on as another. `took` gets the ms that each took. */
-	async function run(lines: string[], { platform, saved, took, ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform>; saved?: boolean; took?: number[] } = {}): Promise<string[]> {
+	/** What each line's program said (test/progs/run.c), and its status. `saved`: before the first one the machine is saved, and goes on as another. `took` gets the ms that each took, `all` the lines that the machine wrote. */
+	async function run(lines: string[], { platform, saved, took, all, ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform>; saved?: boolean; took?: number[]; all?: string[] } = {}): Promise<string[]> {
 		let text = "";
 		const start = async (o: Partial<CreateKernelOptions>) => {
 			const vm = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, ...o, ...opts });
@@ -165,6 +169,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		text = text.replaceAll("\r", "");
 		assert.ok(end?.code === 0 && text.includes("run: done"), `the machine ended: ${JSON.stringify(end)}\n${text}`);
 		took?.push(...[...text.matchAll(/^run: \d+ took (\d+) ms$/gm)].map((m) => Number(m[1])));
+		all?.push(...text.split("\n"));
 		return lines.map((_, i) => new RegExp(`^run: ${i + 1}: (.*)$`, "m").exec(text)?.[1] ?? "nothing");
 	}
 
@@ -231,9 +236,9 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	});
 
 	test("nor does a program's second module get to run one", async () => {
-		const [said, next] = await run(["1000 /late", "0 /plugins"]);
-		assert.match(said!, /^ \(signal \d+\)$/);
-		assert.equal(next, "its own function (0)");
+		const said = await run(["1000 /late", "1000 /late", "0 /plugins"]);
+		for (const s of said.slice(0, 2)) assert.match(s, /^ \(signal \d+\)$/);
+		assert.equal(said[2], "its own function (0)");
 	});
 
 	test("a program gets nothing of its host's JavaScript, and no plug-in does", async () => {
@@ -242,11 +247,90 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		assert.deepEqual(others, ["no such plug-in (1)", "its own function (0)"]);
 	});
 
+	// From here on: files that a user brings, of which nobody knows what their code does (js/core/prog-user.ts).
+
+	/** The host has changed this module. */
+	const changed = (module: WebAssembly.Module) => WebAssembly.Module.exports(module).some(({ name }) => name === ENTRY_EXPORT);
+
+	/** The modules of such files, once for each instance that was made of them (on CPU 0, where most programs of these tests run). */
+	function instances(t: TestContext): WebAssembly.Module[] {
+		const { Instance } = WebAssembly, made: WebAssembly.Module[] = [];
+		t.after(() => { WebAssembly.Instance = Instance; });
+		WebAssembly.Instance = class extends Instance {
+			constructor(module: WebAssembly.Module, imports?: WebAssembly.Imports) {
+				super(module, imports);
+				if (changed(module)) made.push(module);
+			}
+		};
+		return made;
+	}
+
+	test("however a program computes for ever, others have their turn, and it can be ended", async () => {
+		const ways = ["loop", "calls", "table", "returns", "word", "fill", "stack"], took: number[] = [];
+		const lines = ways.flatMap(([way]) => [`& 1000 /tmp/hogs ${way}`, "0 /plugins", `1000 /tmp/hogs ${way!.toUpperCase()}`]);
+		assert.deepEqual(await run(lines, { took }), ways.flatMap(() => [" (signal 9)", "its own function (0)", " (signal 14)"]));
+		assert.ok(took.length === lines.length && took.every((ms) => ms < 5000), `they took ${took} ms`);
+	});
+
+	test("nor do programs on other CPUs wait for one that computes for ever", { skip: cpus === 1 && "there is one CPU" }, async () => {
+		const took: number[] = [], others = Array<string>(8).fill("& 1000 /tmp/hogs loop"); // (that many memories are not made ahead)
+		assert.deepEqual(await run(["&1 1000 /tmp/hogs loop", ...others, "0 /plugins"], { took }), [...Array<string>(9).fill(" (signal 9)"), "its own function (0)"]);
+		assert.ok(took.length === 10 && took.every((ms) => ms < 10000), `they took ${took} ms`);
+	});
+
+	test("a program cannot say itself how long it runs", async () => {
+		const all: string[] = [];
+		assert.deepEqual(await run(["1000 /tmp/greedy stack", "1000 /tmp/greedy stack", "0 /plugins"], { all }), [" (signal 11)", " (signal 11)", "its own function (0)"]);
+		assert.equal(all.filter((line) => /greedy.* cannot go on: .*kw_prog:refuel/.test(line)).length, 2, all.join("\n"));
+	});
+
+	test("what would stop the whole machine is no program, and the kernel says why", async () => {
+		const all: string[] = [];
+		assert.deepEqual(await run(["1000 /tmp/waits", "1000 /tmp/copies", "0 /plugins"], { all }), [" (98)", " (98)", "its own function (0)"]);
+		for (const why of [/waits.*memory\.atomic\.wait/, /copies.*many places of an imported table/]) assert.ok(all.some((line) => why.test(line)), all.join("\n"));
+	});
+
+	test("nor is a file that would take the host too long to look through, or too much memory", async () => {
+		const all: string[] = [];
+		assert.deepEqual(await run(["1000 /tmp/large", "0 /plugins"], { all }), [" (98)", "its own function (0)"]);
+		assert.ok(all.some((line) => /large cannot run: (a user's program can have 64 MB at most|it has too many sections)/.test(line)), all.join("\n"));
+	});
+
+	test("a program that can change nothing but its memory gets the instances of the last one", async (t) => {
+		const made = instances(t);
+		assert.deepEqual(await run(Array(3).fill("1000 /tmp/plugins")), Array(3).fill("its own function (0)"));
+		assert.equal(made.length, 1);
+	});
+
+	test("but not one with a state of its own", async (t) => {
+		const made = instances(t);
+		assert.deepEqual(await run(Array(3).fill("1000 /tmp/counts")), Array(3).fill("for the first time (0)"));
+		assert.equal(made.length, 3);
+	});
+
+	test("the same file is another module when it is the system's own", async (t) => {
+		const made = instances(t), first = "for the first time (0)";
+		assert.deepEqual(await run(["0 /dev/counts", "ro /dev", "0 /dev/counts", "0 /dev/counts", "rw /dev", "0 /dev/counts"]), [first, "", first, "again (0)", "", first]);
+		assert.equal(made.length, 2);
+	});
+
+	test("the program that the kernel itself starts, as init, is the system's own, wherever it lies", async (t) => {
+		const made = instances(t), decoder = new TextDecoder();
+		let text = "";
+		const vm = await createKernelOn(nodePlatform(bundledKernelUrl), { kernel, cpus, vsock: false, initrd, cmdline: "console=hvc0 rdinit=/plugins", memoryMiB: 256 });
+		vm.onOutput((b) => { text += decoder.decode(b, { stream: true }); });
+		await Promise.race([vm.exited, sleep(60000, undefined, { ref: false })]); // (it ends, and with it the machine)
+		await vm.stop().catch(() => {});
+		assert.match(text, /its own function/);
+		assert.equal(made.length, 0);
+	});
+
 	// (js/web/prog-store.ts. Its names are what a mount's source says: the sha256 of the image.)
-	test("only files of the system's own are kept for the next visit", { skip: cpus === 1 && "the kernel for one CPU keeps none" }, async () => {
-		const kept: string[] = [], [root, user] = ["a", "b"].map((c) => c.repeat(64));
-		assert.deepEqual(await run([`0 ${root}:/plugins`, `1000 ${user}:/plugins`], { programsStore: "http://a.page/", platform: { openPrograms: async () => ({ used() {}, keep: (name) => void kept.push(name) }) } }),
+	test("only files of the system's own are kept for the next visit, as they are", { skip: cpus === 1 && "the kernel for one CPU keeps none" }, async () => {
+		const kept: [string, Uint8Array<ArrayBuffer>][] = [], [root, user] = ["a", "b"].map((c) => c.repeat(64));
+		assert.deepEqual(await run([`0 ${root}:/plugins`, `1000 ${user}:/plugins`], { programsStore: "http://a.page/", platform: { openPrograms: async () => ({ used() {}, keep: (name, bytes) => void kept.push([name, bytes.slice()]) }) } }),
 			["its own function (0)", "its own function (0)"]);
-		assert.deepEqual(kept.map((name) => name.replace(/-.*/, "")), [root]);
+		assert.deepEqual(kept.map(([name]) => name.replace(/-.*/, "")), [root]);
+		assert.ok(!changed(new WebAssembly.Module(kept[0]![1])));
 	});
 });

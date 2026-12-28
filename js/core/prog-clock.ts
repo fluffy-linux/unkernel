@@ -41,7 +41,7 @@ export function collectNow(): void {
 	node("node:vm").runInNewContext("gc")();
 }
 
-// Its words: [0]: the machine is not idle; [1]: the clock sleeps; [2]: nothing, to wait on; [3]: it runs.
+// Its words: [0]: the machine is not idle; [1]: the clock sleeps; [2]: nothing, to wait on; [3]: it runs; [4]: PERIOD has passed (prog-shim.wat, "refuel").
 const SOURCE = `"use strict";
 const node = !globalThis.postMessage, port = node ? require("node:worker_threads").parentPort : globalThis, words = new Map();
 // (Node ends a thread that finds no addresses for a buffer; but there one can ask.)
@@ -60,6 +60,7 @@ async function run(ctl) {
 		await Atomics.waitAsync(ctl, 2, 0, ${PERIOD}).value;
 		if (Atomics.load(ctl, 0)) {
 			idle = 0;
+			Atomics.store(ctl, 4, 1);
 			for (const w of words.values()) Atomics.store(w, 0, 1);
 		} else if (++idle > ${LAST}) {
 			Atomics.store(ctl, 1, 1);
@@ -91,7 +92,9 @@ export function thread(source: string): Thread {
  * let run, and nothing but the clock could stop it.
  */
 export class Clock {
-	#ctl = new Int32Array(new SharedArrayBuffer(16));
+	/** Its words: no program can write to them. */
+	memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+	#ctl = new Int32Array(this.memory.buffer);
 	#thread = thread(SOURCE);
 	/** It does; or why it never will. */
 	runs: boolean | Error = false;

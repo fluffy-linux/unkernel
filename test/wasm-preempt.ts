@@ -29,10 +29,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { compilePreemptible, ENTRY_EXPORT, makePreemptible, REFUEL_EXPORT, UnsupportedModule } from "../js/core/prog-preempt.ts";
+import { FUEL } from "../js/core/prog-shim.ts";
 import { attacks, build, num, wander } from "./wasi/attacks.ts";
 
-/** What the program gets for each poll. */
-const FUEL = 1 << 16;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bin = (name: string) => path.join(process.env.BINARYEN ?? path.join(root, "vendor/toolchain/binaryen/bin"), name);
 

@@ -11,9 +11,9 @@
 // table, an instance for each file, the shim between them and the kernel
 // (progs-shim.wat). It keeps them for the next process that has this memory:
 // as each start of a program has the same files in the same places, that one's
-// instances are there already. But a user's own code could have put anything
-// into the tables: after a process that had such code the memory begins
-// another life, in which nothing of this is used.
+// instances are there already. But a user's own code can be such that it could
+// have put anything into the tables (prog-user.ts): after a process that had
+// such code the memory begins another life, in which nothing of this is used.
 //
 // Memories and compiled modules go to all other CPUs' threads as soon as they
 // exist, by a message port to each. The kernel counts what was sent to a CPU
@@ -23,15 +23,17 @@
 // No function of this file is ever between a program and the kernel: JSPI
 // cannot suspend a stack with a JavaScript frame on it.
 
-import { SIGABRT, SIGILL, SIGNALS, compile, constant, most, only, own, variable, words } from "./prog.ts";
+import { FRAMES, SIGABRT, SIGILL, SIGNALS, constant, most, only, own, owner, places, room, variable, wire, words } from "./prog.ts";
 import { collect, collectNow, thread } from "./prog-clock.ts";
+import { REFUEL_EXPORT } from "./prog-preempt.ts";
 import { progPagesWasm } from "./prog-shim.ts";
+import { compile, Job, tame, type Tamed } from "./prog-user.ts";
 import { progsEnterWasm, progsMemoryWasm, progsShimWasm } from "./progs-shim.ts";
 
-const ENOEXEC = -8, EAGAIN = -11, ENOMEM = -12;
+const ENOEXEC = -8, EAGAIN = -11, ENOMEM = -12, EBUSY = -16;
 
 /** struct kw_prog_cpu (the kernel's asm/progs.h): its size, and where its words are. */
-const CPU = 128, RUNNING = 16, USER = 20, SENT = 24, GOT = 28, IRQS = 32;
+const CPU = 128, RUNNING = 16, USER = 20, SENT = 24, GOT = 28, IRQS = 32, TICK = 40;
 /** struct kw_part (progs.c): so many in each piece of the list, four words each. */
 const PIECE = 128;
 /** What progs-enter.wat's table has for each memory: these of its shim, and these of its keeper. */
@@ -42,7 +44,12 @@ interface File {
 	module?: WebAssembly.Module;
 	/** What the second module is made of, since a process needed it, and that itself, since one did here. */
 	second?: Uint8Array;
-	resume?: WebAssembly.Module;
+	resume?: Tamed;
+	/** A user has brought it (prog-user.ts). Then of its module: Tamed.reach. */
+	user?: boolean;
+	reach: number;
+	/** What makes one of the two, here. */
+	job?: Job<Tamed>;
 }
 
 /** One of a process's files on this CPU. */
@@ -56,6 +63,7 @@ interface Part {
 	/** Its places in the table of the second modules, by which a frame says whose it is. */
 	base: number;
 	places: number;
+	/** What its second module may import: what it had itself, and what it exports. */
 	imports: Record<string, unknown>;
 	exports: WebAssembly.Exports;
 	/** The second module's instance is made. */
@@ -90,9 +98,9 @@ interface Place {
 /** From one CPU's thread to another's. */
 type Message =
 	| { memory: number; object: WebAssembly.Memory; end: number; known: number }
-	| { file: number; module: WebAssembly.Module }
+	| { file: number; module: WebAssembly.Module; user: boolean; reach: number }
 	| { file: number; second: Uint8Array }
-	| { file: number; resume: WebAssembly.Module }
+	| { file: number; resume: Tamed }
 	| { forget: number }
 	| { drop: number; known: number }
 	| { collect: true }
@@ -187,10 +195,10 @@ export class ProgsHost {
 
 	/** Bind to the kernel's instance, before it starts. */
 	attach(exports: WebAssembly.Exports): void {
-		const { kw_prog_syscall, kw_prog_poll, kw_prog_cpus, kw_prog_clock } = exports;
+		const { kw_prog_syscall, kw_prog_poll, kw_prog_yield, kw_prog_cpus, kw_prog_clock } = exports;
 		this.#k = new Int32Array(this.#opts.memory().buffer);
 		this.#cpus = Number((kw_prog_cpus as WebAssembly.Global).value);
-		this.#kernel = { memory: this.#opts.memory(), kw_prog_syscall, kw_prog_poll, cpus: constant("i32", this.#cpus), cpu: constant("i32", this.#cpus + this.#cpu * CPU), me: constant("i32", (1 << this.#cpu) | 0), running: this.#running };
+		this.#kernel = { memory: this.#opts.memory(), kw_prog_syscall, kw_prog_poll, kw_prog_yield, cpus: constant("i32", this.#cpus), cpu: constant("i32", this.#cpus + this.#cpu * CPU), me: constant("i32", (1 << this.#cpu) | 0), running: this.#running };
 		this.#fault = WebAssembly.promising(exports.kw_prog_fault as () => unknown) as () => Promise<unknown>;
 		if (!this.#cpu) this.#clockStart = { k: this.#k, cpus: this.#cpus >> 2, count: this.#opts.cpus ?? 1, asleep: Number((kw_prog_clock as WebAssembly.Global).value) >> 2 };
 	}
@@ -250,7 +258,7 @@ export class ProgsHost {
 	/** Something from another CPU. */
 	#take(m: Message): void {
 		if ("memory" in m) this.#have(m.memory, m.object, m.end, m.known);
-		else if ("module" in m) this.#file(m.file).module = m.module;
+		else if ("module" in m) Object.assign(this.#file(m.file), { module: m.module, user: m.user, reach: m.reach });
 		else if ("second" in m) this.#file(m.file).second = m.second;
 		else if ("resume" in m) this.#resumes(m.file, m.resume);
 		else if ("forget" in m) this.#files.delete(m.forget);
@@ -264,15 +272,15 @@ export class ProgsHost {
 
 	#file(n: number): File {
 		let f = this.#files.get(n);
-		if (!f) this.#files.set(n, (f = {}));
+		if (!f) this.#files.set(n, (f = { reach: 0 }));
 		return f;
 	}
 
 	/** File `n`'s second module, or one that another CPU has made meanwhile. The bytes that it is made of have served. */
-	#resumes(n: number, resume: WebAssembly.Module): void {
+	#resumes(n: number, resume: Tamed): void {
 		const f = this.#file(n);
 		f.resume ??= resume;
-		f.second = undefined;
+		f.second = f.job = undefined;
 		this.#made.delete(`second ${n}`);
 	}
 
@@ -334,15 +342,24 @@ export class ProgsHost {
 					return 0n;
 				}
 				this.#file(n).module = kept.module;
-				this.#make(`file ${n}`, { file: n, module: kept.module });
+				this.#make(`file ${n}`, { file: n, module: kept.module, user: false, reach: 0 });
 				this.#tell({ used: name });
 				return BigInt(kept.second);
 			},
-			wasm_prog_compile: (n: number, second: bigint): number => answer(() => {
+			wasm_prog_compile: (n: number, second: bigint, user: number): number => answer(() => {
+				const f = this.#file(n);
+				if (user) {
+					f.job ??= new Job(tame(this.#whole(n, ArrayBuffer), "__indirect_function_table", "__table_base32"));
+					const tamed = f.job.step();
+					if (!tamed) return EBUSY;
+					f.job = undefined;
+					Object.assign(f, tamed, { user: true });
+					return this.#make(`file ${n}`, { file: n, ...tamed, user: true });
+				}
 				const bytes = this.#whole(n, ArrayBuffer), module = compile(bytes), name = this.#names.get(n);
 				this.#names.delete(n);
-				this.#file(n).module = module;
-				this.#make(`file ${n}`, { file: n, module });
+				f.module = module;
+				this.#make(`file ${n}`, { file: n, module, user: false, reach: 0 });
 				if (name) this.#tell({ keep: name, content: bytes, from: Number(second) }, [bytes.buffer]);
 			}),
 			// (For all threads, each of which makes a module of it, unless another one's comes first.)
@@ -404,8 +421,8 @@ export class ProgsHost {
 				return this.#ready(id, Number(parts), have, count);
 			}),
 			wasm_prog_resume: (id: number, sp: bigint): number => {
-				let file: number | undefined;
-				return answer(() => void (file = this.#resume(this.#places.get(id)!, Number(sp)))) ? 0 : file ? -file : 1;
+				let ready = 0;
+				return answer(() => void (ready = this.#resume(this.#places.get(id)!, Number(sp)))) ? 0 : ready;
 			},
 			wasm_prog_why: (at: bigint, size: number): number => {
 				// (Browsers encode into no shared memory.)
@@ -466,16 +483,18 @@ export class ProgsHost {
 	 * Instances of the first `count` files of the process in memory `id`. The
 	 * kernel knows that the first `have` are there. Of the others the last
 	 * process may have had the same. All that an instance changes is its
-	 * part of the table.
+	 * part of the table; or a user has brought its file, and that could change
+	 * more: then this returns 1.
 	 */
 	#ready(id: number, parts: number, have: number, count: number): number {
+		let spoils = 0;
 		const place = this.#places.get(id)!, pieces = new BigUint64Array(this.#k.buffer, parts, Math.ceil(count / PIECE));
 		for (let i = have; i < count; i++) {
 			const at = (Number(pieces[Math.floor(i / PIECE)]) + (i % PIECE) * 16) >> 2;
 			const [file, memory, table, functions] = [0, 1, 2, 3].map((j) => this.#k[at + j]! >>> 0) as [number, number, number, number];
-			const old = place.shell?.parts[i];
+			const old = place.shell?.parts[i], modules = this.#files.get(file);
+			if (modules && modules.reach > functions) spoils = 1;
 			if (old?.file === file && old.memory === memory && old.table === table && old.functions === functions) continue;
-			const modules = this.#files.get(file);
 			if (!modules?.module) return EAGAIN; // on its way
 			if (!i) place.shell = undefined;
 			const s = (place.shell ??= this.#shell(id, place));
@@ -485,14 +504,13 @@ export class ProgsHost {
 				s.parts.length = i;
 				for (let j = table; j < end; j++) s.table.set(j, null);
 			}
-			const last = s.parts[i - 1], base = last ? last.base + last.places : 0, more = table + functions - s.table.length;
-			if (more > 0) s.table.grow(Math.max(more, s.table.length)); // (each time V8 copies it for every instance)
+			const last = s.parts[i - 1], base = last ? last.base + last.places : 0;
+			room(s.table, table + functions);
 			const imports = only({ ...s.common, __memory_base: constant("i64", BigInt(memory)), __table_base: constant("i64", BigInt(table)), __table_base32: constant("i32", table), __resume_base: constant("i32", base) });
 			const exports = new WebAssembly.Instance(modules.module, only({ env: imports, linux: only({ syscall: s.shim.syscall }) })).exports;
-			(exports["kw_prog:refuel"] as WebAssembly.Table).set(0, s.shim.poll);
-			s.parts.push({ file, memory, table, functions, modules, base, places: (exports["resume.places"] as WebAssembly.Global).value as number, imports, exports });
+			s.parts.push({ file, memory, table, functions, modules, base, places: places(exports, base), imports, exports: wire(exports, modules.user === true, s.shim) });
 		}
-		return 0;
+		return spoils;
 	}
 
 	#shell(id: number, { memory }: Place): Shell {
@@ -513,31 +531,37 @@ export class ProgsHost {
 	 * upper half is a place in the second modules' table, and its size. The
 	 * innermost is the last one: it has the first number of its file's first
 	 * place (it is in a system call) or of the second (in a poll). What is no
-	 * frame at all traps later, in the program. Returns the number of a file
-	 * whose second module is not here yet, if there is one.
+	 * frame at all traps later, in the program. Returns 1; or 2, if one of these
+	 * could change more than its part of the table (#ready()); or, if the second
+	 * module of file n is not here yet, -n.
 	 */
-	#resume({ memory, shell }: Place, sp: number): number | undefined {
+	#resume({ memory, shell }: Place, sp: number): number {
 		const s = shell!, view = new DataView(memory.buffer);
-		for (let at = sp; at + 8 <= view.byteLength; ) {
+		let spoils = false;
+		for (let at = sp, n = 0; at + 8 <= view.byteLength && n < FRAMES; n++) {
 			const number = view.getUint32(at, true), size = view.getUint32(at + 4, true), place = number >>> 16;
-			const part = s.parts.find((f) => place >= f.base && place < f.base + f.places);
+			const part = owner(s.parts, place);
 			if (!part) break;
 			if (!part.ready) {
 				const f = part.modules;
-				if (!f.second && !f.resume) return part.file;
-				part.ready = true;
 				if (!f.resume) {
-					const resume = compile(f.second!.slice());
+					if (!f.second) return -part.file;
+					const resume = f.user ? (f.job ??= new Job(tame(f.second.slice(), "__resume_table", "__resume_base"))).step() : { module: compile(f.second.slice()), reach: 0 };
+					if (!resume) return -part.file;
 					this.#resumes(part.file, resume);
 					this.#make(`resume ${part.file}`, { file: part.file, resume });
 				}
 				if (s.resumes.length < part.base + part.places) s.resumes.grow(part.base + part.places - s.resumes.length);
-				new WebAssembly.Instance(f.resume!, only({ env: part.imports, program: part.exports }));
+				const { exports } = new WebAssembly.Instance(f.resume!.module, only({ env: part.imports, program: part.exports }));
+				if (f.user) (exports[REFUEL_EXPORT] as WebAssembly.Table).set(0, s.shim.refuel);
+				part.ready = true;
 			}
+			if (part.modules.resume && part.modules.resume.reach > part.places) spoils = true;
 			if ((number & 65535) === 0 && place < part.base + 2) break;
 			if (size < 8) break;
 			at += size;
 		}
+		return spoils ? 2 : 1;
 	}
 
 	/**
@@ -674,6 +698,7 @@ async function run({ k, cpus, count, asleep, runs: r }) {
 			const id = Atomics.load(k, at + ${RUNNING >> 2});
 			if (!id) continue;
 			any = true;
+			Atomics.store(k, at + ${TICK >> 2}, 1);
 			if (Atomics.load(k, at + ${USER >> 2})) { const w = words.get(id); if (w) Atomics.or(w, 0, 1 << cpu); }
 		}
 		return any;
