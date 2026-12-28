@@ -609,7 +609,7 @@ export class Kernel {
 		});
 		this.prog = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_prog_ready")
 			? new ProgsHost({ cpu: 0, cpus: this.cpus, memory: () => this.memory, programsMiB: opts.programsMiB, programMiB: opts.programMiB, store: opts.programsStore, log: this.log })
-			: new ProgHost({ module: opts.module, memory: () => this.memory, programsMiB: opts.programsMiB, programMiB: opts.programMiB, log: this.log });
+			: new ProgHost({ memory: () => this.memory, programsMiB: opts.programsMiB, programMiB: opts.programMiB, log: this.log });
 		this.virtio = new VirtioHost({ memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VIRTIO), log: this.log });
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });
 		this.bluetooth = new BluetoothDevice({ enabled: opts.bluetooth, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_BT), send: opts.onBluetooth });
@@ -1586,7 +1586,7 @@ export class Kernel {
 		// kwemu asks for the JIT in kw_cpu_init, early in _start (and in
 		// kw_host_reset after a restore).
 		this.jit.attach(ex);
-		await this.prog.attach(ex);
+		this.prog.attach(ex);
 
 		// The kernel copies the initrd into memory it allocates (top-down);
 		// refuse to boot early if that cannot leave the kernel 32 MiB beside

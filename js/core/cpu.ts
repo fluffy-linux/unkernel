@@ -422,7 +422,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		return;
 	}
 	jit.attach(ex);
-	await progs?.attach(ex);
+	progs?.attach(ex);
 	retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as typeof retFromFork;
 	const entry = WebAssembly.promising(ex[entryName] as (idle: bigint) => unknown);
 	let idle = init.idle;

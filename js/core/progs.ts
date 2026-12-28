@@ -155,8 +155,9 @@ export class ProgsHost {
 	/** Where the C stack ended then. */
 	#sp = 0n;
 	#signal = SIGILL;
-	/** CPU 0's thread has it. */
+	/** CPU 0's thread has it, from the first memory on; and here is what it wants to know. */
 	#clock: ProgsClock | undefined;
+	#clockStart: ClockStart | undefined;
 	#keeper = own(progsMemoryWasm);
 	#shim = own(progsShimWasm);
 	#enter = new WebAssembly.Instance(own(progsEnterWasm)).exports;
@@ -171,7 +172,6 @@ export class ProgsHost {
 	constructor(opts: ProgsHostOptions) {
 		this.#opts = opts;
 		this.#cpu = opts.cpu;
-		if (!opts.cpu) this.#clock = new ProgsClock(opts.log);
 		void opts.store?.((name, module, second) => {
 			this.#kept.set(name, { module, second });
 			this.#make(`kept ${name}`, { kept: name, compiled: module, from: second });
@@ -186,13 +186,13 @@ export class ProgsHost {
 	}
 
 	/** Bind to the kernel's instance, before it starts. */
-	async attach(exports: WebAssembly.Exports): Promise<void> {
+	attach(exports: WebAssembly.Exports): void {
 		const { kw_prog_syscall, kw_prog_poll, kw_prog_cpus, kw_prog_clock } = exports;
 		this.#k = new Int32Array(this.#opts.memory().buffer);
 		this.#cpus = Number((kw_prog_cpus as WebAssembly.Global).value);
 		this.#kernel = { memory: this.#opts.memory(), kw_prog_syscall, kw_prog_poll, cpus: constant("i32", this.#cpus), cpu: constant("i32", this.#cpus + this.#cpu * CPU), me: constant("i32", (1 << this.#cpu) | 0), running: this.#running };
 		this.#fault = WebAssembly.promising(exports.kw_prog_fault as () => unknown) as () => Promise<unknown>;
-		await this.#clock?.start({ k: this.#k, cpus: this.#cpus >> 2, count: this.#opts.cpus ?? 1, asleep: Number((kw_prog_clock as WebAssembly.Global).value) >> 2 });
+		if (!this.#cpu) this.#clockStart = { k: this.#k, cpus: this.#cpus >> 2, count: this.#opts.cpus ?? 1, asleep: Number((kw_prog_clock as WebAssembly.Global).value) >> 2 };
 	}
 
 	/** For the thread of CPU `cpu`, which is about to be started: a way to each other one. */
@@ -297,8 +297,13 @@ export class ProgsHost {
 		const keeper = new WebAssembly.Instance(this.#keeper, { kernel: { memory: this.#opts.memory(), end: constant("i32", end) }, program: { memory } } as WebAssembly.Imports).exports;
 		this.#places.set(id, { memory, known, keeper });
 		KEEPER.forEach((name, i) => this.#entry(id, SHIM.length + i, keeper[name]));
-		this.#clock?.set(id, memory);
-		Atomics.or(this.#k, known >> 2, 1 << this.#cpu);
+		const has = () => void Atomics.or(this.#k, known >> 2, 1 << this.#cpu);
+		if (!this.#clockStart) return has();
+		// No program may run before the clock does (prog-clock.ts), and none does before this CPU, too, has said that it has its memory.
+		this.#clock ??= new ProgsClock(this.#clockStart, this.#opts.log);
+		this.#clock.set(id, memory);
+		if (this.#clock.runs) has();
+		else void this.#clock.begins.then(has);
 	}
 
 	imports(): Record<string, unknown> {
@@ -598,32 +603,26 @@ interface ClockStart { k: Int32Array; cpus: number; count: number; asleep: numbe
  */
 class ProgsClock {
 	#thread = thread(CLOCK);
-	#runs = new Int32Array(new SharedArrayBuffer(4));
-	#failed: Promise<never>;
+	#word = new Int32Array(new SharedArrayBuffer(4));
+	/** It runs; and when it begins to. */
+	runs = false;
+	readonly begins: Promise<void>;
 
-	constructor(log: (s: string) => void) {
+	constructor(m: ClockStart, log: (s: string) => void) {
 		const t = this.#thread;
-		this.#failed = new Promise((_, no) => {
+		this.begins = new Promise<void>((ok) => {
 			const failed = (e: { message?: string }) => {
-				const why = `the clock of WebAssembly programs failed: ${e.message ?? e}`;
-				log(`[host] ${why}`); // (nothing stops a program that computes, from now on)
-				no(new Error(why));
+				log(`[host] the clock of WebAssembly programs failed: ${e.message ?? e}`); // (a program that computes has its CPU for itself from now on)
+				ok();
 			};
 			if (t.on) t.on("error", failed);
 			else t.onerror = failed;
-		});
-		this.#failed.catch(() => {}); // (whoever waits for start() hears of it)
-	}
-
-	/**
-	 * No program may run before the clock does: a browser starts a thread only
-	 * while the event loop of this one runs, which a program that computes does
-	 * not let run, and nothing but the clock could stop it.
-	 */
-	async start(m: ClockStart): Promise<void> {
-		this.#thread.postMessage({ ...m, runs: this.#runs });
-		await Promise.race([this.#failed, Atomics.waitAsync(this.#runs, 0, 0).value]);
-		this.#thread.unref?.(); // from now on it does not keep Node alive
+			t.postMessage({ ...m, runs: this.#word });
+			void Promise.resolve(Atomics.waitAsync(this.#word, 0, 0).value).then(() => {
+				t.unref?.(); // from now on it does not keep Node alive
+				ok();
+			});
+		}).then(() => { this.runs = true; });
 	}
 
 	/** From now on program memory `id` is this one, or none. */
@@ -633,9 +632,9 @@ class ProgsClock {
 
 	/** (A memory lives as long as any thread has not collected its garbage, and this one makes none.) Until it has, there may be no addresses for a new memory. */
 	forget(): void {
-		Atomics.store(this.#runs, 0, 0);
+		Atomics.store(this.#word, 0, 0);
 		this.#thread.postMessage({});
-		Atomics.wait(this.#runs, 0, 0, 5000);
+		Atomics.wait(this.#word, 0, 0, 5000);
 	}
 
 	stop(): void {

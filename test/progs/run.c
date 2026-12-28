@@ -122,6 +122,7 @@ int main(int argc, char **argv)
 	if (mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL))
 		perror("run: read-only root");
 	/* A file that has just changed could do so again: the kernel keeps nothing of it. */
+	printf("run: waits\n");
 	sleep(3);
 	for (int i = 1; i < argc; i++)
 		run(i, argv[i]);

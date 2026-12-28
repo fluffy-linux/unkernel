@@ -117,8 +117,6 @@ interface Shell extends Code {
 }
 
 export interface ProgHostOptions {
-	/** The kernel's module: does it know such programs? */
-	module: WebAssembly.Module;
 	memory: () => WebAssembly.Memory;
 	/** KernelConfig.programsMiB and programMiB. */
 	programsMiB?: number;
@@ -209,10 +207,11 @@ export class ProgHost {
 	/** Where the C stack ended then. */
 	#sp = 0n;
 	#signal = SIGILL;
-	#clock: Clock | undefined;
 	#most: number;
-	#shim = own(progShimWasm);
-	#pages = own(progPagesWasm);
+	/** What programs need, made for the first one (#begin). */
+	#clock: Clock | undefined;
+	#shim!: WebAssembly.Module;
+	#pages!: WebAssembly.Module;
 	#enter = new WebAssembly.Instance(own(progEnterWasm)).exports;
 	/** Whose code runs (prog-shim.wat). */
 	#running = variable("i32");
@@ -225,14 +224,11 @@ export class ProgHost {
 	constructor(opts: ProgHostOptions) {
 		this.#opts = opts;
 		this.#most = most(opts.programMiB);
-		// Not a kernel for several processors.
-		if (WebAssembly.Module.exports(opts.module).some((e) => e.name === "kw_prog_fault")) this.#clock = new Clock(opts.log);
 	}
 
 	/** Bind to the kernel's instance, before it starts. */
-	async attach(exports: WebAssembly.Exports): Promise<void> {
-		if (!this.#clock) return;
-		await this.#clock.ready;
+	attach(exports: WebAssembly.Exports): void {
+		if (!exports.kw_prog_fault) return; // it knows no such programs
 		const { kw_prog_syscall, kw_prog_poll, kw_prog_registers } = exports;
 		this.#kernel = { kw_prog_syscall, kw_prog_poll, registers: constant("i32", Number((kw_prog_registers as WebAssembly.Global).value)), running: this.#running };
 		this.#fault = WebAssembly.promising(exports.kw_prog_fault as () => unknown) as () => Promise<unknown>;
@@ -427,8 +423,25 @@ export class ProgHost {
 		this.#clock!.forget();
 	}
 
+	/**
+	 * For the first program. Most machines never have one; and a page that isn't
+	 * isolated from others has no memory that threads share, which all this
+	 * needs. Until the clock runs, the kernel is told to ask again in a moment.
+	 */
+	#begin(): void {
+		if (!this.#clock) {
+			this.#clock = new Clock(this.#opts.log);
+			this.#shim = own(progShimWasm);
+			this.#pages = own(progPagesWasm);
+		}
+		const { runs } = this.#clock;
+		if (runs instanceof Error) throw runs;
+		if (!runs) throw new Refused("the clock starts", EBUSY);
+	}
+
 	/** A new process with a memory of zeros, whose first file will be `file`; returns its number. */
 	#new(pages: number, file: File): number {
+		this.#begin();
 		return this.#shell(pages, (s) => s.parts[0]?.file === file, (s) => {
 			s.cleaner.wipe(0, s.pages * PAGE);
 			this.#grow(s, pages);

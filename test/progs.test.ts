@@ -11,6 +11,7 @@
 import test, { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import threads, { type WorkerOptions } from "node:worker_threads";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -38,7 +39,7 @@ const PRELUDE = `
   (import "env" "__frame" (global $frame (mut i32)))
   (import "env" "__memory_base" (global $data i64))
   (import "env" "__table_base32" (global $table i32))
-  (table (export "kw_prog:refuel") 1 funcref)
+  (table $polls (export "kw_prog:refuel") 1 funcref)
   (global (export "resume.places") i32 (i32.const 2))
   (func $openat (param i64 i64 i64) (result i64)
     (call $syscall (i64.const 56) (local.get 0) (local.get 1) (local.get 2) (i64.const 0) (i64.const 0) (i64.const 0)))
@@ -139,26 +140,58 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		initrd = cpio([
 			["dev", 0o40755], ["dev/console", 0o20600, undefined, [5, 1]], ["home", 0o40755], ["mnt", 0o40755], ["proc", 0o40755], ["tmp", 0o41777],
 			["run", 0o100755, readFileSync(path.join(dir, "run"))], ...["thief", "forks"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
-			...["plugins", "limit", "past", "start"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
+			...["plugins", "limit", "past", "spin", "start"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
 			["late", 0o100755, program("late", dir, assemble("late.resume", dir)[0])],
 		]);
 	});
 	after(() => rmSync(dir, { recursive: true, force: true }));
 
-	/** What each line's program said (test/progs/run.c), and its status. */
-	async function run(lines: string[], { platform, ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform> } = {}): Promise<string[]> {
-		const vm = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, {
-			kernel, cpus, initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, ...opts,
-		});
+	/** What each line's program said (test/progs/run.c), and its status. `saved`: before the first one the machine is saved, and goes on as another. */
+	async function run(lines: string[], { platform, saved, ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform>; saved?: boolean } = {}): Promise<string[]> {
 		let text = "";
-		const decoder = new TextDecoder();
-		vm.onOutput((b) => { text += decoder.decode(b, { stream: true }); });
+		const start = async (o: Partial<CreateKernelOptions>) => {
+			const vm = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, ...o, ...opts });
+			const decoder = new TextDecoder();
+			vm.onOutput((b) => { text += decoder.decode(b, { stream: true }); });
+			return vm;
+		};
+		let vm = await start({ initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256 });
+		if (saved) {
+			for (const end = Date.now() + 60000; !text.includes("run: waits") && Date.now() < end; ) await sleep(20);
+			vm = await start({ restore: await vm.snapshot({ stop: true }) });
+		}
 		const end = await Promise.race([vm.exited, sleep(60000, undefined, { ref: false })]);
 		await vm.stop().catch(() => {});
 		text = text.replaceAll("\r", "");
 		assert.ok(end?.code === 0 && text.includes("run: done"), `the machine ended: ${JSON.stringify(end)}\n${text}`);
 		return lines.map((_, i) => new RegExp(`^run: ${i + 1}: (.*)$`, "m").exec(text)?.[1] ?? "nothing");
 	}
+
+	test("the clock starts with the first program, and no program runs before it does", async (t) => {
+		const { Worker } = threads, clocks: string[] = [];
+		t.after(() => { threads.Worker = Worker; });
+		threads.Worker = class extends Worker {
+			constructor(source: string | URL, opts?: WorkerOptions) {
+				super(source, opts);
+				if (opts?.eval) clocks.push(String(source));
+			}
+		};
+		assert.deepEqual(await run([]), []);
+		assert.equal(clocks.length, 0);
+		assert.deepEqual(await run(["0 /spin", "0 /plugins"]), [" (signal 14)", "its own function (0)"]);
+		assert.equal(clocks.length, 1);
+	});
+
+	test("a machine that was saved and restored runs programs, too", async () => {
+		assert.deepEqual(await run(["0 /plugins"], { saved: true }), ["its own function (0)"]);
+	});
+
+	test("without SharedArrayBuffer, as on a page that isn't isolated, the machine runs, but no such program", { skip: cpus > 1 && "several CPUs are threads that share the machine's memory" }, async (t) => {
+		const { SharedArrayBuffer } = globalThis;
+		t.after(() => { globalThis.SharedArrayBuffer = SharedArrayBuffer; });
+		Object.assign(globalThis, { SharedArrayBuffer: undefined });
+		assert.deepEqual(await run(["0 /plugins", "0 /plugins"]), [" (98)", " (98)"]);
+	});
 
 	test("a program's functions are its own, whoever had its memory before", async () => {
 		assert.deepEqual(await run(["0 /plugins", "0 /plugins", "1000 /plugins /tmp/thief", "0 /plugins"]),

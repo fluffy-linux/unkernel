@@ -85,32 +85,30 @@ export function thread(source: string): Thread {
 	return node ? new node.Worker(source, { eval: true }) : new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
 }
 
+/**
+ * No program may run before its clock does: a browser starts a thread only
+ * while the event loop of this one runs, which a program that computes does not
+ * let run, and nothing but the clock could stop it.
+ */
 export class Clock {
 	#ctl = new Int32Array(new SharedArrayBuffer(16));
 	#thread = thread(SOURCE);
-	/**
-	 * The clock runs. No program may before that: a browser starts a thread only
-	 * while the event loop of this one runs, which a program that computes does
-	 * not let run, and nothing but the clock could stop it.
-	 */
-	readonly ready: Promise<void>;
+	/** It does; or why it never will. */
+	runs: boolean | Error = false;
 
 	constructor(log: (s: string) => void) {
 		const t = this.#thread;
-		this.ready = new Promise((ok, no) => {
-			const failed = (e: { message?: string }) => {
-				const why = `the clock of WebAssembly programs failed: ${e.message ?? e}`;
-				log(`[host] ${why}`); // (nothing stops a program that computes, from now on)
-				no(new Error(why));
-			};
-			if (t.on) t.on("error", failed);
-			else t.onerror = failed;
-			void Promise.resolve(Atomics.waitAsync(this.#ctl, 3, 0).value).then(() => {
-				t.unref?.(); // from now on it does not keep Node alive
-				ok();
-			});
+		const failed = (e: { message?: string }) => {
+			const why = `the clock of WebAssembly programs failed: ${e.message ?? e}`;
+			log(`[host] ${why}`); // (if it ran already, nothing stops a program that computes, from now on)
+			this.runs ||= new Error(why);
+		};
+		if (t.on) t.on("error", failed);
+		else t.onerror = failed;
+		void Promise.resolve(Atomics.waitAsync(this.#ctl, 3, 0).value).then(() => {
+			t.unref?.(); // from now on it does not keep Node alive
+			this.runs ||= true;
 		});
-		this.ready.catch(() => {}); // (whoever waits for it hears of it)
 		this.#ctl[0] = 1;
 		t.postMessage({ ctl: this.#ctl });
 	}
