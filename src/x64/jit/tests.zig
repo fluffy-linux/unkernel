@@ -8056,3 +8056,57 @@ test "x64 jit: revalidation sees a change of any byte of a block, and of none ar
         }
     };
 }
+
+test "x64 jit: coalesced CALL, RET, PUSH imm and LEAVE match the reference including page-boundary faults" {
+    // main (0x10000): loop: call callee (+7); dec ecx; jnz loop (-9); int3
+    // callee (0x1000a): push rbp/ebp; mov rbp/ebp, rsp/esp; push 0x42; add eax, [rsp]; leave; ret
+    const code64 = [_]u8{
+        0xe8, 0x05, 0x00, 0x00, 0x00, // call 0x1000a
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf7, // jnz 0x10000
+        0xcc, // int3
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x6a, 0x42, // push 0x42
+        0x03, 0x04, 0x24, // add eax, [rsp]
+        0xc9, // leave
+        0xc3, // ret
+    };
+    const code32 = [_]u8{
+        0xe8, 0x05, 0x00, 0x00, 0x00, // call 0x1000a
+        0x49, // dec ecx
+        0x75, 0xf8, // jnz 0x10000
+        0x90, 0xcc, // nop; int3
+        0x55, // push ebp
+        0x89, 0xe5, // mov ebp, esp
+        0x6a, 0x42, // push 0x42
+        0x03, 0x04, 0x24, // add eax, [esp]
+        0xc9, // leave
+        0xc3, // ret
+    };
+    for ([_]bool{ false, true }) |compat| {
+        const code = if (compat) &code32 else &code64;
+        // Normal stack + boundary stacks where PUSH/CALL or LEAVE/RET straddles an unmapped page
+        const sps = [_]u64{ 0x20800, 0x20010, 0x20008, 0x20004, 0x20ff8, 0x20ffc };
+        for (sps) |sp| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(0x10000, code);
+                _ = m.mapPage(0x20000, PTE_R | PTE_W);
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RSP] = sp;
+                m.regs.gpr[state.RBP] = 0x20900;
+                m.regs.gpr[state.RCX] = 40;
+                m.regs.gpr[state.RAX] = 1;
+            }
+            const a = ms[0].run(4000);
+            const b = ms[1].runRef(4000);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+            if (sp == 0x20800 and jc.enabled) {
+                try t.expect(jitStats(&ms[0]).compiles != 0);
+                try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            }
+        }
+    }
+}
