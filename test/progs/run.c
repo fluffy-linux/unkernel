@@ -6,7 +6,8 @@
 // Lines that begin with "&" run beside the next one that doesn't, and are killed after that; with "&1" on CPU 1.
 // "ro DIR" and "rw DIR" change how the file system there is mounted. "wait N" waits N seconds, once
 // each program that runs beside it has written something, and leaves those alone. "die N" ends this
-// program itself, on CPU N, at which the kernel panics.
+// program itself, on CPU N, at which the kernel panics. As no init it executes the program that its
+// arguments name.
 //
 // All others run on CPU 0, one after the other, so that the memory of one is there for the next. The root
 // file system is made read-only first, as a distribution's packages are; /tmp stays writable, with
@@ -146,6 +147,11 @@ int main(int argc, char **argv)
 	cpu_set_t one;
 	DIR *home;
 
+	if (getpid() != 1) {
+		execv(argv[1], argv + 1);
+		perror(argv[1]);
+		return 98;
+	}
 	setvbuf(stdout, NULL, _IONBF, 0);
 	CPU_ZERO(&one);
 	CPU_SET(0, &one);

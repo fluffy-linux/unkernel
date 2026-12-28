@@ -2,7 +2,8 @@
 // Programs that are WebAssembly modules (the kernel's arch/wasm/kernel/prog.c; js/core/prog.ts and
 // progs.ts): what one of them leaves behind is not the next one's, and none can end the machine.
 // The programs are test/progs/*.wat, assembled here with Binaryen's wasm-as and put into files as the
-// kernel wants them (binfmt_wasm.c); test/progs/run.c, an aarch64 program that zig builds, starts them.
+// kernel wants them (binfmt_wasm.c); test/progs/run.c, an aarch64 program that zig builds (and an x86-64
+// one, if the kernel runs those too), starts them.
 //
 //   UNKERNEL_TEST_KERNEL=vendor/build/kernel/vmlinux32.wasm node --test test/progs.test.ts
 //   UNKERNEL_TEST_CPUS=N   the machine's CPUs, with an SMP kernel (vendor/build/kernel-smp's; default 1)
@@ -33,6 +34,8 @@ const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKER
 const cpus = Number(process.env.UNKERNEL_TEST_CPUS || 1);
 const wasmAs = process.env.WASM_AS ?? path.join(root, "vendor/toolchain/binaryen/bin/wasm-as");
 const noProgs = !readFileSync(kernel).includes("kw_prog_syscall") && `${kernel} runs no WebAssembly programs (CONFIG_BINFMT_WASM)`;
+/** The machines whose ELF files the kernel runs (x86-64's: CONFIG_WASM_X86). */
+const machines = readFileSync(kernel).includes("x86_user_mode_loop") ? ["aarch64", "x86_64"] : ["aarch64"];
 
 /** What each program imports, and its ways to the kernel. */
 const PRELUDE = `
@@ -141,12 +144,15 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	let initrd: Uint8Array;
 
 	before(() => {
-		const cc = spawnSync(process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", path.join(dir, "run"), path.join(root, "test/progs/run.c")], { encoding: "utf8" });
-		assert.equal(cc.status, 0, `building run: ${cc.error ?? cc.stderr}`);
+		for (const machine of machines) {
+			const cc = spawnSync(process.env.ZIG ?? "zig", ["cc", "-target", `${machine}-linux-musl`, "-mcpu=baseline", "-static", "-O2", "-s", "-o", path.join(dir, `run.${machine}`), path.join(root, "test/progs/run.c")], { encoding: "utf8" });
+			assert.equal(cc.status, 0, `building run: ${cc.error ?? cc.stderr}`);
+		}
 		initrd = cpio([
 			["dev", 0o40755], ["dev/console", 0o20600, undefined, [5, 1]], ["home", 0o40755], ["mnt", 0o40755], ["proc", 0o40755], ["tmp", 0o41777],
-			["run", 0o100755, readFileSync(path.join(dir, "run"))],
-			...["plugins", "limit", "past", "spin", "start", "grabs"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
+			["run", 0o100755, readFileSync(path.join(dir, "run.aarch64"))],
+			...machines.map((machine): [string, number, Uint8Array] => [`run.${machine}`, 0o100755, readFileSync(path.join(dir, `run.${machine}`))]),
+			...["execs", "plugins", "limit", "past", "spin", "start", "grabs"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
 			["late", 0o100755, program("late", dir, assemble("late.resume", dir)[0])],
 			...["thief", "forks", "plugins", "counts", "waits", "copies", "spin"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
 			["home/large", 0o100755, program("plugins", dir)], // run.c makes it so
@@ -209,6 +215,11 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		t.after(() => { globalThis.SharedArrayBuffer = SharedArrayBuffer; });
 		Object.assign(globalThis, { SharedArrayBuffer: undefined });
 		assert.deepEqual(await run(["0 /plugins", "0 /plugins"]), [" (98)", " (98)"]);
+	});
+
+	test("programs of every kind execute each other", async () => {
+		const elf = machines.map((machine) => `/run.${machine}`), chain = [...elf, "/execs", ...elf.toReversed(), "/execs", ...elf, "/plugins"].join(" ");
+		assert.deepEqual(await run([`0 ${chain}`, `1000 ${chain}`]), ["its own function (0)", "its own function (0)"]);
 	});
 
 	test("a program's functions are its own, whoever had its memory before", async () => {
