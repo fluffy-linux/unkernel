@@ -44,7 +44,7 @@ kernel/progs.c has the details.
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -80,12 +80,13 @@ config KW_PARK
+@@ -104,12 +104,13 @@ config KW_PARK
  # Programs in WebAssembly beside those in arm64 code.
  config BINFMT_WASM
  	bool "Programs that are WebAssembly modules"
@@ -89,7 +89,7 @@ diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
 --- a/arch/wasm/include/asm/processor.h
 +++ b/arch/wasm/include/asm/processor.h
-@@ -82,6 +82,12 @@ struct thread_struct {
+@@ -108,6 +108,12 @@ struct thread_struct {
  	 * (arch_stay_move_to(): exec, a wakeup on a busy CPU), 0 for none.
  	 */
  	int move_to;
@@ -102,7 +102,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
  	int (*restart_fn)(void *);
  	void *restart_arg;
  #endif
-@@ -89,6 +95,12 @@ struct thread_struct {
+@@ -115,6 +121,12 @@ struct thread_struct {
  
  #define INIT_THREAD { }
  
@@ -162,9 +162,9 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 --- a/arch/wasm/kernel/process.c
 +++ b/arch/wasm/kernel/process.c
-@@ -30,6 +30,25 @@
- #include <asm/progs.h>
- #include <asm/wasm.h>
+@@ -36,6 +36,25 @@
+ DECLARE_PER_CPU(int, kw_x64_stack_busy);	/* x86_cpu.c */
+ #endif
  
 +/* Parts of a WebAssembly program on the task's stack, and at rest (prog.c). */
 +static inline int kw_prog_depth(struct task_struct *p)
@@ -188,7 +188,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  #ifdef CONFIG_SMP
  /*
   * Moving tasks between CPUs. A task's wasm stack lives in the host thread
-@@ -40,7 +59,8 @@
+@@ -46,7 +65,8 @@ DECLARE_PER_CPU(int, kw_x64_stack_busy);	/* x86_cpu.c */
   * - a user task at the reschedule on its way to user mode
   *   (kw_exit_to_user_schedule(), called by exit_to_user_mode_loop() after
   *   a system call, a fault or an interrupt, the slice end among them): its
@@ -198,7 +198,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
   * - a kthread at a restart point (arch_kthread_restart_point()).
   *
   * There sched_stay_release() lets it go until it runs again. Switched in on
-@@ -245,6 +265,18 @@ static void kw_stay_schedule(int dest)
+@@ -256,6 +276,18 @@ static void kw_stay_schedule(int dest)
  {
  	struct task_struct *p = current;
  
@@ -217,7 +217,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	if (!sched_stay_release(dest)) {
  		schedule();
  		return;
-@@ -293,7 +325,26 @@ void kw_exit_to_user_move(void)
+@@ -304,7 +336,26 @@ void kw_exit_to_user_move(void)
  	struct task_struct *p = current;
  	int dest = p->thread.move_to - 1;
  
@@ -244,7 +244,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	if (dest >= 0) {
  		this_cpu_inc(kw_move_stats.hinted);
  		dest = single_task_running() ? -1 : kw_move_idle_cpu(p, dest);
-@@ -308,6 +359,40 @@ void kw_exit_to_user_move(void)
+@@ -319,6 +370,40 @@ void kw_exit_to_user_move(void)
  	kw_stay_schedule(dest);
  }
  
@@ -285,7 +285,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  /*
   * The scheduler would have moved @p, held, to @cpu (sched_exec(), a wakeup
   * on a busy CPU while @cpu was idle): let a user task try on its way to
-@@ -337,7 +422,9 @@ static void __noreturn kw_user_resume(struct task_struct *prev)
+@@ -348,7 +433,9 @@ static void __noreturn kw_user_resume(struct task_struct *prev)
  
  	sched_stay_switch_tail(prev);
  	local_irq_disable();
@@ -296,7 +296,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	user_mode_loop(regs);
  }
  
-@@ -485,6 +572,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -549,6 +636,7 @@ user_done:
  	p->thread.restart_fn = NULL;
  	p->thread.movable = 0;
  	p->thread.move_to = 0;
@@ -1593,7 +1593,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
  #include <asm/time.h>
  #include <asm/wasm.h>
  
-@@ -209,6 +210,7 @@ asmlinkage void __noreturn kw_secondary_start(void)
+@@ -212,6 +213,7 @@ asmlinkage void __noreturn kw_secondary_start(void)
  	notify_cpu_starting(cpu);
  	kw_timer_start_cpu();
  	set_cpu_online(cpu, true);
@@ -1612,7 +1612,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
  #include <asm/tlbflush.h>
  #include <asm/wasm.h>
  
-@@ -246,6 +247,7 @@ static DEFINE_PER_CPU(int, kw_tlb_stale);
+@@ -254,6 +255,7 @@ static DEFINE_PER_CPU(int, kw_tlb_stale);
   */
  void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
  {
@@ -1620,7 +1620,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
  	if (mm != &init_mm)
  		this_cpu_write(kw_tlb_lazy, 1);
  }
-@@ -281,6 +283,7 @@ void kw_yield_to_host(void)
+@@ -289,6 +291,7 @@ void kw_yield_to_host(void)
  void switch_mm(struct mm_struct *prev, struct mm_struct *next,
  	       struct task_struct *task)
  {

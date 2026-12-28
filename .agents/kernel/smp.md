@@ -510,13 +510,21 @@ barriers atomic (a64/isa.md, Exclusives).
 mechanisms are the same):
 
 - Each atomic RMW, cmpxchg or seq_cst store is a locked instruction in V8 on
-  x86-64, about 4.3 ns more than the plain op, and `atomic.fence`
-  (`smp_mb()`, `smp_rmb()`, `smp_wmb()`, `smp_mb__{before,after}_atomic()`,
-  `smp_mb__after_spinlock()`) about 8.9 ns. `smp_load_acquire()` and
-  `smp_store_release()` are wasm's own seq_cst load (a plain load on x86-64)
-  and store, and acquire and release RMWs take no fence (asm/barrier.h,
-  asm/atomic.h). A fork and its exit take about 4 locked ops per mapped page
-  (folio refcount and mapcount).
+  x86-64, about 4.3 ns more than the plain op. A barrier (`smp_mb()`,
+  `smp_rmb()`, `smp_wmb()`, `smp_mb__{before,after}_atomic()`,
+  `smp_mb__after_spinlock()`) is a seq_cst store and load of a word in the
+  running task's `thread_info`, so one locked instruction too: 3.6 ns
+  against 15.2 for `atomic.fence`, which V8 compiles to `mfence` (Ryzen 9
+  9950X3D, Node 24.22.1, 2026-12-26). On arm64 it is `stlr` and `ldar`,
+  as strong as `dmb ish` (why: asm/barrier.h; not measured there); neither
+  half, nor an RMW without LSE, is a full barrier alone. With it 3000
+  subshell forks took 425 ms on 2 CPUs and 434 on 4, against 474 and 481
+  with `atomic.fence`, and 1000 x `/bin/true` 286 and 333 against 339 and
+  389 (same host and date, medians of 12 alternating rounds).
+  `smp_load_acquire()` and `smp_store_release()` are wasm's own seq_cst
+  load (a plain load on x86-64) and store, and acquire and release RMWs
+  take no barrier (asm/barrier.h, asm/atomic.h). A fork and its exit take
+  about 4 locked ops per mapped page (folio refcount and mapcount).
 - A wakeup that has to wake a sleeping host thread costs about 12 µs more
   than one on the same CPU when the target is a secondary
   (`memory.atomic.wait32`) and 20 µs more for CPU 0 (its host's

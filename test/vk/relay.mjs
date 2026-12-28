@@ -32,7 +32,7 @@
 // the wasm changed since the last one, so the relay needs no restart while
 // they are being worked on. The browser: the Playwright Chromium (BIN or
 // $CHROME, default ~/.cache/ms-playwright/chromium-1234/...): dnf's
-// chromium-headless has no WebGPU adapter. Exit 2 when the page found no
+// chromium-headless has no WebGPU adapter without a GPU. Exit 2 when the page found no
 // WebGPU device within 60 s.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";

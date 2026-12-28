@@ -43,8 +43,15 @@
 //
 //   node test/vk/unkernel-check.mjs [--worker] [--skip h,a,b,c,w] [--tests DIR] [--no-push] [--kernel FILE] [--apps] [--snapshot] [--lose] [--cpus N] [--capture-shaders] [--disk FILE]
 //        [--relay FILE] [--wsizes WxH,...] [--wsecs S] [--device-re REGEX] [--cmd SHELL] [--out DIR] [--browser BIN] [--timeout S] [--no-build | --source]
-//        [--mem MIB] [--nogpu] [--profile N]
+//        [--mem MIB] [--nogpu] [--profile N] [--gpu-flags FLAGS]
 //
+// --gpu-flags FLAGS (or $KW_GPU_FLAGS) replaces the browser flags that pick
+// the WebGPU adapter and the canvases' GL backend, by default SwiftShader's
+// ("--enable-features=Vulkan,WebGPU --use-vulkan=swiftshader
+// --use-webgpu-adapter=swiftshader --ignore-gpu-blocklist
+// --use-angle=swiftshader --enable-unsafe-swiftshader"); on a host with a
+// GPU, "--enable-features=Vulkan,WebGPU --use-angle=vulkan
+// --ignore-gpu-blocklist" runs the renderer on it.
 // --lose adds step l: the renderer's WebGPU device destroyed (vm.vk.device)
 // while vkcube runs: vkcube must end, vm.vk.status must say lost, and
 // vk-compute and vulkaninfo must work again on a new device and renderer.
@@ -99,10 +106,11 @@ const has = (name) => args.includes(name);
 const timeout = Number(opt("--timeout", "1800")) * 1000;
 const browser = opt("--browser", process.env.CHROME || join(homedir(), ".cache/ms-playwright/chromium-1234/chrome-linux64/chrome"));
 process.removeAllListeners("warning"); // stripTypeScriptTypes is experimental
-const WEBGPU_FLAGS = ["--headless", "--no-sandbox", "--disable-gpu-sandbox", "--enable-unsafe-webgpu",
-	"--enable-features=Vulkan,WebGPU", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader", "--ignore-gpu-blocklist", "--disable-dev-shm-usage",
-	// a GL backend for WebGPU canvases (external present's pictures; without it Chrome destroys the device: vk.ts probeCanvas)
-	"--use-angle=swiftshader", "--enable-unsafe-swiftshader"];
+// The adapter and the canvases' GL backend (--gpu-flags): SwiftShader by default. External
+// present's pictures need a GL backend for WebGPU canvases (without it Chrome destroys the
+// device: vk.ts probeCanvas).
+const gpuFlags = (opt("--gpu-flags", process.env.KW_GPU_FLAGS) ?? "--enable-features=Vulkan,WebGPU --use-vulkan=swiftshader --use-webgpu-adapter=swiftshader --ignore-gpu-blocklist --use-angle=swiftshader --enable-unsafe-swiftshader").split(" ").filter(Boolean);
+const WEBGPU_FLAGS = ["--headless", "--no-sandbox", "--disable-gpu-sandbox", "--enable-unsafe-webgpu", "--disable-dev-shm-usage", ...gpuFlags];
 const out = resolve(opt("--out", "") || mkdtempSync("/tmp/kwvk."));
 mkdirSync(out, { recursive: true });
 const apps = has("--apps");

@@ -66,6 +66,12 @@ but SVC, UDF and unallocated space) are handed back without a call.
   into slot 32 first (compiled code writes pc there at every exit, and
   ops read that slot as XZR). No further self-loop pass runs in `runOps`
   then (`cap = 0`): the next pass enters compiled code again.
+- SP alignment (a64/tier.md, Blocks): compiled code runs only while SP is
+  a multiple of 16, so it has no test at accesses or entries. `run` does
+  not enter it otherwise; a `mov_sp` that would misalign SP is handed back,
+  and so is the `goto` after any other instruction that did (`Op.a` = 1).
+  Such a `goto` is never op 64, which would read as `jc.code_done`
+  (`decode`).
 - Compiled code polls (`emit.zig` `poll`) at every self-loop back edge and
   checked member entry: `*irqp` (`i32.atomic.load` on shared memory) and,
   where several CPUs exist (`tier.multi_cpu`: atomics builds and the unit
@@ -78,18 +84,19 @@ but SVC, UDF and unallocated space) are handed back without a call.
 
 ## Register file and locals (`common.zig`)
 
-i64 locals: 0..3 the parameters (x, cpu, irqp, jl), 4..7 the core's (next
-pc, result code, data address, TLB entry), 8..11 region state, 12 NZCV,
-13..20 `l_t` (scratch of one op, any family), 21..24 `l_alu`, 25..28
-`l_hoist` (mem.zig's hoisted host addresses), 29..30 `l_br`, 31..36
-`l_mem` (`l_host` and 5 cached host bases; each family's own), 37..68
-X0..X30 and SP (slot
-s: 37 + s), 69 TPIDR_EL0, 70 `l_vtmp`, 71..78 `l_u` (vec.zig scratch).
-Without SIMD the V halves follow as i64 (79..142, slot 36 + j: 79 + j);
-with SIMD a v128 group (79..110 V0..V31, 111..118 `l_q`, 119..121 `l_fpk`, 122..143 `l_seg`: FP
-check segments) and an i32 group
-(144..159 `l_w`), then a second i64 group (160..168 `l_iv`: a self-loop's
-page windows, Memory; 169..174 `l_segx`: FP check segments). A module declares locals only up to the highest index
+Parameters: 0..3 i64 (x, cpu, irqp, jl). Locals: 4..5 i32 (`l_x32`,
+`l_e32`: wrapped `x` and data-TLB / transfer-cache offset on memory32),
+then i64: 6..9 the core's (next pc, result code, data address, TLB entry),
+10..13 region state, 14 NZCV, 15..22 `l_t` (scratch of one op, any family),
+23..26 `l_alu`, 27..30 `l_hoist` (mem.zig's hoisted host addresses), 31..32
+`l_br`, 33..38 `l_mem` (`l_host` and 5 cached host bases; each family's
+own), 39..70 X0..X30 and SP (slot s: 39 + s), 71 TPIDR_EL0, 72 `l_vtmp`,
+73..80 `l_u` (vec.zig scratch). Without SIMD the V halves follow as i64
+(81..144, slot 36 + j: 81 + j); with SIMD a v128 group (81..112 V0..V31,
+113..120 `l_q`, 121..123 `l_fpk`, 124..145 `l_seg`: FP check segments) and
+an i32 group (146..161 `l_w`), then a second i64 group (162..170 `l_iv`: a
+self-loop's page windows, Memory; 171..176 `l_segx`: FP check segments). A
+module declares locals only up to the highest index
 its code uses (each group's count is a padded LEB patched after the body;
 a group needed after another makes that one full), which is why the rare
 ones are last.
@@ -291,7 +298,9 @@ cores, 5 rounds: kbench `interp` -6%, `int` and `cb-int` -5%, `axpy`
 From 2 GiB on the check adds the `cpu` instead: V8 moves such an offset
 into a register of its own, which measured slower than the add (a 3 GiB
 guest, where CPU 0's `kw_cpu` lies above 2 GiB: `cb-nbody` +6%, `chol`
-+3%).
++3%). On a memory32 kernel most accesses at a fixed offset in `kw_cpu`
+do the same (`Emit.cpuAddr`: `i32.const 0` and the absolute address as
+the offset immediate, or `cpu` and the offset from 2 GiB on).
 
 - Handed back before anything is written: every data-TLB miss (unmapped,
   no permission, not in the TLB yet, a straddle, one that wraps past

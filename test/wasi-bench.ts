@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// What one request of a guest WASI program costs: the Linux module's calls
-// beside the nearest WASI ones (test/wasi/bench.c says which), on Alpine.
+// What one request of a guest WASI program costs: the process and the Linux
+// module's calls beside the nearest WASI ones (test/wasi/bench.c says which), on Alpine.
 //
 //   node test/wasi-bench.ts [--cpus 1,2] [--paths shared,messages] [--boots 5]
 //                           [--runs 2] [--rounds 20] [--only NAME,...]

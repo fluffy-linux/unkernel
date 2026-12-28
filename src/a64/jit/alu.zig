@@ -826,8 +826,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .add_i => {
             cm.get(e, o.b);
-            e.k64(o.imm);
-            e.op(W.i64_add);
+            if (o.imm != 0) {
+                e.k64(o.imm);
+                e.op(W.i64_add);
+            }
             if (o.d != 0) {
                 e.k64(ones >> @intCast(o.d));
                 e.op(W.i64_and);

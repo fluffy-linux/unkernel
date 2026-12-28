@@ -33,8 +33,8 @@ kernel never decodes an MRS.
   ID_AA64DFR0_EL1 = 6, ID_AA64MMFR0_EL1 =
   0x00000111ff000000, ID_AA64ISAR0_EL1 and ID_AA64ISAR1_EL1 (JSCVT, LRCPC) from the enabled features (below),
   every other register 0 (no RDM, PAuth, SB, LSE2, ...; AArch32 registers
-  read 0). CRm = 1 and the rest of CRm = 0 are ILLEGAL (Linux sends
-  SIGILL).
+  read 0). CRm = 1, CRm = 8..15 and the rest of CRm = 0 are ILLEGAL
+  (Linux sends SIGILL).
 - **ILLEGAL**: DAIF (SCTLR_EL1.UMA = 0), CNTPCT_EL0 and the timer
   registers, CNTVCTSS_EL0, RNDR/RNDRRS, PMU, debug (op0 = 2), SSBS, DIT,
   TCO, TPIDR2_EL0, every EL1 register.

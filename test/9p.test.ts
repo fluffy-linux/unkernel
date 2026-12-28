@@ -11,7 +11,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { P9FrameAssembler, serve9p } from "../js/core/9p.ts";
-import { FsError, type Fs, type FsAttr, type FsFile } from "../js/core/fs.ts";
+import { FsError, type Fs, type FsAttr, type FsFile, type FsOpenFlags } from "../js/core/fs.ts";
 import { MemoryFs, type MemoryFsChange } from "../js/core/memfs.ts";
 import { hostMode, nodeFs } from "../js/node/nodefs.ts";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -266,7 +266,7 @@ function filesOnly(file: (path: string) => FsFile | Promise<FsFile>, extra: Part
 }
 
 const errno = (n: number) => (e: unknown) => e instanceof P9ClientError && e.errno === n;
-const O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_EXCL = 0o200, O_TRUNC = 0o1000;
+const O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_EXCL = 0o200, O_TRUNC = 0o1000, O_APPEND = 0o2000;
 
 // --- Tests ---------------------------------------------------------------------
 
@@ -1204,6 +1204,40 @@ test("snapshot of an export: the session and its connection are saved when quiet
 	}
 	assert.equal(total, 300 * 1024);
 	assert.equal(g.resets, 0, "the connection was never reset");
+	srv1.close();
+	srv2.close();
+});
+
+test("create() is told of O_APPEND as open() is, and a restore reopens the file it created for appending", async () => {
+	const calls: [string, string, boolean | undefined][] = [];
+	class Recorder extends MemoryFs {
+		override open(path: string, flags: FsOpenFlags): FsFile {
+			calls.push(["open", path, flags.append]);
+			return super.open(path, flags);
+		}
+		override create(path: string, mode: number, flags?: { append: boolean }): FsFile {
+			calls.push(["create", path, flags?.append]);
+			return super.create(path, mode);
+		}
+	}
+	const fs = new Recorder();
+	const g = new GuestVsock(4000);
+	const host1 = hostFor(g);
+	const srv1 = serve9p(host1);
+	const exp = srv1.add(fs);
+	await g.connect();
+	const c = new Client(g);
+	await c.mount(exp.name);
+	const log = (await c.walk(0, [])).fid, plain = (await c.walk(0, [])).fid;
+	await c.lcreate(log, "log", O_WRONLY | O_APPEND);
+	await c.lcreate(plain, "plain", O_WRONLY);
+	assert.deepEqual(calls.splice(0), [["create", "/log", true], ["create", "/plain", false]]);
+	await tick(5);
+	const saved = JSON.parse(JSON.stringify(srv1.saveExport(exp)));
+	const host2 = hostFor(g);
+	const srv2 = serve9p(host2);
+	await srv2.restoreExport(fs, {}, saved, host2.adopt(saved.conn));
+	assert.deepEqual(calls.sort(), [["open", "/log", true], ["open", "/plain", false]]);
 	srv1.close();
 	srv2.close();
 });

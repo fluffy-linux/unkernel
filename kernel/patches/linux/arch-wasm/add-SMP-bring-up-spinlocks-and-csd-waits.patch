@@ -30,9 +30,9 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/smp.h      |  73 +++++++
  arch/wasm/include/asm/spinlock.h | 102 ++++++++++
- arch/wasm/kernel/smp.c           | 314 +++++++++++++++++++++++++++++++
+ arch/wasm/kernel/smp.c           | 317 +++++++++++++++++++++++++++++++
  arch/wasm/kernel/wait.c          | 272 ++++++++++++++++++++++++++
- 4 files changed, 761 insertions(+)
+ 4 files changed, 764 insertions(+)
  create mode 100644 arch/wasm/include/asm/smp.h
  create mode 100644 arch/wasm/include/asm/spinlock.h
  create mode 100644 arch/wasm/kernel/smp.c
@@ -227,7 +227,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/smp.c
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,317 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SMP: one instance of the kernel module per CPU, each in its own host
@@ -261,6 +261,9 @@ new file mode 100644
 +#include <asm/park.h>
 +#include <asm/time.h>
 +#include <asm/wasm.h>
++
++/* asm/barrier.h comes before struct thread_info. */
++static_assert(offsetof(struct thread_info, mb) == KW_THREAD_INFO_MB);
 +
 +static DECLARE_COMPLETION(cpu_running);
 +

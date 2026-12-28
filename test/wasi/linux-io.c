@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The Linux module's messages with descriptors, epoll, eventfd, timerfd,
-// file locks and other users' processes (unkernel-linux.h), from a WASI
-// program: one check per mode (argv[1]), run and judged by
-// test/wasi-binfmt.ts, as linux.c.
+// The Linux module's messages with descriptors, epoll, eventfd, timerfd and
+// file locks (unkernel-linux.h), from a WASI program: one check per mode
+// (argv[1]), run and judged by test/wasi-binfmt.ts, as linux.c.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -12,16 +11,17 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "posix-proc.h"
 #include "unkernel-linux.h"
 
 // arm64 system call numbers.
 enum {
-	NR_eventfd2 = 19, NR_epoll_create1 = 20, NR_epoll_ctl = 21, NR_epoll_pwait = 22, NR_fcntl = 25, NR_flock = 32, NR_close = 57, NR_pipe2 = 59,
+	NR_eventfd2 = 19, NR_epoll_create1 = 20, NR_epoll_ctl = 21, NR_epoll_pwait = 22, NR_fcntl = 25, NR_flock = 32, NR_close = 57, NR_pipe2 = 59, NR_ppoll = 73,
 	NR_timerfd_create = 85, NR_timerfd_settime = 86, NR_timerfd_gettime = 87, NR_kill = 129, NR_getpid = 172, NR_getuid = 174, NR_socket = 198,
 	NR_socketpair = 199, NR_bind = 200, NR_listen = 201, NR_connect = 203, NR_getsockname = 204, NR_setsockopt = 208, NR_sendmsg = 211, NR_recvmsg = 212, NR_accept4 = 242, NR_wait4 = 260,
 };
 // arm64 Linux errnos, flags and signals (wasi-libc's differ).
-enum { L_EPERM = 1, L_ENOENT = 2, L_EINTR = 4, L_EBADF = 9, L_EAGAIN = 11, L_EACCES = 13, L_EFAULT = 14, L_EEXIST = 17, L_EINVAL = 22, L_ENOBUFS = 105 };
+enum { L_ENOENT = 2, L_EINTR = 4, L_E2BIG = 7, L_EBADF = 9, L_EAGAIN = 11, L_EFAULT = 14, L_EEXIST = 17, L_EINVAL = 22, L_ENOSYS = 38, L_EMSGSIZE = 90, L_ENOBUFS = 105 };
 enum { L_SIGUSR1 = 10 };
 #define L_CLOEXEC 02000000
 #define L_NONBLOCK 04000
@@ -56,6 +56,11 @@ static int64_t now_ms(void)
 static void sys_close(int fd) { want("close", ul_call(NR_close, ul_imm(fd)), 0); }
 static void pair(int type, int p[2]) { want("socketpair", ul_call(NR_socketpair, ul_imm(AF_UNIX_), ul_imm(type | L_CLOEXEC), ul_imm(0), ul_out(p, 8)), 0); }
 
+/* sendmsg() of `data` with `n` bytes of control. */
+static int64_t send_raw(int fd, const char *data, void *control, uint32_t n, int flags)
+{
+	return ul_sendmsg(fd, &(struct ul_msghdr){ .iov = &(struct ul_iovec){ (void *)data, strlen(data) }, .iovlen = 1, .control = control, .controllen = n }, flags);
+}
 /* sendmsg() of `data` with one control message (none: type 0). */
 static int64_t send_with(int fd, const char *data, int level, int type, const void *c, uint32_t n, int flags)
 {
@@ -64,16 +69,16 @@ static int64_t send_with(int fd, const char *data, int level, int type, const vo
 
 	memcpy(ctl, &h, sizeof(h));
 	memcpy(ctl + sizeof(h), c, n);
-	return ul_call(NR_sendmsg, ul_imm(fd), ul_imm(0), ul_in(data, strlen(data)), type ? ul_in(ctl, UL_CMSG_SPACE(n)) : ul_imm(0), ul_imm(flags));
+	return send_raw(fd, data, type ? ctl : 0, type ? UL_CMSG_SPACE(n) : 0, flags);
 }
-static struct ul_msg msg;
+static struct ul_msghdr msg;
 static _Alignas(8) uint8_t control[8192];
 /* recvmsg() into buf (its string) and control. */
 static int64_t recv_with(int fd, char *buf, uint32_t size, uint32_t cn, int flags)
 {
-	memset(&msg, 0xff, sizeof(msg));
+	msg = (struct ul_msghdr){ .iov = &(struct ul_iovec){ buf, size - 1 }, .iovlen = 1, .control = cn ? control : 0, .controllen = cn, .flags = ~0u };
 	memset(control, 0xee, sizeof(control));
-	int64_t n = ul_call(NR_recvmsg, ul_imm(fd), ul_imm(0), ul_out(buf, size - 1), cn ? ul_out(control, cn) : ul_imm(0), ul_out(&msg, 12), ul_imm(flags));
+	int64_t n = ul_recvmsg(fd, &msg, flags);
 	buf[n > 0 ? (n < size ? n : size - 1) : 0] = 0;
 	return n;
 }
@@ -151,13 +156,21 @@ static int do_msg(void)
 	want("IP_PKTINFO", ul_call(NR_setsockopt, ul_imm(u), ul_imm(0), ul_imm(8), ul_in(&one, 4), ul_imm(4)), 0);
 	want("SO_TIMESTAMP", ul_call(NR_setsockopt, ul_imm(u), ul_imm(SOL_SOCKET_), ul_imm(29), ul_in(&one, 4), ul_imm(4)), 0);
 	struct { struct ul_cmsg h; int32_t ifindex; uint8_t src[4], dst[4], pad[4]; } info = { { 28, 0, 8 }, 0, { 127, 0, 0, 1 }, { 0 }, { 0 } };
-	want("sendmsg to a name with IP_PKTINFO", ul_call(NR_sendmsg, ul_imm(u), ul_in(&a, 16), ul_in("datagram", 8), ul_in(&info, 32), ul_imm(0)), 8);
+	want("sendmsg to a name with IP_PKTINFO", ul_sendmsg(u, &(struct ul_msghdr){ &a, 16, (struct ul_iovec[]){ { "data", 4 }, { 0, 0 }, { "gram", 4 } }, 3, &info, 32 }, 0), 8);
 	memset(buf, '#', sizeof(buf));
-	want("MSG_TRUNC: its whole length", ul_call(NR_recvmsg, ul_imm(u), ul_out(&from, 16), ul_out(buf, 4), ul_out(control, 256), ul_out(&msg, 12), ul_imm(L_TRUNC)), 8);
+	msg = (struct ul_msghdr){ &from, 16, &(struct ul_iovec){ buf, 4 }, 1, control, 256 };
+	want("MSG_TRUNC: its whole length", ul_recvmsg(u, &msg, L_TRUNC), 8);
 	want("cut to the buffer", memcmp(buf, "data#", 5), 0);
 	want("msg_name", msg.namelen == 16 && from.port == a.port && !memcmp(from.addr, a.addr, 4), 1);
 	want("a timestamp is left out, and said so", (msg.flags & (L_CTRUNC | L_TRUNC)) == (L_CTRUNC | L_TRUNC), 1);
 	want("IP_PKTINFO alone", msg.controllen == 32 && head().len == 28 && head().level == 0 && head().type == 8 && control[16 + 8] == 127, 1);
+	// A name longer than its buffer: cut to it, with its whole length.
+	want("send to a name", ul_sendmsg(u, &(struct ul_msghdr){ .name = &a, .namelen = 16, .iov = &(struct ul_iovec){ "n", 1 }, .iovlen = 1 }, 0), 1);
+	memset(&from, '#', sizeof(from));
+	msg = (struct ul_msghdr){ .name = &from, .namelen = 4, .iov = &(struct ul_iovec){ buf, 4 }, .iovlen = 1 };
+	want("receive with room for some of it", ul_recvmsg(u, &msg, 0), 1);
+	want("its length", msg.namelen, 16);
+	want("cut", from.port == a.port && from.addr[0] == '#', 1);
 	sys_close(u);
 
 	// TCP: MSG_TRUNC drops bytes and writes none; urgent data is not waited for.
@@ -171,7 +184,7 @@ static int do_msg(void)
 	want("no urgent data", recv_with(c, buf, sizeof(buf), 0, 1 /* MSG_OOB */), -L_EINVAL);
 	want("send", send_with(t, "dropkept", 0, 0, 0, 0, 0), 8);
 	memset(buf, '#', sizeof(buf));
-	want("drop four", ul_call(NR_recvmsg, ul_imm(c), ul_imm(0), ul_out(buf, 4), ul_imm(0), ul_out(&msg, 12), ul_imm(L_TRUNC)), 4);
+	want("drop four", ul_recvmsg(c, &(struct ul_msghdr){ .iov = &(struct ul_iovec){ buf, 4 }, .iovlen = 1 }, L_TRUNC), 4);
 	want("the buffer is not touched", memcmp(buf, "#####", 5), 0);
 	want("the rest", recv_with(c, buf, sizeof(buf), 0, 0) == 4 && !strcmp(buf, "kept"), 1);
 	sys_close(c);
@@ -194,24 +207,61 @@ static int do_msg(void)
 	for (int i = 0; i < 254; i++)
 		many[i] = p[0];
 	want("254 descriptors", send_with(s[0], "z", SOL_SOCKET_, SCM_RIGHTS_, many, sizeof(many), 0), -L_EINVAL);
-	want("too much control", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(control, 4097), ul_imm(0)), -L_ENOBUFS);
+	want("too much control", send_raw(s[0], "z", control, 4097, 0), -L_ENOBUFS);
 	struct ul_cmsg bad[2] = { { 40, 1, 1 }, { 0, 0, 0 } };
-	want("a length beyond its end", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(bad, 32), ul_imm(0)), -L_EINVAL);
+	want("a length beyond its end", send_raw(s[0], "z", bad, 32, 0), -L_EINVAL);
 	bad[0].len = ~0ull;
-	want("a length that wraps", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(bad, 32), ul_imm(0)), -L_EINVAL);
+	want("a length that wraps", send_raw(s[0], "z", bad, 32, 0), -L_EINVAL);
 	bad[0].len = 8;
-	want("a length below the header's", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(bad, 32), ul_imm(0)), -L_EINVAL);
-	want("a header cut short", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0), ul_in("z", 1), ul_in(bad, 12), ul_imm(0)), -L_EINVAL);
+	want("a length below the header's", send_raw(s[0], "z", bad, 32, 0), -L_EINVAL);
+	want("a header cut short", send_raw(s[0], "z", bad, 12, 0), -L_EINVAL);
 	want("MSG_ZEROCOPY, ignored as without SO_ZEROCOPY", send_with(s[0], "z", 0, 0, 0, 0, L_ZEROCOPY), 1);
 	want("its data", recv_with(s[1], buf, sizeof(buf), 0, 0) == 1 && buf[0] == 'z', 1);
 	want("the error queue is not waited for", recv_with(s[1], buf, sizeof(buf), 0, 0x2000), -L_EAGAIN);
-	want("no msg to fill in", ul_call(NR_recvmsg, ul_imm(s[1]), ul_imm(0), ul_out(buf, 4), ul_imm(0), ul_imm(0), ul_imm(L_DONTWAIT)), -L_EFAULT);
-	want("a real msghdr's address", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0x10000), ul_imm(0)), -L_EINVAL);
+	// The msghdr and its iovecs: pieces in order, none, and what is not in memory, refused before a message is taken.
+	char p1[4] = "###", p2[4] = "###", p3[4] = "###";
+	struct ul_iovec out[] = { { "ab", 2 }, { "", 0 }, { "cdef", 4 } }, in[] = { { p1, 1 }, { 0, 0 }, { p2, 3 }, { p3, 3 } };
+	want("send three pieces", ul_sendmsg(s[0], &(struct ul_msghdr){ .iov = out, .iovlen = 3 }, 0), 6);
+	msg = (struct ul_msghdr){ .namelen = 77, .iov = in, .iovlen = 4 };
+	in[3].base = (void *)0xfffffff0;
+	want("receive into an address outside", ul_recvmsg(s[1], &msg, L_DONTWAIT), -L_EFAULT);
+	in[3].base = 0;
+	want("... into NULL", ul_recvmsg(s[1], &msg, L_DONTWAIT), -L_EFAULT);
+	in[3].base = p3;
+	want("receive into four", ul_recvmsg(s[1], &msg, L_DONTWAIT), 6);
+	want("spread", !memcmp(p1, "a##", 4) && !memcmp(p2, "bcd", 4) && !memcmp(p3, "ef#", 4), 1);
+	want("namelen is left without a name", msg.namelen, 77);
+	want("send no pieces", ul_sendmsg(s[0], &(struct ul_msghdr){ 0 }, 0), 0);
+	want("receive the empty datagram", recv_with(s[1], buf, sizeof(buf), 0, L_DONTWAIT), 0);
+	static struct ul_iovec lots[1025];
+	for (int i = 0; i < 1025; i++)
+		lots[i] = (struct ul_iovec){ "i", i < 1024 };
+	want("1025 pieces", ul_sendmsg(s[0], &(struct ul_msghdr){ .iov = lots, .iovlen = 1025 }, 0), -L_EMSGSIZE);
+	want("1024 pieces", ul_sendmsg(s[0], &(struct ul_msghdr){ .iov = lots, .iovlen = 1024 }, 0), 1024);
+	want("receive some of them", recv_with(s[1], buf, 5, 0, L_DONTWAIT) == 4 && !strcmp(buf, "iiii") && (msg.flags & L_TRUNC), 1);
+	static char big[1 << 20];
+	want("more than 1 MiB", ul_sendmsg(s[0], &(struct ul_msghdr){ .iov = (struct ul_iovec[]){ { big, sizeof(big) }, { "x", 1 } }, .iovlen = 2 }, 0), -L_E2BIG);
+	want("pieces at NULL", ul_sendmsg(s[0], &(struct ul_msghdr){ .iovlen = 1 }, 0), -L_EFAULT);
+	want("control at NULL", ul_sendmsg(s[0], &(struct ul_msghdr){ .controllen = 16 }, 0), -L_EFAULT);
+	want("a negative namelen", ul_sendmsg(s[0], &(struct ul_msghdr){ .name = buf, .namelen = ~0u }, 0), -L_EINVAL);
+	want("no msghdr", ul_sendmsg(s[0], 0, 0) == -L_EFAULT && ul_recvmsg(s[1], 0, 0) == -L_EFAULT, 1);
+	want("sendmsg as a system call", ul_call(NR_sendmsg, ul_imm(s[0]), ul_imm(0x10000), ul_imm(0)), -L_ENOSYS);
+	want("recvmsg as a system call", ul_call(NR_recvmsg, ul_imm(s[1]), ul_imm(0x10000), ul_imm(0)), -L_ENOSYS);
+	want("nothing is left", recv_with(s[1], buf, sizeof(buf), 0, L_DONTWAIT), -L_EAGAIN);
 	want("not a socket", send_with(p[1], "z", 0, 0, 0, 0, 0), -88 /* ENOTSOCK */);
 	return done("msg");
 }
 
-static struct ul_spawn self(const char *const *argv) { return (struct ul_spawn){ .path = argv[0], .argv = argv }; }
+/* argv[0] (a path) with `fd` at `at`; its pid. */
+static int start(const char *const *argv, int fd, int at)
+{
+	struct pp_action act = { .op = PP_DUP2, .fd = (uint32_t)at, .arg = (uint32_t)fd };
+	int32_t pid = -1;
+
+	fflush(stdout);
+	want("spawn", pp_spawn(&(struct pp_spawn){ .path = argv[0], .argv = argv, .actions = &act, .n_actions = 1 }, &pid), 0);
+	return pid;
+}
 static int reap(int pid)
 {
 	int status = -1;
@@ -225,12 +275,7 @@ static int do_pass(const char *me)
 {
 	int s[2];
 	pair(STREAM, s);
-	struct ul_action act = { .op = UL_DUP2, .fd = 5, .arg = (uint32_t)s[1] };
-	struct ul_spawn sp = self((const char *[]){ me, "take", 0 });
-	sp.actions = &act;
-	sp.n_actions = 1;
-	fflush(stdout);
-	int pid = ul_spawn(&sp), f = open("/etc/hostname", O_RDONLY);
+	int pid = start((const char *[]){ me, "take", 0 }, s[1], 5), f = open("/etc/hostname", O_RDONLY);
 	want("send", send_with(s[0], "f", SOL_SOCKET_, SCM_RIGHTS_, &f, 4, 0), 1);
 	want("its status", reap(pid), 0);
 	return done("pass");
@@ -287,10 +332,8 @@ static int do_epoll(void)
 	want("the epoll descriptor in poll_oneoff", poll(&pf, 1, 1000), 1);
 	want("read", read(p[0], &c, 1), 1);
 	// A child's write ends the wait.
-	const char *argv[] = { "sh", "-c", "sleep 0.3; echo", 0 };
-	struct ul_action act = { .op = UL_DUP2, .fd = 1, .arg = (uint32_t)p[1] };
-	struct ul_spawn sp = { .path = "sh", .argv = argv, .flags = UL_SPAWN_PATH, .actions = &act, .n_actions = 1 };
-	int pid = ul_spawn(&sp);
+	const char *argv[] = { "/bin/sh", "-c", "sleep 0.3; echo", 0 };
+	int pid = start(argv, p[1], 1);
 	want("a child writes", ep_wait(ep, e, 8, -1), 1);
 	want("it", reap(pid), 0);
 	want("delete", ep_ctl(ep, DEL, p[0], 0, 0), 0);
@@ -389,11 +432,9 @@ static int do_locks(const char *me)
 	want("LOCK_UN", flock_(a, UN) | flock_(b, UN), 0);
 	want("no operation", flock_(a, 0), -L_EINVAL);
 	// One that waits for another process's.
-	const char *argv[] = { "flock", path, "-c", "echo; sleep 0.4", 0 };
+	const char *argv[] = { "/usr/bin/flock", path, "-c", "echo; sleep 0.4", 0 };
 	want("pipe2", ul_call(NR_pipe2, ul_out(p, 8), ul_imm(L_CLOEXEC)), 0);
-	struct ul_action act = { .op = UL_DUP2, .fd = 1, .arg = (uint32_t)p[1] };
-	struct ul_spawn sp = { .path = "flock", .argv = argv, .flags = UL_SPAWN_PATH, .actions = &act, .n_actions = 1 };
-	int pid = ul_spawn(&sp);
+	int pid = start(argv, p[1], 1);
 	want("it has the lock", read(p[0], &c, 1), 1);
 	want("held by it", flock_(a, EX | NB), -L_EAGAIN);
 	want("wait for it", flock_(a, EX), 0);
@@ -418,10 +459,7 @@ static int do_locks(const char *me)
 	// The process's: no conflict with itself; another process (this module again) has one.
 	want("F_SETLK twice", lk(a, SETLK, 1, 0, 0) | lk(b, SETLK, 1, 0, 0), 0);
 	want("unlock", lk(a, SETLK, 2, 0, 0), 0);
-	sp = self((const char *[]){ me, "hold", path, 0 });
-	sp.actions = &act;
-	sp.n_actions = 1;
-	pid = ul_spawn(&sp);
+	pid = start((const char *[]){ me, "hold", path, 0 }, p[1], 1);
 	want("it has the lock", read(p[0], &c, 1), 1);
 	l = (struct ul_flock){ .type = 1 };
 	want("F_GETLK", ul_call(NR_fcntl, ul_imm(a), ul_imm(GETLK), ul_inout(&l, 32)), 0);
@@ -436,58 +474,28 @@ static int do_locks(const char *me)
 	return done("locks");
 }
 
-/* Run `id` as others: as root, which may, or as a user who may not. */
-static int do_ids(int root)
+/* The process module's sigfd among the kernel's: epoll, its flags. */
+static int do_sigfd(void)
 {
-	const char *id[] = { "sh", "-c", "echo $(id -u) $(id -g) $(id -G)", 0 };
-	uint32_t groups[] = { 100, 200 };
-	struct ul_spawn sp = { .path = "sh", .argv = id, .flags = UL_SPAWN_PATH | 112, .uid = 1000, .gid = 1001, .groups = groups, .n_groups = 2 };
-	int status;
+	struct ul_epoll_event e;
+	uint64_t got = 0;
+	int32_t fd = -1;
+	int pid = ul_syscall(NR_getpid, 0, 0), ep = ul_call(NR_epoll_create1, ul_imm(0));
 
-	fflush(stdout);
-	if (root) {
-		want("uid, gid, groups", reap(ul_spawn(&sp)), 0);
-		sp.n_groups = 0;
-		want("no groups", reap(ul_spawn(&sp)), 0);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETGID;
-		want("a gid alone", reap(ul_spawn(&sp)), 0);
-		// The ids are the new user's before the exec, and the actions this program's: a file of root's, open for the child.
-		const char *sh[] = { "sh", "-c", "wc -l <&5 | grep -q '[1-9]' && ! cat /etc/shadow 2>/dev/null && echo as nobody", 0 };
-		struct ul_action act = { UL_OPEN, 5, 0, 0, "/etc/shadow" };
-		sp = (struct ul_spawn){ .path = "sh", .argv = sh, .flags = UL_SPAWN_PATH | 112, .uid = 65534, .gid = 65534, .actions = &act, .n_actions = 1 };
-		want("a file opened before", reap(ul_spawn(&sp)), 0);
-		const char *priv[] = { "/tmp/w/rootonly", 0 };
-		sp = (struct ul_spawn){ .path = priv[0], .argv = priv, .flags = UL_SPAWN_SETUID, .uid = 65534 };
-		want("a program that only root may run", ul_spawn(&sp), -L_EACCES);
-		want("uid -1", (sp.uid = -1, ul_spawn(&sp)), -L_EINVAL);
-		sp.flags = UL_SPAWN_SETGROUPS;
-		sp.groups = groups;
-		sp.n_groups = 65537;
-		want("too many groups", ul_spawn(&sp), -L_EINVAL);
-		sp.n_groups = 1000;
-		sp.groups = (const uint32_t *)0xfffffff0u;
-		want("groups outside the memory", ul_spawn(&sp), -L_EFAULT);
-		sp.flags = 8;
-		want("a flag of kwwasi's own", ul_spawn(&sp), -L_EINVAL);
-		want("still root here", ul_syscall(NR_getuid, 0, 0), 0);
-	} else {
-		uint32_t uid = ul_syscall(NR_getuid, 0, 0);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETUID;
-		sp.uid = 0;
-		want("root", ul_spawn(&sp), -L_EPERM);
-		sp.uid = 1000;
-		want("another user", ul_spawn(&sp), -L_EPERM);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETGID;
-		sp.gid = 0;
-		want("root's group", ul_spawn(&sp), -L_EPERM);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETGROUPS;
-		want("groups", ul_spawn(&sp), -L_EPERM);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETUID;
-		sp.uid = uid;
-		want("its own uid", reap(ul_spawn(&sp)), 0);
-	}
-	want("and left no child", ul_call(NR_wait4, ul_imm(-1), ul_out(&status, 4), ul_imm(1), ul_imm(0)), -10 /* ECHILD */);
-	return done("ids");
+	want("catch", pp_sigaction(L_SIGUSR1, PP_SIG_CATCH), 0);
+	want("sigfd", pp_sigfd(&fd), 0);
+	want("close-on-exec", ul_call(NR_fcntl, ul_imm(fd), ul_imm(1), ul_imm(0)), 1);
+	want("add", ep_ctl(ep, ADD, fd, EPIN, 7), 0);
+	want("epoll, none", ep_wait(ep, &e, 1, 0), 0);
+	want("kill itself", ul_call(NR_kill, ul_imm(pid), ul_imm(L_SIGUSR1)), 0);
+	want("epoll", ep_wait(ep, &e, 1, 10000) == 1 && e.data == 7, 1);
+	want("take it", pp_sigtake(PP_SIG_ALL, &got), 0);
+	want("the signal", got, PP_SIGBIT(L_SIGUSR1));
+	want("epoll, none again", ep_wait(ep, &e, 1, 0), 0);
+	// Made blocking by the program, taking does not wait on it.
+	want("F_SETFL", ul_call(NR_fcntl, ul_imm(fd), ul_imm(4), ul_imm(0)), 0);
+	want("nothing to take", pp_sigtake(PP_SIG_ALL, &got) || got, 0);
+	return done("sigfd");
 }
 
 /* A call that blocks until the signal another process sends (as linux.c's do_signal()). */
@@ -497,13 +505,15 @@ static int do_blocked(const char *mode)
 	char buf[64];
 	int64_t r = 0;
 
-	want("catch SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH), 0);
+	want("catch SIGUSR1", pp_sigaction(L_SIGUSR1, PP_SIG_CATCH), 0);
 	pair(!strcmp(mode, "sendmsg-dgram") ? DGRAM : STREAM, s);
 	want("LOCK_EX", flock_(a, EX), 0);
 	want("F_OFD_SETLK", lk(a, OFD_SETLK, 1, 0, 0), 0);
 	printf("ready\n");
 	fflush(stdout);
-	if (!strcmp(mode, "recvmsg")) {
+	if (!strcmp(mode, "ppoll")) {
+		r = ul_call(NR_ppoll, ul_inout((&(struct pollfd){ 0 }), 0), ul_imm(0), ul_imm(0), ul_imm(0), ul_imm(8));
+	} else if (!strcmp(mode, "recvmsg")) {
 		r = recv_with(s[1], buf, sizeof(buf), 64, 0);
 	} else if (!strcmp(mode, "sendmsg")) {
 		while ((r = send_with(s[0], "0123456789abcdef", 0, 0, 0, 0, 0)) > 0)
@@ -513,7 +523,7 @@ static int do_blocked(const char *mode)
 		struct { uint16_t family; char path[12]; } n = { AF_UNIX_, "\0kw-dgram" };
 		int to = ul_call(NR_socket, ul_imm(AF_UNIX_), ul_imm(DGRAM), ul_imm(0)), from = ul_call(NR_socket, ul_imm(AF_UNIX_), ul_imm(DGRAM), ul_imm(0));
 		want("bind", ul_call(NR_bind, ul_imm(to), ul_in(&n, sizeof(n)), ul_imm(sizeof(n))), 0);
-		while ((r = ul_call(NR_sendmsg, ul_imm(from), ul_in(&n, sizeof(n)), ul_in("x", 1), ul_imm(0), ul_imm(0))) > 0)
+		while ((r = ul_sendmsg(from, &(struct ul_msghdr){ .name = &n, .namelen = sizeof(n), .iov = &(struct ul_iovec){ "x", 1 }, .iovlen = 1 }, 0)) > 0)
 			;
 	} else if (!strcmp(mode, "epoll")) {
 		struct ul_epoll_event e;
@@ -530,7 +540,9 @@ static int do_blocked(const char *mode)
 		r = lk(b, OFD_SETLKW, 0, 0, 1);
 	}
 	want("the blocked call", r, -L_EINTR);
-	want("the signal", ul_sigtake(), 1 << (L_SIGUSR1 - 1));
+	uint64_t got = 0;
+	want("sigtake", pp_sigtake(PP_SIG_ALL, &got), 0);
+	want("the signal", got, PP_SIGBIT(L_SIGUSR1));
 	return done(mode);
 }
 
@@ -540,6 +552,8 @@ int main(int argc, char **argv)
 
 	if (!strcmp(mode, "msg"))
 		return do_msg();
+	if (!strcmp(mode, "sigfd"))
+		return do_sigfd();
 	if (!strcmp(mode, "pass"))
 		return do_pass(argv[0]);
 	if (!strcmp(mode, "take"))
@@ -552,7 +566,5 @@ int main(int argc, char **argv)
 		return do_locks(argv[0]);
 	if (!strcmp(mode, "hold"))
 		return do_hold(argv[2]);
-	if (!strcmp(mode, "ids"))
-		return do_ids(!strcmp(argv[2], "root"));
 	return do_blocked(mode);
 }

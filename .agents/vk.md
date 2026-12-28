@@ -143,7 +143,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   per stream, bytes both ways, close and shutdown, a stream the renderer
   ends closed only after its last frame, a lost device and a new one for
   the next program), `prepareVk`'s refusals, distinct host vsock
-  ports (9p, GL, commands, WASI exec, tty, Vulkan, the page's Wayland), and
+  ports (9p, GL, commands, WASI exec, tty, Vulkan, the page's Wayland),
+  the renderer's frame parsing in any chunking (`Conn.feed`), and
   the translator on `test/vk/guest/double.comp` (skipped without
   `kwvk-naga.wasm`).
 - `node test/vk/host/check.mjs`: the host renderer alone in headless Chrome
@@ -246,7 +247,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   --enable-features=Vulkan,WebGPU --use-vulkan=swiftshader
   --use-webgpu-adapter=swiftshader --disable-dev-shm-usage` (adapter
   "google swiftshader", no `shader-f16`, 256 invocations per workgroup);
-  dnf's `chromium-headless` has no adapter. External present also needs
+  dnf's `chromium-headless` has none on a host without a GPU (`--gpu-flags`
+  picks another adapter: unkernel-check.mjs). External present also needs
   `--use-angle=swiftshader --enable-unsafe-swiftshader` (the scripts pass
   them): without a GL backend for canvases a WebGPU OffscreenCanvas's
   transferToImageBitmap makes Chrome destroy the GPUDevice, which the SDK's

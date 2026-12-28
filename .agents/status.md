@@ -62,7 +62,7 @@ per-module choice. The rest was measured on the riscv64 guest
   1.3-2.4 µs). Without the 200 µs spin the shared path took 68-74 µs
   inline (Atomics.wait's wakeup); spins of 50-200 µs did equally well
   inline, worker mode needed 200.
-- The Linux module's calls beside WASI's (`test/wasi-bench.ts`; aarch64
+- The process and Linux modules' calls beside WASI's (`test/wasi-bench.ts`; aarch64
   guest, x86-64 host of 32 threads with other work on it, load 11-22,
   2026-12-25; us a call, medians of 14 boots, 1 CPU shared / 1 CPU messages
   / 2 CPUs shared / 2 CPUs messages; 15% less with 1 CPU at a load of 8):
@@ -114,12 +114,12 @@ per-module choice. The rest was measured on the riscv64 guest
 Open:
 - Browsers: programs run in headless Chromium 159, on the message path (no
   cross-origin isolation) and the shared one: `test/wasi/`'s hello, cat,
-  calls, loop, trap, clock and linux, from source, by hand (2026-12-25). No
-  test in the tree does it, and other engines were not tried. A small
+  calls, loop, trap, clock and linux, from source, by hand (2026-12-25), not
+  posix. No test in the tree does it, and other engines were not tried. A small
   request takes 15-24 µs there on the shared path, 25-36 µs as messages.
-- The Linux module (js.md, WASI programs): no sendmmsg, recvmmsg or
-  epoll_pwait2; a wait for a file lock polls; no real program has been
-  built on it.
+- The process module and the Linux module (js.md, WASI programs): no real
+  program has been built on them. The Linux one has no sendmmsg, recvmmsg or
+  epoll_pwait2, and a wait for a file lock polls.
 - The shared path's spin keeps the program's thread busy up to 200 µs per
   request it waits on; not measured on a phone or a host with few cores.
 - A busy guest stalls every request (2026-11-18, riscv64 guest): one

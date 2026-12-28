@@ -348,6 +348,37 @@ if (args.includes("--help") || args.includes("-h")) {
 	process.stdout.write(`${USAGE}\n`);
 	process.exit(0);
 }
+// Every option the usage lists: a misspelled or removed one is an error, not
+// a boot without it (`--smp 2` used to boot one CPU).
+const VALUE_OPTIONS = new Set(["kernel", "distro", "initrd", "append", "user", "mem", "timeout", "input", "input-delay", "size", "code-cache",
+	"profile", "profile-hz", "profile-insns", "profile-root", "disk", "data", "data-template", "net-wisp", "net-mtu",
+	"tailscale-authkey", "tailscale-state", "tailscale-login-server", "tailscale-hostname", "tailscale-exit-node",
+	"sound-wav", "sound-in-wav", "cpus", "mount", "forward", "restore"]);
+const FLAG_OPTIONS = new Set(["aslr", "stats", "snapshot", "no-net", "no-jit", "gpu", "tailscale", "tailscale-accept-routes",
+	"tailscale-rewrite", "sound", "sound-in", "no-vsock", "shm", "serial", "bluetooth", "usb", "wasi"]);
+// --name or --name=VALUE
+const EQ_OPTIONS = new Set(["display", "camera", "worker", "zram", "zswap"]);
+// Options with a value whose own check, further down, reports a missing one.
+const CHECKED_OPTIONS = new Set(["run", "cwd", "data-size"]);
+for (let i = positionalAt(args) ? 1 : 0; i < args.length; i++) {
+	const a = args[i]!;
+	const name = a.startsWith("--") ? a.slice(2) : undefined;
+	if (name !== undefined && CHECKED_OPTIONS.has(name)) {
+		i++;
+	} else if (name !== undefined && VALUE_OPTIONS.has(name)) {
+		if (i + 1 >= args.length) {
+			process.stderr.write(`[host] ${a} needs a value (unkernel --help)\n`);
+			process.exit(1);
+		}
+		i++;
+	} else if (name === undefined || !(FLAG_OPTIONS.has(name) || EQ_OPTIONS.has(name.replace(/=.*/s, "")))) {
+		process.stderr.write(`[host] unknown ${name === undefined ? "argument" : "option"} ${JSON.stringify(a)} (unkernel --help)\n`);
+		process.exit(1);
+	}
+}
+function positionalAt(a: readonly string[]): boolean {
+	return !!a[0] && !a[0].startsWith("--");
+}
 const opt = (name: string, def?: string): string | undefined => {
 	const i = args.indexOf(`--${name}`);
 	return i >= 0 ? args[i + 1] : def;

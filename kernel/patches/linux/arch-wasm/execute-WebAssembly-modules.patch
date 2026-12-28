@@ -4,12 +4,12 @@ Date: Sat, 26 Dec 2026 10:31:49 -0500
 Subject: [PATCH] arch/wasm: execute WebAssembly modules
 
 execve () of a WebAssembly module runs it by the host's engine, on its
-task's own Wasm stack, beside the arm64 programs that kwemu runs.  A program,
-ld.so and each library is a module that begins with an ELF file in a section
-of its own: headers, names, relocations and data, no code.  The kernel reads
-that part, as binfmt_elf.c does, and the host compiles the rest.  So these
-are ordinary Linux programs, linked with glibc: processes, threads, signals,
-job control, fork ().
+task's own Wasm stack, beside the arm64 and x86 programs that kwemu runs, and
+either can execute the other.  A program, ld.so and each library is a module
+that begins with an ELF file in a section of its own: headers, names,
+relocations and data, no code.  The kernel reads that part, as binfmt_elf.c
+does, and the host compiles the rest.  So these are ordinary Linux programs,
+linked with glibc: processes, threads, signals, job control, fork ().
 
 What is new against arm64's:
 
@@ -41,22 +41,22 @@ For one CPU so far.  kernel/prog.c tells the whole story at its top.
  arch/wasm/Makefile                  |   8 +-
  arch/wasm/include/asm/futex.h       |  66 ++-
  arch/wasm/include/asm/mmu.h         |   3 +
- arch/wasm/include/asm/mmu_context.h |  47 +-
+ arch/wasm/include/asm/mmu_context.h |  64 ++-
  arch/wasm/include/asm/processor.h   |  12 +
  arch/wasm/include/asm/prog.h        |  97 ++++
  arch/wasm/include/asm/progs.h       | 170 ++++++
  arch/wasm/include/asm/uaccess.h     |  10 +-
  arch/wasm/kernel/Makefile           |   1 +
- arch/wasm/kernel/binfmt_wasm.c      | 768 ++++++++++++++++++++++++++++
+ arch/wasm/kernel/binfmt_wasm.c      | 769 ++++++++++++++++++++++++++++
  arch/wasm/kernel/entry.S            |  25 +
  arch/wasm/kernel/park.c             |  24 +
  arch/wasm/kernel/process.c          |  21 +-
  arch/wasm/kernel/prog.c             | 562 ++++++++++++++++++++
- arch/wasm/kernel/traps.c            | 120 ++++-
+ arch/wasm/kernel/traps.c            | 139 +++--
  arch/wasm/mm/fault.c                |   6 +
  fs/proc/array.c                     |   3 +
  mm/gup.c                            |  13 +
- 19 files changed, 1946 insertions(+), 31 deletions(-)
+ 19 files changed, 1958 insertions(+), 56 deletions(-)
  create mode 100644 arch/wasm/include/asm/prog.h
  create mode 100644 arch/wasm/include/asm/progs.h
  create mode 100644 arch/wasm/kernel/binfmt_wasm.c
@@ -65,7 +65,7 @@ For one CPU so far.  kernel/prog.c tells the whole story at its top.
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -77,6 +77,27 @@ config SMP
+@@ -101,6 +101,27 @@ config WASM_X86
  config KW_PARK
  	def_bool y
  
@@ -231,16 +231,16 @@ diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
 +#ifdef CONFIG_BINFMT_WASM
 +	int prog;		/* the WebAssembly program whose memory this is (asm/prog.h) */
 +#endif
- } mm_context_t;
- 
- #endif /* _ASM_WASM_MMU_H */
+ #ifdef CONFIG_WASM_X86
+ 	unsigned long vdso;	/* an x86 task's vDSO (asm/x86.h), else 0 */
+ 	bool x86_code;		/* counted in kw_x86_mms (asm/cacheflush.h) */
 diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_context.h
 --- a/arch/wasm/include/asm/mmu_context.h
 +++ b/arch/wasm/include/asm/mmu_context.h
-@@ -4,7 +4,52 @@
- #define _ASM_WASM_MMU_CONTEXT_H
- 
+@@ -6,7 +6,57 @@
+ #include <linux/atomic.h>
  #include <linux/mm_types.h>
+ #include <asm/cacheflush.h>
 -#include <asm-generic/mm_hooks.h>
 +#include <asm/prog.h>
 +
@@ -256,6 +256,11 @@ diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_con
 +{
 +#ifdef CONFIG_BINFMT_WASM
 +	mm->context.prog = 0;
++#endif
++#ifdef CONFIG_WASM_X86
++	/* A fork's copy of an x86 mm is one more (asm/cacheflush.h). */
++	if (mm->context.x86_code)
++		atomic_inc(&kw_x86_mms);
 +#endif
 +	return 0;
 +}
@@ -291,20 +296,39 @@ diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_con
  
  void switch_mm(struct mm_struct *prev, struct mm_struct *next,
  	       struct task_struct *task);
+@@ -24,18 +74,6 @@ void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk);
+ 
+ void kw_mm_release(struct mm_struct *mm);
+ 
+-#ifdef CONFIG_WASM_X86
+-/* A fork's copy of an x86 mm is one more (asm/cacheflush.h). */
+-#define init_new_context init_new_context
+-static inline int init_new_context(struct task_struct *tsk,
+-				   struct mm_struct *mm)
+-{
+-	if (mm->context.x86_code)
+-		atomic_inc(&kw_x86_mms);
+-	return 0;
+-}
+-#endif
+-
+ #define destroy_context destroy_context
+ static inline void destroy_context(struct mm_struct *mm)
+ {
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
 --- a/arch/wasm/include/asm/processor.h
 +++ b/arch/wasm/include/asm/processor.h
-@@ -47,6 +47,9 @@ void kw_cpu_relax(void);
- void kw_cond_resched_poll(void);
- #define arch_cond_resched_poll kw_cond_resched_poll
+@@ -66,6 +66,9 @@ void kw_cond_resched_poll(void);
+ 
+ struct kw_x64_regs;
  
 +/* So deep can a WebAssembly program's signal handlers lie on top of each other when it leaves its stack. */
 +#define KW_PROG_PARTS	16
 +
  struct thread_struct {
- 	int (*fn)(void *);	/* kernel thread entry (until first run) */
- 	void *fn_arg;
-@@ -54,6 +57,15 @@ struct thread_struct {
+ #ifdef CONFIG_WASM_X86
+ 	/* An x86 task's last trap, for its signal frame (asm/x86.h). */
+@@ -80,6 +83,15 @@ struct thread_struct {
  	int (*park_fn)(void *);	/* kernel thread: re-enters its loop */
  	void *park_arg;
  	int park_state;		/* KW_PARK_* (asm/park.h) */
@@ -600,7 +624,7 @@ new file mode 100644
 diff --git a/arch/wasm/include/asm/uaccess.h b/arch/wasm/include/asm/uaccess.h
 --- a/arch/wasm/include/asm/uaccess.h
 +++ b/arch/wasm/include/asm/uaccess.h
-@@ -6,13 +6,17 @@
+@@ -6,14 +6,18 @@
  /*
   * User memory is not addressable by the kernel: every access walks the
   * current task's page tables in software (arch/wasm/mm/uaccess.c), faulting
@@ -615,11 +639,12 @@ diff --git a/arch/wasm/include/asm/uaccess.h b/arch/wasm/include/asm/uaccess.h
  #include <linux/types.h>
  #include <linux/unaligned.h>
  #include <asm/errno.h>
+ #include <asm/cacheflush.h>
 +#include <asm/prog.h>
  
  unsigned long raw_copy_from_user(void *to, const void __user *from,
  				 unsigned long n);
-@@ -39,7 +43,7 @@ void *kw_user_addr(const void __user *uaddr, size_t len, bool write);
+@@ -40,7 +44,7 @@ void *kw_user_addr(const void __user *uaddr, size_t len, bool write);
   */
  static inline int __get_user_fn(size_t size, const void __user *from, void *to)
  {
@@ -628,7 +653,7 @@ diff --git a/arch/wasm/include/asm/uaccess.h b/arch/wasm/include/asm/uaccess.h
  		const void *p = kw_user_addr(from, size, false);
  
  		if (unlikely(!p))
-@@ -65,7 +69,7 @@ static inline int __get_user_fn(size_t size, const void __user *from, void *to)
+@@ -66,7 +70,7 @@ static inline int __get_user_fn(size_t size, const void __user *from, void *to)
  
  static inline int __put_user_fn(size_t size, void __user *to, void *from)
  {
@@ -652,7 +677,7 @@ diff --git a/arch/wasm/kernel/binfmt_wasm.c b/arch/wasm/kernel/binfmt_wasm.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/binfmt_wasm.c
-@@ -0,0 +1,768 @@
+@@ -0,0 +1,769 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * WebAssembly programs (prog.c tells the whole story): their files, and their
@@ -1357,7 +1382,7 @@ new file mode 100644
 +	size = ALIGN(ld.base + ld.size, KW_PROG_PAGE);
 +	err = -E2BIG;
 +	/* Linux's rule: arguments get a quarter of the stack, at most. */
-+	room = STACK_TOP - bprm->p + KW_PROG_SEED + (KW_PROG_AUXV + 1 + bprm->argc + 1 + bprm->envc + 1) * sizeof(long) + 16;
++	room = STACK_TOP_MAX - bprm->p + KW_PROG_SEED + (KW_PROG_AUXV + 1 + bprm->argc + 1 + bprm->envc + 1) * sizeof(long) + 16;
 +	if (room > stack / 4)
 +		goto out;
 +	err = -ENOMEM;
@@ -1384,6 +1409,7 @@ new file mode 100644
 +		goto out;
 +
 +	/* User memory is the program's now. */
++	SET_PERSONALITY((struct elfhdr){ .e_machine = EM_AARCH64 });	/* (not x86's, if the caller was) */
 +	setup_new_exec(bprm);
 +	set_binfmt(&wasm_format);
 +	err = setup_arg_pages(bprm, stack, EXSTACK_DISABLE_X);
@@ -1520,9 +1546,9 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  #include <asm/park.h>
 +#include <asm/progs.h>
  #include <asm/wasm.h>
- 
- #ifdef CONFIG_SMP
-@@ -427,17 +428,30 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ #include <asm/x86.h>
+ #include <asm/ldt.h>
+@@ -438,12 +439,24 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
  		current->thread.fn = NULL;
  	}
  
@@ -1546,15 +1572,17 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 +#endif
  }
  
+ #ifdef CONFIG_WASM_X86
+@@ -465,6 +478,7 @@ void arch_release_task_struct(struct task_struct *tsk)
  int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
  {
  	struct pt_regs *childregs = task_pt_regs(p);
 +	int err = 0;
+ #ifdef CONFIG_WASM_X86
+ 	struct kw_x64_regs *x86 = NULL;
  
- 	task_thread_info(p)->flags |= _TIF_NEVER_RUN;
- 
-@@ -456,9 +470,14 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
- 			childregs->user.tpidr_el0 = args->tls;
+@@ -520,9 +534,14 @@ user_done:
+ #endif
  		p->thread.fn = NULL;
  		p->thread.fn_arg = NULL;
 +		if (kw_prog(current->mm))
@@ -1568,7 +1596,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	p->thread.park_fn = NULL;
  	p->thread.park_arg = NULL;
  	p->thread.park_state = KW_PARK_NONE;
-@@ -476,7 +495,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -540,7 +559,7 @@ user_done:
  	p->cpus_ptr = &p->cpus_mask;
  #endif
  
@@ -2155,7 +2183,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
   */
  
  #include <linux/entry-common.h>
-@@ -21,6 +22,7 @@
+@@ -22,6 +23,7 @@
  #include <asm/kwcpu.h>
  #include <asm/kwprof.h>
  #include <asm/park.h>
@@ -2163,7 +2191,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  #include <asm/syscall.h>
  #include <asm/time.h>
  #include <asm/tlbflush.h>
-@@ -151,7 +153,8 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
+@@ -158,7 +160,8 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
  	return sys_ni_syscall();
  }
  
@@ -2173,7 +2201,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  {
  	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
  	long nr = (int)regs->user.x[8];
-@@ -171,7 +174,7 @@ static void do_syscall(struct pt_regs *regs)
+@@ -178,7 +181,7 @@ static void do_syscall(struct pt_regs *regs)
  
  	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
  	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
@@ -2182,7 +2210,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  		if (nr >= 0 && nr < NR_syscalls) {
  			nr = array_index_nospec(nr, NR_syscalls);
  			regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
-@@ -179,7 +182,11 @@ static void do_syscall(struct pt_regs *regs)
+@@ -186,7 +189,11 @@ static void do_syscall(struct pt_regs *regs)
  			regs->user.x[0] = -ENOSYS;
  		}
  	}
@@ -2194,7 +2222,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  	syscall_exit_to_user_mode(regs);
  }
  
-@@ -209,8 +216,12 @@ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
+@@ -215,8 +222,12 @@ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
  	irqentry_exit_to_user_mode(regs);
  }
  
@@ -2209,7 +2237,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  {
  	u64 now = wasm_cpu_clock_get_monotonic();
  	bool yield = kw_yield_due(now);
-@@ -235,13 +246,87 @@ static u64 do_user_interrupt(struct pt_regs *regs)
+@@ -241,14 +252,88 @@ static u64 do_user_interrupt(struct pt_regs *regs)
  	took = wasm_poll_irqs(regs);
  	/* A time sample of user code, which needs task context (prof.c). */
  	kw_prof_user_tick();
@@ -2229,13 +2257,14 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  	return took ? 0 : now;
  }
  
+-/* An arm64 task's loop; returns only when exec made the task x86's. */
 +/* A budget of 0 ends the next kw_run() at once (KW_EV_BUDGET). */
 +static void kw_charge_entry(struct kw_cpu *cpu)
 +{
 +	cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
 +}
 +
-+static void do_slice_end(struct pt_regs *regs, bool work)
++static void do_slice_end(struct pt_regs *regs, bool work, u64 next)
 +{
 +	struct kw_cpu *cpu = wasm_kw_cpu;
 +	unsigned long switches = current->nvcsw + current->nivcsw;
@@ -2243,7 +2272,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +
 +	/* Another task's slice may have run meanwhile: not measured across the refill. */
 +	this_cpu_ptr(&kw_slice)->measuring = false;
-+	cpu->budget = KW_SLICE;
++	cpu->budget = next;
 +	/*
 +	 * Its clock reading, unless it took an interrupt or this task was
 +	 * switched out meanwhile (kw_slice_cut() also reads anew after a
@@ -2255,14 +2284,14 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +/* The slice ended: interrupts, the host's turn, a reschedule, signals; then the next slice. */
 +void kw_slice_end(struct pt_regs *regs)
 +{
-+	do_slice_end(regs, true);
++	do_slice_end(regs, true, KW_SLICE);
 +}
 +
 +#ifdef CONFIG_BINFMT_WASM
 +/* The same without signals and whatever else would change regs, for a WebAssembly program that is where it cannot take that (kw_prog_yield()). */
 +void kw_slice_yield(struct pt_regs *regs)
 +{
-+	do_slice_end(regs, false);
++	do_slice_end(regs, false, KW_SLICE);
 +}
 +
 +/* What else such a program uses of all this: its system calls are charged to the slice too, */
@@ -2296,21 +2325,11 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +}
 +#endif
 +
- void __noreturn user_mode_loop(struct pt_regs *regs)
++/* An arm64 task's loop; returns only when exec made it another kind of task. */
+ static void a64_user_mode_loop(struct pt_regs *regs)
  {
  	struct kw_cpu *cpu = wasm_kw_cpu;
-@@ -251,6 +336,10 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
- 		u64 prof_rest, step_rest = 0;
- 		bool prof, step;
- 
-+		if (kw_prog(current->mm)) {
-+			kw_prog_run(regs);
-+			continue;
-+		}
- 		regs->cause = PT_CAUSE_NONE;
- 
- 		/*
-@@ -332,9 +421,8 @@ resume:
+@@ -349,15 +434,14 @@ resume:
  			}
  		}
  
@@ -2321,7 +2340,15 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  
  		switch (ev) {
  		case KW_EV_SYSCALL:
-@@ -353,21 +441,9 @@ resume:
+ 			do_syscall(regs);
+-			/* An execve() of an x86-64 program (asm/x86.h). */
+-			if (unlikely(pt_regs_is_x86(regs)))
++			/* An execve() of an x86-64 program (asm/x86.h), or of one in WebAssembly. */
++			if (unlikely(pt_regs_is_x86(regs) || kw_prog(current->mm)))
+ 				return;
+ 			break;
+ 		case KW_EV_FAULT:
+@@ -382,21 +466,9 @@ resume:
  			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
  			break;
  		case KW_EV_BUDGET:
@@ -2343,12 +2370,51 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  			break;
 -		}
  		default:
+ 			regs->badaddr = 0;
  			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);
+@@ -693,7 +765,7 @@ resume:
+ 		}
+ 
+ 		if (ev == KW_EV_SYSCALL || ev == KW_EV_FAULT)
+-			cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
++			kw_charge_entry(cpu);
+ 
+ 		switch (ev) {
+ 		case KW_EV_ENTROPY: {
+@@ -717,16 +789,9 @@ resume:
+ 			x86_do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
  			break;
+ 		case KW_EV_BUDGET:
+-		case KW_EV_INTERRUPT: {
+-			unsigned long switches = current->nvcsw + current->nivcsw;
+-			u64 now = do_user_interrupt(regs);
+-
+-			/* As in a64_user_mode_loop(). */
+-			this_cpu_ptr(&kw_slice)->measuring = false;
+-			cpu->budget = shadow_again ? KW_SHADOW_SLICE : KW_SLICE;
+-			kw_slice_cut(cpu, current->nvcsw + current->nivcsw == switches ? now : 0);
++		case KW_EV_INTERRUPT:
++			do_slice_end(regs, true, shadow_again ? KW_SHADOW_SLICE : KW_SLICE);
+ 			break;
+-		}
+ 		case KW_EV_ILLEGAL:
+ 			x86_do_user_trap(regs, SIGILL, ILL_ILLOPN, regs->x86->rip, 6, 0);
+ 			break;
+@@ -767,6 +832,10 @@ resume:
+ void __noreturn user_mode_loop(struct pt_regs *regs)
+ {
+ 	for (;;) {
++		if (kw_prog(current->mm)) {
++			kw_prog_run(regs);
++			continue;
++		}
+ #ifdef CONFIG_WASM_X86
+ 		if (pt_regs_is_x86(regs)) {
+ 			x86_user_mode_loop(regs);
 diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 --- a/arch/wasm/mm/fault.c
 +++ b/arch/wasm/mm/fault.c
-@@ -313,6 +313,8 @@ unsigned long raw_copy_from_user(void *to, const void __user *from,
+@@ -359,6 +359,8 @@ unsigned long raw_copy_from_user(void *to, const void __user *from,
  {
  	unsigned long addr = (unsigned long)from;
  
@@ -2357,7 +2423,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
  	while (n) {
  		unsigned long len = chunk_len(addr, n);
  		void *p = kw_user_addr((void __user *)addr, len, false);
-@@ -333,6 +335,8 @@ unsigned long raw_copy_to_user(void __user *to, const void *from,
+@@ -379,6 +381,8 @@ unsigned long raw_copy_to_user(void __user *to, const void *from,
  {
  	unsigned long addr = (unsigned long)to;
  
@@ -2366,7 +2432,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
  	while (n) {
  		unsigned long len = chunk_len(addr, n);
  		void *p = kw_user_addr((void __user *)addr, len, true);
-@@ -352,6 +356,8 @@ unsigned long __clear_user(void __user *to, unsigned long n)
+@@ -399,6 +403,8 @@ unsigned long __clear_user(void __user *to, unsigned long n)
  {
  	unsigned long addr = (unsigned long)to;
  

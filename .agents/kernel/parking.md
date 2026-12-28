@@ -32,8 +32,10 @@ kernel (SMP, below).
   `pt_regs` plus task_struct (restart block, signal state). Syscalls
   restart (-ERESTARTSYS, -ERESTARTNOHAND, the restart block for nanosleep,
   poll and futex timeouts); the few that do not restart after SIGSTOP and
-  SIGCONT either (epoll_wait, sigtimedwait, sockets with a timeout) return
-  EINTR once per cycle. Parked tasks sleep in `TASK_IDLE`, so signals (even
+  SIGCONT either (epoll_wait, sigtimedwait, sockets with a timeout, which
+  vsock's connect() has by default) return EINTR once per cycle; the guest
+  tools connect to the host again then (guest/src/kwconnect.h). Parked
+  tasks sleep in `TASK_IDLE`, so signals (even
   SIGKILL) and tty wakeups wait for the resume. A task the cgroup v2
   freezer holds sleeps in its trap inside `get_signal()` and never reaches
   that point: while `kw_park_users_pending()` (linux/kw_park.h) it leaves

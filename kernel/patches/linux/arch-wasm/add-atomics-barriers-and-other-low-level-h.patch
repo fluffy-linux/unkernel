@@ -12,15 +12,17 @@ atomic.h, cmpxchg.h and barrier.h use the __atomic builtins, which are
 atomic instructions in a build with the wasm atomics feature
 (KW_ATOMICS=1). atomic_read() and atomic_set() stay plain accesses, as in
 asm-generic: V8 compiles a seq_cst atomic store to xchg on x86.
+On SMP a barrier is a seq_cst store and load of a word of the running
+task, not atomic.fence, which V8 compiles to mfence on x86.
 
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/asm.h              |  44 +++++++++
- arch/wasm/include/asm/atomic.h           |  86 ++++++++++++++++++
- arch/wasm/include/asm/barrier.h          |  78 ++++++++++++++++
+ arch/wasm/include/asm/atomic.h           |  86 ++++++++++++++++
+ arch/wasm/include/asm/barrier.h          | 119 +++++++++++++++++++++++
  arch/wasm/include/asm/cache.h            |  12 +++
- arch/wasm/include/asm/cmpxchg.h          | 111 +++++++++++++++++++++++
+ arch/wasm/include/asm/cmpxchg.h          | 111 +++++++++++++++++++++
  arch/wasm/include/asm/delay.h            |  30 ++++++
  arch/wasm/include/asm/io.h               |  23 +++++
  arch/wasm/include/asm/linkage.h          |  15 +++
@@ -29,7 +31,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/uapi/asm/byteorder.h   |  12 +++
  arch/wasm/lib/delay.c                    |  20 ++++
  arch/wasm/lib/multi3.c                   |  25 +++++
- 13 files changed, 500 insertions(+)
+ 13 files changed, 541 insertions(+)
  create mode 100644 arch/wasm/include/asm/asm.h
  create mode 100644 arch/wasm/include/asm/atomic.h
  create mode 100644 arch/wasm/include/asm/barrier.h
@@ -188,7 +190,7 @@ diff --git a/arch/wasm/include/asm/barrier.h b/arch/wasm/include/asm/barrier.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/barrier.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,119 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_BARRIER_H
@@ -198,23 +200,64 @@ new file mode 100644
 + * Inspired by:
 + * https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2020/p0124r7.html
 + */
++#ifndef CONFIG_SMP
 +#define __mb()	__atomic_thread_fence(__ATOMIC_SEQ_CST)
 +#define __rmb()	__atomic_thread_fence(__ATOMIC_ACQ_REL)
 +#define __wmb()	__atomic_thread_fence(__ATOMIC_ACQ_REL)
++#elif !defined(__ASSEMBLER__)
++#include <asm/asm.h>
++
++/*
++ * A full barrier without atomic.fence, which V8 compiles to mfence on
++ * x86-64: a seq_cst store, then a seq_cst load, of a word only this task
++ * uses (thread_info's mb, in the task that runs; its value is always 0).
++ *
++ * - x86-64: the store is an xchg, a full barrier by itself, as the locked
++ *   add to the stack is in Linux's own smp_mb(); the load is a mov.
++ * - arm64: the store is a stlr (V8) or an RMW with release semantics
++ *   (JavaScriptCore) and the load an ldar. Every earlier access is ordered
++ *   before the stlr, the stlr before the ldar (RCsc), and the ldar before
++ *   every later access; the order is transitive, so this is a dmb ish. An
++ *   RMW alone would not do: without LSE it is ldaxr/stlxr, and a later load
++ *   may pass the stlxr. Nor would the store or the load alone.
++ * - SpiderMonkey follows the store with an mfence or a dmb ish.
++ * - The compilers (clang, Binaryen, the engines) move no access down past
++ *   the store, none up past the load, and do not reorder the two.
++ *
++ * Wasm has nothing weaker that orders plain loads (or stores) among
++ * themselves, so __rmb() and __wmb() are the same.
++ */
++#define KW_THREAD_INFO_MB	24	/* offsetof(struct thread_info, mb) */
++
++/* In asm, as clang does not fold the offset into an atomic access. */
++#define __kw_mb()							\
++	__asm__ __volatile__ (						\
++		"global.get current\n\t"				\
++		"i32.const 0\n\t"					\
++		"i32.atomic.store %0\n\t"				\
++		"global.get current\n\t"				\
++		"i32.atomic.load %0\n\t"				\
++		"drop\n\t"						\
++		: : "i" (KW_THREAD_INFO_MB) : "memory")
++
++#define __mb()	__kw_mb()
++#define __rmb()	__kw_mb()
++#define __wmb()	__kw_mb()
++#endif
 +
 +#if defined(CONFIG_SMP) && !defined(__ASSEMBLER__)
 +/*
 + * Wasm atomic loads and stores are seq_cst, so they are acquire and release
 + * by themselves (on x86-64 a plain mov and an xchg, on arm64 ldar and stlr),
-+ * without the atomic.fence that asm-generic adds.
++ * without the barrier that asm-generic adds.
 + *
 + * smp_mb__before_atomic() and smp_mb__after_atomic() stay asm-generic's full
-+ * fences, although a Wasm RMW is seq_cst: that orders it among the atomic
++ * barriers, although a Wasm RMW is seq_cst: that orders it among the atomic
 + * accesses, not the plain ones around it. On x86-64 every RMW is a full
 + * barrier, but on arm64 a compare-and-swap that fails is only an acquire
 + * (__wake_q_add() relies on the barrier then), and without LSE engines emit
 + * ldaxr/stlxr, which lets a later load pass an earlier store. The _acquire
-+ * and _release RMWs need no fence (asm/atomic.h).
++ * and _release RMWs need no barrier (asm/atomic.h).
 + */
 +#define __smp_load_acquire(p)						\
 +({									\

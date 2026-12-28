@@ -120,8 +120,8 @@ const decoder = new TextDecoder();
 /**
  * The number of hints in a module's `metadata.code.branch_hint` section (0 without one). kwemu hints the data-TLB miss
  * arms of function 0 as unlikely: the one section must lie before the code section, and every hint must be an `if`
- * behind an `i64.ne` in that function's code, in ascending order. An engine drops a malformed section silently, so this
- * throws instead.
+ * behind an `i64.ne` in that function's code, in ascending
+ * order. An engine drops a malformed section silently, so this throws instead.
  */
 export function branchHints(bytes) {
   let at = 8;

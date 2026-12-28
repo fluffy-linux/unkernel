@@ -15,7 +15,7 @@
 //   node test/vk/host/check.mjs [--chrome PATH] [--keep]
 //
 // Chrome: $KWVK_CHROME, else Playwright's Chromium (~/.cache/ms-playwright);
-// the system's chromium-headless has no WebGPU adapter.
+// the system's chromium-headless has no WebGPU adapter without a GPU.
 
 import { createServer } from "node:http";
 import { readFile, mkdtemp, readdir } from "node:fs/promises";

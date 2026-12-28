@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Toushun <toushun@hare.here>
-Date: Mon, 28 Dec 2026 11:59:53 -0500
+Date: Mon, 28 Dec 2026 11:17:31 -0500
 Subject: [PATCH] arch/wasm: smp: a CPU that stops leaves its thread to its
  host
 
@@ -40,7 +40,7 @@ diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
 diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
 --- a/arch/wasm/kernel/smp.c
 +++ b/arch/wasm/kernel/smp.c
-@@ -254,28 +254,24 @@ void arch_send_call_function_ipi_mask(const struct cpumask *mask)
+@@ -257,28 +257,24 @@ void arch_send_call_function_ipi_mask(const struct cpumask *mask)
  		kw_irq_raise(cpu, BIT(KW_IPI_CALL_FUNC));
  }
  

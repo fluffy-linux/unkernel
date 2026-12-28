@@ -420,6 +420,24 @@ test "a64 system: ID registers, read-only registers, FPCR/FPSR masks" {
     try t.expectEqual(@as(u64, 0x07c0_0000), m.regs.x[10]);
 }
 
+test "a64 system: the ID space reads for CRm = 2..7 only" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    for (1..16) |crm| for (0..8) |op2| {
+        const w = mrs(3, 0, 0, @intCast(crm), @intCast(op2), 0);
+        m.regs.x[0] = 0xa0;
+        m.code(0x10000, &.{ w, svc0 });
+        if (crm >= 2 and crm <= 7) {
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+            try t.expect(m.regs.x[0] != 0xa0);
+        } else {
+            try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+            try t.expectEqual(@as(u64, w), m.cpu.ev.insn);
+            try t.expectEqual(@as(u64, 0xa0), m.regs.x[0]);
+        }
+    };
+}
+
 test "a64 system: hints and barriers are NOPs, IC IVAU and DC by VA" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();

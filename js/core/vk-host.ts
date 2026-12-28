@@ -274,29 +274,56 @@ export function firstLine(text: string): string {
 	return (l[0] || "").slice(0, 400);
 }
 
-/** Strip Vulkan's pointer prefixes from keys, in place: pStages -> stages, pName -> name. */
+const HAS_POINTER_KEY = /"pp?[A-Z]|\\u/;
+const STRIP_KEY = new Map<string, string>();
+const EMPTY_BIN = new Uint8Array(0);
+
+function stripPointerKey(k: string): string | null {
+	if (k.charCodeAt(0) !== 112 /* p */) return null;
+	const c1 = k.charCodeAt(1);
+	if (!((c1 >= 65 && c1 <= 90) || (c1 === 112 && k.charCodeAt(2) >= 65 && k.charCodeAt(2) <= 90))) return null;
+	let cached = STRIP_KEY.get(k);
+	if (cached === undefined) {
+		const tail = k.slice(c1 === 112 ? 2 : 1);
+		cached = tail[0]!.toLowerCase() + tail.slice(1);
+		// the guest chooses the keys: bound what the cache can hold
+		if (STRIP_KEY.size < 4096 && k.length <= 64) STRIP_KEY.set(k, cached);
+	}
+	return cached;
+}
+
+/** Strip Vulkan's pointer prefixes from keys without deleting properties (keeps V8 fast-mode hidden classes): pStages -> stages, pName -> name. */
 function normalize(v: any, depth = 0): any {
 	if (depth > 64) throw new Error("JSON nested too deeply");
 	if (Array.isArray(v)) {
 		if (v.length && typeof v[0] !== "object") return v;
 		for (let i = 0; i < v.length; i++) {
 			const e = v[i];
-			if (e && typeof e === "object") normalize(e, depth + 1);
+			if (e && typeof e === "object") {
+				const n = normalize(e, depth + 1);
+				if (n !== e) v[i] = n;
+			}
 		}
 		return v;
 	}
 	if (v && typeof v === "object") {
+		let dirty = false;
 		for (const k in v) {
 			const e = v[k];
-			const c1 = k.charCodeAt(1);
-			if (k.charCodeAt(0) === 112 /* p */ && ((c1 >= 65 && c1 <= 90) || (c1 === 112 && k.charCodeAt(2) >= 65 && k.charCodeAt(2) <= 90))) {
-				let key = k.slice(c1 === 112 ? 2 : 1);
-				key = key[0]!.toLowerCase() + key.slice(1);
-				delete v[k];
-				v[key] = e;
+			if (!dirty && stripPointerKey(k) !== null) dirty = true;
+			if (e && typeof e === "object") {
+				const n = normalize(e, depth + 1);
+				if (n !== e) v[k] = n;
 			}
-			if (e && typeof e === "object") normalize(e, depth + 1);
 		}
+		if (!dirty) return v;
+		const out: Record<string, any> = {};
+		for (const k in v) {
+			const key = stripPointerKey(k) ?? k;
+			if (key === "__proto__") Object.defineProperty(out, "__proto__", { value: v[k], writable: true, enumerable: true, configurable: true });
+			else out[key] = v[k];
+		}
+		return out;
 	}
 	return v;
 }
@@ -499,10 +526,16 @@ export function frame(json: any, bin?: Uint8Array): Uint8Array {
 	const j = enc.encode(JSON.stringify(json));
 	const padded = (j.length + 3) & ~3;
 	const blen = bin ? bin.length : 0;
-	const out = new Uint8Array(8 + padded + blen);
-	const dv = new DataView(out.buffer);
-	dv.setUint32(0, padded + blen, true);
-	dv.setUint32(4, j.length, true);
+	const total = padded + blen;
+	const out = new Uint8Array(8 + total);
+	out[0] = total;
+	out[1] = total >>> 8;
+	out[2] = total >>> 16;
+	out[3] = total >>> 24;
+	out[4] = j.length;
+	out[5] = j.length >>> 8;
+	out[6] = j.length >>> 16;
+	out[7] = j.length >>> 24;
 	out.set(j, 8);
 	if (bin) out.set(bin, 8 + padded);
 	return out;
@@ -525,6 +558,7 @@ export class Conn implements VkConnection {
 	dev: any;
 	sendFn: (bytes: Uint8Array) => void;
 	buf = new Uint8Array(4096);
+	head = 0;
 	len = 0;
 	chain: Promise<void> = Promise.resolve();
 	closed = false;
@@ -609,55 +643,95 @@ export class Conn implements VkConnection {
 	feed(bytes: Uint8Array): void {
 		if (this.closed || !bytes.length) return;
 		let src = bytes;
-		while (src.length && !this.closed) {
+		let srcOff = 0;
+		const srcEnd = src.length;
+		while (srcOff < srcEnd && !this.closed) {
 			// a large frame (writeBuffer of a big buffer) fills a buffer of its own: one copy, no regrowing
 			const big = this.big;
 			if (big) {
-				const n = Math.min(src.length, big.data.length - big.filled);
-				big.data.set(src.subarray(0, n), big.filled);
+				const n = Math.min(srcEnd - srcOff, big.data.length - big.filled);
+				big.data.set(src.subarray(srcOff, srcOff + n), big.filled);
 				big.filled += n;
-				src = src.subarray(n);
+				srcOff += n;
 				if (big.filled < big.data.length) return;
 				this.big = undefined;
 				this.frameBody(big.data, big.jlen, true);
 				continue;
 			}
-			// a growable buffer (doubling), so frames that arrive in many small chunks cost O(n)
-			if (this.len + src.length > this.buf.length) {
-				const n = new Uint8Array(Math.max(this.buf.length * 2, this.len + src.length, 4096));
-				n.set(this.buf.subarray(0, this.len));
-				this.buf = n;
+			// Fast path when no partial bytes are buffered: parse whole frames straight out of `src`.
+			if (this.head === this.len) {
+				while (srcEnd - srcOff >= 8 && !this.closed) {
+					const total = (src[srcOff]! | (src[srcOff + 1]! << 8) | (src[srcOff + 2]! << 16) | (src[srcOff + 3]! << 24)) >>> 0;
+					const jlen = (src[srcOff + 4]! | (src[srcOff + 5]! << 8) | (src[srcOff + 6]! << 16) | (src[srcOff + 7]! << 24)) >>> 0;
+					if (total > VK_MAX_FRAME || jlen > total) {
+						this.log(`kwvk: frame: bad lengths (total ${total}, json ${jlen}): closing the connection`);
+						this.lose("bad frame");
+						return;
+					}
+					const avail = srcEnd - srcOff - 8;
+					if (avail < total) {
+						if (total > BIG_FRAME) {
+							const data = new Uint8Array(total);
+							data.set(src.subarray(srcOff + 8, srcEnd));
+							this.big = { data, filled: avail, jlen };
+							return;
+						}
+						break;
+					}
+					const body = src.subarray(srcOff + 8, srcOff + 8 + total);
+					srcOff += 8 + total;
+					this.frameBody(body, jlen, false);
+				}
+				if (srcOff >= srcEnd || this.closed) return;
 			}
-			this.buf.set(src, this.len);
-			this.len += src.length;
-			src = src.subarray(src.length);
-			let off = 0;
-			while (this.len - off >= 8) {
-				const dv = new DataView(this.buf.buffer, this.buf.byteOffset + off, 8);
-				const total = dv.getUint32(0, true);
-				const jlen = dv.getUint32(4, true);
+			// Buffer the remaining (or partial) chunk in a growable buffer (doubling).
+			const rem = srcEnd - srcOff;
+			const buffered = this.len - this.head;
+			if (this.len + rem > this.buf.length) {
+				if (buffered + rem <= this.buf.length) {
+					if (buffered) this.buf.copyWithin(0, this.head, this.len);
+					this.head = 0;
+					this.len = buffered;
+				} else {
+					const n = new Uint8Array(Math.max(this.buf.length * 2, buffered + rem, 4096));
+					if (buffered) n.set(this.buf.subarray(this.head, this.len));
+					this.buf = n;
+					this.head = 0;
+					this.len = buffered;
+				}
+			}
+			this.buf.set(srcOff ? src.subarray(srcOff, srcEnd) : src, this.len);
+			this.len += rem;
+			srcOff = srcEnd;
+			const b = this.buf;
+			let off = this.head;
+			while (this.len - off >= 8 && !this.closed) {
+				const total = (b[off]! | (b[off + 1]! << 8) | (b[off + 2]! << 16) | (b[off + 3]! << 24)) >>> 0;
+				const jlen = (b[off + 4]! | (b[off + 5]! << 8) | (b[off + 6]! << 16) | (b[off + 7]! << 24)) >>> 0;
 				if (total > VK_MAX_FRAME || jlen > total) {
 					this.log(`kwvk: frame: bad lengths (total ${total}, json ${jlen}): closing the connection`);
 					this.lose("bad frame");
 					return;
 				}
-				if (this.len - off - 8 < total) {
+				const avail = this.len - off - 8;
+				if (avail < total) {
 					if (total > BIG_FRAME) {
 						const data = new Uint8Array(total);
-						data.set(this.buf.subarray(off + 8, this.len));
-						this.big = { data, filled: this.len - off - 8, jlen };
+						data.set(b.subarray(off + 8, this.len));
+						this.big = { data, filled: avail, jlen };
 						off = this.len;
 					}
 					break;
 				}
-				const body = this.buf.subarray(off + 8, off + 8 + total);
+				const body = b.subarray(off + 8, off + 8 + total);
 				off += 8 + total;
 				this.frameBody(body, jlen, false);
 			}
-			if (off) {
-				this.buf.copyWithin(0, off, this.len);
-				this.len -= off;
-				if (this.len === 0 && this.buf.length > 1 << 20) this.buf = new Uint8Array(4096);
+			this.head = off;
+			if (this.head === this.len) {
+				this.head = 0;
+				this.len = 0;
+				if (this.buf.length > 1 << 20) this.buf = new Uint8Array(4096);
 			}
 		}
 	}
@@ -670,15 +744,16 @@ export class Conn implements VkConnection {
 		let msg: any;
 		const t0 = performance.now();
 		try {
-			msg = normalize(JSON.parse(dec.decode(body.subarray(0, Math.min(jlen, body.length)))));
+			const text = dec.decode(body.subarray(0, Math.min(jlen, body.length)));
+			const parsed = JSON.parse(text);
+			msg = HAS_POINTER_KEY.test(text) ? normalize(parsed) : parsed;
 			this.stats.parseMs += performance.now() - t0;
 		} catch (e) {
 			// the guest may be waiting on this request: no silent drop
 			this.deviceLost(`a frame with bad JSON (${(e as Error).message})`);
 			return;
 		}
-		const rest = body.subarray(Math.min(padded, body.length));
-		const bin = owned ? rest : rest.slice();
+		const bin = padded >= body.length ? EMPTY_BIN : owned ? body.subarray(padded) : new Uint8Array(body.subarray(padded)); // a copy also of a Node Buffer, whose slice() is a view
 		this.chain = this.chain.then(() => this.run(msg, bin));
 	}
 
@@ -691,6 +766,7 @@ export class Conn implements VkConnection {
 		for (const k in this.stats) if (!GAUGES.has(k)) (this.r.retired as any)[k] += (this.stats as any)[k];
 		this.buf = new Uint8Array(0);
 		this.big = undefined;
+		this.head = 0;
 		this.len = 0;
 		// not through the queue: a closed connection runs nothing more, and the GPU objects go now (deferred past in-flight work)
 		for (const id of [...this.objs.keys()]) this.destroyOne(id);

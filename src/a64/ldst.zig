@@ -105,6 +105,7 @@ fn pair(s: c.St, inst: u32) c.Error!c.Exit {
     if (signed and (!load or idx == 0)) return c.ill(s, inst); // STGP (MTE), unallocated
     const off = c.sextN(c.bits(inst, 21, 15), 7) << scale;
     const n = c.rn(inst);
+    if (!c.checkSp(s, n)) return .trap;
     const base = c.xsp(s, n);
     const va = if (idx == 1) base else base +% off;
     const size = @as(u64, 1) << scale;
@@ -196,6 +197,7 @@ fn single(s: c.St, inst: u32) c.Error!c.Exit {
         },
         else => off = c.sextN(c.bits(inst, 20, 12), 9),
     }
+    if (kind != .prfm and !c.checkSp(s, n)) return .trap;
     const va = if (mode == .post) base else base +% off;
     const wb = mode == .pre or mode == .post;
     const t = c.rd(inst);

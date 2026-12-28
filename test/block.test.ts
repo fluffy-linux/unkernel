@@ -2091,3 +2091,62 @@ test("openDisks: the distro opens with the disks and comes first; a failure of e
 	const none = await openDisks(undefined, [], gatedDisks().registry, diskCtx());
 	assert.deepEqual([none.distro, none.disks, none.skipped], [undefined, [], []]);
 });
+
+test("CowDisk direct read/write and SparseBase.readInto handle unaligned multi-view spans and mixed sources", async () => {
+	const sparse = new SparseBase(6 * B, new Map([[0, fill(0x11)], [2, fill(0x22)], [4, fill(0x44)]]));
+	const d = new CowDisk(sparse);
+	// All-base SparseBase.readInto across unaligned views (stale dst bytes must be zeroed for absent blocks)
+	const a = new Uint8Array(1500).fill(0xff), b = new Uint8Array(5000).fill(0xff), c = new Uint8Array(2500).fill(0xff);
+	await d.read(500, [a, b, c]);
+	const joined = new Uint8Array(9000);
+	joined.set(a, 0); joined.set(b, 1500); joined.set(c, 6500);
+	assert.deepEqual(joined, sparse.read(500, 9000));
+
+	// Unaligned multi-view direct write spanning partial + full + partial blocks
+	const payload = Uint8Array.from({ length: 2 * B + 1000 }, (_, i) => (i * 37 + 13) & 255);
+	const wViews = [payload.subarray(0, 700), payload.subarray(700, B + 300), payload.subarray(B + 300)];
+	await d.write(B + 500, wViews);
+	// Mixed read across untouched SparseBase block 0, partially/fully written blocks 1-3, SparseBase block 4, absent block 5
+	const r0 = new Uint8Array(1234).fill(0xee), r1 = new Uint8Array(4096).fill(0xee), r2 = new Uint8Array(4 * B - 1234).fill(0xee);
+	await d.read(0, [r0, r1, r2]);
+	const got = new Uint8Array(5 * B);
+	got.set(r0, 0); got.set(r1, 1234); got.set(r2, 1234 + 4096);
+	const expected = new Uint8Array(5 * B);
+	expected.set(sparse.read(0, 5 * B));
+	expected.set(payload, B + 500);
+	assert.deepEqual(got, expected);
+});
+
+test("CowDisk.read: when the store or the base fails, the other's late reply does not touch the views", async () => {
+	for (const fails of ["store", "base"]) {
+		const store = deferred<Map<number, Uint8Array>>(), base = deferred<Uint8Array>();
+		const { d, store: fake } = await openDisk({ 0: fill(1) }, { size: 4 * B, read: () => base.promise });
+		fake.getBlocks = () => store.promise;
+		const v = new Uint8Array(2 * B);
+		const p = d.read(0, [v]);
+		(fails === "store" ? store : base).reject(new Error("simulated"));
+		await assert.rejects(p as Promise<void>, /simulated/);
+		v.fill(0x77); // the guest has reused the pages
+		store.resolve(new Map([[0, fill(1)]]));
+		base.resolve(fill(2));
+		await tick();
+		assert.deepEqual(v, fill(0x77, 2 * B), `${fails} failed`);
+	}
+});
+
+test("CowDisk.read: a short block or base reply reads as zeros past its end", async () => {
+	const want = new Uint8Array(2 * B);
+	want.fill(1, 0, 100);
+	want.fill(3, B);
+	const sparse = new SparseBase(2 * B, new Map([[0, fill(1, 100)]]));
+	for (const base of [sparse, { size: 2 * B, read: async () => fill(1, 100) }]) {
+		const d = new CowDisk(base);
+		await wr(d, B, fill(3));
+		const v = fill(0xee, 2 * B);
+		await d.read(0, [v.subarray(0, 50), v.subarray(50, 700), v.subarray(700)]);
+		assert.deepEqual(v, want);
+	}
+	const v = fill(0xee);
+	sparse.readInto(0, [v]);
+	assert.deepEqual(v, sparse.read(0, B));
+});
