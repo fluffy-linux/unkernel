@@ -36,6 +36,7 @@
 //   js/web/web-cpu-entry.ts       the same in browsers, inlined as a Blob URL where
 //                                 js/web/cpu.ts starts it: in the web entry and inside
 //                                 the web kernel worker (WORKERS)
+//   js/web/opfs-flush-entry.ts    the data disk's flusher, likewise (js/web/opfs.ts)
 //   js/core/tailscale/            the Tailscale client (net.tailscale): a chunk of its own
 //                                 that only a dynamic import reaches (core/tailscale-load.ts,
 //                                 from the entries' platforms); no entry, statically
@@ -99,7 +100,8 @@ const WORKERS: WorkerSpec[] = [
 	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
 	{ name: "webwasi", starter: "js/web/wasi.ts", entry: "js/web/web-wasi-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasiUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
-	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },
+	{ name: "webflush", starter: "js/web/opfs.ts", entry: "js/web/opfs-flush-entry.ts", platform: "browser", wrap: (s: string) => `inlineFlushUrl(${s})`, entries: ["web.mjs"] },
+	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu", "webflush"] },
 ];
 /** Strings only the Tailscale client holds (control-noise.ts, wireguard.ts): where one is, its implementation is. */
 const TAILSCALE_MARKS = ["Noise_IK_25519_ChaChaPoly_BLAKE2s", "WireGuard v1 zx2c4 Jason@zx2c4.com"];
@@ -278,7 +280,7 @@ export default defineBuildConfig({
 			}
 			for (const f of [...(await readdir(dist)), ...(await readdir(path.join(dist, "_chunks")).catch(() => [])).map((c) => `_chunks/${c}`)]) {
 				const code = f.endsWith(".mjs") ? await readFile(path.join(dist, f), "utf8") : "";
-				for (const name of ["worker-entry", "cpu-entry", "wasi-entry"])
+				for (const name of ["worker-entry", "cpu-entry", "wasi-entry", "flush-entry"])
 					if (code.includes(name)) throw new Error(`dist/${f} refers to ${name}: a worker was not inlined`);
 			}
 			// The bundled-kernel URL and the package root (fetchDistro) must be resolved relative to

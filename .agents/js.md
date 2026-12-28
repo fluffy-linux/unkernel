@@ -70,7 +70,8 @@ parts that are easy to get wrong.
   the others), and that no dist file mentions `worker-entry` or
   `cpu-entry`. Each CPU worker is inlined into its platform's kernel
   worker bundle too (`nested` in WORKERS), since in worker mode that
-  worker starts the CPUs. The WASI program workers (`js/node/wasi-entry.ts`
+  worker starts the CPUs. So is the data disk's flusher
+  (`js/web/opfs-flush-entry.ts`, started by `js/web/opfs.ts`). The WASI program workers (`js/node/wasi-entry.ts`
   started by `js/node/wasi.ts`, `js/web/web-wasi-entry.ts` started by
   `js/web/wasi.ts`; WASI programs, below) are inlined the same way, into
   the Node entries and the web entry, and no dist file may mention

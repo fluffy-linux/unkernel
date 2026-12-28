@@ -81,6 +81,11 @@ async function diskHandle(id: string, create: boolean): Promise<DirHandle | null
 	}
 }
 
+/** @internal The dist's flusher: its worker's code (inlined by the build) as a Blob URL. */
+export function inlineFlushUrl(code: string): URL {
+	return new URL(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+}
+
 /** The worker that flushes files, so that the kernel's needn't wait for the device (opfs-flush-entry.ts). */
 class Flusher {
 	#worker: Worker;
