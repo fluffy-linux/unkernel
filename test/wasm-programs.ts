@@ -20,7 +20,7 @@
 // Exit 0 when every check passes: arguments, files, exit statuses and errors,
 // data larger than the window, waits beside which others run, programs one
 // after another and at once; that the workers come back. Signals, stops and a
-// tracer while a program waits in a call and while it computes, a terminal and
+// tracer while a program waits in a call and while it computes, x86-64 and i386 processes, a terminal and
 // its job control, interrupted calls; every exit status; traps, a recursion
 // without end among them; a worker that dies; programs that cannot start,
 // which kwwasi takes, and those that ask for more than WASI: refused; a call beside a process that computes, and
@@ -68,10 +68,11 @@ execFileSync(process.execPath, [path.join(root, "js/core/prog-shim.build.mjs"), 
 
 const dir = mkdtempSync(path.join(tmpdir(), "kwprog-"));
 const cc = (target: string, src: string, out: string) =>
-	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : ["-mcpu=generic+bulk_memory+bulk_memory_opt"]), "-o", path.join(dir, out), path.join(root, src)]);
+	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : target.startsWith("x86") ? ["-static"] : ["-mcpu=generic+bulk_memory+bulk_memory_opt"]), "-o", path.join(dir, out), path.join(root, src)]);
 for (const t of ["kwwasi", "kwprog"]) cc("aarch64-linux-musl", `guest/src/${t}.c`, t);
 for (const t of ["tracer", "latency"]) cc("aarch64-linux-musl", `test/wasi/${t}.c`, t);
 cc("aarch64-linux-musl", "test/wasi/clock.c", "clock.a64");
+for (const [target, out] of [["x86_64-linux-musl", "x64"], ["x86-linux-musl", "i386"]] as const) cc(target, "test/wasi/x86.c", out);
 for (const t of ["hello", "cat", "calls", "prog", "loop", "clock", "mistyped", "paths"]) cc("wasm32-wasi", `test/wasi/${t}.c`, `${t}.wasm`);
 execFileSync(wasmAs, [path.join(root, "test/wasi/catch.wat"), "--enable-exception-handling", "-o", path.join(dir, "catch.wasm")]);
 writeFileSync(path.join(dir, "bad.wasm"), "not a module");
@@ -343,6 +344,7 @@ async function checks() {
 	await signals();
 	await terminal();
 	await tracing();
+	await x86();
 	await ends();
 	if (!browser) await deaths(); // nobody here can end a thread there
 	await unfit();
@@ -468,6 +470,16 @@ async function terminal() {
 	await workersLeft("the terminal");
 }
 
+/** x86-64 and i386 processes, whose system calls and registers are others: they cannot be a program, and can execute one. */
+async function x86() {
+	for (const [bin, what] of [["x64", "an x86-64 process"], ["i386", "an i386 process"]]) {
+		await check(`${what} is refused by /dev/kwprog`, `$W/${bin} ioctl $W/hello.wasm`, { stdout: "LOAD: Not supported\nRUN: Not supported\n" });
+		await check("... and becomes a program through execve(), which does its calls as arm64's", `KWWASI_RUN=direct-only $W/${bin} exec $W/kwwasi $W/hello.wasm hello.wasm again`, { stdout: HELLO, code: 42 });
+		await check("... its seccomp filter sees them as such", `KWWASI_RUN=direct-only $W/${bin} filter $W/kwwasi $W/calls.wasm calls.wasm write 1`, { stdout: "", code: 1 });
+	}
+	await workersLeft("those of x86 processes");
+}
+
 async function tracing() {
 	await check("ptrace from the start: its system calls", "KWWASI_RUN=direct-only $W/tracer run $W/kwwasi $W/cat.wasm cat.wasm /etc/hostname | tail -4", { stdout: /^openat\(\/etc\/hostname\)\n\S+\nexit_group\(0\)\nexit 0\n$/ });
 	await check("... of a trap", "KWWASI_RUN=direct-only $W/tracer run $W/kwwasi $W/prog.wasm prog.wasm trap | tail -2", { stdout: "exit_group(134)\nexit 134\n" });
@@ -476,7 +488,8 @@ async function tracing() {
 	// execve, rt_sigreturn, rt_sigaction, munmap: only that process may end. 1000: no such call.
 	for (const nr of [221, 139, 134, 215, 1000])
 		await check(`a tracer makes one of its calls number ${nr}`, `${WAITS} $W/tracer inject $p ${nr} | tail -1; echo x >&5; sleep 0.2; kill -9 $p 2> /dev/null; wait $p; (S hello.wasm) | head -1`, { stdout: /argv\[0\]=\/root\/w\/hello\.wasm\n$/ });
-	await check("a tracer makes its read() an execve() of a file with the same entry: it ends", `${WAITS} $W/tracer exec $p | tail -1; sleep 0.2; echo x >&5; wait $p; echo $?; rm /tmp/entry`, { stdout: "detached\n137\n" });
+	for (const [exec, what] of [["exec", "a file"], ["exec86", "an x86-64 file"]])
+		await check(`a tracer makes its read() an execve() of ${what} with the same entry: it ends`, `${WAITS} $W/tracer ${exec} $p | tail -1; sleep 0.2; echo x >&5; wait $p; echo $?; rm /tmp/entry`, { stdout: "detached\n137\n" });
 	await workersLeft("the tracers");
 }
 

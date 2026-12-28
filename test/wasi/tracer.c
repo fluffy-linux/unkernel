@@ -12,6 +12,7 @@
 //   tracer exec PID              attach while it is in read(), make that an
 //                                execve() of a file whose entry is the very pc
 //                                the program is at, detach
+//   tracer exec86 PID            the same with an x86-64 file
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -108,7 +109,7 @@ static int run(char **argv)
 #define ENTRY_FILE "/tmp/entry"
 
 /* An executable whose first instruction is at PC. */
-static void entry_file(unsigned long pc)
+static void entry_file(unsigned long pc, int machine)
 {
 	static char f[8192];
 	Elf64_Ehdr *e = (void *)f;
@@ -120,7 +121,7 @@ static void entry_file(unsigned long pc)
 	e->e_ident[EI_DATA] = ELFDATA2LSB;
 	e->e_ident[EI_VERSION] = e->e_version = EV_CURRENT;
 	e->e_type = ET_EXEC;
-	e->e_machine = EM_AARCH64;
+	e->e_machine = machine;
 	e->e_entry = pc;
 	e->e_phoff = e->e_ehsize = sizeof(*e);
 	e->e_phentsize = sizeof(*p);
@@ -163,7 +164,7 @@ int main(int argc, char **argv)
 			fail("SETREGSET");
 		printf("injected %d\n", nr);
 	}
-	if (!strcmp(argv[1], "exec")) {
+	if (!strncmp(argv[1], "exec", 4)) {
 		int nr = 221;
 		struct iovec v = { &nr, sizeof(nr) }, rv;
 		char path[16] = ENTRY_FILE;
@@ -173,7 +174,7 @@ int main(int argc, char **argv)
 			fail("SYSCALL");
 		waitpid(pid, &st, __WALL);
 		r = get(pid);
-		entry_file(r.pc);
+		entry_file(r.pc, strcmp(argv[1], "exec86") ? EM_AARCH64 : EM_X86_64);
 		/* read()'s buffer is in the window, and writable: the path goes there. */
 		for (int i = 0; i < 16; i += 8)
 			if (ptrace(PTRACE_POKEDATA, pid, r.x[1] + i, *(long *)(path + i)))
