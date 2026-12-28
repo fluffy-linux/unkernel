@@ -146,8 +146,8 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	});
 	after(() => rmSync(dir, { recursive: true, force: true }));
 
-	/** What each line's program said (test/progs/run.c), and its status. `saved`: before the first one the machine is saved, and goes on as another. */
-	async function run(lines: string[], { platform, saved, ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform>; saved?: boolean } = {}): Promise<string[]> {
+	/** What each line's program said (test/progs/run.c), and its status. `saved`: before the first one the machine is saved, and goes on as another. `took` gets the ms that each took. */
+	async function run(lines: string[], { platform, saved, took, ...opts }: Partial<CreateKernelOptions> & { platform?: Partial<Platform>; saved?: boolean; took?: number[] } = {}): Promise<string[]> {
 		let text = "";
 		const start = async (o: Partial<CreateKernelOptions>) => {
 			const vm = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, ...o, ...opts });
@@ -164,6 +164,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		await vm.stop().catch(() => {});
 		text = text.replaceAll("\r", "");
 		assert.ok(end?.code === 0 && text.includes("run: done"), `the machine ended: ${JSON.stringify(end)}\n${text}`);
+		took?.push(...[...text.matchAll(/^run: \d+ took (\d+) ms$/gm)].map((m) => Number(m[1])));
 		return lines.map((_, i) => new RegExp(`^run: ${i + 1}: (.*)$`, "m").exec(text)?.[1] ?? "nothing");
 	}
 
@@ -180,6 +181,12 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		assert.equal(clocks.length, 0);
 		assert.deepEqual(await run(["0 /spin", "0 /plugins"]), [" (signal 14)", "its own function (0)"]);
 		assert.equal(clocks.length, 1);
+	});
+
+	test("the first program does not wait for the clock for long", async () => {
+		const took: number[] = [];
+		assert.deepEqual(await run(["0 /plugins"], { took }), ["its own function (0)"]);
+		assert.ok(took.length === 1 && took[0]! < 1000, `it took ${took} ms`);
 	});
 
 	test("a machine that was saved and restored runs programs, too", async () => {

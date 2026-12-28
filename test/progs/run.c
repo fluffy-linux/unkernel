@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Guest side of test/progs.test.ts: init (PID 1), static aarch64 musl, built by the test. Each argument
 // is a line to run: a number, the user and group that runs it, and a program with its arguments. It
-// says for each "run: NUMBER: WHAT IT WROTE (its status)", then powers off. "SOURCE:PROGRAM" is the
-// program from a file system of its own that was mounted from SOURCE (mounted()).
+// says for each "run: NUMBER: WHAT IT WROTE (its status)" and how long it took, then powers off.
+// "SOURCE:PROGRAM" is the program from a file system of its own that was mounted from SOURCE (mounted()).
 //
 // All run on CPU 0, one after the other, so that the memory of one is there for the next. The root
 // file system is made read-only first, as a distribution's packages are; /tmp stays writable, with
@@ -17,6 +17,7 @@
 #include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static void copy(const char *from, const char *to)
@@ -65,8 +66,17 @@ static const char *mounted(const char *source, const char *program)
 	return "/mnt/program";
 }
 
+static long now(void) // ms
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static void run(int number, char *line)
 {
+	long start = now();
 	char *argv[16], said[512], *file;
 	int ends[2], status, n = 0;
 	size_t have = 0;
@@ -105,6 +115,7 @@ static void run(int number, char *line)
 		printf("run: %d: %s (signal %d)\n", number, said, WTERMSIG(status));
 	else
 		printf("run: %d: %s (%d)\n", number, said, WEXITSTATUS(status));
+	printf("run: %d took %ld ms\n", number, now() - start);
 }
 
 int main(int argc, char **argv)

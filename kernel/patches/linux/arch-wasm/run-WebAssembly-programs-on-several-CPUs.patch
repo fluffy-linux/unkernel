@@ -35,10 +35,10 @@ kernel/progs.c has the details.
  arch/wasm/kernel/Makefile         |    3 +
  arch/wasm/kernel/irq.c            |    7 +-
  arch/wasm/kernel/process.c        |   92 ++-
- arch/wasm/kernel/progs.c          | 1228 +++++++++++++++++++++++++++++
+ arch/wasm/kernel/progs.c          | 1230 +++++++++++++++++++++++++++++
  arch/wasm/kernel/smp.c            |    2 +
  arch/wasm/mm/tlb.c                |    3 +
- 10 files changed, 1352 insertions(+), 6 deletions(-)
+ 10 files changed, 1354 insertions(+), 6 deletions(-)
  create mode 100644 arch/wasm/kernel/progs.c
 
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
@@ -308,7 +308,7 @@ diff --git a/arch/wasm/kernel/progs.c b/arch/wasm/kernel/progs.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/progs.c
-@@ -0,0 +1,1228 @@
+@@ -0,0 +1,1230 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * WebAssembly programs on several CPUs (prog.c tells the whole story, for one).
@@ -1011,11 +1011,13 @@ new file mode 100644
 +		}
 +		if (fatal_signal_pending(current))
 +			return -EINTR;
-+		/* This CPU's own host may have to take one, too. */
-+		if (kw_prog_mail_due(raw_smp_processor_id()))
-+			kw_yield_to_host();
-+		else
-+			usleep_range(20, 50);
++		/*
++		 * This CPU's own host may have to take one, too; or, CPU 0's, start
++		 * the clock before it says that it has the first one. It does so in
++		 * its event loop, to which so short a sleep doesn't lead.
++		 */
++		kw_yield_to_host();
++		usleep_range(20, 50);
 +	}
 +}
 +
