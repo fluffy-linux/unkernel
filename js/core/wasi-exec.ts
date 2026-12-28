@@ -1269,6 +1269,7 @@ export class WorkerPool {
 			if (!w.alive) return;
 			w.alive = false;
 			this.#stats.workers--;
+			clearTimeout(w.timer);
 			const i = this.#idle.indexOf(w);
 			if (i >= 0) {
 				this.#idle.splice(i, 1);
@@ -1296,7 +1297,12 @@ export class WorkerPool {
 			this.#idle.push(w);
 			this.#stats.idle++;
 			if (this.#idleMs) {
-				w.timer = setTimeout(() => w.ep.terminate(), this.#idleMs);
+				w.timer = setTimeout(() => {
+					// No program's from now on; its end comes later.
+					this.#idle.splice(this.#idle.indexOf(w), 1);
+					this.#stats.idle--;
+					w.ep.terminate();
+				}, this.#idleMs);
 				(w.timer as { unref?: () => void }).unref?.(); // Node: it keeps nobody waiting
 			}
 		} else {

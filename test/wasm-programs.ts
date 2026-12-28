@@ -233,22 +233,27 @@ function keepCheck() {
 
 /** An idle worker ends by itself after a while, unless a program takes it. */
 async function idleCheck() {
-	const stats = { workers: 0, idle: 0 }, ended: number[] = [];
+	const stats = { workers: 0, idle: 0 }, ended: number[] = [], exits: (() => void)[] = [];
 	let n = 0;
 	const pool = new WorkerPool(() => {
 		const id = n++;
 		let exit = () => {};
-		return { post: () => {}, listen: (h) => void (exit = h.exit), terminate: () => (ended.push(id), exit()) };
+		return { post: () => {}, listen: (h) => void (exit = h.exit), terminate: () => (ended.push(id), exits.push(exit)) };
 	}, 2, stats, 100);
 	const a = pool.take(), b = pool.take();
 	pool.release(a, true);
 	pool.release(b, true);
 	assert.equal(pool.take(), b);
 	await sleep(200);
+	exits[0]!();
 	assert.deepEqual([ended, stats], [[0], { workers: 1, idle: 0 }]);
 	pool.release(b, true);
 	await sleep(200);
-	assert.deepEqual([ended, stats], [[0, 1], { workers: 0, idle: 0 }]);
+	// Told to end, but there yet: no program gets it.
+	assert.deepEqual([ended, stats], [[0, 1], { workers: 1, idle: 0 }]);
+	assert.notEqual(pool.take(), b);
+	exits[1]!();
+	assert.deepEqual(stats, { workers: 1, idle: 0 });
 }
 
 /** `max` programs run, and as many threads of ended ones that go on, which here do so for as long as the test wants. */
