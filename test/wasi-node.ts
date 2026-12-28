@@ -147,6 +147,7 @@ async function run(kernelPath: string, initrdPath: string, cmdline = "console=hv
 		wasm_prog_status: () => -ENODEV,
 		wasm_prog_free: () => {},
 		wasm_prog_start: () => -ENODEV,
+		wasm_prog_clock: () => {},
 		wasm_prog_ready: () => -ENODEV,
 		wasm_prog_take: () => {},
 		wasm_prog_answer: () => {},
