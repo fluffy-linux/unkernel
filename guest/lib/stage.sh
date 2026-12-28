@@ -12,6 +12,11 @@
 #   install_common DEST      what every distro image has and the base's kw
 #                            layer (RAM-resident) leaves out: the game and
 #                            display self-test, /usr/bin/glimmer
+#   install_x86_ld DEST ARCH:PATH...
+#                            the stand-in loaders /usr/lib/kw/x86/ld-x86_64
+#                            and ld-i386 (src/kw-x86-ld.c), and each PATH a
+#                            link to ARCH's (x86_64 or i386); the image's
+#                            /usr/lib/kw/x86/install does the rest
 #   install_user DEST SHELL GROUP...
 #                            the image's user (kwtty's default): "user",
 #                            uid and gid 1000, home /home/user (mode 700,
@@ -84,6 +89,49 @@ install_tree() {
 install_common() {
 	"${cc_guest[@]}" -o "$1/usr/bin/glimmer" "$guest/src/glimmer.c"
 	chmod 755 "$1/usr/bin/glimmer"
+}
+
+# install_x86_ld DEST ARCH:PATH...: a dynamically linked x86 program whose
+# loader is missing fails to exec with ENOENT; a stand-in at the loader's
+# path installs the ISA's libraries on first use and runs the program again
+# (kw-x86-ld.c). Freestanding ET_DYN, about 3 KB each, without relocations
+# (nothing processes them for a PT_INTERP), which this checks.
+install_x86_ld() {
+	local dest=$1 t f arg
+	shift
+	mkdir -p "$dest/usr/lib/kw/x86"
+	for t in x86_64:x86_64 x86:i386; do
+		f="$dest/usr/lib/kw/x86/ld-${t#*:}"
+		"$zig" cc -target "${t%%:*}-linux-musl" -Os -fPIC -ffreestanding -fno-builtin \
+			-fno-stack-protector -fno-asynchronous-unwind-tables -fvisibility=hidden \
+			-nostdlib -shared -Wl,-e,_start -Wl,-z,defs -Wl,-z,norelro -Wl,--build-id=none \
+			-s "-ffile-prefix-map=$root/=" -o "$f" "$guest/src/kw-x86-ld.c"
+		python3 -I -c '
+import struct, sys
+f = sys.argv[1]
+d = open(f, "rb").read()
+w = d[4] == 2
+u = "<Q" if w else "<I"
+ph, n = struct.unpack_from(u, d, 32 if w else 28)[0], struct.unpack_from("<H", d, 56 if w else 44)[0]
+for i in range(n):
+    o = ph + i * (56 if w else 32)
+    t = struct.unpack_from("<I", d, o)[0]
+    off = struct.unpack_from(u, d, o + (8 if w else 4))[0]
+    size = struct.unpack_from(u, d, o + (32 if w else 16))[0]
+    if t == 3:
+        sys.exit(f + ": has a PT_INTERP")
+    for j in range(0, size if t == 2 else 0, 16 if w else 8):
+        tag, val = struct.unpack_from("<qQ" if w else "<iI", d, off + j)
+        if tag in (8, 18, 2, 35) and val:  # RELASZ, RELSZ, PLTRELSZ, RELRSZ
+            sys.exit(f + ": has relocations")
+' "$f"
+		chmod 755 "$f"
+	done
+	for arg; do
+		f=${arg#*:}
+		mkdir -p "$dest$(dirname "$f")"
+		ln -sfn "/usr/lib/kw/x86/ld-${arg%%:*}" "$dest$f"
+	done
 }
 
 # install_user DEST SHELL GROUP...: passwd, group, shadow (and gshadow,

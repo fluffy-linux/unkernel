@@ -26,6 +26,9 @@ pub const Kind = enum(u32) {
     breakpoint = 4,
     misaligned = 5,
     interrupt = 6,
+    fpe = 7,
+    gpf = 8,
+    entropy = 9,
     /// Internal (never reported to the kernel): a counter read (MRS
     /// CNTVCT_EL0); the run loop supplies the count.
     counter = 0x100,

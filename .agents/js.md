@@ -1381,6 +1381,10 @@ parts that are easy to get wrong.
   so kwwasi's own descriptors are gone in the program; descriptor 3 and
   KWWASI_TCPLISTEN's, close-on-exec for a spawned child's sake, are not so
   during RUN (`keep_open()`).
+- The process is an arm64 one, whose system call numbers, structs and
+  registers the shim uses, also for seccomp (AUDIT_ARCH_AARCH64) and ptrace;
+  LOAD and RUN give an x86-64 or i386 process (x64.md) EOPNOTSUPP. Executing a
+  `.wasm` file from one works: exec makes the process kwwasi's, arm64.
 - With one CPU the program's worker has a small shared memory with the call
   and a copy of the window. The kernel's thread hears a bell, a shared word,
   when the kernel reads its clock or is idle, and copies what the call names of

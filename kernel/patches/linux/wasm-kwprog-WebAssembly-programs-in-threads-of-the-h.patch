@@ -40,8 +40,10 @@ it sleeps (off unless the embedder asks for it).
 
 A process with signal handlers, more than one thread or shared descriptors
 is refused, since nothing could run a handler's arm64 code for a program,
-and only the calls the shim makes are let through. The device is for every
-user: whether there is one is the host's decision.
+and only the calls the shim makes are let through. The calls are arm64's, so
+an x86 process (CONFIG_WASM_X86) is refused too; it can execute the arm64
+program that uses the device. The device is for every user: whether there is
+one is the host's decision.
 
 In a machine restored from a snapshot the workers are gone. A restore
 notifier marks their programs lost, and KWPROG_IOC_RUN returns to the
@@ -56,11 +58,11 @@ Without a host that offers it nothing is registered.
  arch/wasm/include/asm/processor.h             |    5 +
  arch/wasm/include/asm/wasm.h                  |    2 +
  arch/wasm/kernel/Makefile                     |    1 +
- arch/wasm/kernel/kwprog.c                     | 1287 +++++++++++++++++
+ arch/wasm/kernel/kwprog.c                     | 1294 +++++++++++++++++
  arch/wasm/kernel/process.c                    |   11 +
  arch/wasm/kernel/traps.c                      |   51 +-
- include/uapi/linux/kwprog.h                   |   86 ++
- 11 files changed, 1487 insertions(+), 17 deletions(-)
+ include/uapi/linux/kwprog.h                   |   89 ++
+ 11 files changed, 1497 insertions(+), 17 deletions(-)
  create mode 100644 arch/wasm/include/asm/kwprog.h
  create mode 100644 arch/wasm/kernel/kwprog.c
  create mode 100644 include/uapi/linux/kwprog.h
@@ -79,7 +81,7 @@ diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -77,6 +77,18 @@ config SMP
+@@ -101,6 +101,18 @@ config WASM_X86
  config KW_PARK
  	def_bool y
  
@@ -164,7 +166,7 @@ new file mode 100644
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
 --- a/arch/wasm/include/asm/processor.h
 +++ b/arch/wasm/include/asm/processor.h
-@@ -27,6 +27,7 @@
+@@ -44,6 +44,7 @@
  
  struct task_struct;
  struct pt_regs;
@@ -172,7 +174,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
  
  #ifdef CONFIG_SMP
  /*
-@@ -54,6 +55,10 @@ struct thread_struct {
+@@ -80,6 +81,10 @@ struct thread_struct {
  	int (*park_fn)(void *);	/* kernel thread: re-enters its loop */
  	void *park_arg;
  	int park_state;		/* KW_PARK_* (asm/park.h) */
@@ -210,7 +212,7 @@ diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -0,0 +1,1287 @@
+@@ -0,0 +1,1294 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwprog: WebAssembly programs in threads of the host's.
@@ -233,7 +235,8 @@ new file mode 100644
 + * code. All of the task's state is in its pt_regs and in struct kw_prog, so
 + * that it handles signals, stops, moves to another CPU and parks between two
 + * steps as any task does. The program computes beside the guest: it takes no
-+ * CPU of it, and a stopped or parked task's goes on until its next call.
++ * CPU of it, and a stopped or parked task's goes on until its next call. An
++ * x86 process (asm/x86.h) is refused: its loop and its registers are others.
 + *
 + * System calls take the arm64 numbers and structs, through the task's
 + * pt_regs, so tracing, seccomp, signals and restarts work as for arm64
@@ -311,6 +314,7 @@ new file mode 100644
 +#include <linux/mutex.h>
 +#include <linux/notifier.h>
 +#include <linux/nsproxy.h>
++#include <linux/ptrace.h>
 +#include <linux/pvclock_gtod.h>
 +#include <linux/sched/signal.h>
 +#include <linux/sched/stat.h>
@@ -1350,6 +1354,10 @@ new file mode 100644
 +	struct kwprog_run run;
 +	long ret;
 +
++	/* An x86 task's loop (traps.c) serves no program. */
++	if (pt_regs_is_x86(current_pt_regs()))
++		return -EOPNOTSUPP;
++
 +	switch (cmd) {
 +	case KWPROG_IOC_LOAD:
 +		if (copy_from_user(&a, (void __user *)arg, sizeof(a)))
@@ -1427,6 +1435,7 @@ new file mode 100644
 +	.open		= kw_prog_open,
 +	.release	= kw_prog_close,
 +	.unlocked_ioctl	= kw_prog_ioctl,
++	.compat_ioctl	= compat_ptr_ioctl,	/* i386's, to be refused as x86-64's */
 +	.mmap		= kw_prog_mmap,
 +	.llseek		= noop_llseek,
 +};
@@ -1516,8 +1525,8 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 +#include <asm/kwprog.h>
  #include <asm/park.h>
  #include <asm/wasm.h>
- 
-@@ -433,6 +435,12 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ #include <asm/x86.h>
+@@ -444,6 +446,12 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
  
  void flush_thread(void)
  {
@@ -1529,8 +1538,8 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 +		force_fatal_sig(SIGKILL);
  }
  
- int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
-@@ -462,6 +470,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ #ifdef CONFIG_WASM_X86
+@@ -526,6 +534,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
  	p->thread.park_fn = NULL;
  	p->thread.park_arg = NULL;
  	p->thread.park_state = KW_PARK_NONE;
@@ -1543,7 +1552,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 --- a/arch/wasm/kernel/traps.c
 +++ b/arch/wasm/kernel/traps.c
-@@ -20,6 +20,7 @@
+@@ -21,6 +21,7 @@
  #include <asm/kw_emu.h>
  #include <asm/kwcpu.h>
  #include <asm/kwprof.h>
@@ -1551,7 +1560,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  #include <asm/park.h>
  #include <asm/syscall.h>
  #include <asm/time.h>
-@@ -151,7 +152,7 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
+@@ -158,7 +159,7 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
  	return sys_ni_syscall();
  }
  
@@ -1560,7 +1569,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  {
  	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
  	long nr = (int)regs->user.x[8];
-@@ -241,6 +242,29 @@ static u64 do_user_interrupt(struct pt_regs *regs)
+@@ -248,6 +249,29 @@ static u64 do_user_interrupt(struct pt_regs *regs)
  	return took ? 0 : now;
  }
  
@@ -1587,10 +1596,10 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +	cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
 +}
 +
- void __noreturn user_mode_loop(struct pt_regs *regs)
+ /* An arm64 task's loop; returns only when exec made the task x86's. */
+ static void a64_user_mode_loop(struct pt_regs *regs)
  {
- 	struct kw_cpu *cpu = wasm_kw_cpu;
-@@ -261,6 +285,12 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -269,6 +293,12 @@ static void a64_user_mode_loop(struct pt_regs *regs)
  		if (kw_park_users_pending() && !READ_ONCE(current->vfork_done))
  			kw_park_user();
  
@@ -1603,7 +1612,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  		if (unlikely(__this_cpu_read(kw_slice_recut)))
  			kw_slice_cut(cpu, 0);
  
-@@ -331,9 +361,8 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -349,9 +379,8 @@ static void a64_user_mode_loop(struct pt_regs *regs)
  			}
  		}
  
@@ -1614,7 +1623,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  
  		switch (ev) {
  		case KW_EV_SYSCALL:
-@@ -361,21 +390,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -382,21 +411,9 @@ static void a64_user_mode_loop(struct pt_regs *regs)
  			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
  			break;
  		case KW_EV_BUDGET:
@@ -1642,7 +1651,7 @@ diff --git a/include/uapi/linux/kwprog.h b/include/uapi/linux/kwprog.h
 new file mode 100644
 --- /dev/null
 +++ b/include/uapi/linux/kwprog.h
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,89 @@
 +/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 +/*
 + * kwprog: run a WebAssembly program of the guest in a thread of the host's,
@@ -1659,6 +1668,9 @@ new file mode 100644
 + * The window is memory of the process that is also contiguous in the
 + * kernel's: the trusted shim between program and kernel copies system call
 + * buffers through it, as the program's own memory is not mapped anywhere.
++ *
++ * The system calls are arm64's: an x86-64 or i386 process gets EOPNOTSUPP from
++ * both ioctls. It can execute the arm64 program that uses them.
 + */
 +#ifndef _UAPI_LINUX_KWPROG_H
 +#define _UAPI_LINUX_KWPROG_H

@@ -40,7 +40,7 @@
 // and on the host). Each program runs in a worker of its own:
 // it checks that the guest and its console go on while one computes, the
 // server's busy time (stats.busyMs: one thread computing, none waiting for
-// its stdin or making small requests while the guest computes), that a kill ends the worker at once, and two programs at a
+// its stdin, small requests while the guest computes as much as their worker uses the CPU), that a kill ends the worker at once, and two programs at a
 // time. It prints the time of a compute loop as wasm on the host (cold, then with the compiled
 // module cached) and as aarch64 in the guest, how fast a small program
 // starts with and without idle workers, a 16 MiB copy through kwwasi and
@@ -57,7 +57,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createKernel, nodeFs, serveWasiPrograms, type VsockConnection } from "../js/node.ts";
-import { wasiErrno } from "../js/core/wasi-program.ts";
+import { serveWasiProgramsWith } from "../js/core/wasi-exec.ts";
+import { wasiErrno, type WasiProgramEndpoint } from "../js/core/wasi-program.ts";
+import { spawnNodeWasi } from "../js/node/wasi.ts";
 import { browser, TRAP } from "./wasi/engines.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -113,7 +115,17 @@ const mounts = () => ({ "/mnt/kw": { fs: nodeFs(dir), readOnly: true } });
 const hostLog = (m: string) => process.stderr.write(`${m}\n`);
 const kernelLog: string[] = [];
 const vm = await createKernel({ kernel, distro, worker, cpus, log: (m: string) => kernelLog.push(m), mounts: mounts(), wasmPrograms: direct });
-const serve = (v: typeof vm, opts: { idleWorkers?: number; imports?: Record<string, URL> } = {}) => serveWasiPrograms(v.vsock!, { log: hostLog, sharedMemory: !messages, ...opts });
+// serveWasiPrograms() of js/node.ts, which keeps the workers for their CPU time (in a browser the page serves, and tells none).
+const programWorkers: WasiProgramEndpoint[] = [];
+const spawn = () => {
+	const ep = spawnNodeWasi();
+	programWorkers.push(ep);
+	return ep;
+};
+const serve = (v: typeof vm, own: { idleWorkers?: number; imports?: Record<string, URL> } = {}) => {
+	const opts = { log: hostLog, sharedMemory: !messages, ...own };
+	return browser ? serveWasiPrograms(v.vsock!, opts) : serveWasiProgramsWith(v.vsock!, { ...opts, spawn });
+};
 let wasi = serve(vm);
 assert.equal(wasi.shared, !messages);
 console.log(`     requests ${wasi.shared ? "through a SharedArrayBuffer" : "as messages (JSPI)"}`);
@@ -314,7 +326,7 @@ async function computeChecks(secs: (cmd: string) => Promise<number>) {
 
 async function busyChecks(dead: string) {
 	// stats.busyMs (the page's CPU figure counts it: the guest's /proc/stat sees kwwasi asleep): a computing program
-	// is one thread running, one waiting for its stdin or making small requests none, and nothing runs once they are gone.
+	// is one thread running, one waiting for its stdin none, one making small requests what its worker uses, and nothing runs once they are gone.
 	const busyRate = async (ms: number) => {
 		const t = performance.now(), b = wasi.stats.busyMs; // this order, and the reverse after: a stall between the reads cannot inflate the rate
 		await sleep(ms);
@@ -334,11 +346,21 @@ async function busyChecks(dead: string) {
 	await until(quiet, 5000, "the stdin reader to end");
 	// One that only makes small requests while the guest keeps its CPU (inline, also the owner's thread) busy: its
 	// requests take long, and it waits through them (its worker counts its waits; this side sees each request late).
+	// What it does not wait is the spin before each wait (SPIN_MS, 0.2 ms), which burns the CPU: next to nothing inline
+	// (a reply takes 40 ms), but most of the time in worker mode, where a reply comes at the guest's next slice end,
+	// after about 0.22 ms. So the measure is the CPU time its worker used meanwhile (0 without worker.cpuUsage(), Node before 24.6).
+	const workersCpu = async () => { // ms, of those alive
+		const us = await Promise.all(programWorkers.map((ep) => ep.cpuUsage?.().catch(() => 0) ?? 0));
+		return us.reduce((a, b) => a + b, 0) / 1000;
+	};
 	await sh("{ while :; do :; done; } >/dev/null 2>&1 & echo $! > /tmp/w/spin.pid");
 	const asked2 = wasi.stats.requests;
 	await sh("/root/work/calls.wasm write 100000000 >/dev/null 2>&1 & echo $! > /tmp/w/calls.pid");
 	await until(() => wasi.stats.running === 1 && wasi.stats.requests > asked2 + 5, 10000, "the program making requests");
-	checks.push(["small requests while the guest computes", await busyRate(3000), (r) => r < 0.15]);
+	const cpuT = performance.now(), cpu0 = await workersCpu();
+	const requesting = await busyRate(3000);
+	const cpu = (await workersCpu() - cpu0) / (performance.now() - cpuT);
+	checks.push([`small requests while the guest computes (its worker's CPU time: ${cpu.toFixed(3)})`, requesting, (r) => r > cpu - 0.1 && r < cpu + 0.15]);
 	await sh("kill $(cat /tmp/w/calls.pid) $(cat /tmp/w/spin.pid)");
 	await until(quiet, 5000, "the requesting program to end");
 	for (const [what, r, ok] of checks) {
@@ -468,8 +490,8 @@ async function clockChecks() {
 	if (browser && !direct) skip("clocks: CPU time", "a browser tells no thread its CPU time: it is the time since the start");
 	else {
 		const cpu = await sh("/root/work/clock.wasm cpu");
-		const c = /^start (\d+) (\d+)\ncompute (\d+) (\d+) of (\d+)\nsleep (\d+) (\d+)\n$/.exec(cpu.stdout)?.slice(1).map(Number);
-		if (c && c[0]! < 50 && c[1]! < 50 && c[2]! >= 150 && c[3]! >= 150 && c[2]! <= c[4]! + 1 && c[3]! <= c[4]! + 1 && c[5]! < 30 && c[6]! < 30)
+		const c = /^start (\d+) (\d+)\ncompute (\d+) (\d+) in (\d+)\nsleep (\d+) (\d+)\n$/.exec(cpu.stdout)?.slice(1).map(Number);
+		if (c && c[0]! < 50 && c[1]! < 50 && c[2]! >= 200 && c[3]! >= 200 && c[2]! <= c[4]! + 1 && c[3]! <= c[4]! + 1 && c[5]! < 30 && c[6]! < 30)
 			console.log(`ok   clocks: CPU time (process, thread ms): ${c[0]}, ${c[1]} at the start, ${c[2]}, ${c[3]} over ${c[4]} ms computing, ${c[5]}, ${c[6]} over a 300 ms sleep`);
 		else {
 			failed++;
@@ -950,13 +972,16 @@ async function moduleChecks() {
 			console.log(`FAIL ${name}: ${JSON.stringify(r.stdout)} ${JSON.stringify(r.stderr)} exit ${r.exitCode}, ${got} modules sent, want ${JSON.stringify(stdout)} and ${sent}${workers ? `; ${workers} of the programs took the connection` : ""}`);
 		}
 	};
-	/** Until the guest's clock (it may lag this one) is 2 s past the file's ctime, in whole seconds. */
-	const settled = (file: string) => sh(`while [ $(date +%s) -lt $(($(stat -c %Z ${file}) + 3)) ]; do sleep 0.1; done`);
+	// Until kwwasi takes the file as settled: by the guest's clock, which may be 0.1 s behind the host's (whole seconds, so 3 for over 2 s).
+	const settle = async (file: string) => {
+		const r = await sh(`for i in $(seq 100); do [ $(($(date +%s) - $(stat -c %Z ${file}))) -ge 3 ] && exit; sleep 0.1; done; exit 1`);
+		assert.equal(r.exitCode, 0, `${file} is not 2 s old after 10 s: ${r.stderr}`);
+	};
 	const A = "variant A\n", B = "variant B\n";
 	const v = "/tmp/w/v.wasm";
 	await sh(`cp /root/work/verA.wasm ${v} && chmod +x ${v}`);
 	await runs("a module changed just now is sent each time", `${v} && ${v}`, A + A, 2);
-	await settled(v);
+	await settle(v);
 	await runs("one that has not changed for 2 s is sent once", `${v} && ${v} && ${v}`, A + A + A, 1);
 	await runs("rewritten in place three times in a row, same size: sent each time",
 		`cat /root/work/verB.wasm > ${v} && ${v} && cat /root/work/verA.wasm > ${v} && ${v} && cat /root/work/verB.wasm > ${v} && ${v}`, B + A + B, 3);
@@ -986,7 +1011,7 @@ async function moduleChecks() {
 	// A host file system: the host's edits show once the mount's attribute cache (1 s) expires.
 	const hv = path.join(dir, "v9.wasm"), g = "/mnt/kw/v9.wasm";
 	copyFileSync(path.join(dir, "verA.wasm"), hv);
-	await settled(g);
+	await settle(g);
 	await runs("on a 9p mount: sent once", `${g} && ${g}`, A + A, 1);
 	writeFileSync(hv, readFileSync(path.join(dir, "verB.wasm")));
 	await sleep(2000);

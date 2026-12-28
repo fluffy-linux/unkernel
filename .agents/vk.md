@@ -247,7 +247,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   --enable-features=Vulkan,WebGPU --use-vulkan=swiftshader
   --use-webgpu-adapter=swiftshader --disable-dev-shm-usage` (adapter
   "google swiftshader", no `shader-f16`, 256 invocations per workgroup);
-  dnf's `chromium-headless` has no adapter. External present also needs
+  dnf's `chromium-headless` has none on a host without a GPU (`--gpu-flags`
+  picks another adapter: unkernel-check.mjs). External present also needs
   `--use-angle=swiftshader --enable-unsafe-swiftshader` (the scripts pass
   them): without a GL backend for canvases a WebGPU OffscreenCanvas's
   transferToImageBitmap makes Chrome destroy the GPUDevice, which the SDK's

@@ -223,7 +223,7 @@ pub fn jitGeneric(x: u64, cpu: u64, raw: u64, pc: u64) callconv(.c) u64 {
     return switch (execGeneric(cp, @ptrFromInt(@as(usize, @intCast(x))), @truncate(raw), pc)) {
         .cont => 0,
         .stop => blk: {
-            cp.priv.smc = 0;
+            cp.finishSmc();
             break :blk 2;
         },
         else => 1,
