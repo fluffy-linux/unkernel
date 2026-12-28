@@ -43,7 +43,8 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProgHost } from "../js/core/prog.ts";
 import { keepBytes, shimBytes, shimImports } from "../js/core/prog-worker.ts";
-import { WorkerPool } from "../js/core/wasi-exec.ts";
+import { ProgServer } from "../js/core/prog-serve.ts";
+import { type Compiled, WorkerPool } from "../js/core/wasi-exec.ts";
 import { attacks, num } from "./wasi/attacks.ts";
 import { browser, TRAP } from "./wasi/engines.ts";
 import { grown, type GuestLeft, guestLeft, LEFT, STARTED } from "./wasi/guest.ts";
@@ -250,6 +251,28 @@ async function idleCheck() {
 	assert.deepEqual([ended, stats], [[0, 1], { workers: 0, idle: 0 }]);
 }
 
+/** `max` programs run, and as many threads of ended ones that go on, which here do so for as long as the test wants. */
+function threadsCheck() {
+	const memory = { buffer: new ArrayBuffer(1 << 20) } as WebAssembly.Memory, exits: (() => void)[] = [];
+	const module = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
+	const server = new ProgServer({
+		memory: () => memory, log: () => {}, raise: () => {}, died: () => {}, clockOffset: () => new Float64Array(new SharedArrayBuffer(8)), cpus: 1, max: 2,
+		compiled: () => ({ module }) as Compiled, spawn: () => ({ post: () => {}, listen: (h) => void exits.push(h.exit), terminate: () => {} }),
+	});
+	const { wasm_prog_start: start, wasm_prog_end: end } = server.imports() as Record<string, (...a: unknown[]) => number>;
+	const run = (id: number) => start!(id, 65536n, 0n, 131072, 0n, 0n);
+	assert.deepEqual([run(1), run(2), run(3)], [0, 0, -12]);
+	end!(1);
+	end!(2);
+	assert.deepEqual([run(3), run(4)], [0, 0]);
+	end!(3);
+	end!(4);
+	assert.deepEqual([server.running, server.workers, run(5)], [0, { workers: 4, idle: 0 }, -12]);
+	exits[0]!();
+	assert.deepEqual([run(5), run(6)], [0, -12]);
+	server.close();
+}
+
 const HELLO = "argv[0]=/root/w/hello.wasm\nargv[1]=again\nKW_GREETING=(unset)\ngetcwd=/\n";
 
 async function checks() {
@@ -264,6 +287,12 @@ async function checks() {
 		report("idle workers end after a while");
 	} catch (e) {
 		report("idle workers end after a while", e);
+	}
+	try {
+		threadsCheck();
+		report("threads that do not end count, up to twice as many as may run");
+	} catch (e) {
+		report("threads that do not end count, up to twice as many as may run", e);
 	}
 	try {
 		keepCheck();
@@ -664,7 +693,7 @@ async function limited() {
 		await sh("cp /mnt/kw/fill.wasm /root/w; for i in 1 2 3 4; do (S fill.wasm) & p=$!; started $p; sleep 0.3; kill -9 $p; wait $p; done 2> /dev/null; true");
 		await fresh();
 		const { workers, idle } = stats();
-		if (workers - idle < 4) console.log(`     this engine ends a thread in memory.fill (${workers - idle} of 4 go on): not checked how many may`);
+		if (workers - idle < 4) console.log(`skip ... but not beside four threads that do not end: this engine ends ${4 - (workers - idle)} of 4 in memory.fill`);
 		else await check("... but not beside four threads that do not end", "S hello.wasm", { stdout: "", stderr: /./, code: 126 });
 		for (const t = performance.now(); stats().workers > stats().idle && performance.now() - t < 60000;) await sleep(100);
 		await check("... until they do", "S hello.wasm again", { stdout: HELLO, code: 42 });
