@@ -311,12 +311,14 @@ export class ProgServer {
 		const max = this.#opts.max ?? RUNNING_MAX;
 		if (this.#served.size >= max || this.#counts.workers - this.#counts.idle >= 2 * max) return ENOMEM;
 		const kernel = this.#kernel();
-		// Read once: the process may write there at any time, and the shim trusts these.
-		const header = kernel.slice(pa, pa + ARGS_HEADER);
-		const [argc, argvLen, envc, envLen, cwd] = new Uint32Array(header.buffer) as unknown as [number, number, number, number, number];
+		// Read once: the process may write there at any time, and the shim trusts these. All of it, not only the arguments:
+		// so much garbage has V8 look for the memories of ended workers, 10 GiB of address space each. Without it those
+		// of 240 programs stayed after 300 were killed (Node 24, worker mode, 2026-12-28).
+		const window = kernel.slice(pa, pa + len);
+		const [argc, argvLen, envc, envLen, cwd] = new Uint32Array(window.buffer, 0, ARGS_HEADER >> 2) as unknown as [number, number, number, number, number];
 		const args = Math.ceil((ARGS_HEADER + argvLen + envLen) / 16) * 16;
 		if (args + SCRATCH_MIN > len) return EFAULT;
-		const strings = kernel.slice(pa + ARGS_HEADER, pa + ARGS_HEADER + argvLen + envLen), end = strings.subarray(0, argvLen).indexOf(0);
+		const strings = window.subarray(ARGS_HEADER, ARGS_HEADER + argvLen), end = strings.indexOf(0);
 
 		if (!shared) this.bell ??= new Int32Array(new SharedArrayBuffer(4));
 		this.#pool ??= new WorkerPool(spawn, IDLE_WORKERS, this.#counts, IDLE_MS);
@@ -334,12 +336,11 @@ export class ProgServer {
 			if (shared) bytes.fill(0, channel, channel + WINDOW); // a start before this one failed, perhaps
 			else {
 				bytes.fill(0);
-				bytes.set(header, WINDOW);
-				bytes.set(strings, WINDOW + ARGS_HEADER);
+				bytes.set(window.subarray(0, ARGS_HEADER + argvLen + envLen), WINDOW);
 			}
 			const s: Served = {
 				worker, ctl: new Int32Array(memory.buffer, channel, WINDOW >> 2), channel, ...(shared && { gate: new Int32Array(new SharedArrayBuffer(4)) }),
-				bytes, at: at + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, clock, name: new TextDecoder().decode(strings.subarray(0, end < 0 ? argvLen : end)),
+				bytes, at: at + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, clock, name: new TextDecoder().decode(end < 0 ? strings : strings.subarray(0, end)),
 			};
 			this.#setClock(s);
 			worker.on = {
