@@ -15,7 +15,7 @@
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
 //
 // Prints each suite's checks passed, failed and skipped per mode, and the
-// lines of those that failed; exit 0 when none did.
+// lines of those that failed, at once and again at the end; exit 0 when none did.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { cpus as hostCpus, loadavg, tmpdir } from "node:os";
@@ -96,7 +96,10 @@ for (const { worker, cpus, name, spinUs } of [...modes.map((m) => ({ ...m, spinU
 		const cell = `${count("ok")} ok, ${count("FAIL")} failed, ${count("skip")} skipped${code ? ` (exit ${code})` : ""}`;
 		row.push(cell);
 		console.log(`${name}, ${suite}: ${cell}`);
-		if (code !== 0) failures.push(`${name}, ${suite}:\n${out.match(/^FAIL.*(\n(?!ok|FAIL|skip).*){0,8}/gm)?.join("\n") || out.slice(-2000)}`);
+		if (code === 0) continue;
+		const lines = out.match(/^FAIL.*(\n(?!ok|FAIL|skip).*){0,8}/gm)?.join("\n") || out.slice(-2000);
+		console.log(lines);
+		failures.push(`${name}, ${suite}:\n${lines}`);
 	}
 	rows.push(row);
 }
