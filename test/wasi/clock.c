@@ -15,6 +15,7 @@
 // wasm32-wasi only:
 //   clock ids        each clock's resolution; clock_time_get, clock_res_get
 //                    and poll_oneoff on unknown clocks
+//   clock calls MS   its CPU time (ms) after MS ms of small calls
 //   clock cpu        process and thread CPU time at the start, over 150 ms of it
 //                    of computing and over a 300 ms sleep (ms)
 //   clock abs MS     sleeps until MS from now on the monotonic and on the
@@ -187,6 +188,16 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	if (!strcmp(mode, "calls") && argc > 2) {
+		uint64_t end = ns(CLOCK_MONOTONIC) + strtoull(argv[2], 0, 10) * 1000000;
+		int fd = open("/dev/null", O_WRONLY);
+
+		while (ns(CLOCK_MONOTONIC) < end)
+			if (write(fd, "x", 1) != 1)
+				return 1;
+		printf("%llu\n", (unsigned long long)(wclock(__WASI_CLOCKID_PROCESS_CPUTIME_ID) / 1000000));
+		return 0;
+	}
 	if (!strcmp(mode, "cpu")) {
 		uint64_t p0 = wclock(__WASI_CLOCKID_PROCESS_CPUTIME_ID), t0 = wclock(__WASI_CLOCKID_THREAD_CPUTIME_ID), m = ns(CLOCK_MONOTONIC);
 		uint64_t p1, t1, m1;
@@ -250,6 +261,6 @@ int main(int argc, char **argv)
 		return 0;
 	}
 #endif
-	fprintf(stderr, "usage: clock now|pipe N|recv|tick US|ahead S CMD...|watch MS|ids|cpu|abs MS|lag N\n");
+	fprintf(stderr, "usage: clock now|pipe N|recv|tick US|ahead S CMD...|watch MS|ids|calls MS|cpu|abs MS|lag N\n");
 	return 2;
 }

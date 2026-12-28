@@ -301,8 +301,9 @@ export function runDirect(start: DirectStart): void {
 				...shimImports({
 					hop, enter, leave,
 					cycles: () => Math.round((performance.now() + originDelta + offset[0]!) * 1e6),
-					// Its task's time is that of its system calls, as a process's system time is. Without threadCpuUs all time counts.
-					cpu: (task) => threadCpuUs ? (threadCpuUs() - cpu0) * 1000 + task : (performance.now() - time0) * 1e6,
+					// Its task's time is that of its system calls, as a process's system time is. Not more than has passed:
+					// with spinUs both threads are busy at once. Without threadCpuUs all time counts.
+					cpu: (task) => Math.min(threadCpuUs ? (threadCpuUs() - cpu0) * 1000 + task : Infinity, (performance.now() - time0) * 1e6),
 				}),
 			},
 			prog: { memory: progMemory },

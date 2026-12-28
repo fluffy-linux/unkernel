@@ -1399,7 +1399,10 @@ parts that are easy to get wrong.
   asleep while it computes); its CPU-time clocks are the worker thread's time
   and the task's, which is that of its calls, so a program's waits for the
   answers are not in them (over the connection: the worker's alone; without
-  `process.threadCpuUsage()` both have the time since the start). A trap
+  `process.threadCpuUsage()` both have the time since the start). With `spinUs`
+  both threads look for each other at once, so they are at most the time since
+  the start; the guest's own accounting of the process (`time`, `ps`,
+  RLIMIT_CPU) has the task's looks in it. A trap
   becomes a write of kwwasi's message to stderr and an exit with 134; its
   words are the engine's (`test/wasi/engines.ts` has the three engines'). A
   worker that dies ends its program in the same way: `ProgServer` then makes

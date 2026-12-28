@@ -360,7 +360,7 @@ async function checks() {
 const WAITS = "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; S cat.wasm < /tmp/p > /tmp/o & p=$!; waits $p;";
 const COMPUTES = "S loop.wasm 1000000000000 & p=$!; started $p;";
 /** Its status, and that it was gone at once: within half a second, or on a loaded host 20 times what an aarch64 process takes. */
-const ENDED = "up() { read u x < /proc/uptime; echo $((${u%.*}${u#*.})); }; a=$(up); wait $p; s=$?; b=$(($(up) - a)); echo $s; [ $b -lt 50 ] || { sleep 1000 & q=$!; a=$(up); kill -9 $q; wait $q; a=$(($(up) - a)); [ $b -lt $((20 * a)) ] || echo late: $b, not $a; }; [ ! -e /proc/$p ] || echo still there";
+const ENDED = "up() { read u x < /proc/uptime; echo $((${u%.*} * 100 + 1${u#*.} - 100)); }; a=$(up); wait $p; s=$?; b=$(($(up) - a)); echo $s; [ $b -lt 50 ] || { sleep 1000 & q=$!; a=$(up); kill -9 $q; wait $q; a=$(($(up) - a)); [ $b -lt $((20 * a)) ] || echo late: $b, not $a; }; [ ! -e /proc/$p ] || echo still there";
 
 async function signals() {
 	for (const [what, start] of [["waits in read()", WAITS], ["computes", COMPUTES]] as const) {
@@ -381,7 +381,7 @@ async function signals() {
 	for (let tries = 1; ; tries++) try {
 		// Stopped before it is done, for longer than it needs: then it only has to be told that its last write() worked.
 		// Three times on a host that gave it less time then; one that does not go on never succeeds.
-		const { stdout, stderr } = await sh("up() { read u x < /proc/uptime; echo $((${u%.*}${u#*.})); }; a=$(up); (S loop.wasm 1000000000) > /tmp/want; b=$(up); (S loop.wasm 1000000000) > /tmp/got & p=$!; started $p; kill -STOP $p; " +
+		const { stdout, stderr } = await sh("up() { read u x < /proc/uptime; echo $((${u%.*} * 100 + 1${u#*.} - 100)); }; a=$(up); (S loop.wasm 1000000000) > /tmp/want; b=$(up); (S loop.wasm 1000000000) > /tmp/got & p=$!; started $p; kill -STOP $p; " +
 			"n=$((b-a)); while [ $(up) -lt $((b+2*n+20)) ]; do sleep 0.05; done; grep -o 'T (stopped)' /proc/$p/status; wc -c < /tmp/got; c=$(up); kill -CONT $p; wait $p; echo $?; cmp /tmp/want /tmp/got; echo $n $(($(up)-c))");
 		const m = /^T \(stopped\)\n0\n0\n(\d+) (\d+)\n$/.exec(stdout);
 		assert.ok(m, stdout + stderr);
@@ -677,9 +677,16 @@ async function limited() {
 		report(`max: ${typeof max} ${max} is an error`, await boot(undefined, { max }).then((k) => k.stop().then(() => "it booted"), (e: Error) => /wasmPrograms: max is/.test(e.message) ? undefined : e));
 	for (const spinUs of [-1, 0.5, 1001, NaN])
 		report(`spinUs: ${spinUs} is an error`, await boot(undefined, { spinUs }).then((k) => k.stop().then(() => "it booted"), (e: Error) => /wasmPrograms: spinUs is/.test(e.message) ? undefined : e));
-	vm = await boot(undefined, { ...spin, max: 2 });
+	vm = await boot(undefined, { spinUs: spin.spinUs || 20, max: 2 });
 	wasi = serveWasiPrograms(vm.vsock!);
-	await sh("cp -r /mnt/kw /root/w; mkfifo /tmp/p; for i in 1 2; do (S cat.wasm <> /tmp/p) > /dev/null 2>&1 & done; started $!; echo $! > /tmp/pid");
+	await sh("cp -r /mnt/kw /root/w");
+	{
+		// Both of its threads look for the other's next step then.
+		const r = await sh("up() { read u x < /proc/uptime; echo $((${u%.*} * 100 + 1${u#*.} - 100)); }; a=$(up); (S clock.wasm calls 500) < /dev/null; echo $((($(up) - a) * 10))"), [cpu, passed] = r.stdout.split("\n").map(Number);
+		console.log(`     ${cpu} ms of CPU time in ${passed} ms of small calls with spinUs`);
+		report("a program's CPU time is not more than the time that passed, with spinUs", passed! >= 500 && cpu! > 0 && cpu! <= passed! + 10 ? undefined : r.stdout + r.stderr);
+	}
+	await sh("mkfifo /tmp/p; for i in 1 2; do (S cat.wasm <> /tmp/p) > /dev/null 2>&1 & done; started $!; echo $! > /tmp/pid");
 	await settles("max: 2: two run", () => stats().running === 2, stats);
 	await check("... a third is an error", "S hello.wasm", { stdout: "", stderr: /./, code: 126 });
 	await check("... or takes kwwasi's connection", "$W/hello.wasm again", { stdout: HELLO, code: 42 });
