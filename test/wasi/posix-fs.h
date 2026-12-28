@@ -15,6 +15,11 @@
  *   imports from it. One that the host does not have, or has never heard of,
  *   returns ENOSYS and does nothing: such a program runs, and can do without.
  *   pf_has() tells before a call.
+ * - So does every function of a module like this one that the host does not
+ *   have at all: one whose name is posix_NAME_vN (NAME of a-z, 0-9 and _, N a
+ *   number). A program can import one that it can do without, and ask first with
+ *   pf_has("posix_NAME_vN"). It changes nothing else for the program. This goes for
+ *   functions; what else a program imports there may keep it from starting.
  * - A result struct that may get more fields is passed with its size
  *   (sizeof(the struct)): the host writes the fields that it knows and that fit,
  *   makes the rest of the given size 0, and reports in `known` how many bytes it
@@ -89,9 +94,11 @@
  *
  * The preopened directory is at the lowest descriptor from 3 on that the
  * program did not inherit open. Those below it are what they were in its
- * parent, and fd_prestat_get tells a type for them that is not a directory's
- * (0). So find it as wasi-libc does: fd_prestat_get from 3 on, past other
- * types, until one is EBADF. posix_proc_v0's pp_start_info() names it too.
+ * parent. For them fd_prestat_get succeeds with a type that is not a directory's
+ * (1, where that is 0), and fd_prestat_dir_name with a name of their own, "fd:3"
+ * and so on: the start_info of posix_proc_v0 says why, and names the
+ * directory's descriptor too. So find it as wasi-libc does: fd_prestat_get from 3
+ * on, past other types, until one is EBADF.
  *
  * Symbolic links: each function here that takes a path follows one that the
  * path ends in, unless told otherwise. Those with `flags` that take
@@ -128,6 +135,7 @@
  *   but with PF_LOCK_OFD), "lock.woken" (one that waits has the lock as soon as it is free) and
  *   "open.interrupted" (a caught signal ends pf_open()'s wait for a FIFO's
  *   other end). unkernel has the first only.
+ * - a module's import name, as "posix_proc_v0": the host has that module (above).
  * 0 also for a name that the host has never heard of. 1 is not a promise that
  * a call succeeds. The answers do not change while the program runs.
  *
@@ -216,7 +224,9 @@ PF_IMPORT("umask") int32_t pf_umask(uint32_t mask, uint32_t *old);
  * utimensat() and futimens(): preview 1's calls have no time before 1970.
  * PF_TIME_NOW is the time now, PF_TIME_OMIT leaves one as it is. A time is cut
  * to what the file system keeps. With PF_TIME_OMIT twice nothing is done, and
- * perhaps not even the file looked for. `flags`: 0 or PF_NOFOLLOW.
+ * POSIX leaves it to the host whether what is wrong with the path or the
+ * descriptor is told then, as ENOENT or EBADF (unkernel: neither is looked at).
+ * `flags`: 0 or PF_NOFOLLOW.
  */
 #define PF_TIME_NOW INT64_MIN
 #define PF_TIME_OMIT (INT64_MIN + 1)
@@ -338,6 +348,10 @@ PF_IMPORT("open") int32_t pf_open(int32_t dirfd, const char *path, uint32_t flag
  * and those that a child or an exec was given too. It ends with PF_UNLCK or
  * the last of these descriptors, not with others of the file, and is in the
  * way of any other open file's in the same program, and of record locks.
+ *
+ * Locks are for regular files. Whether another kind of file has them, as a pipe or
+ * a device, is the host's: EINVAL if not (unkernel: every descriptor
+ * that is open to read or write as the lock's type needs, also a directory's to read).
  */
 enum { PF_RDLCK = 0, PF_WRLCK = 1, PF_UNLCK = 2 };
 struct pf_lock {

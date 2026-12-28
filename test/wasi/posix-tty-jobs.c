@@ -5,6 +5,8 @@
 // terminals and a program on a pseudoterminal of this one's, one check per mode
 // (argv[1]), run and judged by test/wasi-binfmt.ts, on a terminal of
 // test/wasi/pty.c, or for `drain` a serial port. posix-tty.c is without the process module.
+// This host's, not the module's: that a call which waits for output ends with EINTR for a caught signal
+// (`bg` and `drain`; another may only note it), and the controlling terminal that opening one gives ("open.setctty").
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>

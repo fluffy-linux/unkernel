@@ -20,16 +20,16 @@
 // realtime and monotonic, CPU time, unknown clocks), preview 0 calls, sockets (KWWASI_TCPLISTEN's and
 // ones inherited from busybox nc), wasi-threads (file I/O in several
 // threads, one blocked on stdin beside them, proc_exit and a trap in a
-// thread, kills; on --messages a clean refusal), the process module (posix.c:
+// thread, deep recursion, kills; on --messages a clean refusal), the process module (posix.c:
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, inherited
 // descriptors, limits, CPU times, what is refused;
-// posix-threads.zig), the file module (posix-fs.c: modes, owners, paths, the
+// posix-threads.zig; preopen.zig: zig's own search for "/"), the file module (posix-fs.c: modes, owners, paths, the
 // umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), the terminal module (posix-tty.c, posix-tty-jobs.c, on
 // pty.c's terminals, their own and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
 // file locks; linux-alone.c: without the process module) and an embedder's import
 // module (extra.c), what the portable modules say they have and what a program
-// gets that imports more (has.c), and that a module is sent only
+// gets that imports more, or a portable module that is not there (has.c), and that a module is sent only
 // when the host has not compiled it for that file (rewrites in the guest
 // and on the host). Each program runs in a worker of its own:
 // it checks that the guest and its console go on while one computes, the
@@ -70,10 +70,11 @@ const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
 for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-fs-child", "posix-tty", "posix-tty-jobs", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
-for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "unkernel_linux_v0"], ["no-module", "posix_proc_v9"]]) cc("wasm32-wasi", path.join(root, "test/wasi/has.c"), `${f}.wasm`, [`-DREFUSED="${module}"`]);
-/** A module that imports posix_proc_v0's `spawn` as a global. */
+for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "unkernel_linux_v0"], ["no-module", "other_proc_v0"], ["no-version", "posix_proc"], ["no-posix", "posix_none_v9"]])
+	cc("wasm32-wasi", path.join(root, "test/wasi/has.c"), `${f}.wasm`, [`-DOTHER="${module}"`]);
+/** Modules that import `spawn` of posix_proc_v0, and of one that nobody has, as a global. */
 const str = (s: string) => [s.length, ...Buffer.from(s)], section = (id: number, ...b: number[]) => [id, b.length, ...b];
-writeFileSync(path.join(dir, "no-global.wasm"), Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...section(1, 1, 0x60, 0, 0), ...section(2, 1, ...str("posix_proc_v0"), ...str("spawn"), 3, 0x7f, 0),
+for (const [f, module] of [["no-global", "posix_proc_v0"], ["no-global9", "posix_none_v9"]]) writeFileSync(path.join(dir, `${f}.wasm`), Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...section(1, 1, 0x60, 0, 0), ...section(2, 1, ...str(module!), ...str("spawn"), 3, 0x7f, 0),
 	...section(3, 1, 0), ...section(7, 1, ...str("_start"), 0, 0), ...section(10, 1, 2, 0, 0x0b)]));
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
 // Two modules of the same size that print different things.
@@ -87,6 +88,8 @@ cc("aarch64-linux-musl", path.join(root, "test/wasi/pty.c"), "pty");
 for (const t of ["threads", "posix-threads"]) execFileSync(zig, ["build-exe", path.join(root, `test/wasi/${t}.zig`), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
 	"-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory", "--max-memory=67108864", "--export=wasi_thread_start",
 	`-femit-bin=${path.join(dir, `${t}.wasm`)}`], { cwd: dir });
+
+execFileSync(zig, ["build-exe", path.join(root, "test/wasi/preopen.zig"), "-target", "wasm32-wasi", "-O", "ReleaseSmall", `-femit-bin=${path.join(dir, "preopen.wasm")}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
 for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-fs", "posix_fs_v0"], ["posix-fs-child", "posix_fs_v0 posix_proc_v0"], ["posix-threads", "posix_fs_v0 posix_proc_v0 posix_tty_v0"], ["posix-tty", "posix_tty_v0"], ["posix-tty-jobs", "posix_proc_v0 posix_tty_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
@@ -113,6 +116,7 @@ writeFileSync(path.join(dir, "host.mjs"), `export default (ctx) => ({
 	},
 });
 `);
+writeFileSync(path.join(dir, "none9.mjs"), "export default () => ({ no_such_function: (a) => a + 6 });\n");
 writeFileSync(path.join(dir, "partial.mjs"), "export default () => ({ add: (a, b) => a + b });\n");
 
 const mounts = () => ({ "/mnt/kw": { fs: nodeFs(dir), readOnly: true } });
@@ -124,7 +128,7 @@ const hostLog = (m: string) => {
 /** The other end of the guest's /dev/ttyACM0, a terminal with a line and output that can be stopped (ttyChecks()). */
 const line = new FakeSerialBackend({ loopback: false });
 const vm = await createKernel({ kernel, distro, worker, cpus, log: () => {}, mounts: mounts(), serial: { ports: 1, attach: [line] } });
-const serve = (v: typeof vm, opts: { idleWorkers?: number; imports?: Record<string, URL> } = {}) => serveWasiPrograms(v.vsock!, { log: hostLog, sharedMemory: !messages, ...opts });
+const serve = (v: typeof vm, opts: { idleWorkers?: number; imports?: Record<string, URL>; stackSizeMb?: number } = {}) => serveWasiPrograms(v.vsock!, { log: hostLog, sharedMemory: !messages, ...opts });
 let wasi = serve(vm);
 assert.equal(wasi.shared, !messages);
 console.log(`     requests ${wasi.shared ? "through a SharedArrayBuffer" : "as messages (JSPI)"}`);
@@ -139,6 +143,12 @@ async function until(cond: () => boolean, ms: number, what: string): Promise<num
 		await sleep(2);
 	}
 	return performance.now() - t;
+}
+/** Serve again, with other options: those of `serve`. */
+async function reserve(opts: Parameters<typeof serve>[1] = {}) {
+	wasi.close();
+	await until(quiet, 2000, "the idle workers to end");
+	wasi = serve(vm, opts);
 }
 /** No program or thread running, no worker but the idle ones, no shared channel served. */
 const quiet = () => wasi.stats.running === 0 && wasi.stats.threads === 0 && wasi.stats.workers === wasi.stats.idle && wasi.stats.channels === 0;
@@ -175,6 +185,9 @@ try {
 	await check("argv[0] by ./, absolute path, $PATH and a $PATH symlink",
 		"cd /root/work && { ./hello.wasm; /root/work/hello.wasm; PATH=/root/bin:$PATH hello.wasm; PATH=/root/bin:$PATH hello-link; cd /root/bin && ./hello-link; } | grep '^argv'",
 		{ stdout: "argv[0]=./hello.wasm\nargv[0]=/root/work/hello.wasm\nargv[0]=/root/bin/hello.wasm\nargv[0]=/root/bin/hello-link\nargv[0]=./hello-link\n", code: 0 });
+	// Any other one is the parent's own, as given.
+	await check("argv[0] that a parent chose", "cd /root/work && { (exec -a other ./hello.wasm); (exec -a -hello.wasm ./hello.wasm); (exec -a x/hello.wasm ./hello.wasm); } | grep '^argv'",
+		{ stdout: "argv[0]=other\nargv[0]=-hello.wasm\nargv[0]=x/hello.wasm\n", code: 0 });
 	await check("stdin from a pipe", "cd /root/work && echo hi | ./cat.wasm", { stdout: "hi\n", code: 0 });
 	await check("stdin from the host", "/root/work/cat.wasm", { stdout: "from the host\n", code: 0 }, "from the host\n");
 	await check("stdout redirected to a file", "cd /root/work && ./cat.wasm /etc/alpine-release > /tmp/w/out && cat /tmp/w/out",
@@ -534,6 +547,13 @@ async function threadChecks() {
 		{ stdout: "4 threads did their file calls; the stdin reader still waited\nstdin: late\n", code: 0 });
 	await check("threads: proc_exit in a thread ends the program", "/root/work/threads.wasm exit", { stdout: "", code: 7 });
 	await check("threads: a trap in a thread ends the program", "/root/work/threads.wasm trap", { stderr: /wasm trap: unreachable \(in thread \d+\)/, code: 134 });
+	// Node's own 4 MiB of stack end before 50000 calls of this one, in main or a thread.
+	await check("threads: deep recursion in main and in a thread", "/root/work/threads.wasm deep 200000", { stdout: /^main nested 200000 calls \((\w+)\)\na thread nested 200000 calls \(\1\)\n$/, code: 0 });
+	await check("... without an end", "/root/work/threads.wasm deep 100000000", { stdout: "", stderr: /Maximum call stack size exceeded/, code: 134 });
+	await reserve({ stackSizeMb: 4 });
+	await check("... with a stack of 4 MiB (stackSizeMb)", "/root/work/threads.wasm deep 200000", { stdout: "", stderr: /Maximum call stack size exceeded/, code: 134 });
+	await reserve();
+	assert.throws(() => serve(vm, { stackSizeMb: 0 }), RangeError);
 	await until(quiet, 2000, "no program and no thread");
 	await check("threads: three computing in the background", "/root/work/threads.wasm spin 3 >/dev/null 2>&1 & echo $! > /tmp/w/spin.pid", { code: 0 });
 	await until(() => wasi.stats.threads === 3, 10000, "three threads running");
@@ -784,6 +804,12 @@ async function posixChecks() {
 	await check("posix: the program's own file", `mkdir -p /tmp/w/bin && ln -sf ${posix} /tmp/w/bin/link.wasm && cd /tmp && ${posix} exe && w/posix.wasm exe && cd w && ./posix.wasm exe && .//bin/../posix.wasm exe && PATH=/tmp/w/bin link.wasm exe && cd / && tmp/w/posix.wasm exe`,
 		{ stdout: `${posix}\n/tmp/w/posix.wasm\n/tmp/w/posix.wasm\n/tmp/w/bin/../posix.wasm\n/tmp/w/bin/link.wasm\n/tmp/w/posix.wasm\n`, code: 0 });
 	await check("posix: descriptors inherited at 3 and 4 stay, \"/\" comes after them", `echo three > /tmp/w/three; echo four > /tmp/w/four; cd / && ${posix} inherit 3< /tmp/w/three 4< /tmp/w/four`, { stdout: "four\ninherit ok\n", code: 0 });
+	for (const [fds, at] of [["", 3], ["3< /tmp/w/three", 4], ["3< /tmp/w/three 4< /tmp/w/four", 5]] as const)
+		await check(`... and zig's std finds it at ${at}`, `cd / && /root/work/preopen.wasm etc/hostname ${fds}`, { stdout: "", stderr: new RegExp(`^${host}${at}\n$`), code: 0 });
+	// What it passed: a name that is no path, and the file's own, which only a program without the module sees as its path.
+	const exe = "/root/work/posix.wasm";
+	await check("posix: argv[0] is what the parent passed, by spawn, exec, a shell and $PATH", `cd /root/work && (exec -a other ./posix.wasm argv0) && PATH=/root/work posix.wasm argv0 child && ./posix.wasm argv0 child`, {
+		stdout: ["other", "other", "posix.wasm", "-sh", "a/b", "", "by exec", "posix.wasm", "./posix.wasm"].map((n) => `${n}: ${exe}\n`).join(""), code: 0 });
 	await check("... and for a program without these modules, \"/\" takes 3", `cd / && /root/work/cat.wasm /etc/hostname 3< /tmp/w/three`, { stdout: host, code: 0 });
 	await check("posix: signals blocked and ignored at the start, and its own mask", `timeout -s KILL 15 ${posix} sigmask`, { stdout: "started ok\nsigmask ok\n", code: 0 });
 	await check("posix: SIGCHLD ignored: children end by themselves", `timeout -s KILL 30 ${posix} nochld`, { stdout: "started ok\nnochld ok\n", code: 0 });
@@ -800,6 +826,7 @@ async function posixChecks() {
 	await check("posix: limits: a child's, its own, a failed exec's, exec's; raised by root", `${posix} limits root`, { stdout: `${ulimit}80\n600000\nlimits ok\n80\n`, code: 4 });
 	await check("posix: ... by another user", `su nobody -s /bin/sh -c "/tmp/w/posix.wasm limits user"`, { stdout: `${ulimit}limits ok\n64\n`, code: 4 });
 	await check("posix: signals with their sender and number, queued, waited for", `timeout -s KILL 60 ${posix} queue`, { stdout: "queue ok\n", code: 0 });
+	await check("posix: a limit's SIGXFSZ and a pipe's SIGPIPE are the system's, those of kill its own", `timeout -s KILL 30 ${posix} raised`, { stdout: "raised ok\n", code: 0 });
 	await check("posix: an alarm: once, at an interval, not a child's", `timeout -s KILL 30 ${posix} alarm`, { stdout: "alarm ok\n", code: 0 });
 	await check("posix: ... through an exec, where it ends the program", `${posix} alarm exec; echo $?`, { stdout: "142\n", code: 0 });
 	await execChecks(posix);
@@ -1032,9 +1059,15 @@ async function hasChecks() {
 	assert.deepEqual(hostLogged.slice(logged).map((l) => /called (\S+),/.exec(l)?.[1]).sort(),
 		["posix_fs_v0.no_such_function", "posix_proc_v0.no_such_function", "posix_proc_v0.toString", "posix_tty_v0.no_such_function"], "the host's log of those that were called: once each");
 	await check("... of the Linux module: exit 126", "/root/work/no-linux.wasm", { stdout: "", stderr: /: imports unkernel_linux_v0\.no_such_function; only /, code: 126 });
-	await check("... of a module that nobody provides: exit 126", "/root/work/no-module.wasm", { stdout: "", stderr: /: imports posix_proc_v9\.no_such_function; only /, code: 126 });
-	await check("... of WASI: ENOSYS, as ever", "/root/work/no-wasi.wasm", { stdout: "52\n", stderr: /^$/, code: 0 });
+	await check("... of a module that nobody provides: exit 126", "/root/work/no-module.wasm", { stdout: "", stderr: /: imports other_proc_v0\.no_such_function; only /, code: 126 });
+	await check("... of one that has a portable module's name but for the version: exit 126", "/root/work/no-version.wasm", { stdout: "", stderr: /: imports posix_proc\.no_such_function; only /, code: 126 });
+	const logged9 = hostLogged.length;
+	// It is a program without a module for the rest: "/" takes 3, whatever was there.
+	await check("... of a portable module that this host does not have: ENOSYS, and no more", "/root/work/no-posix.wasm 3< /etc/hostname", { stdout: "52, 3 is /\n", stderr: /^$/, code: 0 });
+	assert.deepEqual(hostLogged.slice(logged9), ["[wasi] /root/work/no-posix.wasm: called posix_none_v9.no_such_function, which this host does not have (ENOSYS)"]);
+	await check("... of WASI: ENOSYS, as ever", "/root/work/no-wasi.wasm", { stdout: "52, 3 is /\n", stderr: /^$/, code: 0 });
 	await check("a portable module's name for something that is no function: exit 126", "/root/work/no-global.wasm", { stdout: "", stderr: /: imports posix_proc_v0\.spawn; only /, code: 126 });
+	await check("... of one that this host does not have", "/root/work/no-global9.wasm", { stdout: "", stderr: /: imports posix_none_v9\.spawn; only /, code: 126 });
 }
 
 /** An embedder's import module (WasiExecOptions.imports). */
@@ -1042,18 +1075,15 @@ async function importChecks() {
 	await check("an import module nobody provides: exit 126", "/root/work/extra.wasm",
 		{ stdout: "", stderr: /^kwwasi: \/root\/work\/extra\.wasm: imports test_host\.\w+; only .* are provided\n$/, code: 126 });
 	const url = (f: string) => new URL(`file://${path.join(dir, f)}`);
-	const reserve = async (imports?: Record<string, URL>) => {
-		wasi.close();
-		await until(quiet, 2000, "the idle workers to end");
-		wasi = serve(vm, { imports });
-	};
-	await reserve({ test_host: url("host.mjs") });
+	await reserve({ imports: { test_host: url("host.mjs") } });
 	await check("... with the embedder's module (imports)", "/root/work/extra.wasm && /root/work/extra.wasm",
 		{ stdout: "add 42, name /root/work/extra.wasm tid 0\n".repeat(2), code: 0 });
-	await reserve({ test_host: url("partial.mjs") });
+	await reserve({ imports: { test_host: url("partial.mjs") } });
 	await check("... one without a function that the program imports", "/root/work/extra.wasm", { stdout: "", stderr: /imports test_host\.name, which the host's import module does not have/, code: 126 });
-	await reserve({ test_host: url("missing.mjs") });
+	await reserve({ imports: { test_host: url("missing.mjs") } });
 	await check("... one that does not load", "/root/work/extra.wasm", { stdout: "", stderr: /missing\.mjs/, code: 126 });
+	await reserve({ imports: { posix_none_v9: url("none9.mjs") } });
+	await check("... one with a portable module's name, which `has` knows then", "/root/work/no-posix.wasm && /root/work/has.wasm posix_none_v9", { stdout: "7, 3 is /\n0 1\n", code: 0 });
 	await reserve();
 	assert.throws(() => serve(vm, { imports: { wasi_snapshot_preview1: url("host.mjs") } }), /the host's own/);
 	for (const m of ["posix_proc_v0", "posix_fs_v0"]) assert.throws(() => serve(vm, { imports: { [m]: url("host.mjs") } }), /the host's own/);

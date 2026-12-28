@@ -11,12 +11,13 @@
  *
  * for an executable .wasm file. PATH is the file name exec was given (for
  * a program found through $PATH, the shell's full path; a symlink's own
- * name, not its target). The program's argv[0] is ARGV0, except that an
- * ARGV0 without a slash (found through $PATH) becomes PATH, so a program
- * that finds its files from argv[0] (CPython's stdlib) works from $PATH,
- * and a multicall program still sees the name it was called by. The host
- * side is js/core/wasi-exec.ts. This process stays the program as far as
- * the guest can tell: it connects to the host (AF_VSOCK, CID 2, port
+ * name, not its target). START tells the host ARGV0 as it is, and PATH
+ * beside it. The program's argv[0] is ARGV0; but one that does not import the
+ * process module (below), so cannot ask for its file, sees PATH, absolute, if
+ * ARGV0 is only PATH's last part: a shell passes that for a program found
+ * through $PATH, and one that finds its files from argv[0] (CPython's stdlib)
+ * works so. The host side is js/core/wasi-exec.ts. This process stays the
+ * program as far as the guest can tell: it connects to the host (AF_VSOCK, CID 2, port
  * 1021), sends the module (unless the host has it already), its arguments,
  * its environment and its preopened directory, and then does every file
  * operation the program asks for itself, with its own descriptors, cwd and
@@ -151,8 +152,9 @@
  * - "/" is the lowest descriptor from 3 on that was not inherited (preopen_fd),
  *   so 3 as well if it was open: a shell's `prog 3< file` works. START says
  *   which, extend() does it, and the host answers fd_prestat_get for
- *   those below with a type that is no directory, which wasi-libc goes past in
- *   its search from 3 on (BADF would end it). A program without these modules
+ *   those below with a type that is no directory, and fd_prestat_dir_name with
+ *   "fd:3" and so on, which the searches from 3 on of wasi-libc and zig's std
+ *   go past (BADF would end them). A program without these modules
  *   has "/" at 3, and so has one with the terminal module alone (below).
  * - Paths: every path on that descriptor is from "/", and KWWASI_CWD
  *   does not apply: no guess, as the program can learn its cwd (START told
@@ -264,11 +266,11 @@
  *   and no call here is made by the host. What a guest process can reach on
  *   the host (its vsock ports, its network), this one can.
  *
- * Protocol (version 9): frames both ways, u32 op, u32 payload length, then
+ * Protocol (version 10): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (9), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (10), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
  *                             just before START is sent), u32 pid, ppid,
@@ -383,7 +385,7 @@
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 9
+#define KWWASI_VERSION 10
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
@@ -751,6 +753,14 @@ static void notes_unlock(void)
 	atomic_flag_clear(&notes_busy);
 }
 
+/*
+ * SIGXFSZ and SIGPIPE, which the kernel sends to the thread whose call was
+ * refused as if the process had sent it with kill(): those that may come so
+ * now, in a call that can raise them, or that did and are still blocked (serve_call()).
+ */
+#define CALL_SIGS (1ull << (SIGXFSZ - 1) | 1ull << (SIGPIPE - 1))
+static __thread volatile uint64_t by_kernel;
+
 /* What a signal's siginfo says, as struct pp_siginfo has it. */
 static struct note note_of(int sig, const siginfo_t *si)
 {
@@ -758,6 +768,8 @@ static struct note note_of(int sig, const siginfo_t *si)
 
 	if (sig == SIGCHLD && si->si_code > 0 && si->si_code != SI_KERNEL)
 		n.code = SI_IS_CHILD;
+	else if (si->si_code == SI_USER && (by_kernel & (1ull << (sig - 1))) && si->si_pid == getpid())
+		by_kernel &= ~(1ull << (sig - 1));
 	else if (si->si_code == SI_USER || si->si_code == SI_TKILL)
 		n.code = SI_IS_USER;
 	else if (si->si_code == SI_QUEUE)
@@ -2467,7 +2479,7 @@ static int read_plan(struct req *r, struct plan *p)
 		a->path = rcstr(r);
 		if (r->bad || a->op < 1 || a->op > 4)
 			return EINVAL;
-		if (a->fd > INT32_MAX)
+		if (a->fd > INT32_MAX || (a->op == 1 && a->arg > INT32_MAX))
 			return EBADF;
 	}
 	p->n_actions = n;
@@ -2771,6 +2783,8 @@ static int do_sigaction(uint32_t sig, uint32_t how)
 		return errno;
 	}
 	if (how != 2) {
+		if (how == 1)
+			by_kernel &= ~bit;
 		sig_caught &= ~bit;
 		take(bit, &old);
 	}
@@ -3342,6 +3356,23 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	return r->bad ? EINVAL : e;
 }
 
+/* serve(), with by_kernel right for a call that can raise CALL_SIGS: any write, a file made longer, a system call but the program's own kill(). */
+static int serve_call(uint32_t op, struct req *r, struct buf *out)
+{
+	uint64_t held = by_kernel, pending = 0;
+	int e;
+
+	if (op != R_WRITE && op != R_PWRITE && op != R_FTRUNCATE && op != R_ALLOCATE && (op != R_SYSCALL || ru32(&(struct req){ r->p, r->end, 0 }) == SYS_kill))
+		return serve(op, r, out);
+	by_kernel = CALL_SIGS;
+	e = serve(op, r, out);
+	/* One that is blocked comes with the R_SIGMASK that lets it. */
+	if (e == EFBIG || e == EPIPE)
+		syscall(SYS_rt_sigpending, &pending, sizeof(pending));
+	by_kernel = held | (pending & (1ull << ((e == EFBIG ? SIGXFSZ : SIGPIPE) - 1)));
+	return e;
+}
+
 static int open_dir(const char *path)
 {
 	int fd = open(path, O_RDONLY | O_DIRECTORY);
@@ -3570,7 +3601,7 @@ static _Noreturn void serve_requests(void)
 		r = (struct req){ payload, payload + h[1], 0 };
 		bframe(&out);
 		bu32(&out, 0);
-		e = serve(h[0], &r, &out);
+		e = serve_call(h[0], &r, &out);
 		if (e)
 			out.len = HDR + 4; /* the errno alone */
 		memcpy(out.p + HDR, &e, 4);
@@ -3700,8 +3731,7 @@ int main(int argc, char **argv)
 	bu32(&start, geteuid());
 	bu32(&start, getgid());
 	bu32(&start, getegid());
-	bstr(&start, strchr(argv[2], '/') ? argv[2] : argv[1]);
-	for (int i = 3; i < argc; i++)
+	for (int i = 2; i < argc; i++)
 		bstr(&start, argv[i]);
 	for (int i = 0; i < envc; i++)
 		bstr(&start, environ[i]);

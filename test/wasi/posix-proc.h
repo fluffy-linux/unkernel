@@ -14,6 +14,11 @@
  *   imports from it. One that the host does not have, or has never heard of,
  *   returns ENOSYS and does nothing: such a program runs, and can do without.
  *   pp_has() tells before a call.
+ * - So does every function of a module like this one that the host does not
+ *   have at all: one whose name is posix_NAME_vN (NAME of a-z, 0-9 and _, N a
+ *   number). A program can import one that it can do without, and ask first with
+ *   pp_has("posix_NAME_vN"). It changes nothing else for the program. This goes for
+ *   functions; what else a program imports there may keep it from starting.
  * - A result struct that may get more fields is passed with its size
  *   (sizeof(the struct)): the host writes the fields that it knows and that fit,
  *   makes the rest of the given size 0, and reports in `known` how many bytes it
@@ -97,6 +102,7 @@
  *   pp_exec()), "setrlimit.self" (every limit acts on this program too,
  *   pp_setrlimit()) and "sigaction.fault" (the signals of a fault, as SIGSEGV, can
  *   be caught or ignored, pp_sigaction()). unkernel has the first only.
+ * - a module's import name, as "posix_tty_v0": the host has that module (above).
  * 0 also for a name that the host has never heard of, so it may be one of a
  * later header. 1 is not a promise that a call succeeds. The answers do not
  * change while the program runs. Fields of result structs are not asked for
@@ -121,7 +127,7 @@ enum {
 	PP_LIMIT_PATH = 0,     /* the longest path, in bytes with its NUL. A longer one is ENAMETOOLONG */
 	PP_LIMIT_ARGS = 1,     /* what the strings of pp_spawn() or pp_exec() may take together, in bytes with their NULs; pointers, actions and groups take of it too. More is E2BIG */
 	PP_LIMIT_GROUPS = 2,   /* supplementary groups */
-	PP_LIMIT_SIGRTMIN = 3, /* the lowest and the highest real-time signal, those that are queued (pp_sigqueue()). */
+	PP_LIMIT_SIGRTMIN = 3, /* the lowest and the highest real-time signal, those that are queued (pp_sigqueue()). From 32 up to the lowest are none (pp_sigaction()). */
 	PP_LIMIT_SIGRTMAX = 4, /* No signal has a higher number. A host without them: 0 and 0 */
 	PP_LIMIT_SIGQUEUE = 5, /* how many real-time signals that came are kept until they are taken */
 };
@@ -136,9 +142,12 @@ struct pp_start_info {
 	/*
 	 * The descriptor of its first preopened directory, or -1. That is the
 	 * lowest from 3 on that the program did not inherit open: those below it
-	 * are what they were in its parent, and fd_prestat_get tells a type for
-	 * them that is not a directory's, so that who looks for preopens from 3 on
-	 * (wasi-libc does) goes on to it.
+	 * are what they were in its parent. So that who looks for preopens from 3 on
+	 * gets past them, fd_prestat_get succeeds for each, with a type that is not
+	 * a directory's (1), and with the length of a name that fd_prestat_dir_name
+	 * then gives: "fd:3" for 3, and so on, no two the same. An error from
+	 * either, or one name twice, ends the search of some (wasi-libc's looks at
+	 * the type and skips it, the one of zig's std at the names alone).
 	 */
 	int32_t preopen;
 	uint32_t zero;
@@ -150,7 +159,8 @@ PP_IMPORT("start_info") int32_t pp_start_info(struct pp_start_info *, uint32_t s
  * wasm module, not what runs it): absolute paths, "" if unknown. The file's
  * is the name it was started by, so perhaps a symbolic link's, and is not
  * looked up again if the file moves. `size` gets the length with the NUL, also
- * with ERANGE: more than `len`, and `buf` was not written.
+ * with ERANGE: more than `len`, and `buf` was not written. argv[0] is another
+ * thing: what the parent chose to pass (struct pp_spawn).
  */
 PP_IMPORT("start_cwd") int32_t pp_start_cwd(char *buf, uint32_t len, uint32_t *size);
 PP_IMPORT("start_exe") int32_t pp_start_exe(char *buf, uint32_t len, uint32_t *size);
@@ -275,13 +285,17 @@ enum {
  * then argv[1] and up as its arguments.
  */
 enum {
-	PP_DUP2 = 1,  /* descriptor `arg` at `fd` */
-	PP_CLOSE = 2, /* closes `fd`, if it is open */
+	/*
+	 * An `fd` greater than INT32_MAX (a negative one), or PP_DUP2's `arg`, can be
+	 * no descriptor: EBADF for each of them, PP_CLOSE too, and nothing was done.
+	 */
+	PP_DUP2 = 1,  /* descriptor `arg` at `fd`; EBADF if `arg` is not open */
+	PP_CLOSE = 2, /* closes `fd`; one that is not open, however high, is no error */
 	PP_OPEN = 3,  /* `path` at `fd`, with the flags `arg`, and `mode` (permission bits, 0777, less the umask) for a new file */
 	/*
 	 * Clears non-blocking mode of `fd`, as a new program expects it. The mode
 	 * is the open file's: this program's descriptors of it change too, unless
-	 * the call fails.
+	 * the call fails. EBADF if it is not open.
 	 */
 	PP_BLOCKING = 4,
 };
@@ -321,7 +335,16 @@ struct pp_action {
 };
 struct pp_spawn {
 	const char *path;
-	const char *const *argv, *const *envp; /* each ends with NULL; envp NULL: this program's environment as it started */
+	/*
+	 * Each ends with NULL; envp NULL: this program's environment as it started.
+	 * The new program sees argv as it is, argv[0] too, which need not be the
+	 * file's name (a login shell's is "-sh"): a wasm program that imports this
+	 * module does, however it was started, and has pp_start_exe() for its file.
+	 * unkernel: one that does not import it, and so cannot ask, sees the
+	 * file's path as its argv[0] if that is the path's last part alone, as a shell
+	 * passes it for a program that it found through $PATH.
+	 */
+	const char *const *argv, *const *envp;
 	const char *cwd;                       /* NULL: this program's */
 	const struct pp_action *actions;       /* done in order; NULL if there are none */
 	uint32_t n_actions, flags, pgroup;
@@ -470,7 +493,10 @@ PP_IMPORT("setpriority") int32_t pp_setpriority(uint32_t which, uint32_t who, in
  * pp_wait() waits until there are none left, and is ECHILD.
  * EINVAL for what cannot be: SIGKILL and SIGSTOP always keep their default,
  * and a host may have others that do ("sigaction.fault"; unkernel: those of a
- * fault, as SIGSEGV).
+ * fault, as SIGSEGV, and SIGSYS). So it is on every host for the numbers from 32
+ * to below PP_LIMIT_SIGRTMIN, which C libraries keep for themselves: they are no
+ * signals of a program's, and have no effect in a mask. Do not send them (unkernel:
+ * pp_kill() and pp_sigqueue() do, and they may end the process that gets one).
  */
 enum { PP_SIG_DFL, PP_SIG_IGN, PP_SIG_CATCH };
 #define PP_SIGBIT(n) (1ull << ((n) - 1))
@@ -508,7 +534,12 @@ PP_IMPORT("sigfd") int32_t pp_sigfd(int32_t *fd);
  * unkernel: a thread that is not the main one looks every 20 ms.
  */
 enum {
-	PP_SI_OTHER = 0, /* the system (a terminal, a limit), or not known */
+	/*
+	 * The system, or not known: a terminal's signals, SIGXFSZ and SIGXCPU for a
+	 * limit, SIGPIPE for a write that nobody can read. A host whose kernel tells
+	 * those of the last kinds as the program's own kill() gives this all the same.
+	 */
+	PP_SI_OTHER = 0,
 	PP_SI_USER = 1,  /* pp_kill() */
 	PP_SI_QUEUE = 2, /* pp_sigqueue(): `value` */
 	PP_SI_TIMER = 3, /* pp_alarm() */

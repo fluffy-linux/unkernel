@@ -3,6 +3,14 @@
 // The process module (posix-proc.h) from a WASI program that imports nothing
 // else but WASI: one check per mode (argv[1]), run and judged by
 // test/wasi-binfmt.ts.
+// Some of what it expects is this host's and not the module's; another host's
+// tests have their own values for it: in `limits`, that this program goes on
+// beyond a limit of descriptors, that root may go beyond what the system gave,
+// and that a WASI child then ends with 126 (no "setrlimit.self"); in
+// `usage`, PP_LIMIT_*'s values and the CPU times' bounds; in `fds`, that the host keeps
+// descriptors of its own that the program cannot use; in the signal modes, that SIGSEGV cannot be caught (no
+// "sigaction.fault"); in `sigmask`, that signals below PP_LIMIT_SIGRTMIN from 32
+// on are there at all; in `noexec` and `execall`, "exec.isolated".
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -208,6 +216,19 @@ static int do_spawn(void)
 	want("a closed descriptor", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EBADF);
 	more[0].fd = -1;
 	want("a negative one", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EBADF);
+	// Of any action: that is no descriptor, and nothing was done, not the action before it either. One that is only not open is nothing to close.
+	for (uint32_t op = PP_DUP2; op <= PP_BLOCKING; op++) {
+		struct pp_action none_[] = { { PP_OPEN, 1, PP_WRITE | PP_CREATE, 0600, "/tmp/w/none" }, { op, -1, op == PP_OPEN ? PP_READ : 1, 0, "/dev/null" } };
+		want("an action on -1", run(sh3, (struct pp_spawn){ .actions = none_, .n_actions = 2 }, -1), -EBADF);
+		none_[1] = (struct pp_action){ op, 5, -1, 0, "/dev/null" };
+		if (op == PP_DUP2)
+			want("dup2 of -1", run(sh3, (struct pp_spawn){ .actions = none_, .n_actions = 2 }, -1), -EBADF);
+	}
+	want("... no file was made", access("/tmp/w/none", F_OK), -1);
+	struct pp_action shut[] = { { PP_CLOSE, 99, 0, 0, 0 }, { PP_CLOSE, 100000000, 0, 0, 0 }, { PP_CLOSE, 0x7fffffff, 0, 0, 0 } };
+	want("close what is not open", reap(start((const char *[]){ "true", 0 }, (struct pp_spawn){ .actions = shut, .n_actions = 3 })), 0);
+	more[0] = (struct pp_action){ PP_BLOCKING, 99, 0, 0, 0 };
+	want("a closed descriptor's mode", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EBADF);
 	// The umask, of the child's files and PP_OPEN's.
 	const char *mask[] = { "sh", "-c", "umask; stat -c %a /tmp/w/masked; rm /tmp/w/masked", 0 };
 	more[0] = (struct pp_action){ PP_OPEN, 5, PP_WRITE | PP_CREATE, 0666, "/tmp/w/masked" };
@@ -784,6 +805,42 @@ static int do_queue(void)
 	return done("queue");
 }
 
+/* Signals that come of a call, not of a process: PP_SI_OTHER, but the same ones from pp_kill() are not. */
+static int do_raised(void)
+{
+	const uint64_t xfsz = PP_SIGBIT(SIGXFSZ), pip = PP_SIGBIT(SIGPIPE), both = xfsz | pip;
+	static char data[4096];
+	uint64_t old;
+	int32_t p[2];
+	int f = open("/tmp/w/raised", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+	want("catch", pp_sigaction(SIGXFSZ, PP_SIG_CATCH) | pp_sigaction(SIGPIPE, PP_SIG_CATCH), 0);
+	want("limit", pp_setrlimit(PP_RLIMIT_FSIZE, sizeof(data), PP_RLIM_INFINITY), 0);
+	want("pipe", pp_pipe(p, 0) || close(p[0]), 0);
+	for (int blocked = 0; blocked < 2; blocked++) {
+		want("up to the limit", pwrite(f, data, sizeof(data), 0), sizeof(data));
+		want("block", blocked ? pp_sigmask(PP_SIG_BLOCK, both, &old) : 0, 0);
+		want("a write beyond it", pwrite(f, data, 1, sizeof(data)) < 0 && errno == EFBIG, 1);
+		want("... blocked", blocked ? sigwait_for(both, 0) : EAGAIN, EAGAIN);
+		want("unblock", blocked ? pp_sigmask(PP_SIG_UNBLOCK, both, &old) : 0, 0);
+		want("SIGXFSZ", sigwait_for(both, 0) || !is(SIGXFSZ, PP_SI_OTHER, 0, 0, 0), 0);
+		want("ftruncate", ftruncate(f, 2 * sizeof(data)) < 0 && errno == EFBIG, 1);
+		want("SIGXFSZ", sigwait_for(both, 0) || !is(SIGXFSZ, PP_SI_OTHER, 0, 0, 0), 0);
+		want("block", blocked ? pp_sigmask(PP_SIG_BLOCK, both, &old) : 0, 0);
+		want("a write that nobody reads", write(p[1], data, 1) < 0 && errno == EPIPE, 1);
+		want("unblock", blocked ? pp_sigmask(PP_SIG_UNBLOCK, both, &old) : 0, 0);
+		want("SIGPIPE", sigwait_for(both, 0) || !is(SIGPIPE, PP_SI_OTHER, 0, 0, 0), 0);
+		want("block", blocked ? pp_sigmask(PP_SIG_BLOCK, both, &old) : 0, 0);
+		want("its own", pp_kill(info.pid, SIGXFSZ) | pp_kill(info.pid, SIGPIPE), 0);
+		want("unblock", blocked ? pp_sigmask(PP_SIG_UNBLOCK, both, &old) : 0, 0);
+		want("SIGPIPE from itself", sigwait_for(both, 0) || !is(SIGPIPE, PP_SI_USER, info.pid, info.uid, 0), 0);
+		want("SIGXFSZ from itself", sigwait_for(both, 0) || !is(SIGXFSZ, PP_SI_USER, info.pid, info.uid, 0), 0);
+	}
+	want("no more", sigwait_for(PP_SIG_ALL, 0), EAGAIN);
+	want("unlink", unlink("/tmp/w/raised"), 0);
+	return done("raised");
+}
+
 /* pp_alarm(): SIGALRM, once and again and again, what is left, and through an exec. */
 static int do_alarm(const char *mode)
 {
@@ -1190,13 +1247,40 @@ static int do_exe(void)
 	puts(exe);
 	return fails;
 }
+/* argv[0] is what the parent passed, and the file another thing: of this program, of children, of an exec. */
+static int do_argv0(char **argv)
+{
+	char exe[4096];
+	uint32_t n;
+
+	want("start_exe", pp_start_exe(exe, sizeof(exe), &n), 0);
+	printf("%s: %s\n", argv[0], exe);
+	if (argv[2])
+		return fails;
+	const char *names[] = { "other", "posix.wasm", "-sh", "a/b", "" };
+	for (int i = 0; i < 5; i++) {
+		int32_t pid = -1;
+		fflush(stdout);
+		want("spawn", pp_spawn(&(struct pp_spawn){ .path = exe, .argv = (const char *[]){ names[i], "argv0", "child", 0 } }, &pid), 0);
+		want("its end", reap(pid), 0);
+	}
+	fflush(stdout);
+	return exec_as(exe, (const char *[]){ "by exec", "argv0", "child", 0 }, 0, 0, 0);
+}
 static int do_inherit(void)
 {
 	char line[64];
 	__wasi_prestat_t pre;
 
 	want("the preopen", info.preopen, 5);
-	want("3 is none", __wasi_fd_prestat_get(3, &pre) || pre.tag == 0, 0);
+	// Each has a name of its own, for who asks without a look at the type.
+	for (int fd = 3; fd < 5; fd++) {
+		char name[8] = "", expect[8];
+		snprintf(expect, sizeof(expect), "fd:%d", fd);
+		want("it is none", __wasi_fd_prestat_get(fd, &pre) || pre.tag != 1 || pre.u.dir.pr_name_len != 4, 0);
+		want("its name", __wasi_fd_prestat_dir_name(fd, (uint8_t *)name, 4) || strcmp(name, expect), 0);
+	}
+	want("none beyond", __wasi_fd_prestat_dir_name(6, (uint8_t *)line, 4), EBADF);
 	want("it is", __wasi_fd_prestat_get(info.preopen, &pre) || pre.tag != 0, 0);
 	want("nothing after it", __wasi_fd_prestat_get(info.preopen + 1, &pre), EBADF);
 	want("read 3", read(3, line, sizeof(line)), 6);
@@ -1239,6 +1323,14 @@ static int do_sigmask(int started)
 		want("all, but what cannot be", pp_sigmask(PP_SIG_SETMASK, PP_SIG_ALL, &old) | pp_sigmask(PP_SIG_BLOCK, 0, &old), 0);
 		want("SIGKILL, SIGSTOP", old & (PP_SIGBIT(SIGKILL) | PP_SIGBIT(SIGSTOP)), 0);
 		want("SIGTERM", (old & term) != 0, 1);
+		// Those below the first real-time one are the C library's: none of the program's.
+		uint64_t rtmin = 0;
+		want("limit", pp_limit(PP_LIMIT_SIGRTMIN, &rtmin) || rtmin <= 32, 0);
+		for (uint32_t sig = 32; sig < rtmin; sig++) {
+			want("... to catch or ignore", pp_sigaction(sig, PP_SIG_CATCH) == EINVAL && pp_sigaction(sig, PP_SIG_IGN) == EINVAL, 1);
+			want("... blocked without effect", (old & PP_SIGBIT(sig)) != 0, 0);
+		}
+		want("the first real-time one", pp_sigaction(rtmin, PP_SIG_CATCH) || !(old & PP_SIGBIT(rtmin)), 0);
 		want("ids with all blocked", pp_setresuid(PP_KEEP, PP_KEEP, PP_KEEP), 0);
 		return done("sigmask");
 	}
@@ -1506,6 +1598,10 @@ int main(int argc, char **argv)
 		return do_setids(!strcmp(argv[2], "root"));
 	if (!strcmp(mode, "exe"))
 		return do_exe();
+	if (!strcmp(mode, "argv0"))
+		return do_argv0(argv);
+	if (!strcmp(mode, "raised"))
+		return do_raised();
 	if (!strcmp(mode, "inherit"))
 		return do_inherit();
 	if (!strcmp(mode, "sigmask"))

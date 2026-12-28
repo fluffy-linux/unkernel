@@ -3,6 +3,8 @@
 // The terminal module (posix-tty.h) from a WASI program that imports nothing
 // else but WASI: one check per mode (argv[1]), run and judged by
 // test/wasi-binfmt.ts, on a terminal of test/wasi/pty.c but for `notty`.
+// This host's, not the module's: that every call works on a pseudoterminal's
+// master, what it says there, and the EIO that a master reads at the end (all in `openpt`).
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -608,6 +610,11 @@ static int do_openpt(void)
 	want("the size", getsize(tty, &w1) || memcmp(&w, &w1, sizeof(w)), 0);
 	want("getsid", pt_getsid(tty, &next), ENOTTY);
 	want("setctty, which only a session's leader can", pt_setctty(tty), EPERM);
+	want("the master's: getpgrp", pt_getpgrp(m, &next) || next, 0);
+	want("... getsid, setctty", pt_getsid(m, &next) == ENOTTY && pt_setctty(m) == EPERM, 1);
+	want("... drain, flush, sendbreak", pt_drain(m) | pt_flush(m, PT_FLUSH_BOTH) | pt_sendbreak(m, 0), 0);
+	want("... flow", pt_flow(m, PT_FLOW_STOP) | pt_flow(m, PT_FLOW_START), 0);
+	want("... ttyname", pt_ttyname(m, other, sizeof(other), &size) || strcmp(other, "/dev/ptmx"), 0);
 
 	want("write", write(tty, "out\n", 4), 4);
 	reads("what the master reads", m, "out\r\n");

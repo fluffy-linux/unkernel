@@ -30,6 +30,8 @@
 //                              process's after the join
 //   threads.wasm short N       spawns and joins N threads that return at
 //                              once, one after the other
+//   threads.wasm deep N        N nested calls (the engine's stack, none of the
+//                              program's own), in main and then in a thread
 const std = @import("std");
 
 // std's default panic handler does not build for threaded wasm32-wasi in zig 0.16 (std.Io.Threaded); a panic traps.
@@ -236,6 +238,16 @@ fn sleeper() void {
 }
 var thread_start_cpu = std.atomic.Value(u32).init(0);
 fn nothing() void {}
+
+/// `n` nested calls, each keeping a few values over the next (on the engine's stack: nothing here has an address).
+noinline fn nest(n: u32, a: u64, b: u64, c: u64) u64 {
+    if (n == 0) return a ^ b ^ c;
+    const x = nest(n - 1, a *% 6364136223846793005, b +% a, c ^ n);
+    return (x +% a) ^ (x *% b) ^ c;
+}
+fn nester(n: usize) void {
+    print("a thread nested {d} calls ({x})\n", .{ n, nest(@intCast(n), 1, 2, 3) });
+}
 fn startReader() void {
     thread_start_cpu.store(@intCast(clockNs(3) / 1000), .seq_cst);
     _ = work(10, 1);
@@ -256,7 +268,7 @@ pub fn main() void {
     _ = args_get(&argv, &argbuf);
     const mode = if (argc > 1) std.mem.span(argv[1]) else "";
     const n: usize = if (argc > 2) std.fmt.parseInt(usize, std.mem.span(argv[2]), 10) catch 4 else 4;
-    if (n > tids.len and !std.mem.eql(u8, mode, "short")) fail("at most {d} threads", .{tids.len});
+    if (n > tids.len and !std.mem.eql(u8, mode, "short") and !std.mem.eql(u8, mode, "deep")) fail("at most {d} threads", .{tids.len});
 
     var fba = std.heap.FixedBufferAllocator.init(&heap);
     // Only this thread spawns and joins, so the allocator is not shared.
@@ -348,7 +360,10 @@ pub fn main() void {
     } else if (std.mem.eql(u8, mode, "short")) {
         for (0..n) |_| (std.Thread.spawn(cfg, nothing, .{}) catch fail("spawn", .{})).join();
         print("{d} short threads joined\n", .{n});
+    } else if (std.mem.eql(u8, mode, "deep")) {
+        print("main nested {d} calls ({x})\n", .{ n, nest(@intCast(n), 1, 2, 3) });
+        (std.Thread.spawn(cfg, nester, .{n}) catch fail("spawn", .{})).join();
     } else {
-        fail("usage: threads.wasm files|stdin|exit|trap|spin|cpu|cpulive|cpuidle|cpustart|short [N]", .{});
+        fail("usage: threads.wasm files|stdin|exit|trap|spin|cpu|cpulive|cpuidle|cpustart|short|deep [N]", .{});
     }
 }

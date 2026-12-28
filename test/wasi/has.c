@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // What the portable modules (posix-proc.h, posix-fs.h, posix-tty.h) say of
-// themselves: `has`, and functions that no host has, which are ENOSYS. With
-// REFUSED, a function of another module that is none ("MODULE"). Run and
-// judged by test/wasi-binfmt.ts.
+// themselves: `has`, and functions that no host has, which are ENOSYS; with an
+// argument, `has` of that name. With OTHER, a function of another module that is none
+// ("MODULE"), and whether "/" is at 3. Run and judged by test/wasi-binfmt.ts.
+// The `yes` and `no` names in main() are this host's answers: of the
+// functions and constants all are 1 here, and "sigaction.fault",
+// "setrlimit.self", "exec.isolated", "path.unconfined", "lock.deadlock",
+// "lock.woken" and "open.setctty" are what each host has them to be. The names in
+// `none` are 0 on every host, and so is a function of another module.
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,11 +16,13 @@
 #include "posix-proc.h"
 #include "posix-tty.h"
 
-#ifdef REFUSED
-__attribute__((import_module(REFUSED), import_name("no_such_function"))) int32_t none(int32_t);
+#ifdef OTHER
+#include <wasi/api.h>
+__attribute__((import_module(OTHER), import_name("no_such_function"))) int32_t none(int32_t);
 int main(void)
 {
-	printf("%d\n", none(1));
+	__wasi_prestat_t pre;
+	printf("%d, 3 is%s /\n", none(1), __wasi_fd_prestat_get(3, &pre) || pre.tag ? " not" : "");
 	return 0;
 }
 #else
@@ -43,14 +50,19 @@ static void ask(has_fn *f, const char *name, uint32_t expect)
 	want(name, has, expect);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-	static struct { has_fn *f; const char *yes[8], *no[8]; } m[] = {
-		{ pp_has, { "has", "exec", "limit", "PP_SPAWN_SETUMASK", "PP_BLOCKING", "exec.isolated", "PP_SPAWN_SETCTTY", "PP_NOCTTY" }, { "sigaction.fault", "setrlimit.self", "stat", "PF_CREATE" } },
-		{ pf_has, { "has", "stat", "lock", "getlock", "PF_LOCK_OFD", "PF_TIME_OMIT", "path.unconfined" }, { "lock.deadlock", "lock.woken", "spawn", "PP_OPEN" } },
-		{ pt_has, { "has", "getattr", "PT_IXANY", "PT_FLUSH_IN", "openpt", "PT_FFDLY", "open.setctty" }, { "stat", "PF_CREATE" } },
+	if (argc > 1) {
+		uint32_t has = 7;
+		printf("%d %u\n", pp_has(argv[1], &has), has);
+		return 0;
+	}
+	static struct { has_fn *f; const char *yes[10], *no[8]; } m[] = {
+		{ pp_has, { "has", "exec", "limit", "PP_SPAWN_SETUMASK", "PP_BLOCKING", "exec.isolated", "PP_SPAWN_SETCTTY", "PP_NOCTTY", "posix_tty_v0", "posix_proc_v0" }, { "sigaction.fault", "setrlimit.self", "stat", "PF_CREATE" } },
+		{ pf_has, { "has", "stat", "lock", "getlock", "PF_LOCK_OFD", "PF_TIME_OMIT", "path.unconfined", "posix_proc_v0" }, { "lock.deadlock", "lock.woken", "spawn", "PP_OPEN" } },
+		{ pt_has, { "has", "getattr", "PT_IXANY", "PT_FLUSH_IN", "openpt", "PT_FFDLY", "open.setctty", "posix_fs_v0" }, { "stat", "PF_CREATE" } },
 	};
-	static const char *const none[] = { "", "no_such_function", "toString", "pp_exec", "exec ", "EXEC", "PP_IMPORT", "syscall" };
+	static const char *const none[] = { "", "no_such_function", "toString", "pp_exec", "exec ", "EXEC", "PP_IMPORT", "syscall", "posix_none_v9", "posix_proc_v9", "posix_proc", "posix_proc_v0.exec" };
 	static char longest[70000];
 	uint32_t out = 7;
 
@@ -63,7 +75,7 @@ int main(void)
 	memset(longest, 'x', sizeof(longest) - 1);
 	for (int i = 0; i < 3; i++) {
 		has_fn *f = m[i].f;
-		for (int j = 0; j < 8 && m[i].yes[j]; j++)
+		for (int j = 0; j < 10 && m[i].yes[j]; j++)
 			ask(f, m[i].yes[j], 1);
 		for (int j = 0; j < 8 && m[i].no[j]; j++)
 			ask(f, m[i].no[j], 0);

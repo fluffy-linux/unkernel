@@ -68,7 +68,7 @@
 // Universal: no node: imports, no DOM.
 
 /** @internal kwwasi.c's protocol version and the frames the owner handles. */
-export const WASI_PROTOCOL_VERSION = 9;
+export const WASI_PROTOCOL_VERSION = 10;
 export const OP_START = 1;
 export const OP_REPLY = 2;
 export const OP_EXIT = 3;
@@ -162,7 +162,7 @@ export const POSIX_TTY_MODULE = "posix_tty_v0";
 export const LINUX_MODULE = "unkernel_linux_v0";
 /**
  * @internal These modules' functions. A program may import any of them, and of
- * the first three (HOST_NAMES) also others, which are ENOSYS.
+ * the first three (HOST_NAMES) also others, which are ENOSYS, as are all of absentModule()'s.
  * The names have a version, as WASI's `preview1`, so that another layout can
  * be served beside it; `v0` may still change without another name.
  */
@@ -197,6 +197,13 @@ export const HOST_NAMES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 		"PT_ECHONL PT_NOFLSH PT_TOSTOP PT_IEXTEN PT_VINTR PT_VQUIT PT_VERASE PT_VKILL PT_VEOF PT_VTIME PT_VMIN PT_VSTART PT_VSTOP PT_VSUSP PT_VEOL PT_NCCS PT_VDISABLE " +
 		"PT_SPEED_OTHER PT_NOW PT_DRAIN PT_FLUSH PT_FLUSH_IN PT_FLUSH_OUT PT_FLUSH_BOTH PT_FLOW_STOP PT_FLOW_START PT_FLOW_SEND_STOP PT_FLOW_SEND_START"],
 ].map(([module, names]) => [module!, new Set(names!.split(" "))]));
+/**
+ * @internal A module named as the portable ones that this host does not have
+ * (a later one, say): its functions are ENOSYS, as those that a module of
+ * HOST_NAMES lacks, so that a program can carry one that is optional.
+ * The embedder's modules of such a name come first.
+ */
+export const absentModule = (name: string): boolean => /^posix_[a-z0-9_]+_v[0-9]+$/.test(name) && !HOST_FUNCTIONS.has(name);
 /** The longest name that `has` looks at, with its NUL. */
 const NAME_ASKED = 256;
 /** Those answered here without a request, in either way of passing them. */
@@ -608,6 +615,8 @@ export type WasiToProgram =
 		posix?: { ids: number[]; cwd: Uint8Array; exe: Uint8Array };
 		/** The embedder's import modules that this one imports (WasiExecOptions.imports): the URL of each. */
 		imports?: Record<string, string>;
+		/** The names of all of the embedder's import modules, for `has`. */
+		embedded?: string[];
 	}
 	/** kwwasi's REPLY to the last request: i32 Linux errno, then the result. */
 	| { t: "reply"; body: Uint8Array };
@@ -627,7 +636,7 @@ export type WasiFromProgram =
 
 /** What an embedder's import module (WasiExecOptions.imports) is made with. */
 export interface WasiImportContext {
-	/** The program's path or name (its argv[0]). */
+	/** The program's path: the one it was started by (its argv[0]), or its file's if that has no slash. */
 	readonly name: string;
 	/** The wasi-threads thread this instance is for, 0 for the program's own. */
 	readonly tid: number;
@@ -723,6 +732,7 @@ class Program {
 	#cpuLast = 0n;
 	/** START's identity, when the program imports POSIX_MODULE (and so may catch signals). */
 	#posix: { ids: number[]; cwd: Uint8Array; exe: Uint8Array } | undefined;
+	#embedded: string[] = [];
 	/** This thread sees kwwasi's EV_SIGNAL in CH_SIGNAL (the shared path, the program's own thread); else #sigtake() asks. */
 	#sigHint = false;
 
@@ -765,6 +775,7 @@ class Program {
 		const { module, name, thread } = start;
 		this.#name = name;
 		this.#posix = start.posix;
+		this.#embedded = start.embedded ?? [];
 		this.#sigHint = !!this.#ctl && !thread;
 		this.#clock = start.clock;
 		this.#realBase = originNs + start.clock.real;
@@ -1182,13 +1193,24 @@ class Program {
 		return undefined;
 	}
 
-	/** `has` of a HOST_NAMES module: (const char *name, u32 *has: 1 or 0). */
+	/**
+	 * What fd_prestat_dir_name says of `fd`: the preopen's name, or "fd:3" and
+	 * so on for an inherited descriptor below it. Who looks for preopens from 3
+	 * on ends at the first BADF. wasi-libc goes on past one that is no directory; zig's
+	 * std does not look at that, asks each for its name, and needs all of them to differ.
+	 */
+	#preopenName(fd: number): Uint8Array | undefined {
+		return this.#preopens.get(fd) ?? (fd >= 3 && fd < this.#preopen ? new TextEncoder().encode(`fd:${fd}`) : undefined);
+	}
+
+	/** `has` of a HOST_NAMES module: (const char *name, u32 *has: 1 or 0). A module's own name asks for that module. */
 	#has(module: string) {
 		return (ptr: number, out: number): number => {
 			const s = this.#cstr(ptr >>>= 0, NAME_ASKED);
 			if ((!s && !this.#inside(ptr, NAME_ASKED)) || !this.#inside(out >>>= 0, 4)) return E.FAULT;
 			const name = s ? new TextDecoder().decode(s.subarray(0, -1)) : "";
-			this.#dv.setUint32(out, HOST_FUNCTIONS.get(module)!.includes(name) || HOST_NAMES.get(module)!.has(name) ? 1 : 0, true);
+			this.#dv.setUint32(out, HOST_FUNCTIONS.get(module)!.includes(name) || HOST_NAMES.get(module)!.has(name) ||
+				HOST_FUNCTIONS.has(name) || this.#embedded.includes(name) ? 1 : 0, true);
 			return E.SUCCESS;
 		};
 	}
@@ -2181,15 +2203,14 @@ class Program {
 			environ_sizes_get: (c: number, s: number) => this.#sizes(this.#env, c, s),
 			environ_get: (p: number, b: number) => this.#strings(this.#env, p, b),
 			fd_prestat_get(fd: number, out: number) {
-				const name = self.#preopens.get(fd);
-				// Who looks for preopens from 3 on (wasi-libc) ends at the first BADF, and goes on past one that is no directory.
-				if (!name && (fd < 3 || fd >= self.#preopen)) return E.BADF;
-				self.#dv.setUint32(out, name ? 0 : 1, true); // tag 0: a directory; 1: none that preview 1 knows
-				self.#dv.setUint32(out + 4, name?.length ?? 0, true);
+				const name = self.#preopenName(fd);
+				if (!name) return E.BADF;
+				self.#dv.setUint32(out, self.#preopens.has(fd) ? 0 : 1, true); // tag 0: a directory; 1: none that preview 1 knows
+				self.#dv.setUint32(out + 4, name.length, true);
 				return E.SUCCESS;
 			},
 			fd_prestat_dir_name(fd: number, buf: number, len: number) {
-				const name = self.#preopens.get(fd);
+				const name = self.#preopenName(fd);
 				if (!name) return E.BADF;
 				self.#u8.set(name.subarray(0, len), buf);
 				return E.SUCCESS;
@@ -2246,13 +2267,13 @@ class Program {
 				};
 				continue;
 			}
-			const ours = HOST_FUNCTIONS.has(imp.module);
+			const absent = absentModule(imp.module) && !this.#embedded.includes(imp.module), ours = HOST_FUNCTIONS.has(imp.module) || absent;
 			if ((!WASI_MODULES.includes(imp.module) && !ours) || imp.kind !== "function") continue;
 			const ns = (out[imp.module] ??= {});
 			if (ours) {
-				const f = HOST_FUNCTIONS.get(imp.module)!.includes(imp.name) && host[imp.module]![imp.name];
-				if (imp.name === "sigfd") this.#sigHint = false;
-				if (!f && HOST_NAMES.has(imp.module)) {
+				const f = !absent && HOST_FUNCTIONS.get(imp.module)!.includes(imp.name) && host[imp.module]![imp.name];
+				if (f && imp.name === "sigfd") this.#sigHint = false;
+				if (!f && (absent || HOST_NAMES.has(imp.module))) {
 					// The module's header promises it: a program may be newer than its host. Said once, as it may not expect that.
 					let said = false;
 					ns[imp.name] = () => {

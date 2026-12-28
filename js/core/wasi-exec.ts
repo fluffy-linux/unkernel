@@ -64,7 +64,7 @@
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
 	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
-	EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, POSIX_TTY_MODULE, type ProgramClock, R_EXEC, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	absentModule, EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, POSIX_TTY_MODULE, type ProgramClock, R_EXEC, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
@@ -101,11 +101,22 @@ export interface WasiExecOptions {
 	 * a WasiImportFactory. It is imported in the program's worker, as its
 	 * functions are called there, synchronously and with the program's memory
 	 * at hand; so it shares nothing with this thread but what it arranges
-	 * itself. A program that imports any other module exits 126. These
+	 * itself. A program that imports any other module exits 126, but for one
+	 * named as the portable modules are (posix_NAME_vN): its functions are
+	 * ENOSYS when they are called. These
 	 * functions run on the host with the host's rights, on behalf of any
 	 * guest program that imports them.
 	 */
 	imports?: Record<string, string | URL>;
+	/**
+	 * The stack of each program's worker, and of each of its threads', in MiB
+	 * (default 64): how deep a program's calls can nest, as the engine keeps
+	 * them there and not in the program's memory. Node only: a browser has no
+	 * way to ask for a Web Worker's stack. On the message path (`sharedMemory`
+	 * false) the engine runs a program on a stack of its own (JSPI), about
+	 * 1 MiB, whatever this says.
+	 */
+	stackSizeMb?: number;
 }
 
 /**
@@ -624,7 +635,9 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		ctx.log(`[wasi] bad START frame: ${(e as Error).message}`);
 		return conn.reset();
 	}
-	const name = utf8d.decode(args[0] ?? new Uint8Array());
+	const argv0 = utf8d.decode(args[0] ?? new Uint8Array()), file = utf8d.decode(exe);
+	/** For messages: the path it was started by, or its file. */
+	const name = argv0.includes("/") ? argv0 : file || argv0;
 	link.name = name;
 	if (size > ctx.maxModule) return link.exit(126, `kwwasi: ${name}: ${size} bytes, larger than the host takes (${ctx.maxModule})`);
 
@@ -662,7 +675,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	let threads = false, memoryImport = false, extended = false, posix = false;
 	const imports: Record<string, string> = {};
 	for (const imp of WebAssembly.Module.imports(module)) {
-		// A function that preview 1, 0 or a module of HOST_NAMES lacks here is ENOSYS (wasi-program.ts, imports()).
+		// A function that preview 1, 0 or a module of HOST_NAMES lacks here is ENOSYS (wasi-program.ts, imports()),
+		// and so is every one of a portable module that is not here at all, unless the embedder has it.
 		if (WASI_MODULES.includes(imp.module)) continue;
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;
 		else if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") threads = true;
@@ -671,6 +685,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			posix ||= imp.module === POSIX_MODULE;
 		}
 		else if (ctx.imports.has(imp.module) && imp.kind === "function") imports[imp.module] = ctx.imports.get(imp.module)!;
+		// Not `extended`: what such a module says of paths and of "/" cannot be known here, so alone it changes nothing for the program.
+		else if (absentModule(imp.module) && imp.kind === "function") continue;
 		else {
 			return link.exit(126, `kwwasi: ${name}: imports ${imp.module}.${imp.name}; only wasi_snapshot_preview1, wasi_unstable, ${[...HOST_FUNCTIONS.keys()].join(", ")}, ` +
 				`${[...ctx.imports.keys()].map((m) => `${m}, `).join("")}and for wasi-threads wasi.thread-spawn and env.memory, are provided`);
@@ -704,7 +720,11 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		link.send(new Enc().u32(paths ? EXTEND_PATHS : 0).frame(OP_EXTEND));
 		if (paths) preopens[0]![0] = extendedFd;
 	}
-	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, posix: posix ? { ids, cwd, exe } : undefined }, memory);
+	// A shell gives a program that it found through $PATH its bare name, from which one that looks for its files beside
+	// argv[0] (CPython's stdlib) would not find them, and WASI has no call that tells the file: it sees the file's path.
+	// With the process module there is start_exe(), and argv[0] is what the parent passed.
+	if (!posix && file && !argv0.includes("/") && file.endsWith(`/${argv0}`)) args[0] = exe;
+	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, embedded: [...ctx.imports.keys()], posix: posix ? { ids, cwd, exe } : undefined }, memory);
 	prog.run(link);
 }
 
@@ -959,7 +979,7 @@ class Link {
 }
 
 /** What every thread's "start" brings of its program's START. */
-type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock" | "imports" | "posix">;
+type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock" | "imports" | "embedded" | "posix">;
 
 /** One of a program's threads: its connection and its worker (tid 0: the program's own, `_start`). */
 interface Part {

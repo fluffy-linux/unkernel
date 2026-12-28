@@ -15,6 +15,11 @@
  *   imports from it. One that the host does not have, or has never heard of,
  *   returns ENOSYS and does nothing: such a program runs, and can do without.
  *   pt_has() tells before a call.
+ * - So does every function of a module like this one that the host does not
+ *   have at all: one whose name is posix_NAME_vN (NAME of a-z, 0-9 and _, N a
+ *   number). A program can import one that it can do without, and ask first with
+ *   pt_has("posix_NAME_vN"). It changes nothing else for the program. This goes for
+ *   functions; what else a program imports there may keep it from starting.
  * - A result struct that may get more fields is passed with its size
  *   (sizeof(the struct)): the host writes the fields that it knows and that fit,
  *   makes the rest of the given size 0, and reports in `known` how many bytes it
@@ -79,6 +84,7 @@
  *   posix_fs_v0's PF_NOCTTY, becomes the controlling one of a program that leads
  *   its session and has none; so does one that pp_spawn()'s PP_OPEN opens with
  *   PP_SPAWN_SETSID and without PP_NOCTTY). unkernel has it.
+ * - a module's import name, as "posix_proc_v0": the host has that module (above).
  * 0 also for a name that the host has never heard of. 1 is not a promise that
  * a call succeeds, or that every terminal has the flag. The answers do not
  * change while the program runs.
@@ -251,7 +257,10 @@ PT_IMPORT("ttyname") int32_t pt_ttyname(int32_t fd, char *buf, uint32_t len, uin
  * no pseudoterminal's master.
  *
  * pt_getattr(), pt_setattr(), pt_getwinsize() and pt_setwinsize() work on the
- * master too, for its terminal; whether other calls do is the host's. Once no
+ * master too, for its terminal. Whether the other calls do is the host's, and
+ * where one does not it is ENOTTY: give them the terminal. (unkernel: all do, as
+ * Linux has them there: pt_ttyname() tells "/dev/ptmx", and pt_getpgrp() 0 where
+ * the terminal itself is ENOTTY.) Once no
  * program has the terminal open any more, a read of the master ends with no
  * bytes or with EIO, as the host has it (unkernel: EIO; before the first one
  * opens it, it waits). With the master's end the terminal hangs up.

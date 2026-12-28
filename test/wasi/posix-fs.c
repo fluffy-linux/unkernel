@@ -3,6 +3,10 @@
 // The file module (posix-fs.h) from a WASI program that imports nothing else
 // but WASI: one check per mode (argv[1]), run and judged by
 // test/wasi-binfmt.ts.
+// This host's, not the module's: that a pipe can be locked (`modes`); that
+// nothing is looked for when both times are PF_TIME_OMIT (`names`); that a wait for a lock can
+// come up to 20 ms late (`locks`: no "lock.woken"); the file systems' names (`types`) and
+// their limits, which the test compares with the guest's; and "path.unconfined".
 //   posix-fs.wasm stat PATH...   what `stat -c "$FMT"` prints of each (the link itself)
 //   posix-fs.wasm birth PATH...  what `stat -c "%n %W"` prints of each
 //   posix-fs.wasm paths          started in /tmp/w/pf/sub, with the files the test made there
@@ -326,6 +330,8 @@ static int do_modes(void)
 	want("/dev/null", stat_(PF_CWD, "/dev/null", 0, &st), 0);
 	want("a device", S_ISCHR(st.mode) && st.rdev_major == 1 && st.rdev_minor == 3, 1);
 	want("a pipe on stdin", fstat_(0, &st), 0);
+	want("... a lock on it", lk(0, SETLK, &(struct pf_lock){ .type = PF_RDLCK }), 0);
+	want("... which needs its access", lk(0, SETLK, &(struct pf_lock){ .type = PF_WRLCK }), EBADF);
 	want("... is a FIFO", S_ISFIFO(st.mode), 1);
 	return done("modes");
 }
@@ -702,6 +708,7 @@ static int do_names(void)
 	want("... not the file", fstat_(fd, &st) || st.mtim != 1500000000123456789, 0);
 	want("futimens", pf_futimens(fd, PF_TIME_NOW, -2), 0);
 	want("... now, and -2", fstat_(fd, &st) || st.mtim != -2 || st.atim < 1700000000000000000, 0);
+	want("utimens of none, both omitted", pf_utimens(PF_CWD, "none", PF_TIME_OMIT, PF_TIME_OMIT, 0) | pf_futimens(99, PF_TIME_OMIT, PF_TIME_OMIT), 0);
 	want("utimens of none", pf_utimens(PF_CWD, "none", 0, 0, 0), ENOENT);
 
 	// Its size, by name; a lock stays, which another open and close would end (as posix-fs-child.c has it).

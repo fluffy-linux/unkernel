@@ -1055,10 +1055,11 @@ parts that are easy to get wrong.
   connects to vsock port 1021, sends argv, environment, the preopen and
   the module's identity (the module itself only when asked), and then does
   the program's file calls in the guest as that process. The program's
-  argv[0] is the caller's, except one without a slash (found through
-  $PATH): then it is the path exec ran (a symlink's own name), so CPython
-  finds its stdlib from $PATH and a multicall program (uutils) still sees
-  the name it was called by. `serveWasiPrograms(vm.vsock, opts)` (exported
+  argv[0] is the caller's. Only one that is the file's bare name (a shell's,
+  for a program found through $PATH) becomes the file's path (a symlink's own
+  name), and only for a program without the process module, which has
+  `start_exe` (`runProgram()`): so CPython finds its stdlib from $PATH, and a
+  multicall program (uutils) still sees the name it was called by. `serveWasiPrograms(vm.vsock, opts)` (exported
   by `js/node.ts` from `js/node/wasi.ts`, by `js/web.ts` from
   `js/web/wasi.ts`; core's `serveWasiProgramsWith()` takes the spawner)
   listens there; the CLI's `--wasi` calls it, and the page always
@@ -1226,14 +1227,28 @@ parts that are easy to get wrong.
   uses std.Thread, with the no_panic handler (the default one does not
   build for threaded wasm32-wasi) and a page-aligned allocator buffer
   (std.Thread aligns relative to its allocation's start).
+- Stacks: a program's calls nest on its worker's stack. Node's default for a
+  worker, 4 MiB, is too little for deep recursion that a native 8 MiB
+  allows, in main as in a thread, so `spawnNodeWasi()` asks for 64
+  (`stackSizeMb`). It is mapped, not used: 16 threads added 527 MiB of RSS
+  with either size, and 1 GiB more of address space (2026-12-28, x86-64,
+  Node 24.22). A Web Worker's stack cannot be asked for. On the
+  message path `_start` runs on a JSPI stack, whose size is V8's own (about
+  1 MiB; its flag is the whole process's): a recursion that got to
+  1.6 million calls on the shared path ended at 11600 there.
 - The process, file, terminal and Linux modules: what preview 1 lacks, as
   import modules (`HOST_FUNCTIONS`), of which a program may import any;
   kwwasi.c's top has the design and its reasons. The names have a
   version, as preview 1's; `v0` may still change without another name.
   - The three portable modules (`posix_*_v0`: `HOST_NAMES`) give a program any
     function it imports: one that is not in `HOST_FUNCTIONS` is a stub, ENOSYS,
-    with a line in the host's log at its first call (in each thread). An import
-    that is no function, or a function that the Linux module lacks, exits 126;
+    with a line in the host's log at its first call (in each thread). So is
+    every function of a module that this host lacks but whose name is of their
+    kind (`absentModule()`, `posix_NAME_vN`), unless the embedder's `imports` has
+    it; alone, such a module sends no EXTEND, so the program's paths and "/" are
+    as without a module: the host cannot know what the module says of them.
+    `has` takes a module's name too. An import that is no function, one of any
+    other module, or a function that the Linux module lacks, exits 126;
     one that WASI lacks is ENOSYS too, logged at the start. `has` answers from
     `HOST_FUNCTIONS` and `HOST_NAMES`: every constant of the module's header,
     and the properties the header names ("exec.isolated") that hold here. Add
@@ -1262,7 +1277,8 @@ parts that are easy to get wrong.
     thread's) and `sigtake` (a caught signal is a bit taken, by mask, at a poll
     point), `sigfd` (a descriptor that is readable while one is not taken),
     `sigwait` (one signal with its sender and value, kwwasi's `notes[]`, waited
-    for in `do_sigwait()`), `alarm` (kwwasi's ITIMER_REAL), `pipe`, `dup` and
+    for in `do_sigwait()`; the kernel sends a call's own SIGXFSZ and SIGPIPE as
+    kill() would, so `serve_call()` marks them as the system's), `alarm` (kwwasi's ITIMER_REAL), `pipe`, `dup` and
     `dup2`. Errors have one order: bad pointers (EFAULT), undefined flags and
     values (EINVAL), then the call's own. The rule for it: a function belongs
     here only if it can be specified without citing Linux. So it has preview
@@ -1321,7 +1337,10 @@ parts that are easy to get wrong.
     kwwasi, and SIGCHLD's handler for wait4. Its flag EXTEND_PATHS, for any
     but the terminal module, turns on paths from "/", and "/" at the lowest
     descriptor from 3 on that was not inherited (START's last word;
-    `fd_prestat_get` answers tag 1 for those below). A program with the
+    for those below, `fd_prestat_get` answers tag 1 and `fd_prestat_dir_name`
+    "fd:3" and so on: wasi-libc skips by the tag, zig's std looks only at the
+    names, which it needs to succeed and to differ, and both end at the first
+    EBADF). A program with the
     terminal module alone keeps its paths as without a module. Only the
     process module can catch a signal, so only with it is the connection
     read ahead and a sleep a request (below), and only it gets START's ids
