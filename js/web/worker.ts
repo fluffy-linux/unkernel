@@ -12,6 +12,7 @@
 // So the published package has no worker file and needs nothing from a
 // downstream bundler.
 
+import { collect } from "../core/prog-clock.ts";
 import type { WorkerEndpoint } from "../core/worker-protocol.ts";
 
 let blobUrl: string | undefined;
@@ -43,5 +44,6 @@ export function spawnWebWorker(): WorkerEndpoint {
 			});
 		},
 		terminate: () => w.terminate(),
+		collect,
 	};
 }

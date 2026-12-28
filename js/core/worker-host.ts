@@ -38,6 +38,7 @@ import { CameraBridge, FrameClient, RemoteEvdev, SoundBridge, SoundInBridge } fr
 import { SharedOwner, newSharedControl, sharedMemoryAvailable, type KernelTransport } from "./worker-shared.ts";
 import type { CreateKernelOptions, InstanceStats, KernelHandle, Platform, BootProgress, VsockOption } from "./instance.ts";
 import type { ExitResult } from "./kernel.ts";
+import { stopCpus, type Cpus } from "./cpu.ts";
 import type { ProfileReport } from "./profile.ts";
 import { moduleIsMemory64 } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BootFailStage, type KernelSource } from "./load.ts";
@@ -249,6 +250,8 @@ export class WorkerKernel implements KernelHandle {
 	#cameraFormat: CameraFormat | null | undefined;
 	#shared: SharedOwner | undefined;
 	#console: ConsoleRingReader | undefined;
+	/** With more than one CPU, once the kernel runs ("irq-share"). */
+	#cpus: Cpus | undefined;
 	#encoder: TextEncoder | undefined;
 	#vsock: VsockHost | undefined;
 	#vsockOut: Uint8Array[] = [];
@@ -570,7 +573,8 @@ export class WorkerKernel implements KernelHandle {
 			this.#shared?.shmAnswer(m.seq, m.ok ? m.data : null, m.ok ? null : new ShmError(m.code, m.message));
 			break;
 		case "irq-share":
-			this.#shared?.kickThrough(m.memory, m.irqWord);
+			this.#shared?.kickThrough(m.cpus.memory, m.irqWord);
+			if (!this.#result) this.#cpus = m.cpus;
 			break;
 		case "shm-share":
 			if (this.#shm && !this.#result) {
@@ -691,6 +695,9 @@ export class WorkerKernel implements KernelHandle {
 			con.stop();
 			con.ring.close();
 		}
+		// The kernel has done that at its exit, if there was one. (Here and below: this thread keeps nothing of its memory.)
+		if (this.#cpus) stopCpus(this.#cpus);
+		this.#cpus = undefined;
 		this.#result = res;
 		clearTimeout(this.#stopTimer);
 		this.#evdev?.close();
@@ -699,6 +706,7 @@ export class WorkerKernel implements KernelHandle {
 		this.#camera?.close();
 		this.#shared?.close(() => new ShmError("ECONNABORTED", "read: the kernel exited"));
 		this.#shmInPlace?.close();
+		this.#shmInPlace = undefined;
 		this.#shmLocal = undefined;
 		this.#gl?.shutdown();
 		this.#vk?.shutdown();
@@ -1179,6 +1187,13 @@ export class WorkerKernel implements KernelHandle {
 			this.#stopTimer = setTimeout(() => this.#finish({ code: res.code ?? 0, reason: res.reason ?? "stopped by the host", kind: "stopped" }), STOP_GRACE_MS);
 		}
 		return this.exited;
+	}
+
+	terminate(): void {
+		this.#finish({ code: 0, reason: "terminated by the host", kind: "stopped" });
+		// This thread had the kernel's memory too ("irq-share", "shm-share"). It has let go of that, but Chrome is in no
+		// hurry to see it: after a reload the old machine's memory stayed beside the new one's for more than 12 s.
+		this.#endpoint.collect?.();
 	}
 
 	/**

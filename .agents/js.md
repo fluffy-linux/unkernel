@@ -883,6 +883,12 @@ parts that are easy to get wrong.
   when the parent left them alone (2026-12-28). On a busy computer Chrome
   loses one now and then in that case too, also at a mere reload; it lost
   none that were the page's own.
+- When the owner ends the kernel's worker without an exit of the kernel (it
+  failed or does not answer, or `terminate()`: a page that is left), it
+  stops the CPUs itself (`"irq-share"`). At any end it lets go of the
+  kernel's memory; `terminate()` also has Chrome collect that
+  (`WorkerEndpoint.collect()`), which else kept it for more than 12 s after a
+  reload.
 - Defaults: the SDK and the CLI boot one CPU on the calling thread (the
   kwtest and abitest runs of testing.md expect the UP kernel), except a
   restore, which takes the snapshot's CPU count. For a host that serves other work, `worker:

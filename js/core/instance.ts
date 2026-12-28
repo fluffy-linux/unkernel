@@ -602,6 +602,15 @@ export interface KernelHandle {
 	sync(opts?: { timeout?: number }): Promise<boolean>;
 	/** Stop the kernel now (no clean shutdown). Resolves with the exit. */
 	stop(res?: { code?: number; reason?: string }): Promise<ExitResult>;
+	/**
+	 * stop(), but a kernel in a worker does not get to close its disks and to
+	 * answer: for a page that is left ("pagehide"), as that may get no
+	 * messages any more. Without it the browser ends the threads, those that
+	 * wait or compute after 2 s (Chrome), or it keeps the page, to come back
+	 * to, and they run on. Also after an exit: it gives back the kernel's
+	 * memory at once.
+	 */
+	terminate(): void;
 	/** Save the machine; resume it with createKernel({ restore }) (see KernelInstance.snapshot()). */
 	snapshot(opts?: SnapshotOptions): Promise<KernelSnapshot>;
 	/** Counters (in a worker: the latest snapshot, at most about 500 ms old while running). */
@@ -1157,6 +1166,11 @@ export class KernelInstance implements KernelHandle {
 	stop(res: { code?: number; reason?: string } = {}): Promise<ExitResult> {
 		this.kernel.stop(res);
 		return this.exited;
+	}
+
+	/** (Here the same as stop().) */
+	terminate(): void {
+		void this.stop();
 	}
 
 	stats(): InstanceStats {

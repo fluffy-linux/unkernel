@@ -28,6 +28,7 @@ import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
 import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
+import type { Cpus } from "./cpu.ts";
 
 /**
  * A kernel or initrd source that crosses a thread: an absolute URL (the
@@ -323,8 +324,8 @@ export type FromWorker =
 	 * place on the owner's thread (shm.ts, ShmInPlace).
 	 */
 	| { t: "shm-share"; memory: SharedArrayBuffer; table: SharedArrayBuffer }
-	/** An SMP kernel on more than one CPU: CPU 0's word of pending interrupts is at `irqWord` in its shared memory (SharedOwner.kickThrough()). */
-	| { t: "irq-share"; memory: SharedArrayBuffer; irqWord: number }
+	/** An SMP kernel on more than one CPU: what stops them all (cpu.ts, stopCpus()), and where CPU 0's word of pending interrupts is in that memory (SharedOwner.kickThrough()). */
+	| { t: "irq-share"; cpus: Cpus; irqWord: number }
 	/** kwshm announced an export's page list (new, or refreshed). */
 	| { t: "shm-attach"; info: ShmInfo }
 	/** kwshm withdrew an export. */
@@ -367,4 +368,6 @@ export interface WorkerEndpoint {
 		exit(): void;
 	}): void;
 	terminate(): void;
+	/** Have this thread's garbage collected now (browsers). */
+	collect?(): void;
 }

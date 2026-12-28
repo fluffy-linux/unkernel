@@ -12,7 +12,7 @@ import test, { after, before, describe, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import threads, { type WorkerOptions } from "node:worker_threads";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -20,10 +20,12 @@ import { fileURLToPath } from "node:url";
 import { cpuTransfer, stopCpus, type CpuEndpoint, type CpuInit } from "../js/core/cpu.ts";
 import { createKernelOn } from "../js/core/create-kernel.ts";
 import type { KernelHandle, KernelInstance, Platform } from "../js/core/instance.ts";
+import { collectNow } from "../js/core/prog-clock.ts";
 import { ENTRY_EXPORT } from "../js/core/prog-preempt.ts";
 import { bundledKernelUrl, type CreateKernelOptions } from "../js/node.ts";
 import { spawnNodeCpu } from "../js/node/cpu.ts";
 import { nodePlatform } from "../js/node/platform.ts";
+import { spawnNodeWorker } from "../js/node/worker.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : fileURLToPath(bundledKernelUrl);
@@ -350,7 +352,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	const compute = ["& 0 /spin on", "&1 1000 /tmp/spin on"];
 
 	/** The machine as its last line begins to wait ("wait N"). */
-	async function waits(t: TestContext, lines: string[], platform: Partial<Platform>, opts: { endsThread?: boolean } = {}): Promise<KernelHandle> {
+	async function waits(t: TestContext, lines: string[], platform: Partial<Platform>, opts: { worker?: true; shm?: true; endsThread?: boolean } = {}): Promise<KernelHandle> {
 		let text = "";
 		const vm: KernelHandle = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256, ...opts });
 		t.after(() => vm.stop());
@@ -414,6 +416,28 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		await clocks[0]!.terminate();
 		stopCpus((vm as KernelInstance).kernel.allCpus!);
 		await end();
+	});
+
+	test("and when it is terminated, as by a page that is left; then this thread, too, keeps nothing of its memory", { skip: several.skip || (process.platform !== "linux" && "it looks at this process's threads") }, async (t) => {
+		const had: WeakRef<SharedArrayBuffer>[] = [];
+		const vm = await waits(t, [...compute, "wait 1000"], { spawnWorker: () => {
+			const thread = spawnNodeWorker();
+			t.after(() => thread.terminate());
+			return { ...thread, terminate() {}, listen: (h) => thread.listen({ ...h, message(m) {
+				if (m.t === "irq-share") had.push(new WeakRef(m.cpus.memory));
+				if (m.t === "shm-share") had.push(new WeakRef(m.memory));
+				h.message(m);
+			} }) };
+		} }, { worker: true, shm: true });
+		const before = readdirSync("/proc/self/task"), gone = () => {
+			const now = readdirSync("/proc/self/task");
+			return before.filter((id) => !now.includes(id)).length;
+		};
+		vm.terminate();
+		for (const late = Date.now() + 20000; gone() < cpus - 1 && Date.now() < late; ) await sleep(5);
+		assert.ok(gone() >= cpus - 1);
+		collectNow();
+		assert.deepEqual(had.map((ref) => ref.deref()), [undefined, undefined]);
 	});
 
 	test("a kernel ends the threads that it started, but not if its own ends next, and with it those", several, async (t) => {
