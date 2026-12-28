@@ -2,12 +2,14 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The tests of WebAssembly programs that run without kwwasi's connection to
 // the host in every mode the kernel runs in: inline and in a worker, on 1, 2
-// and 4 CPUs.
+// and 4 CPUs; and those that programs and kill have with spinUs (20), inline on
+// 1 and 2 CPUs.
 //
 //   node test/wasm-programs-matrix.ts [--bench] [SUITE...]
 //   SUITE: programs (wasm-programs.ts), smp (wasm-programs-smp.ts), stress
 //     (wasm-programs-stress.ts), binfmt (wasi-binfmt.ts --direct) and kill
-//     (wasm-programs-kill.ts), smp and kill with several CPUs; default all
+//     (wasm-programs-kill.ts), smp and kill with several CPUs
+//     (but kill with spinUs); default all
 //   --bench      instead: what a call costs and what a file copies at in each
 //                mode, without kwwasi's connection and over it
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
@@ -28,8 +30,10 @@ const suites: Record<string, string[]> = {
 	stress: ["--expose-gc", "test/wasm-programs-stress.ts"], binfmt: ["test/wasi-binfmt.ts", "--direct"],
 	kill: ["--expose-gc", "test/wasm-programs-kill.ts"],
 };
-/** Whether a suite has anything to check with so many CPUs. */
-const fits = (suite: string, cpus: number) => cpus > 1 || (suite !== "smp" && suite !== "kill");
+/** With wasmPrograms.spinUs. */
+const spins = [1, 2].map((cpus) => ({ worker: false, cpus, name: `inline, ${cpus} CPU${cpus > 1 ? "s" : ""}, spinUs 20`, spinUs: 20 }));
+/** Whether a suite has anything to check with so many CPUs, or reads UNKERNEL_TEST_SPIN_US. */
+const fits = (suite: string, cpus: number, spinUs: number) => spinUs ? suite === "programs" || suite === "kill" : cpus > 1 || (suite !== "smp" && suite !== "kill");
 const table = (rows: string[][]) => rows.forEach((r) => console.log(`| ${r.join(" | ")} |`));
 const args = process.argv.slice(2);
 
@@ -75,15 +79,15 @@ if (args.includes("--bench")) {
 }
 const names = args.length ? args : Object.keys(suites);
 const failures: string[] = [], rows = [["", ...names], Array(names.length + 1).fill("---")];
-for (const { worker, cpus, name } of modes) {
+for (const { worker, cpus, name, spinUs } of [...modes.map((m) => ({ ...m, spinUs: 0 })), ...spins]) {
 	const row = [name];
 	for (const suite of names) {
-		if (!fits(suite, cpus)) {
+		if (!fits(suite, cpus, spinUs)) {
 			row.push("-");
 			continue;
 		}
 		const { out, code } = await new Promise<{ out: string; code: number | string | null }>((resolve) => {
-			const p = spawn(process.execPath, [...suites[suite]!, ...(worker ? ["--worker"] : [])], { cwd: root, env: { ...process.env, UNKERNEL_TEST_CPUS: String(cpus) }, timeout: 1800000 });
+			const p = spawn(process.execPath, [...suites[suite]!, ...(worker ? ["--worker"] : [])], { cwd: root, env: { ...process.env, UNKERNEL_TEST_CPUS: String(cpus), UNKERNEL_TEST_SPIN_US: String(spinUs) }, timeout: 1800000 });
 			let out = "";
 			for (const s of [p.stdout, p.stderr]) s.setEncoding("utf8").on("data", (d: string) => (out += d));
 			p.on("close", (code, signal) => resolve({ out, code: code ?? signal }));
