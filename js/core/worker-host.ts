@@ -232,7 +232,7 @@ export class WorkerKernel implements KernelHandle {
 	#nextSync = 1;
 	#disks: DiskState[] = [];
 	#skipped: SkippedDisk[] = [];
-	#diskOps = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+	#diskOps = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; out?: WritableStreamDefaultWriter<Uint8Array> }>();
 	#onDiskError: ((index: number, error: Error) => void) | undefined;
 	#stopTimer: ReturnType<typeof setTimeout> | undefined;
 	#displayOpt: DisplayOption | undefined;
@@ -465,6 +465,13 @@ export class WorkerKernel implements KernelHandle {
 		case "disk-error": {
 			const e = Object.assign(new Error(m.error.message), { name: m.error.name, stack: m.error.stack });
 			try { this.#onDiskError?.(m.index, e); } catch {}
+			break;
+		}
+		case "disk-data": {
+			const { id } = m;
+			this.#diskOps.get(id)?.out?.write(m.data).then(
+				() => this.#endpoint.post({ t: "disk-taken", id }),
+				(e) => this.#endpoint.post({ t: "disk-taken", id, error: (e as Error)?.message ?? String(e) }));
 			break;
 		}
 		case "disk-result": {
@@ -1211,11 +1218,11 @@ export class WorkerKernel implements KernelHandle {
 		return this.#skipped;
 	}
 
-	#diskOp(index: number, op: "detach" | "export"): Promise<unknown> {
+	#diskOp(index: number, op: "detach" | "export", out?: WritableStreamDefaultWriter<Uint8Array>): Promise<unknown> {
 		if (this.#result) return Promise.reject(new Error(`the kernel has exited (${this.#result.reason})`));
 		const id = this.#nextSync++;
 		return new Promise((resolve, reject) => {
-			this.#diskOps.set(id, { resolve, reject });
+			this.#diskOps.set(id, { resolve, reject, out });
 			this.#endpoint.post({ t: "disk", id, index, op });
 		});
 	}
@@ -1231,9 +1238,21 @@ export class WorkerKernel implements KernelHandle {
 		await this.#diskOp(index, "detach");
 	}
 
-	/** Disk `index`'s current content as a kwsparse image in parts (CowDisk or OpfsDisk exportParts(); gzipBlob() compresses them). */
-	exportDisk(index: number): Promise<{ size: number; blocks: number; parts: BlobPart[] }> {
-		return this.#diskOp(index, "export") as Promise<{ size: number; blocks: number; parts: BlobPart[] }>;
+	/**
+	 * Write disk `index`'s content, as it is now, to `out` as a kwsparse
+	 * image, a piece at a time, and close it, while the guest goes on
+	 * (CowDisk or OpfsDisk exportTo()). If this fails `out` is aborted.
+	 */
+	async exportDisk(index: number, out: WritableStream<Uint8Array>): Promise<{ size: number; blocks: number }> {
+		const writer = out.getWriter();
+		try {
+			const r = await this.#diskOp(index, "export", writer) as { size: number; blocks: number };
+			await writer.close();
+			return r;
+		} catch (e) {
+			void writer.abort(e).catch(() => {}); // it may still be busy with a piece
+			throw e;
+		}
 	}
 
 	/** With the profile option: the samples so far (a round trip), or after the exit the worker's last report. */

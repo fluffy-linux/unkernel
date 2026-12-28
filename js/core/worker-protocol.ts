@@ -183,10 +183,12 @@ export type ToWorker =
 	 * "detach" stops its saves, waits for the one in flight and closes its
 	 * store (an OpfsDisk: lets the requests in flight finish, flushes and
 	 * closes its files; later ones fail), before the owner replaces the
-	 * store; "export" returns its content as kwsparse parts
-	 * (CowDisk.exportParts(), OpfsDisk.exportParts(): Blobs).
+	 * store; "export" sends its content as a kwsparse image (exportTo()) in
+	 * "disk-data" pieces, a few ahead of the "disk-taken" that answers each
+	 * (`error`: the owner's stream failed).
 	 */
 	| { t: "disk"; id: number; index: number; op: "detach" | "export" }
+	| { t: "disk-taken"; id: number; error?: string }
 	/** Evdev calls, in order (EVDEV_OP triples). */
 	| { t: "evdev"; ops: number[] }
 	/** The display size wanted now (kwfb asks at the next first open); `hotplug`: virtio-gpu offers it (updateDisplaySize()). */
@@ -257,6 +259,8 @@ export type FromWorker =
 	| { t: "synced"; id: number; ok: boolean }
 	/** A disk failed to save a flush (CowDisk onError). */
 	| { t: "disk-error"; index: number; error: { name: string; message: string; stack?: string } }
+	/** The next piece of the export `id`. */
+	| { t: "disk-data"; id: number; data: Uint8Array }
 	| { t: "disk-result"; id: number; ok: true; value?: unknown } | { t: "disk-result"; id: number; ok: false; error: string }
 	/** A program opened the display or changed its mode, or the last one closed it (null). */
 	| { t: "display"; mode: DisplayMode | null }

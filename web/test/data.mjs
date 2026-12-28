@@ -156,7 +156,7 @@ try {
 		check("debian: its own upper, Alpine's change not there", /^debian$/m.test(r.out) && /^data$/m.test(r.out) && !r.out.includes(`\n${marker}`), r.out.replace(/\n/g, " | "));
 		await a.evaluate("KW.sync({ timeout: 2000 })");
 		await load(a, `${base}?distro=debian`);
-		r = await a.run("cat /etc/kw-overlay-test-debian; ls /data/distros | tr '\\n' ' '");
+		r = await a.run("cat /etc/kw-overlay-test-debian; ls /data/distros | tr '\\n' ' '; echo");
 		check("debian: its change survives a reload, /data/distros has both", r.out.includes(`deb-${marker}`) && /alpine debian/.test(r.out), r.out.replace(/\n/g, " | "));
 		await load(a, home);
 		r = await a.run(`${MOUNT}; cat /etc/kw-overlay-test; cat /etc/kw-overlay-test-debian 2>&1 | head -1`);

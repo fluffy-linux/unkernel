@@ -30,7 +30,7 @@ import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
 import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, swapCmdline, vkAdapterBlocker } from "./config.ts";
-import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
+import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, dropExports, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
 import { createDisplayUi } from "./display.ts";
 import { isPageChrome, ownsKeys } from "./focus.ts";
 import { agoSince, capitalize, fmtMiB, fmtS, fmtSize, plural } from "./format.ts";
@@ -553,16 +553,16 @@ export function start(): void {
 		const d = data?.disk;
 		const w = d ? undefined : workerData();
 		if (w && vm instanceof WorkerKernel) {
-			// Worker mode: the worker reads the disk (memory and store, or the OPFS files) and hands over the parts.
+			// Worker mode: the worker reads the disk (memory and store, or the OPFS files) and sends its content.
+			const kernel = vm;
 			if (w.persistent && !(await KW.sync!())) ui.hostLog("[host] data disk: the guest did not confirm a sync; exporting what was flushed");
-			const { parts, blocks } = await vm.exportDisk(0);
-			const r = await downloadKwsparse(parts, blocks);
+			const r = await downloadKwsparse((out) => kernel.exportDisk(0, out), w.storedBytes ?? (w.overlayBlocks ?? 0) * 4096);
 			ui.hostLog(`[host] data disk: exported ${r.blocks} blocks as ${r.name} (${fmtSize(r.bytes)}), from the kernel worker`);
 			return r;
 		}
 		if (!d) throw new Error(`no data disk is attached${data?.reason ? ` (${data.reason})` : ""}`);
 		if (d.persistent && !(await KW.sync!())) ui.hostLog("[host] data disk: the guest did not confirm a sync; exporting what was flushed");
-		const r = await exportDataDisk(d);
+		const r = await downloadKwsparse((out) => d.exportTo(out), d.overlayBlocks * 4096);
 		ui.hostLog(`[host] data disk: exported ${r.blocks} blocks as ${r.name} (${fmtSize(r.bytes)})`);
 		return r;
 	};
@@ -587,12 +587,12 @@ export function start(): void {
 	const dataBackend = (): DataDiskBackend => data?.backend ?? cfg.datastore;
 	/** Replace the saved data disk with a .kwsparse[.gz] file (File, Blob or bytes), then reload. */
 	KW.importData = async (file) => {
-		const bytes = file instanceof Uint8Array ? file : new Uint8Array(await file.arrayBuffer());
+		const image = file instanceof Uint8Array ? new Blob([file as Uint8Array<ArrayBuffer>]) : file;
 		await takeOverData();
 		// Any size: the next boot grows it to ?datasize=, if larger. OPFS: in a worker of its own (synchronous handles).
 		const r = dataBackend() === "opfs"
-			? await runDataJob<{ size: number; blocks: number }>({ op: "import", bytes }, { log: dataLog })
-			: await importDataDisk(bytes, { log: dataLog });
+			? await runDataJob<{ size: number; blocks: number }>({ op: "import", image }, { log: dataLog })
+			: await importDataDisk(image, { log: dataLog });
 		ui.hostLog(`[host] data disk: imported ${r.blocks} blocks into ${storeName(dataBackend())}; reloading`);
 		reloadPage();
 		return r;
@@ -1753,6 +1753,7 @@ export function start(): void {
 	// --- boot --------------------------------------------------------------------
 	async function boot() {
 		await claimDisk(); // the data disk open in another tab: asked first (and maybe waits here)
+		if (diskLock?.held) void dropExports(); // (else another tab may be exporting)
 		ui.setState("loading", "Downloading");
 		setLive(" .... ", "Downloading");
 		const t0 = performance.now();

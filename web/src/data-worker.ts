@@ -14,7 +14,7 @@
 // lock for all of them.
 import { clearMovedDataDisk, importDataDisk, migrateDataDisk } from "../../js/web/disk.ts";
 
-export type DataJob = { op: "migrate" } | { op: "import"; bytes: Uint8Array } | { op: "clear-moved" };
+export type DataJob = { op: "migrate" } | { op: "import"; image: Blob } | { op: "clear-moved" };
 
 export type DataJobMessage =
 	| { t: "progress"; done: number; total: number }
@@ -32,7 +32,7 @@ async function run(job: DataJob): Promise<unknown> {
 	const log = (msg: string) => scope.postMessage({ t: "log", msg });
 	if (job.op === "migrate") return migrateDataDisk({ log, onProgress: ({ done, total }) => scope.postMessage({ t: "progress", done, total }) });
 	if (job.op === "clear-moved") return clearMovedDataDisk({ log, onProgress: (done) => scope.postMessage({ t: "progress", done, total: 0 }) });
-	return importDataDisk(job.bytes, { backend: "opfs", log });
+	return importDataDisk(job.image, { backend: "opfs", log });
 }
 
 scope.addEventListener("message", (e) => {

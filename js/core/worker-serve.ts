@@ -580,16 +580,33 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		});
 	};
 
-	const diskOp = async (index: number, op: "detach" | "export"): Promise<unknown> => {
+	/** Pieces of an export that may be under way: beside a busy guest this thread is slow to hear an answer. */
+	const EXPORT_AHEAD = 8;
+	/** What the owner's answers to an export's pieces settle, in order, by the export's id. */
+	const taken = new Map<number, Array<(error?: string) => void>>();
+
+	const diskOp = async (id: number, index: number, op: "detach" | "export"): Promise<unknown> => {
 		const d = byIndex.get(index);
+		if (!(d instanceof CowDisk) && !(d instanceof OpfsDisk)) throw new Error(`disk ${index} is ${d ? "not a CowDisk or an OpfsDisk" : "not attached"}`);
+		if (op === "export") {
+			const answers: Array<(error?: string) => void> = [], ahead: Promise<void>[] = [];
+			taken.set(id, answers);
+			return d.exportTo(new WritableStream<Uint8Array>({
+				write: (data) => {
+					const p = new Promise<void>((resolve, reject) => { answers.push((error) => { if (error === undefined) resolve(); else reject(new Error(error)); }); });
+					p.catch(() => {}); // heard by a later write, or close
+					ahead.push(p);
+					post({ t: "disk-data", id, data }, [data.buffer as ArrayBuffer]);
+					return ahead.length < EXPORT_AHEAD ? undefined : ahead.shift();
+				},
+				close: () => Promise.all(ahead).then(() => {}),
+			})).finally(() => taken.delete(id));
+		}
 		if (d instanceof OpfsDisk) {
-			// Detach: the requests in flight finish, the files are flushed and closed (the lock too).
-			if (op === "export") return d.exportParts();
+			// The requests in flight finish, the files are flushed and closed (the lock too).
 			await d.detach();
 			return undefined;
 		}
-		if (!(d instanceof CowDisk)) throw new Error(`disk ${index} is ${d ? "not a CowDisk or an OpfsDisk" : "not attached"}`);
-		if (op === "export") return d.exportParts();
 		d.detach();
 		await d.saving?.catch(() => {});
 		await d.store?.close?.();
@@ -631,11 +648,14 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			break;
 		case "disk": {
 			const { id } = msg;
-			diskOp(msg.index, msg.op).then(
+			diskOp(id, msg.index, msg.op).then(
 				(value) => post({ t: "disk-result", id, ok: true, value }),
 				(e) => post({ t: "disk-result", id, ok: false, error: (e as Error)?.message ?? String(e) }));
 			break;
 		}
+		case "disk-taken":
+			taken.get(msg.id)?.shift()?.(msg.error);
+			break;
 		case "snapshot": {
 			const { id } = msg;
 			if (!instance) {

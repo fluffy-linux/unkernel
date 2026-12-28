@@ -51,7 +51,8 @@
 // differs, since the restored kernel's caches would not match it.
 
 import type { Kernel } from "./kernel.ts";
-import { isZeroBlock, kwsparseHeader, type KwsparseImage } from "./kwsparse.ts";
+import { DiskExport, EXPORT_SPAN } from "./disk-export.ts";
+import { isZeroBlock, type KwsparseImage } from "./kwsparse.ts";
 
 export const IRQ_BLOCK = 3;
 
@@ -497,7 +498,7 @@ export interface DiskBase {
 	snapshotIdentity?(): string;
 	/** The base reads as all zeros (ZeroBase): discarding a block deletes its record instead of storing zeros. */
 	zero?: boolean;
-	/** Block indices with content, ascending (SparseBase; used by exportParts). */
+	/** Block indices with content, ascending (SparseBase; used by exportTo). */
 	keys?(): number[];
 	read(off: number, len: number): MaybePromise<Uint8Array>;
 	/**
@@ -1050,6 +1051,11 @@ export class CowDisk implements BlockDevice {
 	}
 
 	write(off: number, views: Uint8Array[]): MaybePromise<unknown> {
+		if (this.#export.running) return this.#export.before(off, views.reduce((n, v) => n + v.length, 0)).then(() => this.#write(off, views));
+		return this.#write(off, views);
+	}
+
+	#write(off: number, views: Uint8Array[]): MaybePromise<unknown> {
 		this.#touch();
 		let len = 0;
 		for (const v of views) len += v.length;
@@ -1193,10 +1199,16 @@ export class CowDisk implements BlockDevice {
 	}
 
 	discard(off: number, len: number): MaybePromise<unknown> {
-		return this.writeZeroes(off, len);
+		if (this.#export.running) return this.#export.discard(off, len);
+		return this.#writeZeroes(off, len);
 	}
 
 	writeZeroes(off: number, len: number): MaybePromise<unknown> {
+		if (this.#export.running) return this.#export.before(off, len).then(() => this.#writeZeroes(off, len));
+		return this.#writeZeroes(off, len);
+	}
+
+	#writeZeroes(off: number, len: number): MaybePromise<unknown> {
 		this.#touch();
 		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
 		return this.#serial(b0, b1, () => {
@@ -1324,6 +1336,7 @@ export class CowDisk implements BlockDevice {
 		if (!(overlay instanceof Map)) throw new Error("invalid snapshot disk overlay");
 		if (this.store) throw new Error("forkable snapshots require an in-memory CowDisk without a store");
 		if (this.busy.size) throw new Error("a write to the disk is in flight");
+		if (this.#export.busy) throw new Error("the disk is being exported");
 		const blocks = new Map<number, Uint8Array>();
 		for (const [b, v] of overlay) {
 			if (!Number.isSafeInteger(b) || b < 0 || b * BLOCK >= this.size || !(v instanceof Uint8Array) || (v.length !== BLOCK && v.length !== 0))
@@ -1380,10 +1393,12 @@ export class CowDisk implements BlockDevice {
 	/** Stop saving to the store (before replacing or clearing it); the running kernel's further writes stay in memory. */
 	detach(): void {
 		this.saveDisabled = true;
+		void this.#export.stop(new Error("the disk was detached"));
 	}
 
 	/** Drop all local changes (memory and persisted). Only while the kernel is not running. */
 	async reset(): Promise<void> {
+		if (this.#export.busy) await this.#export.stop(new Error("the disk was reset"));
 		this.mem.clear();
 		this.dirty.clear();
 		this.stored.clear();
@@ -1394,39 +1409,35 @@ export class CowDisk implements BlockDevice {
 
 	// --- export --------------------------------------------------------------
 
+	#export = new DiskExport({
+		size: () => this.size,
+		settled: () => Promise.all(this.busy.values()),
+		spans: () => [...new Set([...(this.base.keys?.() ?? []), ...this.stored, ...this.mem.keys()].map((b) => Math.floor(b / EXPORT_SPAN)))].sort((a, b) => a - b),
+		read: (b, buf) => this.#readNow(b, buf),
+		discard: (off, len) => this.#sealed || this.#writeZeroes(off, len), // (a snapshot relies on a sealed disk)
+	});
+
 	/**
-	 * The disk's current content as a kwsparse image (uncompressed), in
-	 * parts (Blobs, so a browser can keep large exports out of the JS heap;
-	 * gzipBlob() compresses them). Reads the store in batches. The base must
-	 * be a ZeroBase or a SparseBase.
+	 * Write the disk's content, as it is now, to `out` as a kwsparse image
+	 * (uncompressed; CompressionStream can stand between): the header, then
+	 * at most 1 MiB at a time, while the guest goes on (disk-export.ts). The
+	 * base must be a ZeroBase or a SparseBase.
 	 */
-	async exportParts({ batch = 256 }: { batch?: number } = {}): Promise<{ size: number; blocks: number; parts: BlobPart[] }> {
+	async exportTo(out: WritableStream<Uint8Array>): Promise<{ size: number; blocks: number }> {
 		if (!this.base.zero && !this.base.keys) throw new Error("export needs a zero or sparse base");
-		const keys = new Set([...(this.base.keys?.() ?? []), ...this.stored, ...this.mem.keys()]);
-		const sorted = [...keys].sort((a, b) => a - b);
-		const indices: number[] = [], parts: BlobPart[] = [];
-		for (let i = 0; i < sorted.length; i += batch) {
-			const part = sorted.slice(i, i + batch);
-			const vals = new Map<number, Uint8Array>();
-			const fromStore: number[] = [];
-			for (const b of part) {
-				const m = this.mem.get(b);
-				if (m) vals.set(b, m === ZERO ? m : m.slice());
-				else if (this.stored.has(b)) fromStore.push(b);
-				else vals.set(b, this.base.read(b * BLOCK, BLOCK) as Uint8Array); // zero or sparse: synchronous
-			}
-			if (fromStore.length) for (const [b, v] of await this.#load(fromStore)) vals.set(b, v);
-			const list: Uint8Array<ArrayBuffer>[] = [];
-			for (const b of part) {
-				const v = vals.get(b);
-				if (!v || v === ZERO || !v.length || isZeroBlock(v)) continue;
-				indices.push(b);
-				list.push(v as Uint8Array<ArrayBuffer>);
-			}
-			if (list.length) parts.push(new Blob(list));
+		return { size: this.size, blocks: await this.#export.run(out) };
+	}
+
+	/** Blocks from `b` on as they are now, into `buf` (all zeros). */
+	async #readNow(b: number, buf: Uint8Array): Promise<void> {
+		const fromStore: number[] = [];
+		for (let i = 0; i < buf.length; i += BLOCK) {
+			const n = b + i / BLOCK, m = this.mem.get(n);
+			if (m) buf.set(m, i);
+			else if (this.stored.has(n)) fromStore.push(n);
+			else if (!this.base.zero && n * BLOCK < this.size) buf.set(this.base.read(n * BLOCK, Math.min(BLOCK, this.size - n * BLOCK)) as Uint8Array, i); // sparse: synchronous
 		}
-		const head = kwsparseHeader(this.size, BLOCK, indices) as Uint8Array<ArrayBuffer>;
-		return { size: this.size, blocks: indices.length, parts: [head, ...parts] };
+		if (fromStore.length) for (const [n, v] of await this.#load(fromStore)) buf.set(v, (n - b) * BLOCK);
 	}
 }
 
@@ -1481,6 +1492,14 @@ export function readDistroHeader(head: Uint8Array, size?: number): DistroHeader 
 export interface HttpBaseOptions {
 	/** Fetch granularity (power of two), default 256 KiB. */
 	chunkSize?: number;
+	/**
+	 * How many bytes of fetched chunks stay in memory (never less than
+	 * `prefetch` and `background` cover). Beyond it a chunk goes that was
+	 * read in full, else the one not read for the longest time, and a later
+	 * read fetches it again. Default: all of them stay; js/web's HTTP disks
+	 * keep 32 MiB.
+	 */
+	keep?: number;
 	/**
 	 * Largest Range request after the prefetch, default 4 MiB. With
 	 * `cacheTurns` it is also the size of the aligned blocks that each have
@@ -1588,16 +1607,71 @@ export interface HttpBaseStats {
 	aheadBytes: number;
 }
 
+/** Where a kept chunk is, and how many bytes were read of it (one read twice counts twice). */
+interface KeptChunk {
+	chunks: Map<number, Uint8Array>;
+	c: number;
+	read: number;
+}
+
+/**
+ * Fetched chunks, up to `max` bytes of them. Beyond that one goes that was
+ * read in full, as the guest caches what it reads; if there is none, the
+ * one not read for the longest time. One HttpBase has its own, the parts of
+ * an HttpPartsBase share one.
+ */
+export class KeptChunks {
+	max: number;
+	#bytes = 0;
+	/** The chunks read in full, and the others; in both the one not read for the longest time first. */
+	#full = new Map<Uint8Array, KeptChunk>();
+	#rest = new Map<Uint8Array, KeptChunk>();
+
+	constructor(max: number) {
+		this.max = max;
+	}
+
+	/** `data` came just now: chunk `c` of `chunks`. */
+	add(data: Uint8Array, chunks: Map<number, Uint8Array>, c: number): void {
+		chunks.set(c, data);
+		this.#rest.set(data, { chunks, c, read: 0 });
+		this.#bytes += data.length;
+		for (const from of [this.#full, this.#rest]) {
+			for (const [old, k] of from) {
+				if (this.#bytes <= this.max) return;
+				k.chunks.delete(k.c);
+				from.delete(old);
+				this.#bytes -= old.length;
+			}
+		}
+	}
+
+	/** `n` bytes of `data` were read just now, if it is still here. */
+	touch(data: Uint8Array, n: number): void {
+		const k = this.#rest.get(data) ?? this.#full.get(data);
+		if (!k) return;
+		k.read += n;
+		this.#rest.delete(data);
+		this.#full.delete(data);
+		(k.read < data.length ? this.#rest : this.#full).set(data, k);
+	}
+}
+
 export class HttpBase implements DiskBase {
 	url = "";
 	size = 0;
 	identity = "";
 	chunkSize = 0;
 	maxChunks = 0;
-	/** Chunk index -> data. */
+	/** Chunk index -> data, as long as it is kept (HttpBaseOptions.keep). */
 	chunks: Map<number, Uint8Array> = new Map();
-	/** Chunk index -> fetch in flight (a prefetched chunk: until its bytes arrived). */
-	pending: Map<number, Promise<void>> = new Map();
+	#kept!: KeptChunks;
+	/**
+	 * Chunk index -> fetch in flight (a prefetched chunk: until its bytes
+	 * arrived), resolving to its data: whoever waits for it gets it even if
+	 * it is not kept. Undefined: it did not come, read it again.
+	 */
+	pending: Map<number, Promise<Uint8Array | undefined>> = new Map();
 	/** The background tier's chunks [c0, c1) and what starts it, until the first read in them (HttpBaseOptions.background). */
 	#warm: { c0: number; c1: number; go: () => void } | null = null;
 	stats: HttpBaseStats = {
@@ -1614,9 +1688,10 @@ export class HttpBase implements DiskBase {
 	 * Open the image: one Range request for its first chunk, which tells the
 	 * size, the validator and the distro header (and is kept). Then the
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
-	 * background tier waits for its turn (HttpBaseOptions.background).
+	 * background tier waits for its turn (HttpBaseOptions.background). The
+	 * parts of an HttpPartsBase pass the limit they share as `kept`.
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, keep = Infinity, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log }: HttpBaseOptions = {}, kept?: KeptChunks): Promise<HttpBase> {
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
@@ -1638,6 +1713,7 @@ export class HttpBase implements DiskBase {
 		b.#cacheTurns = cacheTurns;
 		b.chunkSize = chunkSize;
 		b.maxChunks = Math.max(1, Math.floor(maxRequest / chunkSize));
+		b.#kept = kept ?? new KeptChunks(keep);
 		// Block URLs (cacheTurns): http(s) or relative, without a query of its own.
 		const path = url.split("#", 1)[0]!;
 		if (cacheTurns && !path.includes("?") && (/^https?:/i.test(path) || !/^[a-z][a-z\d+.-]*:/i.test(path))) {
@@ -1654,6 +1730,7 @@ export class HttpBase implements DiskBase {
 		const boot = n > 0 ? b.#prefetch(n, validator) : Promise.resolve();
 		const bg = background === false || (prefetch === false && background === undefined) ? 0
 			: Math.min(b.size, Math.max(0, background ?? b.header?.background ?? 0));
+		b.#kept.max = Math.max(b.#kept.max, Math.ceil(Math.max(n, bg) / chunkSize) * chunkSize);
 		if (bg > n) void b.#background(n, bg, validator, boot);
 		return b;
 	}
@@ -1666,7 +1743,8 @@ export class HttpBase implements DiskBase {
 			this.#warm = null;
 			w.go();
 		}
-		const waits: Promise<void>[] = [];
+		// The read's chunks, here or on their way.
+		const got: MaybePromise<Uint8Array | undefined>[] = [];
 		const runs: [number, number][] = [];
 		let runStart = -1, miss = -1;
 		const flushRun = (end: number) => {
@@ -1674,9 +1752,9 @@ export class HttpBase implements DiskBase {
 			runStart = -1;
 		};
 		for (let c = c0; c <= c1; c++) {
-			if (this.chunks.has(c)) { flushRun(c); continue; }
-			const p = this.pending.get(c);
-			if (p) { flushRun(c); waits.push(p); continue; }
+			const has = this.chunks.get(c) ?? this.pending.get(c);
+			got.push(has);
+			if (has) { flushRun(c); continue; }
 			if (runStart < 0) runStart = c;
 			if (miss < 0) miss = c;
 			if (c - runStart + 1 >= this.maxChunks || (c + 1) % this.#block === 0) flushRun(c + 1);
@@ -1689,27 +1767,26 @@ export class HttpBase implements DiskBase {
 			&& ahead[1] <= Math.min(last[0] + this.maxChunks, this.#blockEnd(last[0])));
 		for (const [a, e] of runs) {
 			this.#fetchRun(a, fold && e === last![1] ? ahead![1] : e, e);
-			for (let c = a; c < e; c++) waits.push(this.pending.get(c)!);
+			for (let c = a; c < e; c++) got[c - c0] = this.pending.get(c)!;
 		}
 		if (ahead && !fold) this.#fetchRun(ahead[0], ahead[1], ahead[0]);
-		const assemble = () => {
+		const assemble = (data: Uint8Array[]) => {
 			if (c0 === c1) {
 				const s = off - c0 * cs;
-				return this.chunks.get(c0)!.subarray(s, s + len);
+				this.#kept.touch(data[0]!, len);
+				return data[0]!.subarray(s, s + len);
 			}
 			const out = new Uint8Array(len);
 			for (let c = c0; c <= c1; c++) {
 				const s = Math.max(off, c * cs), e = Math.min(off + len, (c + 1) * cs);
-				out.set(this.chunks.get(c)!.subarray(s - c * cs, e - c * cs), s - off);
+				out.set(data[c - c0]!.subarray(s - c * cs, e - c * cs), s - off);
+				this.#kept.touch(data[c - c0]!, e - s);
 			}
 			return out;
 		};
-		if (!waits.length) return assemble();
+		if (got.every((d) => d instanceof Uint8Array)) return assemble(got);
 		// A failed prefetch settles its chunks without data: read them again (lazily).
-		return Promise.all(waits).then(() => {
-			for (let c = c0; c <= c1; c++) if (!this.chunks.has(c)) return this.read(off, len);
-			return assemble();
-		});
+		return Promise.all(got).then((data) => data.includes(undefined) ? this.read(off, len) : assemble(data as Uint8Array[]));
 	}
 
 	/** Check a response against the image open() saw: its size (`total`, if known) and, if given, its validator. */
@@ -1849,20 +1926,20 @@ export class HttpBase implements DiskBase {
 	#fetchRun(c0: number, c1: number, aheadFrom: number): void {
 		const cs = this.chunkSize;
 		const start = c0 * cs, end = Math.min(this.size, c1 * cs), aheadAt = Math.min(end, aheadFrom * cs);
-		const settle = new Map<number, { p: Promise<void>; ok: () => void; fail: (e: unknown) => void }>();
+		const settle = new Map<number, { p: Promise<Uint8Array | undefined>; ok: (data?: Uint8Array) => void; fail: (e: unknown) => void }>();
 		for (let c = c0; c < c1; c++) {
-			let ok!: () => void, fail!: (e: unknown) => void;
-			const p = new Promise<void>((res, rej) => { ok = res; fail = rej; });
+			let ok!: (data?: Uint8Array) => void, fail!: (e: unknown) => void;
+			const p = new Promise<Uint8Array | undefined>((res, rej) => { ok = res; fail = rej; });
 			p.catch(() => {});   // a chunk nobody waits for may reject
 			settle.set(c, { p, ok, fail });
 			this.pending.set(c, p);
 		}
-		const done = (c: number, err?: unknown) => {
+		const done = (c: number, data?: Uint8Array, err?: unknown) => {
 			const s = settle.get(c);
 			if (!s) return;
 			settle.delete(c);
 			if (this.pending.get(c) === s.p) this.pending.delete(c);
-			if (err === undefined || c >= aheadFrom) s.ok();
+			if (err === undefined || c >= aheadFrom) s.ok(data);
 			else s.fail(err);
 		};
 		const what = `${aheadFrom === c0 ? "read-ahead" : "range"} ${start}-${end - 1}`;
@@ -1877,7 +1954,7 @@ export class HttpBase implements DiskBase {
 			}, turn !== null);
 			if (!r.body) throw new Error(`${this.url}: ${what}: no response body`);
 			reader = r.body.getReader();
-			let pos = start, c = c0, cur = new Uint8Array(cs), fill = 0;
+			let pos = start, c = c0, cur = new Uint8Array(cs), fill = 0, last: Uint8Array | undefined;
 			for (;;) {
 				const { done: eof, value } = await reader.read();
 				if (eof) break;
@@ -1889,9 +1966,9 @@ export class HttpBase implements DiskBase {
 					fill += k;
 					o += k;
 					if (fill === cs || pos + o === end) {
-						this.#put(c, fill === cs ? cur : cur.subarray(0, fill));
+						last = this.#put(c, fill === cs ? cur : cur.subarray(0, fill));
 						// Holding a turn, the last chunk settles once it has ended (below): its reader may ask next.
-						if (pos + o < end || !(this.#cacheTurns && turn)) done(c);
+						if (pos + o < end || !(this.#cacheTurns && turn)) done(c, last);
 						c++;
 						cur = new Uint8Array(cs);
 						fill = 0;
@@ -1903,25 +1980,28 @@ export class HttpBase implements DiskBase {
 			}
 			if (pos !== end) throw new Error(`${this.url}: ${what}: short range read`);
 			turn?.();
-			done(c1 - 1);
+			done(c1 - 1, last);
 		})().catch((e: unknown) => {
 			void reader?.cancel().catch(() => {});
 			turn?.();
 			const err = e ?? new Error(`${this.url}: ${what} failed`);
 			const left = [...settle.keys()];
-			for (const c of left) done(c, err);
+			for (const c of left) done(c, undefined, err);
 			if (left.some((c) => c >= aheadFrom)) this.log(`[host] ${this.url}: ${what} failed (${(e as Error)?.message ?? e}); reading ${aheadFrom > c0 ? "its read-ahead part " : ""}lazily`);
 		});
 	}
 
-	/** Keep chunk c (the last one padded, so block reads are uniform). */
-	#put(c: number, data: Uint8Array): void {
+	/** Keep chunk c (the last one padded, so block reads are uniform), and return it. */
+	#put(c: number, data: Uint8Array): Uint8Array {
+		const here = this.chunks.get(c);
+		if (here) return here;
 		if (data.length < this.chunkSize) {
 			const full = new Uint8Array(this.chunkSize);
 			full.set(data);
 			data = full;
 		}
-		this.chunks.set(c, data);
+		this.#kept.add(data, this.chunks, c);
+		return data;
 	}
 
 	/**
@@ -1990,13 +2070,13 @@ export class HttpBase implements DiskBase {
 		const cs = this.chunkSize, whole = start === 0 && end >= this.size;
 		// Free: taken at once, so that the prefetch's chunks are pending when open() returns.
 		const release = this.#tryTurn(url) ?? await this.#waitTurn(url);
-		const settle = new Map<number, () => void>();
-		const done = (c: number) => {
+		const settle = new Map<number, (data?: Uint8Array) => void>();
+		const done = (c: number, data?: Uint8Array) => {
 			const s = settle.get(c);
 			if (!s) return;
 			settle.delete(c);
 			this.pending.delete(c);
-			s();
+			s(data);
 		};
 		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 		try {
@@ -2008,7 +2088,7 @@ export class HttpBase implements DiskBase {
 			if (c0 >= c1) return;
 			for (let c = c0; c < c1; c++) {
 				if (this.chunks.has(c) || this.pending.has(c)) continue;
-				const p = new Promise<void>((resolve) => settle.set(c, resolve));
+				const p = new Promise<Uint8Array | undefined>((resolve) => settle.set(c, resolve));
 				this.pending.set(c, p);
 			}
 			const from = whole ? 0 : c0 * cs, to = whole ? this.size : Math.min(this.size, c1 * cs);
@@ -2038,8 +2118,8 @@ export class HttpBase implements DiskBase {
 					const at = pos + o;
 					if (fill === cs || at === to) {
 						const c = Math.floor((at - 1) / cs);
-						if (!this.chunks.has(c)) this.#put(c, fill === cs ? cur : cur.subarray(0, fill));
-						if (at < to || !this.#cacheTurns) done(c);   // with a turn, the last one once it has ended (finally)
+						const data = this.#put(c, fill === cs ? cur : cur.subarray(0, fill));
+						if (at < to || !this.#cacheTurns) done(c, data);   // with a turn, the last one once it has ended (finally)
 						cur = new Uint8Array(cs);
 						fill = 0;
 					}
@@ -2054,7 +2134,7 @@ export class HttpBase implements DiskBase {
 			throw e;
 		} finally {
 			release();
-			for (const c of [...settle.keys()]) done(c);
+			for (const c of [...settle.keys()]) done(c, this.chunks.get(c));
 		}
 	}
 }
@@ -2081,7 +2161,8 @@ export class HttpPartsBase implements DiskBase {
 			throw new Error("HTTP disk partSize must be a positive safe integer, with a safe total size");
 		// A distro header describes the whole image, not any one part. Do not
 		// interpret its prefetch/background hints against a part's local size.
-		const opened = await Promise.allSettled(urls.map((url) => HttpBase.open(url, { ...opts, strict: true, prefetch: false, background: false })));
+		const kept = new KeptChunks(opts.keep ?? Infinity);
+		const opened = await Promise.allSettled(urls.map((url) => HttpBase.open(url, { ...opts, strict: true, prefetch: false, background: false }, kept)));
 		const parts = opened.map((r) => { if (r.status === "rejected") throw r.reason; return r.value; });
 		for (let i = 0; i < parts.length; i++) {
 			const size = parts[i]!.size;

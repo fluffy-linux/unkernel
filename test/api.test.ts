@@ -4288,10 +4288,11 @@ console.log(r.stdout + r.stderr);
 
 	/**
 	 * A kernel worker on this thread (serveKernel() over a MessageChannel)
-	 * with an extra disk kind: a file disk whose snapshot seal becomes
-	 * durable only after `delayMs`, or fails.
+	 * with extra disk kinds: a file disk whose snapshot seal becomes
+	 * durable only after `delayMs`, or fails, and a CowDisk in memory over a
+	 * kwsparse image. `seen` gets every message, both ways.
 	 */
-	const inProcessWorker = async () => {
+	const inProcessWorker = async (seen?: (m: { t: string }) => void) => {
 		const [{ serveKernel }, { createKernelOn }, { nodePlatform, nodeReadFile }, { nodeDevices }, { extendDevices }, { MessageChannel }] = await Promise.all([
 			import("../js/core/worker-serve.ts"), import("../js/core/create-kernel.ts"), import("../js/node/platform.ts"),
 			import("../js/node/devices.ts"), import("../js/core/devices.ts"), import("node:worker_threads")]);
@@ -4303,18 +4304,56 @@ console.log(r.stdout + r.stderr);
 				return { state: r.state, done: r.done.then(() => new Promise<void>((ok, no) => setTimeout(() => (spec.fail ? no(new Error("the store went away")) : ok()), spec.delayMs))) };
 			};
 			return d;
-		} } });
+		}, sparse: async (spec: { image: Uint8Array }) => new sdk.CowDisk(sdk.SparseBase.fromKwsparse(await sdk.readKwsparse(spec.image))) } });
 		const platform = { ...nodePlatform(new URL(`file://${kernelFile}`)), spawnWorker: () => {
 			const { port1, port2 } = new MessageChannel();
 			serveKernel({ post: (m, tr) => port2.postMessage(m, tr), listen: (h) => port2.on("message", h) }, { readFile: nodeReadFile(), devices });
 			return {
-				post: (m, tr) => port1.postMessage(m, tr),
-				listen: (h) => port1.on("message", h.message),
+				post: (m, tr) => { seen?.(m); port1.postMessage(m, tr); },
+				listen: (h) => port1.on("message", (m) => { seen?.(m); h.message(m); }),
 				terminate: () => { port1.close(); port2.close(); },
 			} satisfies import("../js/core/worker-protocol.ts").WorkerEndpoint;
 		} };
 		return (opts: BootOptions) => createKernelOn(platform, { ...opts, worker: true });
 	};
+
+	test("worker mode: exportDisk() writes a disk's content to a stream, a few pieces ahead of it, while the guest goes on; one that fails ends it",
+		{ skip: !!process.env.UNKERNEL_DIST && "an in-process worker from the sources" }, async (t) => {
+		const module = await compileTestKernel();
+		let open = 0, most = 0;
+		const create = await inProcessWorker((m) => {
+			if (m.t === "disk-data") most = Math.max(most, ++open);
+			if (m.t === "disk-taken") open--;
+		});
+		const vm = await create({ kernel: module, vsock: false, cpus: testCpus, disks: [{ kind: "sparse", image: bundledBoot(module).datadisk! } as never], log: () => {} }) as import("../js/core/worker-host.ts").WorkerKernel;
+		t.after(() => vm.stop({ reason: "test cleanup" }));
+		const s = screen(vm), sh = shell(vm, s);
+		await s.waitFor(PROMPT);
+		/** Export the disk, running `meanwhile` once the header has come; the image's data. */
+		const exported = async (meanwhile?: () => Promise<unknown>) => {
+			const pieces: Uint8Array[] = [];
+			const { size, blocks } = await vm.exportDisk(0, new WritableStream({ write: async (p) => {
+				pieces.push(p);
+				if (pieces.length === 1) await meanwhile?.();
+			} }));
+			const img = sdk.decodeKwsparse(Buffer.concat(pieces));
+			assert.deepEqual([img.size, img.indices.length], [size, blocks]);
+			return Buffer.from(img.data.buffer, img.data.byteOffset, img.data.length);
+		};
+		await sh("echo first-$((40 + 2)) > /data/f; sync");
+		const one = await exported(async () => {
+			await sh("rm /data/f; echo second-$((40 + 3)) > /data/g; sync");
+			assert.equal(await vm.sync({ timeout: 2000 }), true, "the guest's writes do not wait for the export");
+		});
+		assert.ok(one.includes("first-42") && !one.includes("second-43"));
+		assert.ok((await exported()).includes("second-43"));
+		assert.ok(most > 1 && most <= 8, `${most} pieces ahead`);
+		await assert.rejects(vm.exportDisk(0, new WritableStream({ write: () => Promise.reject(new Error("no room")) })), /no room/);
+		await assert.rejects(vm.exportDisk(1, new WritableStream()), /disk 1 is not attached/);
+		assert.match(await sh("cat /data/g"), /second-43/);
+		// The kernel ends in the middle of it.
+		await assert.rejects(vm.exportDisk(0, new WritableStream({ write: () => { void vm.stop({ reason: "test" }); return new Promise(() => {}); } })), /has ended/);
+	});
 
 	test("worker mode: a snapshot's result goes out before the exit its stop causes, also when a disk becomes durable only after the exit's 10 s wait for saves; with a commit, a disk that fails to become durable leaves the machine running",
 		{ skip: !!process.env.UNKERNEL_DIST && "an in-process worker from the sources" }, async (t) => {
