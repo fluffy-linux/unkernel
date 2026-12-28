@@ -114,6 +114,9 @@ pub fn storeOperand(e: *Emit, o: Op, at: At, size: u64) u64 {
     return access(e, o, at, memorySegment(o), size, true, 0);
 }
 
+const fs_base_reg: u8 = 17;
+const fs_sym_root: u16 = 0xffff;
+
 /// The checks of an access of `size` bytes at the address in l_va, made by
 /// the caller (segment `segment`): leaves the host address on the stack.
 pub fn accessVa(e: *Emit, at: At, segment: u8, size: u64, writing: bool) void {
@@ -155,8 +158,8 @@ fn accessAt(e: *Emit, a: ?Op, stack: i64, at: At, segment: u8, size: u64, writin
         },
         .head => {
             const h = e.x.mem.head[p.cluster];
-            if (h.base < 16) {
-                e.get(cm.localGpr(h.base));
+            if (h.base < 16 or h.base == fs_base_reg) {
+                e.get(if (h.base == fs_base_reg) cm.l_fsbase else cm.localGpr(h.base));
                 if (h.off != 0) {
                     e.k64(@bitCast(h.off));
                     e.op(W.i64_add);
@@ -251,8 +254,8 @@ pub fn beforeOp(e: *Emit, o: Op) void {
 /// its host address in l_hoist + s.
 fn hoistCheck(e: *Emit, s: u8, k: usize, pc: u64) void {
     const h = e.x.mem.hoist[s];
-    if (h.base < 16) {
-        e.get(cm.localGpr(h.base));
+    if (h.base < 16 or h.base == fs_base_reg) {
+        e.get(if (h.base == fs_base_reg) cm.l_fsbase else cm.localGpr(h.base));
         if (h.off != 0) {
             e.k64(@bitCast(h.off));
             e.op(W.i64_add);
@@ -1500,11 +1503,15 @@ fn sext32(v: u64) i64 {
 
 /// The address of memory operand `a` as a Desc, if it can be clustered.
 fn operandDesc(a: Op, compat: bool, size: u64, write: bool) ?Desc {
-    if ((a.aux & (ops.mem_fs | ops.mem_gs)) != 0) return null;
+    if ((a.aux & ops.mem_gs) != 0) return null;
     if (ops.memIndex(a) != null) return null;
     const addr32 = (a.e & 0x80) != 0;
     if (addr32 and !compat) return null;
     const base: u8 = a.e & 0x1f;
+    if ((a.aux & ops.mem_fs) != 0) {
+        if (compat or base < 16) return null;
+        return .{ .base = fs_base_reg, .disp = @bitCast(a.imm), .size = @intCast(size), .write = write };
+    }
     if (base >= 16) {
         const addr = if (compat) a.imm & 0xffff_ffff else a.imm;
         return .{ .base = 16, .disp = 0, .addr = addr, .size = @intCast(size), .write = write };
@@ -1646,6 +1653,11 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
             } else if (d.base == 16) {
                 if ((d.addr & 0xfff) + d.size <= 4096) {
                     nodes[k] = .{ .eligible = true, .write = d.write, .is_const = true, .size = d.size, .seg = seg, .epoch = epoch, .const_addr = d.addr };
+                    mem_count += 1;
+                }
+            } else if (d.base == fs_base_reg) {
+                if (inRange(d.disp)) {
+                    nodes[k] = .{ .eligible = true, .write = d.write, .size = d.size, .seg = seg, .epoch = epoch, .base = fs_base_reg, .root = fs_sym_root, .base_off = 0, .eff_off = d.disp };
                     mem_count += 1;
                 }
             } else {
@@ -1840,6 +1852,7 @@ fn hoistPlan(ext: *Ext, syms: *const [16]Sym, d: Desc, compat: bool, in_rg_loop:
 /// the member's or pass's start) plus an offset, or a constant page (base
 /// 16, off its address) the access does not leave.
 fn rangeOf(syms: *const [16]Sym, d: Desc, compat: bool) ?struct { base: u8, off: i64 } {
+    if (d.base == fs_base_reg) return if (inRange(d.disp)) .{ .base = fs_base_reg, .off = d.disp } else null;
     const addr: u64 = if (d.base == 16) d.addr else blk: {
         const sv = syms[d.base];
         if (sv.kind == .reg_off) {
@@ -1919,7 +1932,7 @@ pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
         defer pc = jit.nextPc(op, pc);
         if (descOf(op, pc, compat)) |d| {
             if (rangeOf(syms, d, compat)) |r| {
-                const invariant = r.base == 16 or written & cm.xbit(r.base) == 0;
+                const invariant = r.base >= 16 or written & cm.xbit(r.base) == 0;
                 if (invariant and side <= @intFromBool(!d.write and !own)) {
                     addCand(&t.cands, &n_cand, r.base, r.off, d.size, d.write, true, own);
                 }
@@ -1998,7 +2011,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, use: Use) vo
             defer pc = jit.nextPc(op, pc);
             if (descOf(op, pc, compat)) |d| {
                 if (rangeOf(syms, d, compat)) |r| {
-                    if (r.base == 16 or written & cm.xbit(r.base) == 0)
+                    if (r.base >= 16 or written & cm.xbit(r.base) == 0)
                         addCand(&t.cands, &n_cand, r.base, r.off, d.size, d.write, false, false);
                 }
             }
