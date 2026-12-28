@@ -90,7 +90,7 @@ pub const Result = struct {
     left: u64,
 };
 
-inline fn accessError(s: c.St, err: c.Error, op: [*]const Op, left: u64) Result {
+noinline fn accessError(s: c.St, err: c.Error, op: [*]const Op, left: u64) Result {
     if (err != error.PageFault) {
         _ = c.accessTrap(s, err);
         return .{ .next = .trap, .op = op, .left = left };
@@ -486,7 +486,7 @@ inline fn mulSigned64(a: u64, b: u64) struct { hi: u64, lo: u64 } {
 }
 
 /// One-operand MUL or IMUL of 32 or 64 bits: RDX:RAX = RAX * b.
-fn execMulAcc(r: *Regs, signed: bool, b: u64, size: u8) void {
+noinline fn execMulAcc(r: *Regs, signed: bool, b: u64, size: u8) void {
     var truncated: bool = undefined;
     if (size == 32) {
         const a32 = r.gpr[c.RAX] & 0xffff_ffff;
@@ -528,7 +528,7 @@ inline fn execImul(r: *Regs, dst: u8, a_in: u64, b_in: u64, size: u8) void {
 
 /// BSF (d bit 4 clear) or BSR into r(d & 15), as alu.zig execBitScanCore:
 /// a zero source sets ZF and keeps the register (zero-extended at 32 bits).
-fn execBitScan(r: *Regs, d_rev: u8, src: u64, size: u8) void {
+noinline fn execBitScan(r: *Regs, d_rev: u8, src: u64, size: u8) void {
     const dst = d_rev & 15;
     const v = src & widthMask(size);
     if (v == 0) {
@@ -541,7 +541,7 @@ fn execBitScan(r: *Regs, d_rev: u8, src: u64, size: u8) void {
 }
 
 /// MULX: hi into `hi`, lo into `lo` (hi wins when they are the same).
-fn execMulx(r: *Regs, hi: u8, lo: u8, src: u64, size: u8) void {
+noinline fn execMulx(r: *Regs, hi: u8, lo: u8, src: u64, size: u8) void {
     const m = widthMask(size);
     const a = r.gpr[c.RDX] & m;
     const b = src & m;
@@ -557,7 +557,7 @@ fn execMulx(r: *Regs, hi: u8, lo: u8, src: u64, size: u8) void {
 }
 
 /// SHLD/SHRD between registers (ops.zig shd_r), as alu.zig execShldShrd.
-fn execShd(r: *Regs, op: Op) void {
+noinline fn execShd(r: *Regs, op: Op) void {
     const size = op.sz;
     const count: u8 = @truncate(if (op.aux & 2 != 0) r.gpr[c.RCX] & (if (size == 64) @as(u64, 63) else 31) else op.imm);
     if (count == 0) {
@@ -591,7 +591,7 @@ inline fn execBit(r: *Regs, op: Op) void {
 }
 
 /// bit_r `op` with its r/m source `src` (bit_m: the memory operand).
-fn execBitSrc(r: *Regs, op: Op, src: u64) void {
+noinline fn execBitSrc(r: *Regs, op: Op, src: u64) void {
     const bk: ops.BitKind = @enumFromInt(op.aux);
     const size = op.sz;
     const m = widthMask(size);
@@ -1695,7 +1695,7 @@ inline fn syscallKind(raw: [*]const u8, len: usize, is_compat: bool) ?u64 {
     };
 }
 
-fn genericOp(s: c.St, o: [*]const Op, first_op: [*]const Op, raw_base: [*]const u8, vpage: u64, cap: u64) ?Result {
+noinline fn genericOp(s: c.St, o: [*]const Op, first_op: [*]const Op, raw_base: [*]const u8, vpage: u64, cap: u64) ?Result {
     const r = s.r;
     const cpu = s.m;
     const is_compat = r.is_compat != 0;
@@ -1746,7 +1746,7 @@ fn genericOp(s: c.St, o: [*]const Op, first_op: [*]const Op, raw_base: [*]const 
 /// there is the instruction's fetch fault). The same bytes run as decoded;
 /// other bytes are another instruction, which runs from a fresh decode and
 /// ends the block.
-fn crossOp(s: c.St, o: [*]const Op, first_op: [*]const Op, raw_base: [*]const u8, vpage: u64, cap: u64) ?Result {
+noinline fn crossOp(s: c.St, o: [*]const Op, first_op: [*]const Op, raw_base: [*]const u8, vpage: u64, cap: u64) ?Result {
     const r = s.r;
     const op = o[0];
     const cur_va = vpage + op.off;
@@ -2203,7 +2203,7 @@ pub fn runOps(
             .vec_h => {
                 const op = o[0];
                 const va: u64 = if (ops.vh.isMem(op)) easyEa(s, ops.immediateMemAddress(op, c.maskVa(r, vpage + op.off + op.len), is_compat), is_compat) else 0;
-                const ran = ops.vh.exec(s, op, va) catch |err| return accessError(s, err, o, cap);
+                const ran = @call(.never_inline, ops.vh.exec, .{ s, op, va }) catch |err| return accessError(s, err, o, cap);
                 if (!ran) {
                     if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
                 } else if (cpu.priv.smc != 0) {
@@ -2375,7 +2375,7 @@ pub fn runOps(
             .atomic => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .muldiv_r, .muldiv_m, .shift_m, .rc_r, .sign_fill, .bt_r, .bt_m, .push_i, .leave, .movbe_m, .xchg_rr, .flag_op => {
                 const next_pc = c.maskVa(r, vpage + o[0].off + o[0].len);
-                const ex = intops.exec(s, o[0], next_pc) catch |err| return accessError(s, err, o, cap);
+                const ex = @call(.never_inline, intops.exec, .{ s, o[0], next_pc }) catch |err| return accessError(s, err, o, cap);
                 if (ex == .trap) return .{ .next = .trap, .op = o, .left = cap };
                 if (cpu.priv.smc != 0) {
                     r.rip = next_pc;
