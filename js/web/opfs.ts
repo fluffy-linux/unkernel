@@ -114,9 +114,9 @@ class Flusher {
 		});
 	}
 
-	/** Its handles closed (terminate() alone does that at some time later). */
+	/** Its handles closed. The worker itself is left to the end of this thread, which had the disk: for why, see KernelConfig.endsThread. */
 	end(): Promise<void> {
-		return this.ask({ end: true }).catch(() => {}).then(() => this.#worker.terminate());
+		return this.ask({ end: true }).catch(() => {});
 	}
 }
 

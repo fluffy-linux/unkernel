@@ -435,6 +435,8 @@ export interface CreateKernelOptions {
 	 * owner reads (KernelConfig.consoleRing; console-ring.ts).
 	 */
 	consoleRing?: SharedArrayBuffer;
+	/** @internal KernelConfig.endsThread (worker mode). */
+	endsThread?: boolean;
 	/** @internal KernelConfig.flushOutput (the worker's batched "output" messages). */
 	flushOutput?: () => void;
 }
@@ -1422,6 +1424,7 @@ export async function bootLocalKernel(
 			whyNoCpus: platform.whyNoCpus,
 			programsStore: opts.programsStore && platform.openPrograms ? (ready) => platform.openPrograms!(opts.programsStore!, ready, log) : undefined,
 			consoleRing: opts.consoleRing,
+			endsThread: opts.endsThread,
 			flushOutput: opts.flushOutput,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
 			spawnSampler: platform.spawnSampler,

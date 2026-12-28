@@ -707,13 +707,13 @@ test("opfsDir: with its path, files are flushed by a worker of their own; one th
 		async removeEntry(name) { await files.remove(name); },
 	};
 	const said: unknown[] = [];
-	let broken = false, ended = 0;
+	let broken = false;
 	class FakeWorker {
 		onmessage?: (e: { data: unknown }) => void;
 		onerror?: () => void;
 		constructor(url: URL) { said.push(url.pathname.split("/").at(-1)!.replace(/\.[jt]s$/, "")); if (broken) setTimeout(() => this.onerror?.(), 0); }
 		postMessage(m: { id?: number }) { said.push(m); if (m.id && !broken) setTimeout(() => this.onmessage?.({ data: { id: m.id } }), 0); }
-		terminate() { ended++; }
+		terminate() { assert.fail("it ends with the thread that started it"); }
 	}
 	const scope = globalThis as { Worker?: unknown }, before = scope.Worker;
 	scope.Worker = FakeWorker;
@@ -730,7 +730,6 @@ test("opfsDir: with its path, files are flushed by a worker of their own; one th
 		await dir.remove("e1");
 		await dir.end!();
 		assert.deepEqual(said, ["opfs-flush-entry", { dir: ["kwdisk", "a"] }, { id: 1, flush: ["e1"] }, { id: 2, close: ["e1"] }, { id: 3, end: true }]);
-		assert.equal(ended, 1);
 		broken = true;
 		(await dir.open("e2", true, true)).close();
 		await assert.rejects(dir.flushAside!(["e2"]), /worker failed/);
@@ -738,7 +737,6 @@ test("opfsDir: with its path, files are flushed by a worker of their own; one th
 		await dir.remove("e2");
 		assert.deepEqual(await files.list(), ["meta"]);
 		await dir.end!();
-		assert.equal(ended, 2);
 	} finally {
 		scope.Worker = before;
 	}

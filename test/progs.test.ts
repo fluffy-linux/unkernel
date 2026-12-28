@@ -22,6 +22,7 @@ import { createKernelOn } from "../js/core/create-kernel.ts";
 import type { KernelHandle, KernelInstance, Platform } from "../js/core/instance.ts";
 import { ENTRY_EXPORT } from "../js/core/prog-preempt.ts";
 import { bundledKernelUrl, type CreateKernelOptions } from "../js/node.ts";
+import { spawnNodeCpu } from "../js/node/cpu.ts";
 import { nodePlatform } from "../js/node/platform.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -349,9 +350,9 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 	const compute = ["& 0 /spin on", "&1 1000 /tmp/spin on"];
 
 	/** The machine as its last line begins to wait ("wait N"). */
-	async function waits(t: TestContext, lines: string[], platform: Partial<Platform>): Promise<KernelHandle> {
+	async function waits(t: TestContext, lines: string[], platform: Partial<Platform>, opts: { endsThread?: boolean } = {}): Promise<KernelHandle> {
 		let text = "";
-		const vm: KernelHandle = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256 });
+		const vm: KernelHandle = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256, ...opts });
 		t.after(() => vm.stop());
 		const there = new Promise<void>((ok) => vm.onOutput((b) => {
 			text += Buffer.from(b).toString();
@@ -413,5 +414,18 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		await clocks[0]!.terminate();
 		stopCpus((vm as KernelInstance).kernel.allCpus!);
 		await end();
+	});
+
+	test("a kernel ends the threads that it started, but not if its own ends next, and with it those", several, async (t) => {
+		for (const endsThread of [false, true]) {
+			const ended: number[] = [], vm = await waits(t, ["wait 1000"], { spawnCpu(init) {
+				const cpu = spawnNodeCpu(init);
+				t.after(() => cpu.terminate());
+				return { ...cpu, terminate() { ended.push(init.cpu); } };
+			} }, { endsThread });
+			await vm.stop();
+			await sleep(1);
+			assert.deepEqual(ended, endsThread ? [] : Array.from({ length: cpus - 1 }, (_, i) => i + 1));
+		}
 	});
 });

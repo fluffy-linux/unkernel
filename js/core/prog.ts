@@ -277,8 +277,9 @@ export class ProgHost {
 	awake(): void {
 		this.#clock?.awake();
 	}
-	stop(): void {
-		this.#clock?.stop();
+	/** The kernel has ended; `leave`: and this thread is next, with the clock's (KernelConfig.endsThread). */
+	stop(leave?: boolean): void {
+		if (!leave) this.#clock?.stop();
 	}
 
 	imports(): Record<string, unknown> {

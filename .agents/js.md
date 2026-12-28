@@ -875,6 +875,14 @@ parts that are easy to get wrong.
   event loop. One that blocks in the kernel, as an idle CPU does, or that
   computes ends by force after 2 s (Chrome 158), and until then the machine
   keeps its memory.
+- In worker mode the kernel ends no thread itself (`KernelConfig.endsThread`):
+  its own ends next and takes them along. Chrome 158 can lose a worker that
+  its parent ends just before it is ended itself; the parent then waits for
+  it for ever, and keeps its memory, the machine's. In a page that did only
+  that, 60 times with 6 workers each, 222 of the 420 threads stayed, and none
+  when the parent left them alone (2026-12-28). On a busy computer Chrome
+  loses one now and then in that case too, also at a mere reload; it lost
+  none that were the page's own.
 - Defaults: the SDK and the CLI boot one CPU on the calling thread (the
   kwtest and abitest runs of testing.md expect the UP kernel), except a
   restore, which takes the snapshot's CPU count. For a host that serves other work, `worker:
