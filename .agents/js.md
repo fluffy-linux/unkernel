@@ -1455,8 +1455,13 @@ parts that are easy to get wrong.
 - Any user can send modules, and compiling one takes several times its size:
   `ProgHost` compiles one after another (those up to 1 MiB beside the larger
   ones, which they would wait for), drops what is freed meanwhile, and
-  answers ENOMEM (so kwwasi takes its connection) while 128 MiB wait. The cache
-  keeps 128 MiB of modules, but a program that is loaded keeps its own.
+  answers ENOMEM (so kwwasi takes its connection) while 128 MiB wait; a program
+  whose module stopped coming for 5 s (a file on FUSE) then loses its part to
+  another. A loaded program holds its module, whether it runs or not, and pages of the
+  guest's: ENOMEM too beyond 256 MiB of modules (each once, however many hold
+  it) and beyond twice `max` programs. The cache keeps 128 MiB beside those.
+  `test/wasi/load.c`: 200 modules of 8 MiB, loaded only, cost the host 1.7 GiB
+  without these limits, 0.35 GiB with them (2026-12-28).
 - What differs from the connection: a bad pointer is EFAULT (there the program
   ends, 134) and more than 1024 buffers EINVAL; clocks are the guest's at
   any moment (`date -s` shows).

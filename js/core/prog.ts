@@ -14,7 +14,7 @@
 // error for the kernel to return; the carrier in the guest then runs the
 // program through wasi-exec.ts, which also has the messages about it.
 
-import { ProgServer } from "./prog-serve.ts";
+import { ProgServer, RUNNING_MAX } from "./prog-serve.ts";
 import { isProvided, shimBytes } from "./prog-worker.ts";
 import { type Compiled, importedMemory, ModuleCache, tooMany, wasiSharedChannelAvailable } from "./wasi-exec.ts";
 import { WASI_MEMORY } from "./wasi-common.ts";
@@ -25,6 +25,10 @@ const ENOENT = -2, ENOEXEC = -8, ENOMEM = -12, ENODEV = -19, EINVAL = -22, EINPR
 const IDENTITY = 40, MORE = 1, LAST_SAME = 2;
 /** At most this much of modules that the guest sent and that are not compiled yet: any user can send them (bytes). */
 const PENDING_MAX = 128 << 20;
+/** ... of which a program that sent nothing for so long (ms) leaves its part to another: its file may be a FUSE server's. */
+const STALLED_MS = 5000;
+/** At most this much of modules that programs hold, loaded or running, each module once (bytes): any user can load them and wait. */
+const LOADED_MAX = 256 << 20;
 /** A module up to this size does not wait for the compilation of a larger one (bytes). */
 const SMALL_MODULE = 1 << 20;
 
@@ -32,6 +36,8 @@ interface Loaded {
 	/** What came of the module, until it is compiled, and its size. */
 	chunks: Uint8Array<ArrayBuffer>[];
 	bytes: number;
+	/** When the last of it came (performance.now()). */
+	at: number;
 	/** Every chunk came, or none is needed. */
 	sent?: boolean;
 	compiled?: Compiled;
@@ -103,6 +109,9 @@ export interface ProgHostOptions {
 export class ProgHost {
 	#opts: ProgHostOptions;
 	#progs = new Map<number, Loaded>();
+	/** The modules that #progs hold, by how many each, and their size together (LOADED_MAX). */
+	#held = new Map<Compiled, number>();
+	#heldBytes = 0;
 	#counts = { cached: 0 };
 	/** Compiled code takes several times its module's size. */
 	#cache = new ModuleCache(16, 128 << 20, this.#counts);
@@ -150,6 +159,7 @@ export class ProgHost {
 				this.#pending -= p.bytes;
 				p.chunks.length = 0; // #queues may hold `p` for long yet
 				this.#progs.delete(id);
+				if (p.compiled) this.#release(p.compiled);
 			},
 			...this.server.imports(),
 		};
@@ -164,25 +174,62 @@ export class ProgHost {
 		return { loaded: this.#progs.size, running: this.server.running, received: this.#received, ...this.#counts, ...this.server.workers };
 	}
 
-	#program(id: number): Loaded {
+	/** Undefined: too many are loaded. Each has pages of the guest's too, which no process may have mapped. */
+	#program(id: number): Loaded | undefined {
 		let p = this.#progs.get(id);
-		if (!p) this.#progs.set(id, (p = { chunks: [], bytes: 0, status: EINPROGRESS }));
+		if (!p && this.#progs.size < 2 * (this.#opts.max ?? RUNNING_MAX)) this.#progs.set(id, (p = { chunks: [], bytes: 0, at: 0, status: EINPROGRESS }));
 		return p;
+	}
+
+	/** Give `p` its module, and its status. */
+	#hold(p: Loaded, compiled: Compiled): void {
+		const others = this.#held.get(compiled) ?? 0;
+		if (!others && this.#heldBytes + compiled.bytes > LOADED_MAX) {
+			p.status = ENOMEM;
+			return;
+		}
+		if (!others) this.#heldBytes += compiled.bytes;
+		this.#held.set(compiled, others + 1);
+		p.compiled = compiled;
+		p.status = 0;
+	}
+	#release(compiled: Compiled): void {
+		const others = this.#held.get(compiled)! - 1;
+		if (others) this.#held.set(compiled, others);
+		else {
+			this.#held.delete(compiled);
+			this.#heldBytes -= compiled.bytes;
+		}
 	}
 
 	#lookup(id: number, ptr: number): number {
 		const p = this.#program(id);
+		if (!p) return ENOMEM;
 		p.identity = new Uint8Array(this.#opts.memory().buffer, ptr, IDENTITY).join();
-		p.compiled = this.#cache.lookup(p.identity);
-		if (!p.compiled) return ENOENT;
+		const compiled = this.#cache.lookup(p.identity);
+		if (!compiled) return ENOENT;
 		p.sent = true;
-		p.status = 0;
-		return 0;
+		this.#hold(p, compiled);
+		return p.status; // an error: the kernel sends the module, and #compile() has the same one
+	}
+
+	/** Room for `len` bytes more that wait, perhaps those of programs whose files do not go on. */
+	#room(len: number): boolean {
+		for (const p of this.#progs.values()) {
+			if (this.#pending + len <= PENDING_MAX) break;
+			if (p.sent || !p.bytes || performance.now() - p.at < STALLED_MS) continue;
+			this.#pending -= p.bytes;
+			p.bytes = p.chunks.length = 0;
+			p.status = ENOMEM;
+		}
+		return this.#pending + len <= PENDING_MAX;
 	}
 
 	#compile(id: number, ptr: number, len: number, more: number): number {
 		if (!this.enabled) return ENOEXEC; // a snapshot of a guest that was offered the device
 		const p = this.#program(id);
+		if (!p) return ENOMEM;
+		if (p.status !== EINPROGRESS) return p.status || EINVAL;
 		if (p.sent) return EINVAL;
 		const bytes = new Uint8Array(this.#opts.memory().buffer, ptr, len).slice();
 		const unfit = p.bytes ? undefined : unfitStart(bytes);
@@ -190,7 +237,8 @@ export class ProgHost {
 			this.#refuse(p, unfit);
 			return ENOEXEC;
 		}
-		if (this.#pending + len > PENDING_MAX) return ENOMEM;
+		if (!this.#room(len)) return ENOMEM;
+		p.at = performance.now();
 		this.#pending += len;
 		p.bytes += len;
 		p.chunks.push(bytes);
@@ -202,7 +250,7 @@ export class ProgHost {
 			const { bytes } = p;
 			p.bytes = 0; // no longer wasm_prog_free()'s to count
 			try {
-				await this.#build(p, bytes, more === LAST_SAME);
+				await this.#build(id, p, bytes, more === LAST_SAME);
 			} catch (e) {
 				this.#refuse(p, (e as Error)?.message ?? e);
 			} finally {
@@ -221,8 +269,8 @@ export class ProgHost {
 		this.#opts.log(`[prog] not a program for /dev/kwprog: ${why}`);
 	}
 
-	/** Compile what came for `p`, `size` bytes; `same`: they are its identity's. */
-	async #build(p: Loaded, size: number, same: boolean): Promise<void> {
+	/** Compile what came for `p`, program `id`, `size` bytes; `same`: they are its identity's. */
+	async #build(id: number, p: Loaded, size: number, same: boolean): Promise<void> {
 		const bytes = new Uint8Array(size);
 		let at = 0;
 		for (const chunk of p.chunks.splice(0)) {
@@ -232,8 +280,7 @@ export class ProgHost {
 		const { key, module } = await this.#cache.compile(bytes);
 		const compiled = await module, unfit = this.#unfit(compiled);
 		if (unfit) throw new Error(unfit);
-		p.compiled = compiled;
-		p.status = 0;
+		if (this.#progs.get(id) === p) this.#hold(p, compiled); // else freed meanwhile
 		if (same && p.identity !== undefined) this.#cache.remember(p.identity, key);
 	}
 

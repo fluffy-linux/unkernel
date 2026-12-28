@@ -330,6 +330,8 @@ function programClock(ctx: RunContext, real: bigint, mono: bigint, host: bigint)
 /** @internal A compiled module, and the limits of the memory it imports (WebAssembly.Module.imports() leaves them out). */
 export interface Compiled {
 	module: WebAssembly.Module;
+	/** Its file's size. */
+	bytes: number;
 	memory?: MemoryImport;
 }
 interface MemoryImport {
@@ -534,7 +536,7 @@ export class ModuleCache {
 			// not a valid module: compile() says why
 		}
 		const e: { module: Promise<Compiled>; bytes: number; compiled?: Compiled } = {
-			module: (why ? Promise.reject(new Error(why)) : WebAssembly.compile(bytes as BufferSource)).then((module): Compiled => (e.compiled = { module, memory })), bytes: bytes.length,
+			module: (why ? Promise.reject(new Error(why)) : WebAssembly.compile(bytes as BufferSource)).then((module): Compiled => (e.compiled = { module, memory, bytes: bytes.length })), bytes: bytes.length,
 		};
 		e.module.catch(() => {
 			if (this.#modules.get(key) === e) this.#drop(key);

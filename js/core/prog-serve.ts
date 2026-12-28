@@ -29,7 +29,7 @@ const ARGS_HEADER = 32, SCRATCH_MIN = 65536;
 /** KW_PROG_* (kwprog.c). */
 const STARTING = 0, RUNS = 1, CALLS = 2, DIED = 3;
 /** Programs at a time, unless told otherwise: each is a thread, and any user can start them. */
-const RUNNING_MAX = 64;
+export const RUNNING_MAX = 64;
 /** Workers kept for the next program. */
 const IDLE_WORKERS = 2;
 

@@ -44,6 +44,7 @@ const cc = (target: string, src: string, out: string) =>
 cc("aarch64-linux-musl", "test/wasi/wake.c", "wake");
 cc("aarch64-linux-musl", "test/wasi/mapped.c", "mapped");
 cc("aarch64-linux-musl", "test/wasi/loop.c", "loop.a64");
+cc("aarch64-linux-musl", "test/wasi/load.c", "load");
 cc("aarch64-linux-musl", "test/wasi/taskset.c", "taskset");
 mkdirSync(path.join(dir, "attacks"));
 for (const [i, a] of attacks.entries()) writeFileSync(path.join(dir, "attacks", `${i}.wasm`), a.module());
@@ -203,6 +204,18 @@ try {
 			report(`calls that do much without a system call (${what}): ${ms(p99!)} ms late (99 %), ${ms(max!)} at most, of ${n}`, (!(max! / 1000 < limit) && "too late") || (status !== 137 && `ends with ${status}: ${said}`));
 		}
 		await check("... the guest is well", "pidof -x nothing; $W/hello.wasm | head -1", /hello\.wasm\n$/);
+	}
+
+	// Loaded and never run, by nobody: 256 MiB of modules, and twice as many programs as may run.
+	for (const [mib, taken] of [[8, 31], [0, 128]] as const) {
+		const before = process.memoryUsage.rss();
+		await check(`nobody loads modules of ${mib} MiB without end: ${taken} are taken`, `cp $W/load /tmp/load; rm -f /tmp/p /tmp/o; mkfifo /tmp/p; exec 5<> /tmp/p; su nobody -s /bin/sh -c 'exec /tmp/load 200 ${mib}' < /tmp/p > /tmp/o & until [ -s /tmp/o ]; do sleep 0.1; done; cat /tmp/o`, `${taken}: Out of memory\n`);
+		const mibs = (process.memoryUsage.rss() - before) >> 20;
+		console.log(`     the host has ${mibs} MiB more`);
+		// Those modules, the cache's 128 MiB and 128 MiB on their way.
+		report("... which cost the host no more than them", mibs > taken * mib + 384 && `${mibs} MiB`);
+		await check(`... another program ${mib ? "fits in the rest" : "takes the connection"} meanwhile`, "$W/hello.wasm | head -1", /hello\.wasm\n$/, mib ? 0 : 1);
+		await check("... and none once they are gone", "pkill -9 load; while pidof load > /dev/null; do sleep 0.01; done; sleep 0.5; $W/hello.wasm | head -1", /hello\.wasm\n$/);
 	}
 
 	// What a shell sees.

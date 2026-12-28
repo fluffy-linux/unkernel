@@ -180,8 +180,8 @@ function clean(after: string, a: Left, b: Left) {
 	report(`nothing is left after ${after}`, bad ? `${JSON.stringify(a)}, then ${JSON.stringify(b)}` : undefined);
 }
 
-/** What the kernel sends the host is bounded: modules not compiled yet, and it takes more once they are freed. */
-function pendingCheck() {
+/** What the kernel sends the host is bounded: modules not compiled yet, and it takes more once they are freed, or do not go on. */
+async function pendingCheck() {
 	const chunk = 8 << 20, memory = { buffer: new ArrayBuffer(chunk) } as WebAssembly.Memory;
 	const host = new ProgHost({ memory: () => memory, log: () => {}, enabled: true, supported: () => true, raise: () => {}, clockOffset: () => new Float64Array(1), cpus: 1, spawnWasi: () => { throw new Error("nothing is started here"); } });
 	const { wasm_prog_compile: send, wasm_prog_free: free } = host.imports() as Record<string, (...a: unknown[]) => number>;
@@ -192,6 +192,12 @@ function pendingCheck() {
 	const after = send!(6, 0n, BigInt(chunk), 1);
 	assert.deepEqual([taken, full, after], [16, -12, 0]);
 	free!(6);
+	// Two that stop in the middle (their files may be a FUSE server's): after 5 s another has their room.
+	for (let i = 0; i < 16; i++) assert.equal(send!(200 + i % 2, 0n, BigInt(chunk), 1), 0);
+	assert.equal(send!(202, 0n, BigInt(chunk), 1), -12);
+	await sleep(5100);
+	assert.deepEqual([send!(202, 0n, BigInt(chunk), 1), send!(200, 0n, BigInt(chunk), 1), send!(201, 0n, BigInt(chunk), 1)], [0, -12, 0]);
+	for (let id = 200; id <= 202; id++) free!(id);
 	// All of a module, and freed before its turn, again and again.
 	setFlagsFromString("--expose-gc");
 	const gc = runInNewContext("gc") as () => void, before = process.memoryUsage().arrayBuffers;
@@ -222,7 +228,7 @@ const HELLO = "argv[0]=/root/w/hello.wasm\nargv[1]=again\nKW_GREETING=(unset)\ng
 
 async function checks() {
 	try {
-		pendingCheck();
+		await pendingCheck();
 		report("at most 128 MiB of modules wait for their compilation");
 	} catch (e) {
 		report("at most 128 MiB of modules wait for their compilation", e);
