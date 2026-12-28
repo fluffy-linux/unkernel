@@ -2257,7 +2257,8 @@ parts that are easy to get wrong.
   written since the last, discard deletes a whole extent; data-disk.md,
   Persistence in the browser, has its layout and rules;
   `test/opfs-disk.test.ts` tests it over an in-memory directory, `HttpBase` (read-only HTTP Range base in
-  256 KiB chunks, kept in memory; `open()` fetches the first chunk, then
+  256 KiB chunks, kept in memory, in browsers up to 32 MiB of them
+  (`keep` below); `open()` fetches the first chunk, then
   the `prefetch` below), `CowDisk` (a 4 KiB copy-on-write overlay
   over a base, in memory or in IndexedDB through `IdbStore` in
   `js/web/disk.ts`), `ZeroBase`, `SparseBase` and `BaseDisk` (a base read
@@ -2289,6 +2290,15 @@ parts that are easy to get wrong.
   `test/api.test.ts` ("SMP: a read-only file disk is read by the reading
   CPU's host") checks the data from both CPUs, `direct`, and a writable
   disk beside it, inline and in worker mode.
+- `HttpBase` `keep` (default: every chunk; js/web's HTTP disks 32 MiB,
+  `HTTP_KEEP`; also in the `http` spec, `openHttpDisk()` and
+  `openDistroDisk()`): beyond it a chunk goes that was read in full, as
+  the guest caches what it reads, else the one not read for the longest
+  time. Never less than `prefetch` and `background` cover, and the parts
+  of an `HttpPartsBase` share one. Reading every file of Debian's 74 MiB
+  image fetches nothing twice (7 MiB if only the longest unread goes).
+  Once the guest has dropped its cache, Chrome 158 answers most of it
+  from its HTTP cache; Firefox 162 caches no ranges. Measured 2026-12-28.
 - `HttpBase` `prefetch` (default: the image's distro header, distro.ts;
   a number overrides it, `false` turns it off; the `http` spec's and
   `openDistroDisk()`'s `prefetch`): `open()` starts one streaming request
@@ -2327,7 +2337,6 @@ parts that are easy to get wrong.
   read waits only for its own chunks of the piece in flight and fetches
   later ones itself, and a piece skips chunks that are already here or
   on their way. Not with Save-Data (`navigator.connection.saveData`).
-  The chunks stay in memory like any other.
   `stats`: its end, bytes and state (`waiting` until that read).
   Why not once the boot is quiet: measured 2026-11-29 on unkernel.dev,
   that made Debian's warm set with apt's `srcpkgcache.bin` (4 to 27 MiB)

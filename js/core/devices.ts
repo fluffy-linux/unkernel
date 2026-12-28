@@ -80,6 +80,8 @@ export interface HttpDiskSpec extends SpecCommon {
 	ignoreValidator?: boolean;
 	/** Take turns on the browser's HTTP cache (HttpBaseOptions.cacheTurns); default: on in browsers (js/web), off elsewhere. */
 	cacheTurns?: boolean;
+	/** Bytes of the image that stay in memory (HttpBaseOptions.keep); default: 32 MiB in browsers (js/web), all that was read elsewhere. */
+	keep?: number;
 	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
 	sha256?: string;
 }
@@ -213,7 +215,7 @@ export async function openHttpParts(spec: HttpPartsDiskSpec, opts: HttpBaseOptio
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec | HttpPartsDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, keep: spec.keep, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
 			if (isHttpParts(spec)) return openHttpParts(spec, opts);
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }));
 			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
