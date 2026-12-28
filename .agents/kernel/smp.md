@@ -513,7 +513,7 @@ orders each access is at the top of `arch/wasm/kernel/kwprog.c`. What to keep:
 
 - The task is not held on a CPU. It may move on its way out of a system call,
   and then goes on in `user_mode_loop()` on a new stack: code after
-  `kw_user_syscall()` in `kw_prog_serve()` may never run, so what is to be
+  `do_syscall()` in `kw_prog_serve()` may never run, so what is to be
   done then depends on `p->phase` alone.
 - The interrupt comes on several CPUs at once, so its flow handler is
   `handle_percpu_irq()`; `handle_simple_irq()` drops one that comes while another

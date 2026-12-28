@@ -54,12 +54,13 @@ Without a host that offers it nothing is registered.
  arch/wasm/include/asm/irq.h                   |    2 +
  arch/wasm/include/asm/kwprog.h                |   46 +
  arch/wasm/include/asm/processor.h             |    5 +
+ arch/wasm/include/asm/wasm.h                  |    2 +
  arch/wasm/kernel/Makefile                     |    1 +
- arch/wasm/kernel/kwprog.c                     | 1303 +++++++++++++++++
+ arch/wasm/kernel/kwprog.c                     | 1282 +++++++++++++++++
  arch/wasm/kernel/process.c                    |   11 +
- arch/wasm/kernel/traps.c                      |   67 +-
+ arch/wasm/kernel/traps.c                      |   51 +-
  include/uapi/linux/kwprog.h                   |   86 ++
- 10 files changed, 1518 insertions(+), 16 deletions(-)
+ 11 files changed, 1482 insertions(+), 17 deletions(-)
  create mode 100644 arch/wasm/include/asm/kwprog.h
  create mode 100644 arch/wasm/kernel/kwprog.c
  create mode 100644 include/uapi/linux/kwprog.h
@@ -140,14 +141,6 @@ new file mode 100644
 + * wait for its next system call, or do it.
 + */
 +void kw_prog_serve(struct pt_regs *regs);
-+
-+/* traps.c, for the program's calls. Interrupts are disabled. */
-+/* Run the system call in @regs, with the work on the way in and out. */
-+void kw_user_syscall(struct pt_regs *regs);
-+/* Charge the slice for a kernel entry, as user_mode_loop() does. */
-+void kw_user_charge(struct kw_cpu *cpu);
-+/* The slice ended: interrupts, the host's turn, reschedule, signals; then a new slice. */
-+void kw_user_slice_end(struct pt_regs *regs, struct kw_cpu *cpu);
 +#else
 +static inline bool kw_prog_pending(void)
 +{
@@ -158,6 +151,14 @@ new file mode 100644
 +{
 +}
 +#endif
++
++/* traps.c, for a program's calls too. Interrupts are disabled. */
++/* Run the system call in @regs, with the work on the way in and out. */
++void do_syscall(struct pt_regs *regs);
++/* Charge the slice for a kernel entry, as user_mode_loop() does. */
++void kw_charge_entry(struct kw_cpu *cpu);
++/* The slice ended: interrupts, the host's turn, reschedule, signals; then a new slice. */
++void kw_slice_end(struct pt_regs *regs, struct kw_cpu *cpu);
 +
 +#endif /* _ASM_WASM_KWPROG_H */
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
@@ -182,6 +183,18 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
  #ifdef CONFIG_SMP
  	/* The CPU whose host thread holds the task's wasm stack (process.c). */
  	int stack_cpu;
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -126,6 +126,8 @@ void wasm_stack_drop(struct task_struct *task)
+  * locks that @fn does not take.
+  */
+ long kw_host_call(long (*fn)(void *), void *arg);
++#else
++#define kw_host_call(fn, arg)	((fn)(arg))
+ #endif
+ 
+ /* Bits set by the host in wasm_host_irqs (see irq.h). */
 diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
 --- a/arch/wasm/kernel/Makefile
 +++ b/arch/wasm/kernel/Makefile
@@ -197,7 +210,7 @@ diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -0,0 +1,1303 @@
+@@ -0,0 +1,1282 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwprog: WebAssembly programs in threads of the host's.
@@ -497,12 +510,11 @@ new file mode 100644
 +	struct page *window;
 +	unsigned long uaddr;	/* of the window in the process, 0: LOAD failed */
 +	/* From KWPROG_IOC_RUN on. */
-+	bool begun;		/* the first step was made */
 +	bool lost;		/* its host was that of the machine before a restore */
 +	bool clock;		/* its clocks are the machine's */
 +	enum kw_prog_phase phase;
 +	u32 step;		/* the request's call that is next, or under way */
-+	struct task_struct *task;	/* that serves it, from the first step on */
++	struct task_struct *task;	/* that serves it, NULL until the first step */
 +	int state;		/* what the task last knew of the program: KW_PROG_* */
 +	wait_queue_head_t wait;	/* the task, until that changes */
 +	struct list_head serving;	/* from the host's start to kw_prog_end() */
@@ -531,10 +543,6 @@ new file mode 100644
 +/* The programs whose module is on its way to the host or compiled there. */
 +static LIST_HEAD(kw_prog_loading);
 +static DEFINE_SPINLOCK(kw_prog_loading_lock);
-+
-+#ifndef CONFIG_SMP
-+#define kw_host_call(fn, arg)	((fn)(arg))
-+#endif
 +
 +/* The programs in threads of the host's. */
 +static LIST_HEAD(kw_prog_serving_list);
@@ -900,10 +908,9 @@ new file mode 100644
 +	struct kw_prog_call_regs *c;
 +	struct kw_cpu *cpu = wasm_kw_cpu;
 +
-+	if (!p->begun) {
-+		p->begun = true;
-+		p->pc = regs->user.pc;
++	if (!p->task) {
 +		p->task = current;
++		p->pc = regs->user.pc;
 +		memcpy(p->regs, &regs->user.x[1], sizeof(p->regs));
 +		/* None of its calls was done: the ioctl fails, with nothing changed. */
 +		if (unlikely(p->lost)) {
@@ -968,14 +975,14 @@ new file mode 100644
 +			return;
 +	}
 +
-+	kw_user_charge(cpu);
++	kw_charge_entry(cpu);
 +	WRITE_ONCE(p->phase, KW_PROG_BEGUN);
-+	kw_user_syscall(regs);
++	do_syscall(regs);
 +	regs->cause = PT_CAUSE_NONE;
 +	kw_prog_done(regs, p);
 +	/* What came meanwhile, while the program goes on. */
 +	if (kw_prog_slice_over(cpu))
-+		kw_user_slice_end(regs, cpu);
++		kw_slice_end(regs, cpu);
 +}
 +
 +/*
@@ -1072,27 +1079,6 @@ new file mode 100644
 +#else
 +	return true;
 +#endif
-+}
-+
-+static int kw_prog_serve_init(void)
-+{
-+	int err;
-+
-+#ifdef CONFIG_SMP
-+	/* handle_simple_irq() would drop it on one CPU while another handles it. */
-+	irq_set_handler(WASM_IRQ_PROG_CALL, handle_percpu_irq);
-+#endif
-+	err = request_irq(WASM_IRQ_PROG_CALL, kw_prog_call_irq, IRQF_PERCPU, "kwprog-call",
-+			  &kw_prog_serving_list);
-+	if (!err)
-+		pvclock_gtod_register_notifier(&kw_prog_clock_nb);
-+	return err;
-+}
-+
-+static void kw_prog_serve_exit(void)
-+{
-+	free_irq(WASM_IRQ_PROG_CALL, &kw_prog_serving_list);
-+	pvclock_gtod_unregister_notifier(&kw_prog_clock_nb);
 +}
 +
 +/*
@@ -1484,18 +1470,24 @@ new file mode 100644
 +	err = request_irq(WASM_IRQ_PROG, kw_prog_irq, 0, "kwprog", &kw_prog_misc);
 +	if (err)
 +		return err;
-+	err = kw_prog_serve_init();
++#ifdef CONFIG_SMP
++	/* handle_simple_irq() would drop it on one CPU while another handles it. */
++	irq_set_handler(WASM_IRQ_PROG_CALL, handle_percpu_irq);
++#endif
++	err = request_irq(WASM_IRQ_PROG_CALL, kw_prog_call_irq, IRQF_PERCPU, "kwprog-call",
++			  &kw_prog_serving_list);
 +	if (err)
 +		goto err_irq;
 +	err = misc_register(&kw_prog_misc);
 +	if (err)
 +		goto err_call_irq;
++	pvclock_gtod_register_notifier(&kw_prog_clock_nb);
 +	kw_park_register_restore_notifier(&kw_prog_restore_nb);
 +	pr_info("kwprog: WebAssembly programs in threads of the host, /dev/kwprog\n");
 +	return 0;
 +
 +err_call_irq:
-+	kw_prog_serve_exit();
++	free_irq(WASM_IRQ_PROG_CALL, &kw_prog_serving_list);
 +err_irq:
 +	free_irq(WASM_IRQ_PROG, &kw_prog_misc);
 +	return err;
@@ -1554,12 +1546,21 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  #include <asm/park.h>
  #include <asm/syscall.h>
  #include <asm/time.h>
-@@ -242,6 +243,47 @@ static u64 do_user_interrupt(struct pt_regs *regs)
+@@ -151,7 +152,7 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
+ 	return sys_ni_syscall();
+ }
+ 
+-static void do_syscall(struct pt_regs *regs)
++void do_syscall(struct pt_regs *regs)
+ {
+ 	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
+ 	long nr = (int)regs->user.x[8];
+@@ -242,6 +243,29 @@ static u64 do_user_interrupt(struct pt_regs *regs)
  	return took ? 0 : now;
  }
  
 +/* The slice ended: take what is pending, let the host and other tasks run, start the next. */
-+static void kw_slice_end(struct pt_regs *regs, struct kw_cpu *cpu)
++void kw_slice_end(struct pt_regs *regs, struct kw_cpu *cpu)
 +{
 +	unsigned long switches = current->nvcsw + current->nivcsw;
 +	u64 now = do_user_interrupt(regs);
@@ -1576,33 +1577,15 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +}
 +
 +/* A budget of 0 ends the next kw_run() at once (KW_EV_BUDGET). */
-+static __always_inline void kw_charge_entry(struct kw_cpu *cpu)
++void kw_charge_entry(struct kw_cpu *cpu)
 +{
 +	cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
 +}
 +
-+#ifdef CONFIG_KWPROG
-+/* A WebAssembly program's kernel entries (kwprog.c). */
-+void kw_user_syscall(struct pt_regs *regs)
-+{
-+	do_syscall(regs);
-+}
-+
-+void kw_user_charge(struct kw_cpu *cpu)
-+{
-+	kw_charge_entry(cpu);
-+}
-+
-+void kw_user_slice_end(struct pt_regs *regs, struct kw_cpu *cpu)
-+{
-+	kw_slice_end(regs, cpu);
-+}
-+#endif
-+
  void __noreturn user_mode_loop(struct pt_regs *regs)
  {
  	struct kw_cpu *cpu = wasm_kw_cpu;
-@@ -262,6 +304,12 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -262,6 +286,12 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		if (kw_park_users_pending() && !READ_ONCE(current->vfork_done))
  			kw_park_user();
  
@@ -1615,7 +1598,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  		if (unlikely(__this_cpu_read(kw_slice_recut)))
  			kw_slice_cut(cpu, 0);
  
-@@ -332,9 +380,8 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -332,9 +362,8 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  			}
  		}
  
@@ -1626,7 +1609,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  
  		switch (ev) {
  		case KW_EV_SYSCALL:
-@@ -353,21 +400,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -353,21 +382,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
  			break;
  		case KW_EV_BUDGET:
