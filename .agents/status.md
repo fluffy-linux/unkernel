@@ -19,18 +19,45 @@ one program), with all of WASI that kwwasi serves to programs of one thread;
 threaded ones, and those that import the Linux module or an embedder's, take
 kwwasi's connection. Inline and in worker mode, on any number of CPUs; snapshots
 are taken while programs run, and those end in the restored machine. By mode
-(`pnpm test:wasm-programs-matrix --bench`, 2026-12-27, Ryzen 9 9950X3D, Node
+(`pnpm test:wasm-programs-matrix --bench`, 2026-12-28, Ryzen 9 9950X3D, Node
 24.22.1, load average 3; through the
 device / over the connection):
 
 | | stat(), µs | pread() of 16 bytes, µs | write() of 1 byte, µs | read, 64 KiB, GB/s | write, 64 KiB, GB/s | hello.wasm, ms |
 | --- | --- | --- | --- | --- | --- | --- |
-| inline, 1 CPU | 7.9 / 12.1 | 2.5 / 11.4 | 2.4 / 10.8 | 6.1 / 1.3 | 5.3 / 1.3 | 0.7 / 0.9 |
-| inline, 2 CPUs | 6.5 / 17.1 | 2.4 / 16.4 | 2.4 / 16.5 | 6.9 / 0.8 | 6.3 / 0.9 | 0.9 / 1.2 |
-| inline, 4 CPUs | 7.0 / 17.2 | 2.5 / 16.3 | 2.5 / 15.9 | 7.2 / 0.9 | 6.6 / 1.0 | 0.9 / 1.1 |
-| worker, 1 CPU | 7.9 / 18.2 | 2.4 / 17.8 | 2.4 / 16.9 | 5.9 / 1.1 | 5.3 / 1.1 | 0.8 / 0.8 |
-| worker, 2 CPUs | 6.5 / 23.1 | 2.6 / 22.7 | 2.5 / 22.6 | 6.5 / 0.8 | 5.6 / 0.9 | 1.0 / 0.9 |
-| worker, 4 CPUs | 6.6 / 23.7 | 2.4 / 24.0 | 2.7 / 23.6 | 7.1 / 0.8 | 6.3 / 1.0 | 0.8 / 0.9 |
+| inline, 1 CPU | 3.5 / 11.1 | 2.4 / 10.8 | 2.3 / 10.5 | 5.9 / 1.4 | 5.9 / 1.5 | 0.7 / 0.9 |
+| inline, 2 CPUs | 2.7 / 15.9 | 2.5 / 12.2 | 2.3 / 15.2 | 7.5 / 0.9 | 6.5 / 1.0 | 0.7 / 0.8 |
+| inline, 4 CPUs | 2.7 / 15.9 | 2.4 / 15.6 | 2.3 / 15.4 | 8.3 / 0.9 | 7.2 / 1.0 | 0.7 / 0.8 |
+| worker, 1 CPU | 3.0 / 17.6 | 2.4 / 16.2 | 2.3 / 16.4 | 6.2 / 1.2 | 5.5 / 1.1 | 0.8 / 0.7 |
+| worker, 2 CPUs | 2.8 / 22.1 | 2.5 / 21.7 | 2.4 / 21.7 | 7.6 / 1.0 | 6.5 / 1.2 | 0.7 / 0.8 |
+| worker, 4 CPUs | 2.7 / 22.1 | 2.4 / 22.0 | 2.5 / 21.7 | 7.5 / 0.9 | 6.4 / 0.9 | 0.8 / 0.8 |
+
+Whole programs, ms, from `vm.exec()` to its end with a shell's start in it,
+module compiled before (same day, host and Node, load average 1.3 to 5,
+medians of 5 interleaved runs, 1 GiB of guest memory; device / device with
+`spinUs: 20` / connection):
+
+| | inline, 1 CPU | inline, 2 CPUs | worker, 1 CPU | worker, 2 CPUs |
+| --- | --- | --- | --- | --- |
+| CPython 3.14 `-c pass` | 12 / 13 / 15 | 13 / 13 / 15 | 13 / 12 / 14 | 14 / 12 / 16 |
+| ... importing 13 stdlib modules | 78 / 70 / 103 | 74 / 69 / 104 | 72 / 65 / 113 | 72 / 69 / 121 |
+| ... walking and reading its stdlib | 45 / 25 / 105 | 39 / 21 / 122 | 43 / 24 / 144 | 40 / 21 / 151 |
+| ... six compute loops | 822 / 829 / 842 | 791 / 788 / 802 | 772 / 773 / 787 | 766 / 769 / 783 |
+| QuickJS, five compute loops | 1584 / 1574 / 1562 | 1486 / 1488 / 1492 | 1486 / 1483 / 1488 | 1521 / 1520 / 1525 |
+| SQLite, inserting 300,000 indexed rows | 1829 / 575 / 5964 | 1217 / 363 / 6308 | 1483 / 523 / 8221 | 1207 / 364 / 8342 |
+| ... scanning and joining them | 85 / 76 / 129 | 76 / 71 / 123 | 76 / 70 / 146 | 75 / 71 / 144 |
+| 1000 small files, as a compiler reads and writes them | 197 / 76 / 644 | 144 / 51 / 704 | 173 / 68 / 987 | 140 / 53 / 993 |
+| 100 x hello.wasm in a shell loop | 77 / 71 / 87 | 72 / 68 / 80 | 69 / 68 / 78 | 68 / 62 / 78 |
+
+`spinUs` on a busy host (inline, 2 CPUs, without / with `spinUs: 20`, that
+many busy threads beside it on 32): SQLite's inserts 1358 / 401 with 14 and
+2180 / 595 with 30; the 1000 files 188 / 56, 376 / 120, and 654 / 601 with 40;
+the compute loops the same. A loop of nothing but small calls gained nothing
+beside 30 (6.3 / 6.2 µs a call; 1 CPU 10.9 / 10.9). A guest process that
+computes on the only CPU keeps half of it beside such a loop, its fair share (one run),
+where it had nearly all while the program mostly slept; with 2 CPUs it loses
+nothing. It stays off until it was measured in browsers and on a host with few
+cores.
 
 Where a call's time goes: two wake-ups of threads (the kernel's and the
 program's). Beside a process that computes on the same CPU a
@@ -39,11 +66,10 @@ beside a shell's (2026-12-27).
 
 Open: threads, the Linux module and an embedder's imports, which only the
 connection has; browsers (the tests of web.md, Browser tests, have not been
-run since programs moved to workers, on any engine); whole programs (CPython,
-SQLite, QuickJS), not measured so yet; spinning before a sleep (it would save wake-ups); a kill of a program in a loop of
-`memory.grow` or `array.new`, whose thread V8 does not stop (js.md). A guest that runs out
-of memory may thrash for minutes before its OOM killer acts, whatever runs in
-it.
+run since programs moved to workers, on any engine); whether `spinUs` should
+be on by default (above); a kill of a program in a loop of `memory.grow` or
+`array.new`, whose thread V8 does not stop (js.md). A guest that runs out of
+memory may thrash for minutes before its OOM killer acts, whatever runs in it.
 
 WASI programs on the host's engine (prototype; js.md, WASI programs):
 `guest/src/kwwasi.c` is a binfmt_misc
