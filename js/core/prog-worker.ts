@@ -63,8 +63,8 @@ export const LINKED = 1, EXITED = 2;
 export const DEAD = 3;
 /** @internal The channel's size, and with one CPU where the window's copy is. */
 export const WINDOW = 4096;
-/** @internal A worker's gate: it may use the kernel's memory, it does, it never will again. */
-export const OUT = 0, IN = 1, SHUT = 2;
+/** @internal A worker's gate: it may use the kernel's memory, it does, it never will again; it does, and is to shut it then. */
+export const OUT = 0, IN = 1, SHUT = 2, LAST = 3;
 /** WASM_IRQ_PROG_CALL's bit (kernel asm/irq.h). */
 const IRQ_PROG_CALL_BIT = 1 << 16;
 
@@ -240,7 +240,7 @@ export function runDirect(start: DirectStart): void {
 	};
 	const leaveTo = (to: number) => {
 		if (!gate) return;
-		Atomics.store(gate, 0, to);
+		if (Atomics.compareExchange(gate, 0, IN, to) === LAST) Atomics.store(gate, 0, SHUT);
 		inside = false;
 	};
 	const leave = () => leaveTo(OUT);

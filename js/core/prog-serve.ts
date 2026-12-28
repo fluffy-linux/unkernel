@@ -19,7 +19,7 @@
 // too, so nothing here uses them later.
 // Universal: no node: imports, no DOM.
 
-import { type DirectStart, CALL, CALL_BYTES, CALL_RET, CALLS_MAX, CLOCK, CLOCK_BYTES, COUNT, DEAD, DONE, EXITED, IN, keepBytes, lastWords, LINKED, NR_exit_group, NR_write, OUT, PAGES, RANGES, REP, REQ, result, shimImports, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
+import { type DirectStart, CALL, CALL_BYTES, CALL_RET, CALLS_MAX, CLOCK, CLOCK_BYTES, COUNT, DEAD, DONE, EXITED, IN, keepBytes, LAST, lastWords, LINKED, NR_exit_group, NR_write, OUT, PAGES, RANGES, REP, REQ, result, shimImports, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
 import { type Compiled, type ProgramWorker, WorkerPool } from "./wasi-exec.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 
@@ -73,6 +73,8 @@ interface Served {
 	name: string;
 	/** The last call, exit_group(), was answered: it did not end the task (seccomp, a tracer). */
 	refused?: boolean;
+	/** SMP: the gate may be shut because this side asked for it (LAST), not because the worker is done. */
+	told?: boolean;
 	/** The worker is gone: nothing changes the channel but this side. */
 	gone?: boolean;
 	/** ... in the middle of its program: what is to be written to stderr yet, before exit_group(). */
@@ -199,7 +201,11 @@ export class ProgServer {
 				if (!s) return 0;
 				// From here on the worker is not inside, or it is dead.
 				const was = s.gate && !s.gone ? Atomics.compareExchange(s.gate, 0, OUT, SHUT) : SHUT;
-				if (was === IN) return EAGAIN;
+				if (was === IN || was === LAST) {
+					// One that is inside nearly all the time might not be met outside for long: it shuts the gate by itself.
+					if (Atomics.compareExchange(s.gate!, 0, IN, LAST) === IN) s.told = true;
+					return EAGAIN;
+				}
 				this.#served.delete(id);
 				const state = Atomics.load(s.ctl, STATE >> 2);
 				if (state < 0 && !s.gone) {
@@ -207,7 +213,7 @@ export class ProgServer {
 					this.#opts.log(`[prog] cannot instantiate the program: ${new TextDecoder().decode(why)}`);
 				}
 				// Else it computes, or waits for an answer that does not come, or is about to post its last call.
-				const done = s.gate ? was === SHUT : state < 0 || (state === EXITED && (s.refused || this.#called(s)));
+				const done = s.gate ? was === SHUT && !s.told : state < 0 || (state === EXITED && (s.refused || this.#called(s)));
 				// The kernel's memory: a wait of #speak()'s would stay for as long as nobody uses that address.
 				if (s.gate && s.words) Atomics.notify(s.ctl, REP >> 2);
 				this.#pool!.release(s.worker, done && s.ctl[PAGES >> 2]! >>> 0 <= IDLE_PAGES);

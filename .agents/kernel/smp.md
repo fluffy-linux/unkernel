@@ -521,7 +521,8 @@ orders each access is at the top of `arch/wasm/kernel/kwprog.c`. What to keep:
 - `Worker.terminate()` is asynchronous, and the pages of an ended program are
   another's at once. A worker uses them only inside its gate, a word outside the
   kernel's memory (`prog-worker.ts`), and `wasm_prog_end()`, on CPU 0, closes that
-  or returns -EAGAIN; `kw_prog_end()` keeps the pages until it did. A new
+  or, while the worker is inside, asks it to close it on its way out (`LAST`)
+  and returns -EAGAIN; `kw_prog_end()` keeps the pages until it is closed. A new
   import of the shim that uses the window goes inside the gate
   (`UNGATED` in `prog-shim.build.mjs` has the others). Nothing outside it may
   read or write the kernel's memory; the wait for an answer reads one word, and

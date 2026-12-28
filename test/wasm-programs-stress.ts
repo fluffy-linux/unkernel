@@ -221,6 +221,10 @@ try {
 			const { n: [p99, max, n, status], said } = await least(`sh -c 'e=$(head -c 120000 /dev/zero | tr "\\0" a); for i in 1 2 3 4 5 6 7 8; do export E$i=$e; done; KWWASI_RUN=direct-only exec $0 loop ${what}' $W/hostile.wasm`);
 			report(`calls that do much without a system call (${what}): ${ms(p99!)} ms late (99 %), ${ms(max!)} at most, of ${n}`, (!(max! / 1000 < limit + alone) && "too late") || (status !== 137 && `ends with ${status}: ${said}`));
 		}
+		// With several CPUs the kernel's memory is theirs nearly all the time: they give it back when they are killed.
+		const has = () => vm.stats().wasmPrograms!;
+		for (const t = performance.now(); (has().loaded || has().running) && performance.now() - t < 5000;) await sleep(50);
+		report("... and the host has none of them left", (has().loaded || has().running) && JSON.stringify(has()));
 		await check("... the guest is well", "pidof -x nothing; $W/hello.wasm | head -1", /hello\.wasm\n$/);
 	}
 
