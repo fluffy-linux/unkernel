@@ -258,6 +258,9 @@ try {
 	// What cannot run so.
 	await check("wasi-threads: over kwwasi's connection", "cd /; $W/threads.wasm exit; echo $?", "7\n", 1);
 	await check("KWWASI_RUN=direct-only: an error instead", "KWWASI_RUN=direct-only $W/threads.wasm exit; echo $?", "kwwasi: /root/w/threads.wasm: Exec format error\n126\n");
+	await check("KWWASI_RUN empty: as unset", "KWWASI_RUN= $W/loop.wasm 10 > /dev/null; echo $?", "0\n");
+	await check("KWWASI_RUN with a value it does not have", "for r in worker VSOCK; do KWWASI_RUN=$r $W/loop.wasm 10 2>&1; echo $?; done",
+		["worker", "VSOCK"].map((r) => `kwwasi: KWWASI_RUN=${r}: not direct, direct-only or vsock\n126\n`).join(""));
 	await check("KWWASI_RUN=vsock", "KWWASI_RUN=vsock $W/loop.wasm 10 > /dev/null; echo $?", "0\n", 1);
 	await check("arguments that leave the window no room for them: kwwasi's connection has it", "a=$(head -c 130000 /dev/zero | tr '\\0' a); $W/hello.wasm $a $a $a $a $a $a $a $a $a $a $a $a | wc -c", /^15601\d\d\n$/);
 	await check("any user", "cp $W/cat.wasm /tmp/c.wasm; su nobody -s /bin/sh -c 'id -un; /tmp/c.wasm /etc/hostname > /dev/null; echo $?; /tmp/c.wasm /etc/shadow; echo $?'", /^nobody\n0\n.*Permission denied\n1\n$/);

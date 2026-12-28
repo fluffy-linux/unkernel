@@ -38,8 +38,8 @@
  * connections. What cannot run like that (threads, the Linux module and any
  * other import that is not WASI's, no device, no memory, too many programs at
  * once) runs over the connection after all, without a word. KWWASI_RUN in the
- * environment: "direct" (as unset), "direct-only" makes that an error (126),
- * "vsock" is the connection always.
+ * environment: "direct" (as unset or empty), "direct-only" makes that an error
+ * (126), "vsock" is the connection always; anything else is an error (126).
  *
  * Sockets are this process's too: one the program inherited (a listening
  * one, or a connection, as `nc -l -e` gives its program on 0 and 1) works
@@ -2954,6 +2954,13 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: kwwasi PATH ARGV0 [ARG...] (run by binfmt_misc with flag P)\n");
 		return 2;
 	}
+	run = getenv("KWWASI_RUN");
+	if (!run || !*run)
+		run = "direct";
+	if (strcmp(run, "direct") && strcmp(run, "direct-only") && strcmp(run, "vsock")) {
+		fprintf(stderr, "kwwasi: KWWASI_RUN=%s: not direct, direct-only or vsock\n", run);
+		exit(126);
+	}
 	fd = open(argv[1], O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || fstat(fd, &st) < 0)
 		die(argv[1]);
@@ -2966,10 +2973,9 @@ int main(int argc, char **argv)
 	preopen();
 	if (!strchr(argv[2], '/'))
 		argv[2] = argv[1];
-	run = getenv("KWWASI_RUN");
-	if (!run || strcmp(run, "vsock")) {
+	if (strcmp(run, "vsock")) {
 		direct(argv + 2, environ);
-		if (run && !strcmp(run, "direct-only"))
+		if (!strcmp(run, "direct-only"))
 			die(argv[1]);
 	}
 	sock = connect_host();
