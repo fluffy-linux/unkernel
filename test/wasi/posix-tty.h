@@ -87,7 +87,8 @@
  * - an import module's name, as "posix_proc_v0" or "wasi_snapshot_preview1":
  *   the host gives a program functions of that module. This goes for every
  *   module that it has, this one, WASI's and any other of its own alike, but not
- *   for one whose functions would all be ENOSYS (above). "wasi", whose
+ *   for one whose functions would all be ENOSYS because the host lacks it
+ *   (above): what a module that is there answers is not looked at. "wasi", whose
  *   thread-spawn is wasi-threads', is 1 only where the host can start threads.
  *   unkernel: so are "wasi_unstable", "unkernel_linux_v0" and what its embedder
  *   adds (serveWasiPrograms()'s `imports`) 1, and "env", which has a memory and no
