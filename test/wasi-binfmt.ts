@@ -458,9 +458,9 @@ async function clockChecks() {
 	if (browser && !direct) skip("clocks: CPU time", "a browser tells no thread its CPU time: it is the time since the start");
 	else {
 		const cpu = await sh("/root/work/clock.wasm cpu");
-		const c = /^start (\d+) (\d+)\ncompute (\d+) (\d+)\nsleep (\d+) (\d+)\n$/.exec(cpu.stdout)?.slice(1).map(Number);
-		if (c && c[0]! < 50 && c[1]! < 50 && c[2]! >= 150 && c[3]! >= 150 && c[4]! < 30 && c[5]! < 30)
-			console.log(`ok   clocks: CPU time (process, thread ms): ${c[0]}, ${c[1]} at the start, ${c[2]}, ${c[3]} over 300 ms computing, ${c[4]}, ${c[5]} over a 300 ms sleep`);
+		const c = /^start (\d+) (\d+)\ncompute (\d+) (\d+) of (\d+)\nsleep (\d+) (\d+)\n$/.exec(cpu.stdout)?.slice(1).map(Number);
+		if (c && c[0]! < 50 && c[1]! < 50 && c[2]! >= 150 && c[3]! >= 150 && c[2]! <= c[4]! + 1 && c[3]! <= c[4]! + 1 && c[5]! < 30 && c[6]! < 30)
+			console.log(`ok   clocks: CPU time (process, thread ms): ${c[0]}, ${c[1]} at the start, ${c[2]}, ${c[3]} over ${c[4]} ms computing, ${c[5]}, ${c[6]} over a 300 ms sleep`);
 		else {
 			failed++;
 			console.log(`FAIL clocks: CPU time: ${JSON.stringify(cpu.stdout)} ${JSON.stringify(cpu.stderr)}`);

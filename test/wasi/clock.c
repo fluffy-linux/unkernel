@@ -15,7 +15,7 @@
 // wasm32-wasi only:
 //   clock ids        each clock's resolution; clock_time_get, clock_res_get
 //                    and poll_oneoff on unknown clocks
-//   clock cpu        process and thread CPU time at the start, over 300 ms
+//   clock cpu        process and thread CPU time at the start, over 150 ms of it
 //                    of computing and over a 300 ms sleep (ms)
 //   clock abs MS     sleeps until MS from now on the monotonic and on the
 //                    realtime clock (absolute subscriptions): the time each
@@ -189,17 +189,19 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(mode, "cpu")) {
 		uint64_t p0 = wclock(__WASI_CLOCKID_PROCESS_CPUTIME_ID), t0 = wclock(__WASI_CLOCKID_THREAD_CPUTIME_ID), m = ns(CLOCK_MONOTONIC);
-		uint64_t p1, t1;
+		uint64_t p1, t1, m1;
 		volatile uint64_t x = 1;
 
-		while (ns(CLOCK_MONOTONIC) - m < 300000000)
-			for (int i = 0; i < 1000; i++)
+		do {
+			for (int i = 0; i < 100000; i++)
 				x = x * 6364136223846793005u + 1;
-		p1 = wclock(__WASI_CLOCKID_PROCESS_CPUTIME_ID);
-		t1 = wclock(__WASI_CLOCKID_THREAD_CPUTIME_ID);
+			p1 = wclock(__WASI_CLOCKID_PROCESS_CPUTIME_ID);
+			t1 = wclock(__WASI_CLOCKID_THREAD_CPUTIME_ID);
+			m1 = ns(CLOCK_MONOTONIC) - m;
+		} while ((p1 - p0 < 150000000 || t1 - t0 < 150000000) && m1 < 20000000000);
 		wait_on(__WASI_CLOCKID_MONOTONIC, 300000000, 0);
-		printf("start %llu %llu\ncompute %llu %llu\nsleep %llu %llu\n", (unsigned long long)(p0 / 1000000), (unsigned long long)(t0 / 1000000),
-			(unsigned long long)((p1 - p0) / 1000000), (unsigned long long)((t1 - t0) / 1000000),
+		printf("start %llu %llu\ncompute %llu %llu of %llu\nsleep %llu %llu\n", (unsigned long long)(p0 / 1000000), (unsigned long long)(t0 / 1000000),
+			(unsigned long long)((p1 - p0) / 1000000), (unsigned long long)((t1 - t0) / 1000000), (unsigned long long)(m1 / 1000000),
 			(unsigned long long)((wclock(__WASI_CLOCKID_PROCESS_CPUTIME_ID) - p1) / 1000000),
 			(unsigned long long)((wclock(__WASI_CLOCKID_THREAD_CPUTIME_ID) - t1) / 1000000));
 		return 0;

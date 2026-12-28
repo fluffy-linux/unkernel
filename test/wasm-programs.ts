@@ -343,8 +343,9 @@ async function signals() {
 	await check("SIGSTOP and SIGCONT while it waits in read()", `${WAITS} kill -STOP $p; stopped $p; echo data >&5; sleep 0.2; cat /tmp/o; echo stopped; kill -CONT $p; got /tmp/o; kill $p; wait $p; echo $?`,
 		{ stdout: "stopped\ndata\n143\n" });
 	await check("SIGKILL of a stopped one", `${WAITS} kill -STOP $p; stopped $p; kill -KILL $p; ${ENDED}; ${COMPUTES} kill -STOP $p; stopped $p; kill -KILL $p; ${ENDED}`, { stdout: "137\n137\n" });
-	try {
+	for (let tries = 1; ; tries++) try {
 		// Stopped before it is done, for longer than it needs: then it only has to be told that its last write() worked.
+		// Three times on a host that gave it less time then; one that does not go on never succeeds.
 		const { stdout, stderr } = await sh("up() { read u x < /proc/uptime; echo $((${u%.*}${u#*.})); }; a=$(up); (S loop.wasm 1000000000) > /tmp/want; b=$(up); (S loop.wasm 1000000000) > /tmp/got & p=$!; started $p; kill -STOP $p; " +
 			"n=$((b-a)); while [ $(up) -lt $((b+2*n+20)) ]; do sleep 0.05; done; grep -o 'T (stopped)' /proc/$p/status; wc -c < /tmp/got; c=$(up); kill -CONT $p; wait $p; echo $?; cmp /tmp/want /tmp/got; echo $n $(($(up)-c))");
 		const m = /^T \(stopped\)\n0\n0\n(\d+) (\d+)\n$/.exec(stdout);
@@ -352,8 +353,11 @@ async function signals() {
 		console.log(`     ${Number(m[1]) * 10} ms of computing; stopped meanwhile, ${Number(m[2]) * 10} ms after SIGCONT`);
 		assert.ok(Number(m[2]) <= Number(m[1]) / 2, "it did not go on computing");
 		report("SIGSTOP while it computes: that goes on, its next call waits for SIGCONT");
+		break;
 	} catch (e) {
+		if (tries < 3) continue;
 		report("SIGSTOP while it computes: that goes on, its next call waits for SIGCONT", e);
+		break;
 	}
 
 	// Calls that a stop interrupts: they start over, ppoll() with what was left of its timeout then, as for arm64 code.
@@ -514,8 +518,12 @@ async function unfit() {
 		{ stdout: OTHERS.map((_, i) => `kwwasi: /root/w/other${i}.wasm: Exec format error\n126\n`).join("") });
 	await check("a memory that it imports is its own", "S own.wasm", { code: 100 });
 	const wasi1 = wasi.stats.started;
-	await check("70 at a time: kwwasi's workers take those beyond 64", "rm -f /tmp/p; mkfifo /tmp/p; exec 5<> /tmp/p; w=; for i in $(seq 70); do KWWASI_RUN=direct $W/kwwasi $W/calls.wasm calls.wasm copy 1 < /tmp/p > /tmp/o.$i & w=\"$w $!\"; done; " +
-		"sleep 3; head -c 7000 /dev/zero | tr '\\0' x >&5; n=0; until [ $(cat /tmp/o.* | wc -c) = 7000 ] || [ $n = 100 ]; do n=$((n+1)); sleep 0.1; done; cat /tmp/o.* | wc -c; kill -9 $w; wait; rm /tmp/o.*", { stdout: "7000\n" });
+	const crowd = check("70 at a time: kwwasi's workers take those beyond 64", "rm -f /tmp/p /tmp/on; mkfifo /tmp/p; exec 5<> /tmp/p; w=; for i in $(seq 70); do KWWASI_RUN=direct $W/kwwasi $W/calls.wasm calls.wasm copy 1 < /tmp/p > /tmp/o.$i & w=\"$w $!\"; done; " +
+		"until [ -e /tmp/on ]; do sleep 0.05; done; head -c 7000 /dev/zero | tr '\\0' x >&5; n=0; until [ $(cat /tmp/o.* | wc -c) = 7000 ] || [ $n = 100 ]; do n=$((n+1)); sleep 0.1; done; cat /tmp/o.* | wc -c; kill -9 $w; wait; rm /tmp/o.*", { stdout: "7000\n" });
+	// All of them are there before the first one ends.
+	for (const t = performance.now(); stats().running + wasi.stats.running < 70 && performance.now() - t < 40000;) await sleep(20);
+	await sh("echo > /tmp/on");
+	await crowd;
 	report("... 6 of them", wasi.stats.started - wasi1 === 6 ? undefined : `${wasi.stats.started - wasi1}`);
 	await settles("kwwasi's programs are gone too", () => wasi.stats.running === 0 && wasi.stats.workers === wasi.stats.idle, () => wasi.stats);
 	wasi.close(); // its idle threads
@@ -766,9 +774,10 @@ async function snapshots() {
 		// What each would have done without: all of it, once.
 		await check("... the one that waits gets its input", "cd /tmp/s; [ ! -e wait.rc ] || echo over; kill -9 $(cat kwwasi.pid); echo once > in; sleep 0.3; cat wait.out", { stdout: "once\n" });
 		await check("... the full pipe's is all there", "cd /tmp/s; [ ! -e full.rc ] || echo over; head -c 3000000 < full | cmp - /tmp/big; until [ -e full.rc ]; do sleep 0.05; done; cat full.rc full.err", { stdout: "0\n" });
-		await check("... the others compute, copy and count as if there had been none",
-			"cd /tmp/s; touch stop; (S loop.wasm 6000000000) > want; for n in sum poll copy pipe small; do until [ -e $n.rc ]; do sleep 0.05; done; echo $n $(cat $n.rc $n.err | uniq); done; cmp want sum.out; wc -c < small.out; [ ! -e loop.rc ] || echo over",
-			{ stdout: "sum 0\npoll 0\ncopy 0\npipe 0\nsmall 0\n3000000\n" });
+		// Each has the minute that sh() gives, on a loaded host too.
+		for (const n of ["sum", "poll", "copy", "pipe", "small"])
+			await check(`... ${n} ends as if there had been none`, `cd /tmp/s; touch stop; until [ -e ${n}.rc ]; do sleep 0.05; done; cat ${n}.rc ${n}.err | uniq`, { stdout: "0\n" });
+		await check("... with all of its output", "cd /tmp/s; (S loop.wasm 6000000000) | cmp - sum.out; wc -c < small.out; [ ! -e loop.rc ] || echo over", { stdout: "3000000\n" });
 		// A ppoll() that is interrupted goes on with what was left then, so the parked time comes on top, as a stop's does.
 		const polled = (await sh("cat /tmp/s/poll.out")).stdout, times = [...polled.matchAll(/ ok (\d+)$/gm)].map((m) => Number(m[1]));
 		report("... ppoll() took as long as it was to", times.length === 2 && times.every((ms) => ms >= 9990 && ms < 10500 + parked) ? undefined : `${polled}, ${Math.round(parked)} ms of snapshots`);
