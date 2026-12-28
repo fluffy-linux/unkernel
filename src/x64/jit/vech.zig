@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Pooya Parsa
 //
-// vec_h (ops_h.zig) compiled: a memory operand's checks inline (a TLB miss,
-// a page crossing, a misaligned legacy operand or RFLAGS.AC hand back
-// before anything changes), then a direct call
-// of ops_h.jitVecH, which runs the reference's own code on the registers in
-// memory and returns 1, changing nothing, when a float form has an MXCSR
-// exception unmasked or an element of a masked move or gather misses the
-// TLB (they pass their linear address, compiled code checking only the
-// segment). LDMXCSR and STMXCSR are inline.
+// vec_h (ops_h.zig) compiled: LDMXCSR, STMXCSR, PHADD/PHSUB, PHMINPOSUW,
+// 8-bit PCMPxSTRx (all four forms and aggregation modes), AESKEYGENASSIST, and
+// packed/scalar RCP/RSQRT (normal fast path) are inline in Wasm SIMD; other
+// forms and rare edge cases call ops_h.jitVecH.
 const std = @import("std");
 const ops = @import("../ops.zig");
 const oh = ops.vh;
 const state = @import("../state.zig");
+const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const jit = @import("emit.zig");
 const cm = @import("common.zig");
@@ -20,9 +17,35 @@ const Op = ops.Op;
 const Use = jit.Use;
 const Emit = jit.Emit;
 const At = jit.At;
+const Cpu = kwemu.Cpu;
 const W = jc.W;
+const S = cm.S;
 
 const mxcsr_off: u64 = @offsetOf(state.Regs, "mxcsr");
+const aes_off: u64 = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "jit") + @offsetOf(jc.State, "aes");
+const tab_s: u64 = @offsetOf(jc.AesTab, "s");
+const mask_6flags: u64 = ~(state.CF | state.PF | state.AF | state.ZF | state.SF | state.OF);
+
+const V = struct {
+    const i16x8_extract_lane_u = 0x19;
+    const i8x16_ne = 0x24;
+    const i8x16_le_s = 0x29;
+    const i8x16_le_u = 0x2a;
+    const i8x16_ge_s = 0x2b;
+    const i8x16_ge_u = 0x2c;
+    const i32x4_lt_u = 0x3a;
+    const i16x8_bitmask = 0x84;
+    const i16x8_min_u = 0x97;
+    const i32x4_all_true = 0xa3;
+    const f32x4_splat = 0x13;
+    const f32x4_sqrt = 0xe3;
+    const f32x4_div = 0xe7;
+    const f32_const = 0x43;
+    const f32_div = 0x95;
+    const i32_reinterpret_f32 = 0xbc;
+    const f32_reinterpret_i32 = 0xbe;
+    const i32_lt_u = 0x49;
+};
 
 /// The registers the call reads (GPRs: `read`, vector: `vread`) and writes.
 pub fn usage(o: Op) Use {
@@ -75,12 +98,649 @@ fn loadGpr(e: *Emit, n: u8) void {
     e.set(cm.localGpr(n));
 }
 
+fn loadSrcVec(e: *Emit, o: Op, at: At, f: oh.F, address: Op, nbytes: u64) struct { lo: u32, hi: u32, off: u64 } {
+    if (!f.mem) return .{ .lo = cm.vloLoc(f.rm), .hi = cm.vhiLoc(f.rm), .off = 0 };
+    const align_mask: u64 = if ((o.aux & 0x40) != 0) 15 else 0;
+    const off = jit.mem.vecOperand(e, address, at, nbytes, align_mask);
+    if (e.mem32) e.op(W.i64_ext_u);
+    e.tee(cm.l_t);
+    e.addr();
+    e.vop(S.v128_load);
+    e.uleb(0);
+    e.uleb(off);
+    e.set(cm.l_q);
+    if (nbytes == 32) {
+        e.get(cm.l_t);
+        e.addr();
+        e.vop(S.v128_load);
+        e.uleb(0);
+        e.uleb(off + 16);
+        e.set(cm.l_q + 1);
+        return .{ .lo = cm.l_q, .hi = cm.l_q + 1, .off = off };
+    }
+    return .{ .lo = cm.l_q, .hi = cm.l_q, .off = off };
+}
+
+fn load128Src(e: *Emit, o: Op, f: oh.F, address: Op, at: At, dst_q: u32) u32 {
+    if (!f.mem) return cm.vloLoc(f.rm);
+    const align_mask: u64 = if ((o.aux & 0x40) != 0) 15 else 0;
+    const off = jit.mem.vecOperand(e, address, at, 16, align_mask);
+    e.vop(S.v128_load);
+    e.uleb(0);
+    e.uleb(off);
+    e.set(dst_q);
+    return dst_q;
+}
+
+/// PHADDW/D/SW, PHSUBW/D/SW (128-bit and 256-bit).
+fn emitPhaddSub(e: *Emit, o: Op, at: At, f: oh.F, address: Op) void {
+    const is_256 = f.l == 1;
+    const src = loadSrcVec(e, o, at, f, address, if (is_256) 32 else 16);
+    const a_reg: u8 = if (f.vex) f.vvvv else f.d;
+    const dwords = f.imm == 0x02 or f.imm == 0x06;
+    const even_perm = if (dwords)
+        [16]u8{ 0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27 }
+    else
+        [16]u8{ 0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29 };
+    const odd_perm = if (dwords)
+        [16]u8{ 4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31 }
+    else
+        [16]u8{ 2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31 };
+    const wop: u32 = switch (f.imm) {
+        0x01 => S.i16x8_add,
+        0x02 => S.i32x4_add,
+        0x03 => S.i16x8_add_sat_s,
+        0x05 => S.i16x8_sub,
+        0x06 => S.i32x4_sub,
+        else => S.i16x8_sub_sat_s,
+    };
+    const nlanes: usize = if (is_256) 2 else 1;
+    for (0..nlanes) |li| {
+        const a_loc = if (li == 0) cm.vloLoc(a_reg) else cm.vhiLoc(a_reg);
+        const b_loc = if (li == 0) src.lo else src.hi;
+        e.get(a_loc);
+        e.get(b_loc);
+        e.vop(S.i8x16_shuffle);
+        e.ops(&even_perm);
+        e.get(a_loc);
+        e.get(b_loc);
+        e.vop(S.i8x16_shuffle);
+        e.ops(&odd_perm);
+        e.vop(wop);
+        e.set(if (li == 0) cm.vloLoc(f.d) else cm.vhiLoc(f.d));
+    }
+    if (f.vex and !is_256) {
+        cm.k128(e, 0, 0);
+        e.set(cm.vhiLoc(f.d));
+    }
+}
+
+/// PHMINPOSUW / VPHMINPOSUW: min unsigned u16 lane + smallest matching index.
+fn emitPhminpos(e: *Emit, o: Op, at: At, f: oh.F, address: Op) void {
+    const b_loc = loadSrcVec(e, o, at, f, address, 16).lo;
+    // Tree reduction with i16x8.min_u so every lane of l_q+2 holds the min.
+    e.get(b_loc);
+    e.get(b_loc);
+    e.get(b_loc);
+    e.vop(S.i8x16_shuffle);
+    e.ops(&.{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 });
+    e.vop(V.i16x8_min_u);
+    e.tee(cm.l_q + 2);
+    e.get(cm.l_q + 2);
+    e.get(cm.l_q + 2);
+    e.vop(S.i8x16_shuffle);
+    e.ops(&.{ 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11 });
+    e.vop(V.i16x8_min_u);
+    e.tee(cm.l_q + 2);
+    e.get(cm.l_q + 2);
+    e.get(cm.l_q + 2);
+    e.vop(S.i8x16_shuffle);
+    e.ops(&.{ 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13 });
+    e.vop(V.i16x8_min_u);
+    e.tee(cm.l_q + 2);
+    // Find smallest matching lane index via i16x8.eq + i16x8.bitmask + i32.ctz.
+    e.get(b_loc);
+    e.vop(S.i16x8_eq);
+    e.vop(V.i16x8_bitmask);
+    e.op(W.i32_ctz);
+    e.k32(16);
+    e.op(W.i32_shl);
+    e.get(cm.l_q + 2);
+    e.vlane(V.i16x8_extract_lane_u, 0);
+    e.op(W.i32_or);
+    e.op(W.i64_ext_u);
+    e.vop(S.i64x2_splat);
+    e.k64(0);
+    e.vlane(S.i64x2_replace_lane, 1);
+    e.set(cm.vloLoc(f.d));
+    if (f.vex) {
+        cm.k128(e, 0, 0);
+        e.set(cm.vhiLoc(f.d));
+    }
+}
+
+/// Explicit length of GPR `r` (signed 64-bit if `w`, else signed 32-bit),
+/// clamped to [0..16] as i32 on the stack.
+fn explicitLen16(e: *Emit, r: u8, w: bool) void {
+    e.get(cm.localGpr(r));
+    if (!w) {
+        e.op(W.i32_wrap);
+        e.op(W.i64_ext_s);
+    }
+    e.tee(cm.l_t);
+    e.k64(0);
+    e.op(W.i64_lt_s);
+    e.open(W.@"if", W.i64_t);
+    e.k64(0);
+    e.get(cm.l_t);
+    e.op(W.i64_sub);
+    e.op(W.@"else");
+    e.get(cm.l_t);
+    e.close();
+    e.tee(cm.l_t);
+    e.k64(16);
+    e.get(cm.l_t);
+    e.k64(16);
+    e.op(W.i64_lt_u);
+    e.op(W.select);
+    e.op(W.i32_wrap);
+}
+
+/// Implicit NUL-terminated length in [0..16] of 16-byte vector `q` as i32.
+fn implicitLen16(e: *Emit, q: u32) void {
+    e.get(q);
+    cm.k128(e, 0, 0);
+    e.vop(S.i8x16_eq);
+    e.vop(S.i8x16_bitmask);
+    e.k32(0x10000);
+    e.op(W.i32_or);
+    e.op(W.i32_ctz);
+}
+
+/// Inline 8-bit PCMPESTRI/PCMPESTRM/PCMPISTRI/PCMPISTRM for all four
+/// aggregation modes (equal-any, ranges, equal-each, equal-ordered), all four
+/// polarities, signed and unsigned. Returns false for 16-bit elements.
+fn emitPcmpStr(e: *Emit, o: Op, f: oh.F, address: Op, at: At) bool {
+    if ((f.imm & 1) != 0) return false; // 16-bit elements: leave to jitVecH
+    const is_signed = (f.imm & 2) != 0;
+    const agg: u2 = @truncate(f.imm >> 2);
+    const pol: u2 = @truncate(f.imm >> 4);
+    const out_sel = (f.imm & 64) != 0;
+    const explicit = f.k == .pcmpestrm or f.k == .pcmpestri;
+    const ret_mask = f.k == .pcmpestrm or f.k == .pcmpistrm;
+
+    const q_a = cm.vloLoc(f.d);
+    const q_b = load128Src(e, o, f, address, at, cm.l_q + 6);
+    const q_acc = cm.l_q;
+    const q_tmp = cm.l_q + 1;
+
+    const w_la = cm.l_w;
+    const w_lb = cm.l_w + 1;
+    const w_va = cm.l_w + 2;
+    const w_vb = cm.l_w + 3;
+    const w_res = cm.l_w + 4;
+    const w_tmp = cm.l_w + 5;
+
+    if (explicit) {
+        explicitLen16(e, state.RAX, f.w);
+        e.set(w_la);
+        explicitLen16(e, state.RDX, f.w);
+        e.set(w_lb);
+    } else {
+        implicitLen16(e, q_a);
+        e.set(w_la);
+        implicitLen16(e, q_b);
+        e.set(w_lb);
+    }
+
+    // valid_b_mask = (1 << len_b) - 1 (exact in i32 for len_b in 0..16)
+    e.k32(1);
+    e.get(w_lb);
+    e.op(W.i32_shl);
+    e.k32(1);
+    e.op(W.i32_sub);
+    e.set(w_vb);
+
+    switch (agg) {
+        2 => {
+            // Equal-each: (eq & va & vb) | (~va & ~vb & 0xffff)
+            e.k32(1);
+            e.get(w_la);
+            e.op(W.i32_shl);
+            e.k32(1);
+            e.op(W.i32_sub);
+            e.tee(w_va);
+            e.get(w_vb);
+            e.op(W.i32_and);
+            e.get(q_a);
+            e.get(q_b);
+            e.vop(S.i8x16_eq);
+            e.vop(S.i8x16_bitmask);
+            e.op(W.i32_and);
+            e.get(w_va);
+            e.get(w_vb);
+            e.op(W.i32_or);
+            e.k32(0xffff);
+            e.op(W.i32_xor);
+            e.op(W.i32_or);
+            e.set(w_res);
+        },
+        0 => {
+            // Equal-any: OR_i (b == splat(a[i])) for 0 <= i < len_a
+            cm.k128(e, 0, 0);
+            e.set(q_acc);
+            e.open(W.block, W.void_t);
+            for (0..16) |i| {
+                e.get(w_la);
+                e.k32(@intCast(i + 1));
+                e.op(V.i32_lt_u);
+                e.op(W.br_if);
+                e.uleb(0);
+                var perm: [16]u8 = @splat(@intCast(i));
+                e.get(q_b);
+                e.get(q_a);
+                e.get(q_a);
+                e.vop(S.i8x16_shuffle);
+                e.ops(&perm);
+                e.vop(S.i8x16_eq);
+                if (i > 0) {
+                    e.get(q_acc);
+                    e.vop(S.v128_or);
+                }
+                e.set(q_acc);
+            }
+            e.close();
+            e.get(q_acc);
+            e.vop(S.i8x16_bitmask);
+            e.get(w_vb);
+            e.op(W.i32_and);
+            e.set(w_res);
+        },
+        1 => {
+            // Ranges: OR_k (b >= a[2k] & b <= a[2k+1]) for 2k + 1 < len_a
+            const ge_op: u32 = if (is_signed) V.i8x16_ge_s else V.i8x16_ge_u;
+            const le_op: u32 = if (is_signed) V.i8x16_le_s else V.i8x16_le_u;
+            cm.k128(e, 0, 0);
+            e.set(q_acc);
+            e.open(W.block, W.void_t);
+            for (0..8) |k| {
+                e.get(w_la);
+                e.k32(@intCast(2 * k + 2));
+                e.op(V.i32_lt_u);
+                e.op(W.br_if);
+                e.uleb(0);
+                var p_lo: [16]u8 = @splat(@intCast(2 * k));
+                var p_hi: [16]u8 = @splat(@intCast(2 * k + 1));
+                e.get(q_b);
+                e.get(q_a);
+                e.get(q_a);
+                e.vop(S.i8x16_shuffle);
+                e.ops(&p_lo);
+                e.vop(ge_op);
+                e.get(q_b);
+                e.get(q_a);
+                e.get(q_a);
+                e.vop(S.i8x16_shuffle);
+                e.ops(&p_hi);
+                e.vop(le_op);
+                e.vop(S.v128_and);
+                if (k > 0) {
+                    e.get(q_acc);
+                    e.vop(S.v128_or);
+                }
+                e.set(q_acc);
+            }
+            e.close();
+            e.get(q_acc);
+            e.vop(S.i8x16_bitmask);
+            e.get(w_vb);
+            e.op(W.i32_and);
+            e.set(w_res);
+        },
+        3 => {
+            // Equal-ordered: res = 0xffff; for i < len_a:
+            //   res &= (((eq(b, a[i]) & vb) >> i) | (0xffff << (16 - i)))
+            e.k32(0xffff);
+            e.set(w_res);
+            e.open(W.block, W.void_t);
+            for (0..16) |i| {
+                e.get(w_la);
+                e.k32(@intCast(i + 1));
+                e.op(V.i32_lt_u);
+                e.op(W.br_if);
+                e.uleb(0);
+                var perm: [16]u8 = @splat(@intCast(i));
+                e.get(q_b);
+                e.get(q_a);
+                e.get(q_a);
+                e.vop(S.i8x16_shuffle);
+                e.ops(&perm);
+                e.vop(S.i8x16_eq);
+                e.vop(S.i8x16_bitmask);
+                e.get(w_vb);
+                e.op(W.i32_and);
+                if (i > 0) {
+                    e.k32(@intCast(i));
+                    e.op(W.i32_shr_u);
+                    const pad: i32 = @intCast((@as(u32, 0xffff) << @intCast(16 - i)) & 0xffff);
+                    e.k32(pad);
+                    e.op(W.i32_or);
+                }
+                e.get(w_res);
+                e.op(W.i32_and);
+                e.set(w_res);
+            }
+            e.close();
+        },
+    }
+
+    // Polarity -> w_res holds int_res2 (low 16 bits)
+    switch (pol) {
+        0, 2 => {},
+        1 => {
+            e.get(w_res);
+            e.k32(0xffff);
+            e.op(W.i32_xor);
+            e.set(w_res);
+        },
+        3 => {
+            // ((~res1) & vb) | (res1 & ~vb) == res1 ^ vb
+            e.get(w_res);
+            e.get(w_vb);
+            e.op(W.i32_xor);
+            e.set(w_res);
+        },
+    }
+
+    // Write output: XMM0 (mask) or RCX (index)
+    if (ret_mask) {
+        if (out_sel) {
+            // Expand 16-bit mask in w_res to 16 bytes of 0x00 / 0xff.
+            e.get(w_res);
+            e.vop(S.i16x8_splat);
+            e.tee(q_tmp);
+            e.get(q_tmp);
+            e.vop(S.i8x16_shuffle);
+            e.ops(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1 });
+            cm.k128(e, 0x8040_2010_0804_0201, 0x8040_2010_0804_0201);
+            e.vop(S.v128_and);
+            cm.k128(e, 0, 0);
+            e.vop(V.i8x16_ne);
+            e.set(cm.vloLoc(0));
+        } else {
+            cm.k128(e, 0, 0);
+            e.get(w_res);
+            e.op(W.i64_ext_u);
+            e.vlane(S.i64x2_replace_lane, 0);
+            e.set(cm.vloLoc(0));
+        }
+        if (f.vex) {
+            cm.k128(e, 0, 0);
+            e.set(cm.vhiLoc(0));
+        }
+    } else {
+        e.get(w_res);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.i32_t);
+        e.k32(16);
+        e.op(W.@"else");
+        if (out_sel) {
+            e.k32(31);
+            e.get(w_res);
+            e.op(W.i32_clz);
+            e.op(W.i32_sub);
+        } else {
+            e.get(w_res);
+            e.op(W.i32_ctz);
+        }
+        e.close();
+        e.op(W.i64_ext_u);
+        e.set(cm.localGpr(state.RCX));
+    }
+
+    // Architectural RFLAGS: clear all 6 arithmetic flags, set CF/ZF/SF/OF.
+    // CF = (res2 != 0), ZF = (len_b < 16), SF = (len_a < 16), OF = (res2 & 1)
+    e.get(w_res);
+    e.op(W.i32_eqz);
+    e.op(W.i32_eqz); // CF (bit 0)
+    e.get(w_lb);
+    e.k32(16);
+    e.op(V.i32_lt_u);
+    e.k32(6);
+    e.op(W.i32_shl); // ZF (bit 6)
+    e.op(W.i32_or);
+    e.get(w_la);
+    e.k32(16);
+    e.op(V.i32_lt_u);
+    e.k32(7);
+    e.op(W.i32_shl); // SF (bit 7)
+    e.op(W.i32_or);
+    e.get(w_res);
+    e.k32(1);
+    e.op(W.i32_and);
+    e.k32(11);
+    e.op(W.i32_shl); // OF (bit 11)
+    e.op(W.i32_or);
+    e.set(w_tmp);
+
+    e.get(cm.l_rflags);
+    e.k64(mask_6flags);
+    e.op(W.i64_and);
+    e.get(w_tmp);
+    e.op(W.i64_ext_u);
+    e.op(W.i64_or);
+    e.set(cm.l_rflags);
+    if (e.x.flags.enabled) jit.flags.clear(e);
+    e.x.alu.lazy = .{ .kind = .exact };
+    return true;
+}
+
+/// Inline AESKEYGENASSIST / VAESKEYGENASSIST using Cpu's AES S-box table.
+fn emitAesKeygen(e: *Emit, o: Op, f: oh.F, address: Op, at: At) void {
+    const src_q = load128Src(e, o, f, address, at, cm.l_q + 6);
+    const sbox_byte = struct {
+        fn emit(em: *Emit, q_in: u32, idx: u8) void {
+            em.get(q_in);
+            em.vlane(S.i8x16_extract_lane_u, idx);
+            if (em.mem32) {
+                em.get(jc.l_cpu);
+                em.op(W.i32_wrap);
+                em.op(W.i32_add);
+            } else {
+                em.op(W.i64_ext_u);
+                em.get(jc.l_cpu);
+                em.op(W.i64_add);
+            }
+            em.mem(0x2d, 0, aes_off + tab_s); // i32.load8_u
+        }
+    }.emit;
+
+    // subWord(x1) -> w0 (bytes 4..7), subWord(x3) -> w2 (bytes 12..15)
+    for ([_]u8{ 4, 12 }, 0..) |base_b, wi| {
+        sbox_byte(e, src_q, base_b);
+        for (1..4) |bi| {
+            sbox_byte(e, src_q, base_b + @as(u8, @intCast(bi)));
+            e.k32(@intCast(bi * 8));
+            e.op(W.i32_shl);
+            e.op(W.i32_or);
+        }
+        e.set(cm.l_w + @as(u32, @intCast(wi * 2)));
+        e.get(cm.l_w + @as(u32, @intCast(wi * 2)));
+        e.k32(8);
+        e.op(W.i32_rotr);
+        if (f.imm != 0) {
+            e.k32(f.imm);
+            e.op(W.i32_xor);
+        }
+        e.set(cm.l_w + @as(u32, @intCast(wi * 2 + 1)));
+    }
+    cm.k128(e, 0, 0);
+    for (0..4) |lane| {
+        e.get(cm.l_w + @as(u32, @intCast(lane)));
+        e.vlane(S.i32x4_replace_lane, @intCast(lane));
+    }
+    e.set(cm.vloLoc(f.d));
+    if (f.vex) {
+        cm.k128(e, 0, 0);
+        e.set(cm.vhiLoc(f.d));
+    }
+}
+
+/// Fallback to ops_h.jitVecH for RCP/RSQRT edge inputs using an already-checked
+/// host address in `cm.l_t` (+ `mem_off`) when `f.mem` is set.
+fn emitApproxFallback(e: *Emit, o: Op, at: At, f: oh.F, mem_off: u64) void {
+    if (!e.table) {
+        e.handBack(at.k, at.pc);
+        return;
+    }
+    const u = usage(o);
+    for (0..16) |n| {
+        if ((u.vread | u.vwrite) & cm.vbit(@intCast(n)) != 0) cm.storeV(e, @intCast(n));
+    }
+    e.get(jc.l_x);
+    e.get(jc.l_cpu);
+    e.k64(f.meta());
+    if (f.mem) {
+        e.get(cm.l_t);
+        if (mem_off != 0) {
+            e.k64(mem_off);
+            e.op(W.i64_add);
+        }
+    } else e.k64(0);
+    e.callTable(@intFromPtr(&oh.jitVecH));
+    e.op(W.drop);
+    cm.loadV(e, f.d);
+}
+
+/// Push i32 (1 if all 4 f32 lanes in `v_loc` are normal finite non-flushing inputs for approx).
+fn approxLaneOk(e: *Emit, v_loc: u32, rcp: bool) void {
+    e.get(v_loc);
+    if (rcp) {
+        cm.k128(e, 0x7fff_ffff_7fff_ffff, 0x7fff_ffff_7fff_ffff);
+        e.vop(S.v128_and);
+    }
+    cm.k128(e, 0x0080_0000_0080_0000, 0x0080_0000_0080_0000);
+    e.vop(S.i32x4_sub);
+    if (rcp)
+        cm.k128(e, 0x7e00_0000_7e00_0000, 0x7e00_0000_7e00_0000)
+    else
+        cm.k128(e, 0x7f00_0000_7f00_0000, 0x7f00_0000_7f00_0000);
+    e.vop(V.i32x4_lt_u);
+    e.vop(V.i32x4_all_true);
+}
+
+fn emitApproxLane(e: *Emit, v_loc: u32, rcp: bool) void {
+    e.op(V.f32_const);
+    e.ops(&std.mem.toBytes(@as(f32, 1.0)));
+    e.vop(V.f32x4_splat);
+    e.get(v_loc);
+    if (!rcp) e.vop(V.f32x4_sqrt);
+    e.vop(V.f32x4_div);
+}
+
+/// Fast path for packed RCPPS / RSQRTPS (128- and 256-bit).
+fn emitApproxPacked(e: *Emit, o: Op, at: At, f: oh.F, address: Op) void {
+    const rcp = (f.imm & 1) != 0;
+    const is_256 = f.l == 1;
+    const src = loadSrcVec(e, o, at, f, address, if (is_256) 32 else 16);
+    approxLaneOk(e, src.lo, rcp);
+    if (is_256) {
+        approxLaneOk(e, src.hi, rcp);
+        e.op(W.i32_and);
+    }
+    e.open(W.@"if", W.void_t);
+    emitApproxLane(e, src.lo, rcp);
+    e.set(cm.vloLoc(f.d));
+    if (is_256) {
+        emitApproxLane(e, src.hi, rcp);
+        e.set(cm.vhiLoc(f.d));
+    } else if (f.vex) {
+        cm.k128(e, 0, 0);
+        e.set(cm.vhiLoc(f.d));
+    }
+    e.op(W.@"else");
+    emitApproxFallback(e, o, at, f, src.off);
+    e.close();
+}
+
+/// Inline scalar RCPSS / VRCPSS / RSQRTSS / VRSQRTSS (normal values inline;
+/// denormal / zero / Inf / NaN / negative-rsqrt fall back to jitVecH).
+fn emitApproxScalar(e: *Emit, o: Op, at: At, f: oh.F, address: Op) void {
+    const rcp = (f.imm & 1) != 0;
+    const a_reg: u8 = if (f.vex) f.vvvv else f.d;
+    var mem_off: u64 = 0;
+    if (f.mem) {
+        mem_off = jit.mem.vecOperand(e, address, at, 4, 0);
+        if (e.mem32) e.op(W.i64_ext_u);
+        e.tee(cm.l_t);
+        e.addr();
+        e.mem(W.i32_load, 0, mem_off);
+    } else {
+        e.get(cm.vloLoc(f.rm));
+        e.vlane(S.i32x4_extract_lane, 0);
+    }
+    e.tee(cm.l_w); // raw u32 bits
+    e.k32(@bitCast(@as(u32, 0x7fff_ffff)));
+    e.op(W.i32_and);
+    e.k32(0x0080_0000);
+    e.op(W.i32_sub);
+    e.k32(0x7f00_0000);
+    e.op(V.i32_lt_u); // normal finite
+    if (!rcp) {
+        e.get(cm.l_w);
+        e.k32(@bitCast(@as(u32, 0x8000_0000)));
+        e.op(W.i32_and);
+        e.op(W.i32_eqz); // positive
+        e.op(W.i32_and);
+    }
+    e.open(W.@"if", W.void_t);
+    // 1.0f / v (or 1.0f / sqrt(v))
+    e.op(V.f32_const);
+    e.ops(&.{ 0x00, 0x00, 0x80, 0x3f }); // 1.0f
+    e.get(cm.l_w);
+    e.op(V.f32_reinterpret_i32);
+    if (!rcp) e.op(W.f32_sqrt);
+    e.op(V.f32_div);
+    e.op(V.i32_reinterpret_f32);
+    e.tee(cm.l_w + 1);
+    // Flush subnormal result to signed zero (matches simd_ops.approx)
+    e.k32(@bitCast(@as(u32, 0x7fff_ffff)));
+    e.op(W.i32_and);
+    e.k32(0x0080_0000);
+    e.op(V.i32_lt_u);
+    e.open(W.@"if", W.void_t);
+    e.get(cm.l_w);
+    e.k32(@bitCast(@as(u32, 0x8000_0000)));
+    e.op(W.i32_and);
+    e.set(cm.l_w + 1);
+    e.close();
+    e.get(cm.vloLoc(a_reg));
+    e.get(cm.l_w + 1);
+    e.vlane(S.i32x4_replace_lane, 0);
+    e.set(cm.vloLoc(f.d));
+    if (f.vex) {
+        cm.k128(e, 0, 0);
+        e.set(cm.vhiLoc(f.d));
+    }
+    e.op(W.@"else");
+    emitApproxFallback(e, o, at, f, mem_off);
+    e.close();
+}
+
 pub fn emit(e: *Emit, o: Op, at: At) void {
     const f = oh.F.of(o);
     var next = jit.branch.stripKey(at.pc) +% o.len;
     if (e.x.is_compat) next &= 0xffff_ffff;
     const address = ops.immediateMemAddress(o, next, e.x.is_compat);
     switch (f.k) {
+        .phaddsub => return emitPhaddSub(e, o, at, f, address),
+        .phminpos => return emitPhminpos(e, o, at, f, address),
+        .pcmpestrm, .pcmpestri, .pcmpistrm, .pcmpistri => if (emitPcmpStr(e, o, f, address, at)) return,
+        .aeskeygen => return emitAesKeygen(e, o, f, address, at),
+        .approx => {
+            if ((f.imm & 2) != 0) return emitApproxScalar(e, o, at, f, address);
+            return emitApproxPacked(e, o, at, f, address);
+        },
         .ldmxcsr => {
             jit.mem.loadScalar(e, address, at, 4);
             e.set(cm.l_t);
