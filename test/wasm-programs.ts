@@ -46,7 +46,7 @@ import { keepBytes, shimBytes, shimImports } from "../js/core/prog-worker.ts";
 import { WorkerPool } from "../js/core/wasi-exec.ts";
 import { attacks, num } from "./wasi/attacks.ts";
 import { browser, TRAP } from "./wasi/engines.ts";
-import { LEFT, STARTED } from "./wasi/guest.ts";
+import { grown, type GuestLeft, guestLeft, LEFT, STARTED } from "./wasi/guest.ts";
 import { named, preload, Threads, type Thread } from "./wasi/threads.ts";
 
 const worker = process.argv.includes("--worker"), cpus = Number(process.env.UNKERNEL_TEST_CPUS) || 1;
@@ -153,7 +153,7 @@ let others = 0;
 const workersLeft = (after: string) => settles(`no program and no thread but idle ones after ${after}`,
 	() => stats().running === 0 && stats().loaded === 0 && stats().workers === stats().idle && (!!browser || threads.size - others - wasi.stats.workers === stats().idle), () => [stats(), threads.size, others, wasi.stats.workers]);
 
-interface Left { fds: number; large: number; small: number; procs: number; memMiB: number }
+interface Left { fds: number; large: number; small: number; procs: number; memMiB: number; guest: GuestLeft }
 /**
  * The host's mappings above 256 KiB (memories, stacks), and below (code: about once in a run V8 begins another
  * region of it, of some 200). Not V8's heap pages of 256 KiB, of which it keeps some 2000 of ended threads for 8 s.
@@ -167,18 +167,23 @@ function mappings(): { large: number; small: number } {
 	return n;
 }
 async function left(): Promise<Left> {
-	const g = (await sh(LEFT)).stdout.split("\n").map(Number);
+	const guest = guestLeft((await sh(LEFT)).stdout);
 	for (let i = 0; i < 5; i++) {
 		await all.gc();
 		await sleep(100);
 	}
-	return { fds: readdirSync("/proc/self/fd").length, ...mappings(), procs: g[0]!, memMiB: Math.round(g[1]! / 1024) };
+	return { fds: readdirSync("/proc/self/fd").length, ...mappings(), procs: guest.procs, memMiB: Math.round(guest.freeKiB / 1024), guest };
 }
-/** V8 frees memories when it likes, unless it is told (--expose-gc). */
-function clean(after: string, a: Left, b: Left) {
-	const bad = b.fds > a.fds + 5 || b.procs > a.procs + 2 || b.memMiB < a.memMiB - 4 || ((globalThis as { gc?: unknown }).gc && (b.large > a.large + 150 || b.small > a.small + 300));
-	console.log(`     ${JSON.stringify(a)}, then ${JSON.stringify(b)}`);
-	report(`nothing is left after ${after}`, bad ? `${JSON.stringify(a)}, then ${JSON.stringify(b)}` : undefined);
+/**
+ * V8 frees memories when it likes, unless it is told (--expose-gc). After `programs`, if given, that each may have left
+ * a page (which 1100 of are 4 MiB) or an object of the kernel's.
+ */
+function clean(after: string, a: Left, b: Left, programs?: number) {
+	const most = grown(a.guest, b.guest), say = ({ guest: _, ...l }: Left) => JSON.stringify(l);
+	const what = `${say(a)}, then ${say(b)}, ${most.n} more of ${most.name}`;
+	const bad = (programs && most.n > programs / 4) || b.fds > a.fds + 5 || b.procs > a.procs + 2 || b.memMiB < a.memMiB - 4 || ((globalThis as { gc?: unknown }).gc && (b.large > a.large + 150 || b.small > a.small + 300));
+	console.log(`     ${what}`);
+	report(`nothing is left after ${after}`, bad ? what : undefined);
 }
 
 /** What the kernel sends the host is bounded: modules not compiled yet, and it takes more once they are freed, or do not go on. */
@@ -670,9 +675,9 @@ async function limited() {
 async function many() {
 	await sh("(S hello.wasm)"); // a first one of each
 	let before = await left();
-	await check("1000 programs, one after another", "i=0; while [ $i -lt 1000 ]; do (S hello.wasm) > /dev/null; [ $? = 41 ] || echo bad; i=$((i+1)); done", { stdout: "" });
+	await check("3000 programs, one after another", "i=0; while [ $i -lt 3000 ]; do (S hello.wasm) > /dev/null; [ $? = 41 ] || echo bad; i=$((i+1)); done", { stdout: "" });
 	await workersLeft("those");
-	clean("1000 programs", before, await left());
+	clean("3000 programs", before, await left(), 3000);
 	before = await left();
 	const kills = Array.from({ length: 200 }, (_, i) => {
 		const what = ["calls.wasm write 1000000000", "cat.wasm < /tmp/q", "calls.wasm copy 4000000 < /dev/zero", "calls.wasm stat 1000000000 /etc/hostname", "loop.wasm 1000000000000", "hello.wasm"][i % 6];

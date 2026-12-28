@@ -9,7 +9,7 @@
 //   UNKERNEL_TEST_KERNEL, UNKERNEL_TEST_DISTRO_DIR, ZIG: as wasm-programs.ts
 //
 // Exit 0 when every check passes: hostile pointers and random calls
-// (test/wasi/hostile.c); ROUNDS (default 1) times 2000 programs one after
+// (test/wasi/hostile.c); ROUNDS (default 1) times 3000 programs one after
 // another, 300 killed at a random moment and 60 at a time, and that nothing
 // is left of them afterwards, on the host (programs, file descriptors, address
 // space) and in the guest (memory, processes); memories grown to 4 GiB; the
@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attacks } from "./wasi/attacks.ts";
-import { LEFT, STARTED } from "./wasi/guest.ts";
+import { grown, type GuestLeft, guestLeft, LEFT, STARTED } from "./wasi/guest.ts";
 import { createKernel, nodeFs, serveWasiPrograms, type KernelInstance, type Pty } from "../js/node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -95,32 +95,34 @@ async function check(name: string, cmd: string, want: string | RegExp, workers =
 	}
 }
 
-interface Left { loaded: number; running: number; fds: number; mappings: number; virtualGiB: number; procs: number; memMiB: number }
+interface Left { loaded: number; running: number; fds: number; mappings: number; virtualGiB: number; procs: number; memMiB: number; guest: GuestLeft }
 async function left(): Promise<Left> {
 	for (let i = 0; i < 5; i++) {
 		(globalThis as { gc?: () => void }).gc?.();
 		await sleep(100);
 	}
-	const g = (await sh(LEFT)).stdout.split("\n").map(Number);
+	const guest = guestLeft((await sh(LEFT)).stdout);
 	if (worker) await sleep(1100); // its stats come once a second
 	const { loaded, running, workers } = vm.stats().wasmPrograms!;
 	return {
 		loaded, running, fds: readdirSync("/proc/self/fd").length - 4 * (workers + wasi.stats.workers), // 4 are a thread's own
 		mappings: readFileSync("/proc/self/maps", "utf8").split("\n").length,
-		virtualGiB: Math.round(Number(/^VmSize:\s+(\d+)/m.exec(readFileSync("/proc/self/status", "utf8"))![1]) / 2 ** 20), procs: g[0]!, memMiB: Math.round(g[1]! / 1024),
+		virtualGiB: Math.round(Number(/^VmSize:\s+(\d+)/m.exec(readFileSync("/proc/self/status", "utf8"))![1]) / 2 ** 20), procs: guest.procs, memMiB: Math.round(guest.freeKiB / 1024), guest,
 	};
 }
 /**
  * Nothing is left of the programs since `before`. Without --expose-gc V8 frees memories when it likes: not checked.
  * gc() reaches this thread only. A program's memory belongs to its worker, whose V8 frees it when it likes while the
  * worker is kept, so there is a ceiling only, which many rounds must stay below: what 200 programs reserve.
+ * After `programs`, if given, that each may have left a page (which 2100 of are 8 MiB) or an object of the kernel's.
  */
-function clean(what: string, before: Left, after: Left) {
+function clean(what: string, before: Left, after: Left, programs?: number) {
+	const most = grown(before.guest, after.guest), say = ({ guest: _, ...l }: Left) => JSON.stringify(l);
 	const gc = !!(globalThis as { gc?: unknown }).gc;
-	const bad = after.loaded || after.running || after.fds > before.fds + 3 || after.procs > before.procs + 3 ||
+	const bad = (programs && most.n > programs / 4) || after.loaded || after.running || after.fds > before.fds + 3 || after.procs > before.procs + 3 ||
 		after.memMiB < before.memMiB - 8 || (gc && after.virtualGiB > 2500);
-	report(`nothing is left after ${what}`, bad && `${JSON.stringify(before)}, then ${JSON.stringify(after)}`);
-	if (!bad) console.log(`     ${JSON.stringify(after)}`);
+	report(`nothing is left after ${what}`, bad && `${say(before)}, then ${say(after)}, ${most.n} more of ${most.name}`);
+	if (!bad) console.log(`     ${say(after)}, ${most.n} more of ${most.name}`);
 }
 
 try {
@@ -133,9 +135,9 @@ try {
 	for (let round = 0; round < rounds; round++) {
 		let before = await left();
 		const t = performance.now();
-		await check("2000 programs, one after another", "i=0; while [ $i -lt 2000 ]; do $W/hello.wasm > /dev/null; [ $? = 41 ] || echo bad; i=$((i+1)); done", "");
-		console.log(`     ${((performance.now() - t) / 2000).toFixed(2)} ms each`);
-		clean("2000 programs", before, await left());
+		await check("3000 programs, one after another", "i=0; while [ $i -lt 3000 ]; do $W/hello.wasm > /dev/null; [ $? = 41 ] || echo bad; i=$((i+1)); done", "");
+		console.log(`     ${((performance.now() - t) / 3000).toFixed(2)} ms each`);
+		clean("3000 programs", before, await left(), 3000);
 
 		// Killed while they compute, wait in a pipe, sleep, open and write files, load; whichever it is after 0 to 30 ms.
 		before = await left();

@@ -23,7 +23,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { loadavg, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LEFT, STARTED } from "./wasi/guest.ts";
+import { grown, guestLeft, LEFT, STARTED } from "./wasi/guest.ts";
 import { preload, Threads } from "./wasi/threads.ts";
 
 const worker = process.argv.includes("--worker"), cpus = Number(process.env.UNKERNEL_TEST_CPUS) || 4;
@@ -69,8 +69,7 @@ async function sh(cmd: string, seconds = 60): Promise<string> {
 }
 const threads = () => [...all.live].filter((t) => t.threadName === "unkernel-wasi").length;
 async function left() {
-	const [procs, kib] = (await sh(LEFT)).split("\n").map(Number);
-	return { procs: procs!, memMiB: Math.round(kib! / 1024) };
+	return guestLeft(await sh(LEFT));
 }
 
 /** What the programs do; $A: arguments of 960 KB, for a window of 2 MiB, which is copied for longer. */
@@ -111,8 +110,9 @@ wait $l; echo > /tmp/stop; wait $c; rm -f /tmp/stop /tmp/r/*; echo done`);
 	for (const t = performance.now(); (s().running || s().loaded || threads() > s().idle) && performance.now() - t < 5000;) await sleep(50);
 	report("no program is left on the host, and no thread but idle ones", s().running || s().loaded || threads() !== s().idle ? `${JSON.stringify(s())}, ${threads()} threads` : undefined);
 	const after = await left();
-	console.log(`     ${JSON.stringify(before)}, then ${JSON.stringify(after)}`);
-	report("nothing is left of them in the guest", after.procs > before.procs + 3 || after.memMiB < before.memMiB - 3 ? "see above" : undefined);
+	const less = Math.round((before.freeKiB - after.freeKiB) / 1024), most = grown(before, after), what = `${after.procs - before.procs} more processes, ${less} MiB less free, ${most.n} more of ${most.name}`;
+	console.log(`     ${what}`);
+	report("nothing is left of them in the guest", after.procs > before.procs + 3 || less > 3 || most.n > kills / 4 ? what : undefined);
 	report("a program runs then", /argv\[1\]=x/.test(await sh("(S hello.wasm x)")) ? undefined : "no");
 	const log = await sh("dmesg | grep -iE 'WARNING|BUG|bad page|pagealloc|corrupt|list_(add|del)|ODEBUG|Oops|stall.* on CPU|hung|lost the program'");
 	report("the guest's log has no warning", log);

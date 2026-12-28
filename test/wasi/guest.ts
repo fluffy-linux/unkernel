@@ -56,8 +56,19 @@ export const STARTED = `
 	}
 `;
 
+/** What the guest has: processes, free memory (KiB), and the objects of each size that the kernel allocated. */
+export interface GuestLeft { procs: number; freeKiB: number; objects: Map<string, number> }
 /**
- * The guest's processes, without the kernel's workers, which come and go; and its free memory (KiB), with the pages on
- * the CPUs' own lists, which hold up to 150 MiB for a while and which MemAvailable leaves out.
+ * The guest's processes, without the kernel's workers, which come and go; its free memory, with the pages on
+ * the CPUs' own lists, which hold up to 150 MiB for a while and which MemAvailable leaves out; and its slabs.
  */
-export const LEFT = "echo 3 > /proc/sys/vm/drop_caches; sleep 0.5; cat /proc/[0-9]*/comm 2> /dev/null | grep -vc '^kworker/'; cat /proc/meminfo /proc/zoneinfo | awk '/^MemFree/ { n += $2 } / count:/ { n += $2 * 4 } END { print n }'";
+export const LEFT = "echo 3 > /proc/sys/vm/drop_caches; sleep 0.5; cat /proc/[0-9]*/comm 2> /dev/null | grep -vc '^kworker/'; cat /proc/meminfo /proc/zoneinfo | awk '/^MemFree/ { n += $2 } / count:/ { n += $2 * 4 } END { print n }'; awk '/^kmalloc-/ { print $1, $2 }' /proc/slabinfo";
+export function guestLeft(stdout: string): GuestLeft {
+	const [procs, free, ...slabs] = stdout.trim().split("\n");
+	if (!slabs.length) throw new Error(`no /proc/slabinfo: ${stdout}`);
+	return { procs: Number(procs), freeKiB: Number(free), objects: new Map(slabs.map((l) => l.split(" ")).map(([name, n]) => [name!, Number(n)])) };
+}
+/** Of the size that grew most: how many objects, and which. After N programs that each left one: N. */
+export function grown(a: GuestLeft, b: GuestLeft): { n: number; name: string } {
+	return [...b.objects].map(([name, n]) => ({ name, n: n - (a.objects.get(name) ?? 0) })).reduce((x, y) => (y.n > x.n ? y : x));
+}
