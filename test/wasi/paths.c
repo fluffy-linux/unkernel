@@ -4,7 +4,9 @@
 // neither, which changes all the time: what a program that the kernel serves
 // guesses (prog-shim.wat, $guess) is often wrong.
 //   paths.wasm N SEED   N calls, one line each: the call and its result. The
-//                       names are pq0 to pq5, pq0/a, ..., so in "/" only those
+//                       names are pq0 to pq3, pqab, pqcd, pqef and pqgh, pq0/a, ...,
+//                       so in "/" only those. The last four have one hash,
+//                       so what one of them was is what is guessed of another
 // Run twice from the same state, over kwwasi's connection and without it, the
 // output and what is left are the same (test/wasm-programs.ts).
 #include <errno.h>
@@ -30,7 +32,10 @@ static const char *name(char *b)
 {
 	static const char *const tails[] = { "", "", "", "/", "/a", "/a", "/b", "/a/b", "//a/", "/.." };
 
-	sprintf(b, "%spq%u%s", pick(8) ? "" : "./", pick(6), tails[pick(10)]);
+	static const char *const names[] = { "0", "1", "2", "3", "ab", "cd", "ef", "gh" };
+	const char *dir = pick(8) ? "" : "./", *first = names[pick(8)];
+
+	sprintf(b, "%spq%s%s", dir, first, tails[pick(10)]);
 	return b;
 }
 
