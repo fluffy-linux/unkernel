@@ -791,6 +791,28 @@ test("the path gate with a hung backend: waiting requests answer ETIMEDOUT and n
 	await assert.rejects(c.walk(0, ["g"]), errno(2));
 });
 
+test("a size that no file here can have is EFBIG, and the file stays as it was (MemoryFs, nodeFs)", async (t) => {
+	const dir = mkdtempSync(joinPath(tmpdir(), "kw9p-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const mem = new MemoryFs();
+	mem.writeFile("/f", "data");
+	writeFileSync(joinPath(dir, "f"), "data");
+	for (const fs of [mem, nodeFs(dir)]) {
+		const { mount } = setup();
+		const { c } = await mount(fs);
+		const size = (fid: number, n: number) => c.rpc(T.setattr, new Enc().u32(fid).u32(8).u32(0).u32(0).u32(0).u64(n).u64(0).u64(0).u64(0).u64(0));
+		const { fid } = await c.walk(0, ["f"]), open = await c.open("f", O_RDWR);
+		for (const f of [fid, open]) {
+			await assert.rejects(size(f, 2 ** 63 - 1024), errno(27));
+			await assert.rejects(size(f, 2 ** 53), errno(27));
+		}
+		if (fs === mem) await assert.rejects(size(fid, 2 ** 52), errno(27), "an array that long cannot be made");
+		assert.equal(dec.decode(await c.read(open, 0, 9)), "data");
+		await size(fid, 2);
+		assert.equal(dec.decode(await c.read(open, 0, 9)), "da");
+	}
+});
+
 test("create, mkdir, symlink, readlink, readdir in pieces, unlinkat, rmdir, rename over, truncate on open; changes reported; Tlcreate without O_EXCL opens what exists", async () => {
 	const { mount } = setup();
 	const fs = new MemoryFs();

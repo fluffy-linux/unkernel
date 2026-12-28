@@ -541,8 +541,9 @@ async function threadChecks() {
 	await check("threads: eight computing and doing file I/O at once, positive unique tids", "cd / && /root/work/threads.wasm files 8 && echo \"files left: $(ls /tmp/w | grep -c thr-)\"",
 		{ stdout: /^(thread \d: sum \d+\n){8}tids positive and unique\nfiles left: 0\n$/, code: 0 });
 	await threadCpuChecks();
-	// A thread that ended before its thread-spawn returned would leave Zig's join() waiting forever.
 	await check("threads: 500 that return at once, each joined", "timeout -s KILL 60 /root/work/threads.wasm short 500", { stdout: "500 short threads joined\n", code: 0 });
+	// This host's, not wasi-threads': a thread starts late enough for Zig's std, whose join() waits forever for one that ended before its spawn() had returned (threads.zig).
+	await check("... without the program's care for zig's race", "timeout -s KILL 60 /root/work/threads.wasm bare 200", { stdout: "200 short threads joined\n", code: 0 });
 	await check("threads: one blocked reading stdin while four do file calls", "cd / && (sleep 2; echo late) | /root/work/threads.wasm stdin 4",
 		{ stdout: "4 threads did their file calls; the stdin reader still waited\nstdin: late\n", code: 0 });
 	await check("threads: proc_exit in a thread ends the program", "/root/work/threads.wasm exit", { stdout: "", code: 7 });
@@ -932,6 +933,11 @@ async function posixFsChecks() {
 	const child = "/root/work/posix-fs-child.wasm";
 	await check("posix-fs: a child gets neither pf_open's descriptor nor a lock, but an open file's lock with its descriptor", `timeout -s KILL 30 ${child} child ${fs}`, { stdout: "child ok\n", code: 0 });
 	await check("posix-fs: exec ends the locks, but not one through stdin", `${child} exec ${fs}; ${child} exec0 ${fs}`, { stdout: "locked\nResource temporarily unavailable\n", code: 0 });
+	// FAT's files end at 4 GiB less a byte, tmpfs's and the overlay root's with it at no length that there is. 153: SIGXFSZ.
+	await check("posix-fs: a file made longer than the size limit or its file system has: EFBIG, and SIGXFSZ for the first",
+		`mkdir -p ${d}/fat /root/lim && truncate -s 1M ${d}/img && mkdosfs ${d}/img > /dev/null && mount -t vfat -o loop ${d}/img ${d}/fat
+		for a in "${d} 9223372036854775807" "/root/lim 9223372036854775807" "${d}/fat 4294967295"; do timeout -s KILL 30 ${child} limit $a 2>/dev/null; echo $?; done; umount ${d}/fat; rm -r ${d} /root/lim`,
+		{ stdout: "limit ok\n153\n".repeat(3), code: 0 });
 	await signalled("posix-fs: a signal ends a wait for a record lock with EINTR, the holder's end the next", child, "wait");
 }
 
@@ -1061,6 +1067,8 @@ async function hasChecks() {
 	await check("... of the Linux module: exit 126", "/root/work/no-linux.wasm", { stdout: "", stderr: /: imports unkernel_linux_v0\.no_such_function; only /, code: 126 });
 	await check("... of a module that nobody provides: exit 126", "/root/work/no-module.wasm", { stdout: "", stderr: /: imports other_proc_v0\.no_such_function; only /, code: 126 });
 	await check("... of one that has a portable module's name but for the version: exit 126", "/root/work/no-version.wasm", { stdout: "", stderr: /: imports posix_proc\.no_such_function; only /, code: 126 });
+	// Only where threads can be had: threadChecks().
+	await check("`has` of wasi-threads' module, and of one that nobody provides", "/root/work/has.wasm wasi && /root/work/has.wasm test_host", { stdout: `${messages ? "0 0, 0 0, 0 0" : "0 1, 0 1, 0 1"}\n0 0, 0 0, 0 0\n`, code: 0 });
 	const logged9 = hostLogged.length;
 	// It is a program without a module for the rest: "/" takes 3, whatever was there.
 	await check("... of a portable module that this host does not have: ENOSYS, and no more", "/root/work/no-posix.wasm 3< /etc/hostname", { stdout: "52, 3 is /\n", stderr: /^$/, code: 0 });
@@ -1078,12 +1086,13 @@ async function importChecks() {
 	await reserve({ imports: { test_host: url("host.mjs") } });
 	await check("... with the embedder's module (imports)", "/root/work/extra.wasm && /root/work/extra.wasm",
 		{ stdout: "add 42, name /root/work/extra.wasm tid 0\n".repeat(2), code: 0 });
+	await check("... which `has` knows then", "/root/work/has.wasm test_host", { stdout: "0 1, 0 1, 0 1\n", code: 0 });
 	await reserve({ imports: { test_host: url("partial.mjs") } });
 	await check("... one without a function that the program imports", "/root/work/extra.wasm", { stdout: "", stderr: /imports test_host\.name, which the host's import module does not have/, code: 126 });
 	await reserve({ imports: { test_host: url("missing.mjs") } });
 	await check("... one that does not load", "/root/work/extra.wasm", { stdout: "", stderr: /missing\.mjs/, code: 126 });
 	await reserve({ imports: { posix_none_v9: url("none9.mjs") } });
-	await check("... one with a portable module's name, which `has` knows then", "/root/work/no-posix.wasm && /root/work/has.wasm posix_none_v9", { stdout: "7, 3 is /\n0 1\n", code: 0 });
+	await check("... one with a portable module's name, which `has` knows then", "/root/work/no-posix.wasm && /root/work/has.wasm posix_none_v9", { stdout: "7, 3 is /\n0 1, 0 1, 0 1\n", code: 0 });
 	await reserve();
 	assert.throws(() => serve(vm, { imports: { wasi_snapshot_preview1: url("host.mjs") } }), /the host's own/);
 	for (const m of ["posix_proc_v0", "posix_fs_v0"]) assert.throws(() => serve(vm, { imports: { [m]: url("host.mjs") } }), /the host's own/);

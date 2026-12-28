@@ -102,7 +102,15 @@
  *   pp_exec()), "setrlimit.self" (every limit acts on this program too,
  *   pp_setrlimit()) and "sigaction.fault" (the signals of a fault, as SIGSEGV, can
  *   be caught or ignored, pp_sigaction()). unkernel has the first only.
- * - a module's import name, as "posix_tty_v0": the host has that module (above).
+ * - an import module's name, as "posix_tty_v0" or "wasi_snapshot_preview1":
+ *   the host gives a program functions of that module. This goes for every
+ *   module that it has, this one, WASI's and any other of its own alike, but not
+ *   for one whose functions would all be ENOSYS (above). "wasi", whose
+ *   thread-spawn is wasi-threads', is 1 only where the host can start threads.
+ *   unkernel: so are "wasi_unstable", "unkernel_linux_v0" and what its embedder
+ *   adds (serveWasiPrograms()'s `imports`) 1, and "env", which has a memory and no
+ *   function, is 0; "wasi" is 0 where requests are messages (no
+ *   SharedArrayBuffer).
  * 0 also for a name that the host has never heard of, so it may be one of a
  * later header. 1 is not a promise that a call succeeds. The answers do not
  * change while the program runs. Fields of result structs are not asked for
@@ -455,12 +463,21 @@ PP_IMPORT("getrusage") int32_t pp_getrusage(uint32_t who, struct pp_rusage *, ui
  * 1024 a child that is a wasm program may not start (exit status 126). An exec that
  * failed late, for what is in the file, may leave this program itself held to
  * the hard limits.
+ *
+ * PP_RLIMIT_FSIZE holds for each call that writes or that makes a file longer:
+ * WASI's (fd_write, fd_pwrite, fd_filestat_set_size, fd_allocate) and
+ * posix_fs_v0's pf_truncate(). A write that starts below the limit ends there,
+ * and is short; one that starts at it or above is refused, also inside of a
+ * file that is longer already. A new length above the limit is refused if the
+ * file is shorter than that; a longer file may be cut to it. What is refused is
+ * EFBIG and changes nothing, and SIGXFSZ comes (PP_SI_OTHER), which ends a
+ * program that neither ignores nor catches it.
  */
 enum {
 	PP_RLIMIT_CORE = 0,   /* bytes of a core dump */
 	PP_RLIMIT_CPU = 1,    /* seconds of CPU time, then SIGXCPU */
 	PP_RLIMIT_DATA = 2,   /* bytes of data */
-	PP_RLIMIT_FSIZE = 3,  /* bytes of a file that is written, then SIGXFSZ, and EFBIG if that is ignored or caught */
+	PP_RLIMIT_FSIZE = 3,  /* bytes of a file that is written or made longer, then SIGXFSZ, and EFBIG if that is ignored or caught */
 	PP_RLIMIT_NOFILE = 4, /* the highest descriptor, plus 1 */
 	PP_RLIMIT_STACK = 5,  /* bytes of the first thread's stack */
 	PP_RLIMIT_AS = 6,     /* bytes of memory in all */

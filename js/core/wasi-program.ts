@@ -1203,14 +1203,21 @@ class Program {
 		return this.#preopens.get(fd) ?? (fd >= 3 && fd < this.#preopen ? new TextEncoder().encode(`fd:${fd}`) : undefined);
 	}
 
-	/** `has` of a HOST_NAMES module: (const char *name, u32 *has: 1 or 0). A module's own name asks for that module. */
+	/**
+	 * Does this host serve functions of that import module to a program (`has` of a module's name)? What imports() gives,
+	 * so not WASI_MEMORY's module, which has none; thread-spawn needs the shared path (wasi-exec.ts refuses it on the other).
+	 */
+	#serves(module: string): boolean {
+		return WASI_MODULES.includes(module) || HOST_FUNCTIONS.has(module) || this.#embedded.includes(module) || (module === WASI_THREAD_SPAWN.module && !!this.#ch);
+	}
+
+	/** `has` of a HOST_NAMES module: (const char *name, u32 *has: 1 or 0). */
 	#has(module: string) {
 		return (ptr: number, out: number): number => {
 			const s = this.#cstr(ptr >>>= 0, NAME_ASKED);
 			if ((!s && !this.#inside(ptr, NAME_ASKED)) || !this.#inside(out >>>= 0, 4)) return E.FAULT;
 			const name = s ? new TextDecoder().decode(s.subarray(0, -1)) : "";
-			this.#dv.setUint32(out, HOST_FUNCTIONS.get(module)!.includes(name) || HOST_NAMES.get(module)!.has(name) ||
-				HOST_FUNCTIONS.has(name) || this.#embedded.includes(name) ? 1 : 0, true);
+			this.#dv.setUint32(out, HOST_FUNCTIONS.get(module)!.includes(name) || HOST_NAMES.get(module)!.has(name) || this.#serves(name) ? 1 : 0, true);
 			return E.SUCCESS;
 		};
 	}

@@ -1224,7 +1224,8 @@ parts that are easy to get wrong.
   SharedArrayBuffer, so the shared path: on the message path such a module
   (or any with a shared memory) exits 126 at its start. zig 0.16's
   wasi-libc has only a thread stub (no C pthreads); `test/wasi/threads.zig`
-  uses std.Thread, with the no_panic handler (the default one does not
+  uses std.Thread, whose threads it holds back until `spawn()` returned (but in
+  `bare`, which tests the delay above), with the no_panic handler (the default one does not
   build for threaded wasm32-wasi) and a page-aligned allocator buffer
   (std.Thread aligns relative to its allocation's start).
 - Stacks: a program's calls nest on its worker's stack. Node's default for a
@@ -1247,7 +1248,9 @@ parts that are easy to get wrong.
     kind (`absentModule()`, `posix_NAME_vN`), unless the embedder's `imports` has
     it; alone, such a module sends no EXTEND, so the program's paths and "/" are
     as without a module: the host cannot know what the module says of them.
-    `has` takes a module's name too. An import that is no function, one of any
+    `has` takes a module's name too (`#serves()`): 1 for each that a program can
+    have functions of here, WASI's, the Linux module and the embedder's
+    included, and `wasi` (thread-spawn) on the shared path only. An import that is no function, one of any
     other module, or a function that the Linux module lacks, exits 126;
     one that WASI lacks is ENOSYS too, logged at the start. `has` answers from
     `HOST_FUNCTIONS` and `HOST_NAMES`: every constant of the module's header,

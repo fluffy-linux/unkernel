@@ -135,7 +135,15 @@
  *   but with PF_LOCK_OFD), "lock.woken" (one that waits has the lock as soon as it is free) and
  *   "open.interrupted" (a caught signal ends pf_open()'s wait for a FIFO's
  *   other end). unkernel has the first only.
- * - a module's import name, as "posix_proc_v0": the host has that module (above).
+ * - an import module's name, as "posix_proc_v0" or "wasi_snapshot_preview1":
+ *   the host gives a program functions of that module. This goes for every
+ *   module that it has, this one, WASI's and any other of its own alike, but not
+ *   for one whose functions would all be ENOSYS (above). "wasi", whose
+ *   thread-spawn is wasi-threads', is 1 only where the host can start threads.
+ *   unkernel: so are "wasi_unstable", "unkernel_linux_v0" and what its embedder
+ *   adds (serveWasiPrograms()'s `imports`) 1, and "env", which has a memory and no
+ *   function, is 0; "wasi" is 0 where requests are messages (no
+ *   SharedArrayBuffer).
  * 0 also for a name that the host has never heard of. 1 is not a promise that
  * a call succeeds. The answers do not change while the program runs.
  *
@@ -237,6 +245,15 @@ PF_IMPORT("futimens") int32_t pf_futimens(int32_t fd, int64_t atim, int64_t mtim
  * Makes the file `size` bytes long, as truncate(): what is beyond that is
  * gone, what is new is 0. EINVAL for less than 0, or what is no regular file;
  * EISDIR. No descriptor of it is opened and closed, so record locks stay.
+ * EFBIG, and the file is as it was, for a `size` that makes it longer than
+ * - the process's file size limit (posix_proc_v0's PP_RLIMIT_FSIZE, or an
+ *   inherited one): then SIGXFSZ comes too, as for a write;
+ * - its file system can have a file: then no signal comes. (POSIX has EINVAL
+ *   for this as well; here it is EFBIG only.) What is not beyond that is done,
+ *   however large: what is new need not take any space. unkernel: the most is the file
+ *   system's own, on tmpfs INT64_MAX.
+ * Both hold for preview 1's fd_filestat_set_size (ftruncate()) and fd_allocate
+ * (which a file system may lack: ENOTSUP) as well.
  */
 PF_IMPORT("truncate") int32_t pf_truncate(int32_t dirfd, const char *path, int64_t size);
 

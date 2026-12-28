@@ -84,7 +84,15 @@
  *   posix_fs_v0's PF_NOCTTY, becomes the controlling one of a program that leads
  *   its session and has none; so does one that pp_spawn()'s PP_OPEN opens with
  *   PP_SPAWN_SETSID and without PP_NOCTTY). unkernel has it.
- * - a module's import name, as "posix_proc_v0": the host has that module (above).
+ * - an import module's name, as "posix_proc_v0" or "wasi_snapshot_preview1":
+ *   the host gives a program functions of that module. This goes for every
+ *   module that it has, this one, WASI's and any other of its own alike, but not
+ *   for one whose functions would all be ENOSYS (above). "wasi", whose
+ *   thread-spawn is wasi-threads', is 1 only where the host can start threads.
+ *   unkernel: so are "wasi_unstable", "unkernel_linux_v0" and what its embedder
+ *   adds (serveWasiPrograms()'s `imports`) 1, and "env", which has a memory and no
+ *   function, is 0; "wasi" is 0 where requests are messages (no
+ *   SharedArrayBuffer).
  * 0 also for a name that the host has never heard of. 1 is not a promise that
  * a call succeeds, or that every terminal has the flag. The answers do not
  * change while the program runs.
