@@ -35,9 +35,9 @@
  * but the kernel itself does its system calls, in this process's name
  * (js/core/prog.ts, and the kernel's kwprog.c). All of the above and below
  * about descriptors, sockets, paths and arguments holds, and nothing about
- * connections. What cannot run like that (threads, the Linux module and any
- * other import that is not WASI's, no device, no memory, too many programs at
- * once) runs over the connection after all, without a word. KWWASI_RUN in the
+ * connections. What cannot run like that (threads, the process and
+ * Linux modules and any other import that is not WASI's, no device, no memory,
+ * too many programs at once) runs over the connection after all, without a word. KWWASI_RUN in the
  * environment: "direct" (as unset or empty), "direct-only" makes that an error
  * (126), "vsock" is the connection always; anything else is an error (126).
  *
@@ -91,12 +91,23 @@
  * thread-local, so a program without threads pays nothing for them: no
  * locks and no other system calls.
  *
- * The Linux module: preview 1 cannot spawn, signal or make a socket, and
- * tells neither the cwd nor a pid. A program that imports
- * unkernel_linux_v0 (its C declarations: test/wasi/unkernel-linux.h) can:
- * the host sends LINUX, and then takes system calls (R_SYSCALL), new
- * processes (R_SPAWN_PROC) and signals (R_SIGACTION, R_SIGTAKE, R_SIGFD) for it.
- * None of this is there for a program that does not import it.
+ * The process module and the Linux module: preview 1 cannot spawn, signal or
+ * make a socket, and tells neither the cwd nor a pid. A program can import
+ * two modules for that, either or both:
+ *
+ *   posix_proc_v0 (test/wasi/posix-proc.h): processes, signals, pipes, dup
+ *   and who the program is, with WASI's errnos and results through pointers.
+ *   Nothing in it is Linux's: the host (wasi-program.ts) makes it from the
+ *   requests here, and turns errnos and wait statuses into its own.
+ *   unkernel_linux_v0 (test/wasi/unkernel-linux.h): this kernel's system
+ *   calls, with arm64's numbers and structs and negative errnos.
+ *
+ * For a program that imports any of the two the host sends EXTEND, and then
+ * takes R_SYSCALL, R_HAS_SYSCALL, R_SPAWN_PROC, R_SIGACTION, R_SIGTAKE and
+ * R_SIGFD for it: one mode here, one set of descriptors and one state of
+ * signals. None of this is there for a program that imports neither. One
+ * with the Linux module alone cannot catch a signal, so none of what is
+ * said of those below happens to it.
  *
  * - System calls run here, in this process, which is not the program's
  *   alone: it has threads, connections to the host, a heap. So there is a
@@ -116,7 +127,8 @@
  *   buffer of that size, which the call gets as Linux's would (EFAULT, or
  *   no output where NULL is optional). A buffer may be larger than
  *   the call needs, not smaller (EFAULT), nor may an address be given as a
- *   number (EFAULT). A struct with pointers in it cannot be expressed (so
+ *   number (EFAULT). A program asks whether a call is on the list with
+ *   R_HAS_SYSCALL. A struct with pointers in it cannot be expressed (so
  *   no readv, sendmmsg or recvmmsg); ppoll's array has none. Nor can a
  *   socket option through which the kernel would write past the buffer, or
  *   use it after the call (SO_ZEROCOPY): ENOPROTOOPT. Buffers are at most
@@ -139,10 +151,12 @@
  *   process's, number for number, so a socket from R_SYSCALL works with
  *   fd_read, fd_write and poll_oneoff, and a WASI one in a system call. This
  *   process's own (own[]) are EBADF there, for WASI's calls (with or without
- *   this module), and as a child's. Descriptors that WASI makes are close-on-exec.
+ *   these modules), and as a child's. Descriptors that WASI makes are close-on-exec,
+ *   and so are the process module's, but one put at 0, 1 or 2.
  * - Paths: descriptor 3 is "/", every path on it is from "/", and KWWASI_CWD
- *   does not apply: no guess, as START told the program its cwd, against
- *   which it makes a relative path absolute (wasi-libc: chdir(cwd) first).
+ *   does not apply: no guess, as the program can learn its cwd (START told
+ *   the process module's start_cwd, and there is getcwd()), against which it
+ *   makes a relative path absolute (wasi-libc: chdir(cwd) first).
  *   As a WASI call's directory or a system call's, AT_FDCWD (-100) is this
  *   process's cwd, which chdir() changes, and which a child starts in.
  * - A call that blocks (accept4, connect, recvfrom, sendto, recvmsg, sendmsg,
@@ -194,11 +208,11 @@
  *   and no call here is made by the host. What a guest process can reach on
  *   the host (its vsock ports, its network), this one can.
  *
- * Protocol (version 4): frames both ways, u32 op, u32 payload length, then
+ * Protocol (version 5): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (4), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (5), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
  *                             just before START is sent), u32 pid, ppid,
@@ -224,8 +238,9 @@
  *                             program's token (TOKEN bytes)
  *                  3 EXIT     u32 status, then a message for stderr
  *                             (may be empty); the guest exits with status
- *                  8 LINUX    (empty) the program imports the Linux module
- *                             (above); before its first request
+ *                  8 EXTEND   (empty) the program imports the process module
+ *                             or the Linux module (above); before its first
+ *                             request
  *                  16.. requests, one at a time, each answered by REPLY;
  *                             the ops and their layouts are the R_ values
  *                             below (wasi-program.ts has the same table)
@@ -304,9 +319,10 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
+#include "kwconnect.h"
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 4
+#define KWWASI_VERSION 5
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
@@ -335,7 +351,7 @@ enum {
 	OP_DATA = 5,
 	OP_END = 6,
 	OP_THREAD = 7,
-	OP_LINUX = 8,
+	OP_EXTEND = 8,
 	EV_SIGNAL = 9,
 	R_READ = 16,      /* u32 fd, u32 len -> bytes */
 	R_PREAD = 17,     /* u32 fd, u32 len, u64 off -> bytes */
@@ -366,12 +382,13 @@ enum {
 	R_SHUTDOWN = 42,  /* u32 fd, u32 WASI sdflags (1 read, 2 write) */
 	R_SPAWN = 43,     /* u32 start argument -> u32 tid (its THREAD came on a connection of its own) */
 	R_ALLOCATE = 44,  /* u32 fd, u64 offset, u64 len (posix_fallocate: fallocate mode 0) */
-	/* Only after OP_LINUX (the Linux module, linux_*() below), else ENOSYS. */
+	/* Only after OP_EXTEND (the process and the Linux module), else ENOSYS. */
 	R_SYSCALL = 45,   /* u32 nr, u32 n, n x (u32 kind, u32 len, u64 value; kind 0 with a len: a NULL buffer), the in and inout bytes -> i64 result, per out and inout u32 len, bytes */
 	R_SPAWN_PROC = 46, /* a process (not R_SPAWN's thread): do_spawn_proc() -> u32 pid */
 	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
 	R_SIGTAKE = 48,   /* u64 mask -> u64 the caught signals in it that were not taken (bit n-1: signal n), u64 those left */
 	R_SIGFD = 49,     /* -> u32 fd, readable while a caught signal is not taken */
+	R_HAS_SYSCALL = 50, /* u32 nr, u32 cmd (an ioctl's or fcntl's) -> nothing, or ENOSYS: R_SYSCALL does not do it */
 };
 
 /*
@@ -407,8 +424,8 @@ static int poll_fd(int fd)
 	return own_fd(fd) ? INT32_MAX : fd;
 }
 
-/* The program imports the Linux module (OP_LINUX). */
-static int linux_mode;
+/* The program imports the process module or the Linux module (OP_EXTEND). */
+static int extended;
 /* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
 static _Atomic int threaded, sig_on;
 /* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
@@ -619,7 +636,7 @@ static __thread int host_spoke;
 
 static void send_all(const void *p, size_t n);
 
-/* A signal the program catches, or a child's end (linux_enter()): note it, and wake whichever poll() waits. */
+/* A signal the program catches, or a child's end (extend()): note it, and wake whichever poll() waits. */
 static void on_signal(int sig)
 {
 	int e = errno;
@@ -697,7 +714,7 @@ static int64_t mono_ns(void)
  */
 static int wait_fds(struct pollfd *p, int n, int64_t ns)
 {
-	int sig = linux_mode && !thread_conn;
+	int sig = extended && !thread_conn;
 	int64_t end = ns > 0 ? mono_ns() + ns : 0;
 
 	p[n] = (struct pollfd){ .fd = sock, .events = POLLIN };
@@ -1162,10 +1179,9 @@ static int spawn_thread(uint32_t arg, int *tid);
 static int high(int fd, int at);
 
 /*
- * The Linux module (the top): R_SYSCALL's system calls, by arm64 number.
- * An argument is a number (KIND_IMM) or a buffer whose bytes cross the
- * connection (in, out, both), which becomes a pointer here; `struct sarg`
- * says for each call what each argument must be, so that no call reads or
+ * R_SYSCALL's system calls (the top), by arm64 number. An argument is a
+ * number (KIND_IMM) or a buffer whose bytes cross the connection (in, out,
+ * both), which becomes a pointer here; `struct sarg` says for each call what each argument must be, so that no call reads or
  * writes memory of this process beyond the program's own bytes.
  */
 enum { KIND_IMM, KIND_IN, KIND_OUT, KIND_INOUT };
@@ -1905,7 +1921,7 @@ static char *rcstr(struct req *r)
 }
 
 /* Who a spawned process is to be, for exec_as(): R_SPAWN_PROC's flags, and the ids they name. */
-enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_INHERIT_ENV = 8, SP_SETUID = 16, SP_SETGID = 32, SP_SETGROUPS = 64 };
+enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 16, SP_SETGROUPS = 32, SP_INHERIT_ENV = 64, SP_ALL = 127 };
 #define SP_IDS (SP_SETUID | SP_SETGID | SP_SETGROUPS)
 struct ids {
 	uint32_t flags, uid, gid, n;
@@ -1938,13 +1954,12 @@ static int exec_as(const char *path, char *const argv[], char *const envp[])
 
 /*
  * R_SPAWN_PROC: u32 flags (1: look the path up in $PATH, 2: a session of
- * its own, 4: set its process group, 8: this process's environment, 16, 32,
- * 64: set its uid, gid, supplementary groups), u32
- * pgroup, u64 signal mask, u64 signals set to their default, string path,
- * string cwd ("": this process's), u32 argc, strings, u32 envc, strings,
+ * its own, 4: set its process group, 8, 16, 32: set its uid, gid,
+ * supplementary groups, 64: this process's environment), u32 pgroup, u64
+ * signal mask, u64 signals set to their default, string path, string cwd ("": this process's), u32 argc, strings, u32 envc, strings,
  * u32 n, then n file actions in order, each u32 op, u32 fd, u32 arg, u32
  * mode, string path (1 dup2: `arg` onto fd, 2 close fd, 3 open path at fd
- * with the flags `arg`), and with any of the flags 16, 32 and 64 u32 uid,
+ * with the flags `arg`), and with any of the flags 8, 16 and 32 u32 uid,
  * u32 gid, u32 n, n x u32 group. The cwd comes first, so an action's path is
  * relative to it; the ids last (exec_as()). -> u32 pid; an exec that failed is the errno here, and
  * leaves no child.
@@ -1999,7 +2014,7 @@ static int do_spawn_proc(struct req *r, struct buf *out)
 		else
 			e = EINVAL;
 	}
-	if (flags & ~(15u | SP_IDS))
+	if (flags & ~SP_ALL)
 		e = EINVAL;
 	if (!e && !r->bad && (flags & SP_IDS)) {
 		ids.flags = flags;
@@ -2115,15 +2130,15 @@ static int do_sigfd(int *fd)
 	return e;
 }
 
-/* OP_LINUX: the program imports the Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
-static void linux_enter(void)
+/* OP_EXTEND: the program imports the process module or the Linux module. Its "/" is the root, with no guess at what a path meant (KWWASI_CWD). */
+static void extend(void)
 {
 	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
 	sigset_t chld;
 
 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
 	own[sig_ev] = 1;
-	linux_mode = 1;
+	extended = 1;
 	virt_fd = -1;
 	if (dup3(root_fd, 3, O_CLOEXEC) < 0)
 		die("dup3");
@@ -2149,7 +2164,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	char *owned[2] = { 0 };
 	int e = 0;
 
-	if (op >= R_SYSCALL && !linux_mode)
+	if (op >= R_SYSCALL && !extended)
 		return ENOSYS;
 	if (names_own(op, *r))
 		return EBADF;
@@ -2389,7 +2404,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		int from = ru32(r), to = ru32(r);
 
 		/* As R_OPENAT's: only standard descriptors are for a spawned child. */
-		if (from == to ? fcntl(from, F_GETFD) < 0 : dup3(from, to, linux_mode && to > 2 ? O_CLOEXEC : 0) < 0) {
+		if (from == to ? fcntl(from, F_GETFD) < 0 : dup3(from, to, extended && to > 2 ? O_CLOEXEC : 0) < 0) {
 			e = errno;
 		} else if (from != to) {
 			forget_kind(from);
@@ -2499,7 +2514,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 
 		if (r->bad)
 			return EINVAL;
-		threaded = linux_mode;
+		threaded = extended;
 		e = spawn_thread(arg, &tid);
 		if (!e)
 			bu32(out, tid);
@@ -2508,6 +2523,12 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	case R_SYSCALL:
 		e = do_syscall(r, out);
 		break;
+	case R_HAS_SYSCALL: {
+		uint32_t nr = ru32(r), cmd = ru32(r);
+
+		e = r->bad ? EINVAL : rule_for(nr, cmd) ? 0 : ENOSYS;
+		break;
+	}
 	case R_SPAWN_PROC:
 		e = do_spawn_proc(r, out);
 		break;
@@ -2786,18 +2807,10 @@ static void tcp_listen(void)
 /* A connection to the host (vsock port KWWASI_PORT), at 512 or above (close-on-exec); -1 with errno. */
 static int connect_host(void)
 {
-	struct sockaddr_vm addr = { .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = KWWASI_PORT };
-	int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0), hi;
+	int s = kw_connect(VMADDR_CID_HOST, KWWASI_PORT), hi;
 
 	if (s < 0)
 		return -1;
-	if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-		int e = errno;
-
-		close(s);
-		errno = e;
-		return -1;
-	}
 	hi = fcntl(s, F_DUPFD_CLOEXEC, 512);
 	if (hi >= 0) {
 		close(s);
@@ -2847,8 +2860,8 @@ static _Noreturn void serve_requests(void)
 			module_asked(payload, h[1]);
 			continue;
 		}
-		if (h[0] == OP_LINUX && !thread_conn) {
-			linux_enter();
+		if (h[0] == OP_EXTEND && !thread_conn) {
+			extend();
 			continue;
 		}
 		r = (struct req){ payload, payload + h[1], 0 };

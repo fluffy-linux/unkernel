@@ -2265,6 +2265,47 @@ test "a64 jit: vector loads that miss the data TLB in their page fill it and run
     }
 }
 
+test "a64 jit: a DC ZVA that faults reports Xt, not the start of its block, in every engine" {
+    const zva = [_]u32{ movz_x0_7, 0xd50b_7423, svc }; // dc zva, x3
+    const page = 0x40000;
+    // The interpreter (runRef), then kw_run: the tier, compiled code with a JIT.
+    for ([_]bool{ true, false }) |ref| {
+        for ([_]u64{ 0, 0x40, 0x44, 0x7f, 0xfc0, 0xfff }) |off| {
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.mapData(page, 1);
+            const pa = m.paOf(page);
+            m.code(0x10000, &zva);
+            m.regs.x[3] = page + off;
+            // Writable, twice: the first misses the write TLB, the second hits
+            // it (compiled code zeroes the block itself). Then read-only and
+            // unmapped.
+            for ([_]?u64{ 6, 6, 2, null }, 0..) |prot, pass| {
+                if (pass != 1) if (prot) |p| m.map(page, pa, p) else m.unmap(page);
+                @memset(m.bytes(pa), 0xee);
+                m.regs.pc = 0x10000;
+                const ev = if (ref) m.runRef(100) else m.run(100);
+                const block = off & ~@as(u64, 63);
+                if (prot == 6) {
+                    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ev);
+                    for (m.bytes(pa), 0..) |byte, i| try t.expectEqual(@as(u8, if (i & ~@as(u64, 63) == block) 0 else 0xee), byte);
+                } else {
+                    try t.expectEqual(@as(u32, mach.EV_FAULT), ev);
+                    try t.expectEqual(page + off, m.cpu.ev.addr);
+                    try t.expectEqual(@as(u32, 1), m.cpu.ev.access);
+                    try t.expectEqual(@as(u64, 0x10004), m.regs.pc);
+                    for (m.bytes(pa)) |byte| try t.expectEqual(@as(u8, 0xee), byte);
+                }
+                if (jc.enabled and !ref) {
+                    const st = jitStats(&m);
+                    try t.expectEqual(pass + 1, st.entries);
+                    try t.expectEqual(([_]u64{ 1, 1, 2, 3 })[pass], st.handbacks); // all but the TLB hit
+                }
+            }
+        }
+    }
+}
+
 test "a64 jit: vector loads with writeback that fill the data TLB or fault in compiled code match the reference" {
     // Every addressing form that writes its base back, each load on a page
     // of its own (a flushed TLB misses each). In turn each page is unmapped
@@ -2384,7 +2425,7 @@ test "a64 jit: every single-structure LD1-LD4, ST1-ST4 and LD1R-LD4R matches the
         const words = [_]u32{
             form | (5 << 5) | 30, // [x5]
             form | (1 << 23) | (31 << 16) | (6 << 5) | 30, // [x6], #total
-            form | (1 << 23) | (8 << 16) | (31 << 5) | 30, // [sp], x8
+            form | (1 << 23) | (8 << 16) | (9 << 5) | 30, // [x9], x8
             svc,
         };
         if (jc.enabled and jc.simd_ok) for (words[0..3]) |w| try t.expect(vec.decode(w) != null);
@@ -2406,7 +2447,7 @@ test "a64 jit: every single-structure LD1-LD4, ST1-ST4 and LD1R-LD4R matches the
                     regs.x[8] = r.int(u64);
                     regs.x[5] = if (odd == 0) end - before else 0x40101;
                     regs.x[6] = if (odd == 1) end - before else 0x40203;
-                    regs.sp = if (odd == 2) end - before else 0x40308;
+                    regs.x[9] = if (odd == 2) end - before else 0x40308;
                     regs.pc = 0x10000;
                     for (&ms) |*m| m.regs = regs;
                     const Counts = struct { entries: u64 = 0, handbacks: u64 = 0 };

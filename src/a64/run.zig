@@ -101,6 +101,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
                 },
                 .breakpoint => event(cpu, .breakpoint, 0, regs.pc, h.trap_val),
                 .misaligned => event(cpu, .misaligned, 0, h.trap_val, 0),
+                .sp_misaligned => event(cpu, .misaligned, 1, h.trap_val, 0),
                 else => event(cpu, .illegal, 0, regs.pc, h.trap_val),
             },
         }

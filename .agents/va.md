@@ -420,8 +420,10 @@ driver offers no export and readback works as before.
     thread).
   - CPU (otherwise, per picture, counted in `gpuFallbacks` by reason): the
     frame copied to NV12 (`copyTo`), converted (`nv12ToBgrx`, BT.601 or
-    BT.709 from the pipeline parameters, limited or full range, 16.16 fixed
-    point, chroma from the nearest sample) and uploaded (`write`). Reasons:
+    BT.709 from the pipeline parameters, limited or full range, fixed
+    point, chroma from the nearest sample; Wasm SIMD (`camera-simd.zig`),
+    whose bytes differ from the plain loops' by at most 1) and uploaded
+    (`write`). Reasons:
     no renderer or a lost context, `upload: "cpu"`, the surface not
     exported yet (mpv exports a surface after its first picture), the frame
     copied already (read back first, or over the cap), a colour space other

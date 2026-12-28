@@ -114,10 +114,12 @@ enum kw_event_kind {
 				  HLT, HVC, SMC, a system register EL0 may not
 				  access; pc at it, ev.insn = the raw word */
 	KW_EV_BREAKPOINT = 4,  /* BRK #imm; pc at it, ev.insn = the raw word */
-	KW_EV_MISALIGNED = 5,  /* pc not 4-byte aligned (ev.addr = pc), or an
+	KW_EV_MISALIGNED = 5,  /* pc not 4-byte aligned (ev.addr = pc), an
 				  exclusive or acquire/release access that is
 				  not naturally aligned (ev.addr = the
-				  address); pc at the instruction */
+				  address), or a load or store with SP as its
+				  base while SP is not 16-byte aligned
+				  (ev.addr = SP); pc at the instruction */
 	KW_EV_INTERRUPT = 6,   /* *cpu->irq_pending became non-zero */
 };
 
@@ -129,7 +131,8 @@ enum kw_access {
 
 struct kw_event {
 	uint32_t kind;    /* enum kw_event_kind */
-	uint32_t access;  /* enum kw_access, for KW_EV_FAULT */
+	uint32_t access;  /* FAULT: enum kw_access; MISALIGNED: 1 if it is
+			     SP that is misaligned, else 0 */
 	uint64_t addr;    /* faulting guest virtual address (FAULT: any byte of
 			     the faulting page; MISALIGNED: the address;
 			     ILLEGAL/BREAKPOINT: the pc) */
@@ -201,7 +204,9 @@ void kw_cpu_init(struct kw_cpu *cpu, uint64_t size);
  * taken branch out of a block (a branch the decoder followed
  * inside a page is not a check point). Every event leaves regs (incl. pc)
  * exactly at an instruction boundary. Data accesses may be unaligned
- * (SCTLR_EL1.A = 0); SP alignment is not checked. Entry is an exception
+ * (SCTLR_EL1.A = 0), but SP must be 16-byte aligned where it is the base
+ * of a load or store (SCTLR_EL1.SA0 = 1; PRFM is exempt), or
+ * KW_EV_MISALIGNED is raised and nothing accessed. Entry is an exception
  * return: like BR, BLR and RET it reads the top byte of regs->pc as zero
  * when bit 55 is clear (TCR_EL1.TBI0 = 1, TBI1 = 0), so regs->pc is never
  * tagged while guest code runs. Data addresses keep their top byte.

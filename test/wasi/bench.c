@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// What one call of the Linux module (unkernel-linux.h) costs, each beside
-// the nearest WASI call: run by test/wasi-bench.ts, which reads the lines.
+// What one call of the Linux module (unkernel-linux.h) and of the process
+// module (posix-proc.h) costs, each beside the nearest WASI call: run by test/wasi-bench.ts, which reads the lines.
 //   bench.wasm plain ROUNDS [NAME,...]    no signal caught
 //   bench.wasm caught ROUNDS [NAME,...]   with SIGUSR1 caught, and its latency
 // Every round makes a batch of each operation in turn, so that a slow
@@ -14,11 +14,12 @@
 #include <time.h>
 #include <unistd.h>
 #include <wasi/api.h>
+#include "posix-proc.h"
 #include "unkernel-linux.h"
 
 enum {
-	NR_getsockname = 204, NR_fstat = 80, NR_kill = 129, NR_getpid = 172, NR_socket = 198, NR_socketpair = 199, NR_bind = 200, NR_listen = 201,
-	NR_connect = 203, NR_sendto = 206, NR_recvfrom = 207, NR_accept4 = 242, NR_wait4 = 260,
+	NR_getsockname = 204, NR_fstat = 80, NR_getpid = 172, NR_socket = 198, NR_socketpair = 199, NR_bind = 200, NR_listen = 201,
+	NR_connect = 203, NR_sendto = 206, NR_recvfrom = 207, NR_accept4 = 242,
 };
 #define BIG 65536
 
@@ -86,24 +87,31 @@ static void op_sys_echo(void) { move(echo[0], echo[0], 16, 0); }
 static void op_spawn(void)
 {
 	const char *argv[] = { "true", 0 };
-	struct ul_spawn sp = { .path = "/bin/true", .argv = argv };
-	int status = -1, p = ul_spawn(&sp);
+	struct pp_status st;
+	int32_t p;
 
-	check(p > 0, "spawn");
-	check(ul_call(NR_wait4, ul_imm(p), ul_out(&status, 4), ul_imm(0), ul_imm(0)) == p && !status, "wait4");
+	check(!pp_spawn(&(struct pp_spawn){ .path = "/bin/true", .argv = argv }, &p), "spawn");
+	check(!pp_wait(p, 0, &st) && st.pid == p && st.state == PP_EXITED && !st.value, "wait");
 }
-static void op_sigtake(void) { check(ul_sigtake(UL_SIG_ALL) == 0, "sigtake"); }
+static uint64_t taken(void)
+{
+	uint64_t bits;
+
+	check(!pp_sigtake(PP_SIG_ALL, &bits), "sigtake");
+	return bits;
+}
+static void op_sigtake(void) { check(!taken(), "no signal"); }
 /* From before a kill() of this process to its bit: compare with kill0. */
 static void op_signal(void)
 {
 	uint64_t bits;
 
-	check(!ul_call(NR_kill, ul_imm(pid), ul_imm(10)), "kill");
-	while (!(bits = ul_sigtake(UL_SIG_ALL)))
+	check(!pp_kill(pid, 10), "kill");
+	while (!(bits = taken()))
 		;
 	check(bits == 1 << 9, "the bit");
 }
-static void op_kill0(void) { check(!ul_call(NR_kill, ul_imm(pid), ul_imm(0)), "kill 0"); }
+static void op_kill0(void) { check(!pp_kill(pid, 0), "kill 0"); }
 
 static const struct op {
 	const char *name;
@@ -125,7 +133,7 @@ static const struct op {
 	{ "round trip 16 tcp", op_sys_tcp, 50, 0 },
 	{ "wasi:echo 16 by cat", op_wasi_echo, 50, 0 },
 	{ "echo 16 by cat", op_sys_echo, 50, 0 },
-	{ "spawn+wait4 true", op_spawn, 10, 0 },
+	{ "spawn+wait true", op_spawn, 10, 0 },
 	{ "sigtake, none came", op_sigtake, 200, 1 },
 	{ "kill 0", op_kill0, 100, 1 },
 	{ "kill to its bit", op_signal, 50, 1 },
@@ -172,9 +180,9 @@ static void setup(void)
 	for (int i = 0; i < 2; i++)
 		check(!ul_call(208 /* setsockopt */, ul_imm(tcp[i]), ul_imm(6), ul_imm(1), ul_in(&one, 4), ul_imm(4)), "TCP_NODELAY");
 	const char *argv[] = { "cat", 0 };
-	struct ul_action act[] = { { UL_DUP2, 0, (uint32_t)echo[1], 0, 0 }, { UL_DUP2, 1, (uint32_t)echo[1], 0, 0 }, { UL_CLOSE, (uint32_t)echo[0], 0, 0, 0 } };
-	struct ul_spawn sp = { .path = "/bin/cat", .argv = argv, .actions = act, .n_actions = 3 };
-	check(ul_spawn(&sp) > 0, "cat");
+	struct pp_action act[] = { { PP_DUP2, 0, (uint32_t)echo[1], 0, 0 }, { PP_DUP2, 1, (uint32_t)echo[1], 0, 0 } };
+	int32_t cat;
+	check(!pp_spawn(&(struct pp_spawn){ .path = "/bin/cat", .argv = argv, .actions = act, .n_actions = 2 }, &cat), "cat");
 }
 
 int main(int argc, char **argv)
@@ -187,7 +195,7 @@ int main(int argc, char **argv)
 		return 2;
 	setup();
 	if (caught)
-		check(!ul_sigaction(10, UL_SIG_CATCH), "sigaction");
+		check(!pp_sigaction(10, PP_SIG_CATCH), "sigaction");
 	// Two rounds first that do not count (compiling, on both sides).
 	for (int r = -2; r < rounds; r++)
 		for (size_t i = 0; i < OPS; i++) {

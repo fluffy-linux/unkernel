@@ -16,7 +16,7 @@ and qemu-ui-curses 11.0.3 for aarch64).
 WASI programs through `/dev/kwprog` (js.md, Programs through /dev/kwprog):
 on by default (`wasmPrograms: false` turns them off, `KWWASI_RUN=vsock` for
 one program), with all of WASI that kwwasi serves to programs of one thread;
-threaded ones, and those that import the Linux module or an embedder's, take
+threaded ones, and those that import the process module, the Linux module or an embedder's, take
 kwwasi's connection. Inline and in worker mode, on any number of CPUs; snapshots
 are taken while programs run, and those end in the restored machine. By mode
 (`pnpm test:wasm-programs-matrix --bench`, 2026-12-28, Ryzen 9 9950X3D, Node
@@ -68,7 +68,7 @@ program's). Beside a process that computes on the same CPU a
 call waits for the end of that one's slice: 10-20 µs beside a tight loop, about 200
 beside a shell's (2026-12-27).
 
-Open: threads, the Linux module and an embedder's imports, which only the
+Open: threads, the process and Linux modules and an embedder's imports, which only the
 connection has; browsers (the tests of web.md, Browser tests, have not been
 run with programs in workers, on any engine); whether `spinUs` should
 be on by default (not measured in browsers, nor on a host with few cores);
@@ -129,7 +129,7 @@ per-module choice. The rest was measured on the riscv64 guest
   1.3-2.4 µs). Without the 200 µs spin the shared path took 68-74 µs
   inline (Atomics.wait's wakeup); spins of 50-200 µs did equally well
   inline, worker mode needed 200.
-- The Linux module's calls beside WASI's (`test/wasi-bench.ts`; aarch64
+- The process and Linux modules' calls beside WASI's (`test/wasi-bench.ts`; aarch64
   guest, x86-64 host of 32 threads with other work on it, load 11-22,
   2026-12-25; us a call, medians of 14 boots, 1 CPU shared / 1 CPU messages
   / 2 CPUs shared / 2 CPUs messages; 15% less with 1 CPU at a load of 8):
@@ -180,16 +180,16 @@ per-module choice. The rest was measured on the riscv64 guest
   that.
 Open:
 - Browsers: `test/wasi-binfmt.ts` passes in Chromium (2026-12-26, the Linux
-  module's checks included), and in Firefox and WebKit (web.md, Browser
+  module's checks included, before the process module was split from it), and in Firefox and WebKit (web.md, Browser
   tests; 2026-12-25, before it had those), shared and by messages, threads
   included, but for its limit on the time of small requests beside a busy
   guest, which a loaded machine breaks in Node too, and over plain http two
   checks of the clocks, whose steps are 0.1-1 ms there. A small
   request takes 15-24 µs in headless Chromium 159 on the shared path,
   25-36 µs as messages (2026-12-25). Not tried: Safari, phones.
-- The Linux module (js.md, WASI programs): no sendmmsg, recvmmsg or
-  epoll_pwait2; a wait for a file lock polls; no real program has been
-  built on it.
+- The process module and the Linux module (js.md, WASI programs): no real
+  program has been built on them. The Linux one has no sendmmsg, recvmmsg or
+  epoll_pwait2, and a wait for a file lock polls.
 - The shared path's spin keeps the program's thread busy up to 200 µs per
   request it waits on; not measured on a phone or a host with few cores.
 - A busy guest stalls every request (2026-11-18, riscv64 guest): one

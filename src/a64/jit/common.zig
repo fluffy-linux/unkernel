@@ -53,26 +53,31 @@ const W = jc.W;
 // needs them; with SIMD a group of a later type makes the earlier groups
 // full.
 
-pub const l_npc: u32 = 4;
-pub const l_code: u32 = 5;
-pub const l_va: u32 = 6;
-pub const l_e: u32 = 7;
-pub const l_region: u32 = 8;
-pub const l_nzcv: u32 = 12;
-pub const l_t: u32 = 13;
+pub const l_a32: u32 = 4;
+pub const n_a32 = 2;
+pub const l_x32: u32 = l_a32;
+pub const l_e32: u32 = l_a32 + 1;
+
+pub const l_npc: u32 = l_a32 + n_a32;
+pub const l_code: u32 = l_npc + 1;
+pub const l_va: u32 = l_npc + 2;
+pub const l_e: u32 = l_npc + 3;
+pub const l_region: u32 = l_npc + 4;
+pub const l_nzcv: u32 = l_region + jc.n_region_locals;
+pub const l_t: u32 = l_nzcv + 1;
 pub const n_t = 8;
-pub const l_alu: u32 = 21;
+pub const l_alu: u32 = l_t + n_t;
 pub const n_alu = 4;
-pub const l_hoist: u32 = 25;
+pub const l_hoist: u32 = l_alu + n_alu;
 pub const n_hoist = 4;
-pub const l_br: u32 = 29;
+pub const l_br: u32 = l_hoist + n_hoist;
 pub const n_br = 2;
-pub const l_mem: u32 = 31;
+pub const l_mem: u32 = l_br + n_br;
 pub const n_mem = 6;
-const l_xbase: u32 = 37;
-const l_tpidr: u32 = 69;
-pub const l_vtmp: u32 = 70;
-pub const l_u: u32 = 71;
+const l_xbase: u32 = l_mem + n_mem;
+const l_tpidr: u32 = l_xbase + 32;
+pub const l_vtmp: u32 = l_tpidr + 1;
+pub const l_u: u32 = l_vtmp + 1;
 pub const n_u = 8;
 pub const l_vbase: u32 = l_u + n_u;
 /// One past the last local without SIMD.
@@ -190,20 +195,27 @@ pub fn setVq(e: *Emit, n: u8, q: bool) void {
     if (q) setV(e, n) else setV64(e, n);
 }
 
+pub fn xAddr(e: *Emit) void {
+    if (e.mem32) {
+        e.get(l_x32);
+    } else {
+        e.get(jc.l_x);
+        e.addr();
+    }
+}
+
 /// Load / store V register n from / to struct kw_regs (both halves; one
 /// v128 access with SIMD).
 pub fn loadV(e: *Emit, n: u8) void {
     const lo: u8 = ops.v0_slot + 2 * n;
     if (e.simd) {
-        e.get(jc.l_x);
-        e.addr();
+        xAddr(e);
         e.vop(S.v128_load);
         e.uleb(3);
         e.uleb(off(lo));
         e.set(vloc(n));
     } else for (0..2) |h| {
-        e.get(jc.l_x);
-        e.addr();
+        xAddr(e);
         e.mem(W.i64_load, 3, off(lo + @as(u8, @intCast(h))));
         e.set(local(lo + @as(u8, @intCast(h))));
     }
@@ -211,15 +223,13 @@ pub fn loadV(e: *Emit, n: u8) void {
 pub fn storeV(e: *Emit, n: u8) void {
     const lo: u8 = ops.v0_slot + 2 * n;
     if (e.simd) {
-        e.get(jc.l_x);
-        e.addr();
+        xAddr(e);
         e.get(vloc(n));
         e.vop(S.v128_store);
         e.uleb(3);
         e.uleb(off(lo));
     } else for (0..2) |h| {
-        e.get(jc.l_x);
-        e.addr();
+        xAddr(e);
         e.get(local(lo + @as(u8, @intCast(h))));
         e.mem(W.i64_store, 3, off(lo + @as(u8, @intCast(h))));
     }

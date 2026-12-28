@@ -2,11 +2,18 @@
 /* Copyright (C) 2026 Pooya Parsa <pooya@pi0.io> */
 /*
  * The Linux module of unkernel's WASI programs (import module
- * "unkernel_linux_v0"): the guest's system calls, processes and signals,
- * for a wasm32-wasi program that serveWasiPrograms() runs. The design and
- * its limits are at the top of guest/src/kwwasi.c. Errors are negative
- * Linux errnos; numbers, flags and structs are arm64 Linux's (64-bit), not
- * wasi-libc's. Descriptors are WASI's: the same numbers in both.
+ * "unkernel_linux_v0"): system calls, for a wasm32-wasi program whose host
+ * is a Linux kernel. Numbers, flags, structs and errnos are those of Linux's
+ * 64-bit generic ABI (arm64's), not wasi-libc's; errors are negative.
+ * Which calls there are, and why not others, is in guest/src/kwwasi.c.
+ *
+ * Processes and signals are a module of their own, posix-proc.h, which needs
+ * no Linux. A program may import either or both, and they share one set of
+ * descriptors (WASI's: the same numbers) and one state of signals: one that
+ * is caught there ends a call that waits here with -EINTR (-4). WASI's paths
+ * are from "/" with this module as with that one, whatever the working
+ * directory, which is AT_FDCWD (-100) in the calls here.
+ *
  * v0 may still change: build a program with the header of the unkernel
  * version that runs it.
  */
@@ -30,6 +37,8 @@ struct ul_arg {
 
 /* One system call: -ENOSYS when it is not one of those kwwasi does. */
 UL_IMPORT("syscall") int64_t ul_syscall(uint32_t nr, uint32_t n, const struct ul_arg *args);
+/* 1 if ul_syscall() does call `nr`, else 0. `cmd` is the command for ioctl and fcntl, which are done by command; other calls ignore it. */
+UL_IMPORT("has_syscall") int32_t ul_has_syscall(uint32_t nr, uint32_t cmd);
 #define ul_call(nr, ...) \
 	ul_syscall(nr, sizeof((struct ul_arg[]){ __VA_ARGS__ }) / sizeof(struct ul_arg), (struct ul_arg[]){ __VA_ARGS__ })
 
@@ -47,7 +56,7 @@ UL_IMPORT("syscall") int64_t ul_syscall(uint32_t nr, uint32_t n, const struct ul
  * IP_PKTINFO and IPV6_PKTINFO, and received SCM_PIDFD: another one is
  * -EINVAL to send, and left out, with MSG_CTRUNC (8) in flags, when
  * received. Received descriptors are WASI's too; MSG_CMSG_CLOEXEC
- * (0x40000000) keeps them from a spawned process, as of a program's own.
+ * (0x40000000) keeps them from a child.
  */
 struct ul_iovec {
 	void *base;
@@ -88,64 +97,4 @@ struct ul_flock {
 	int32_t pid, pad2; /* pid: 0 for F_OFD_* */
 };
 _Static_assert(sizeof(struct ul_cmsg) == 16 && sizeof(struct ul_epoll_event) == 16 && sizeof(struct ul_itimerspec) == 32 && sizeof(struct ul_flock) == 32, "layout");
-
-/* A new process: its pid, or why it could not start (an exec's error too). */
-enum { UL_SPAWN_PATH = 1, UL_SPAWN_SETSID = 2, UL_SPAWN_SETPGROUP = 4, UL_SPAWN_SETUID = 16, UL_SPAWN_SETGID = 32, UL_SPAWN_SETGROUPS = 64 };
-enum { UL_DUP2 = 1, UL_CLOSE = 2, UL_OPEN = 3 };
-struct ul_action {
-	uint32_t op, fd;
-	uint32_t arg; /* UL_DUP2: the descriptor to put at fd; UL_OPEN: open flags */
-	uint32_t mode;
-	const char *path;
-};
-struct ul_spawn {
-	const char *path;
-	const char *const *argv, *const *envp; /* envp NULL: this program's environment as it started */
-	const char *cwd;                       /* NULL: this program's */
-	const struct ul_action *actions;
-	uint32_t n_actions, flags, pgroup;
-	uint64_t sigmask, sigdefault; /* bit n-1: signal n; blocked in it, and reset from ignored */
-	/*
-	 * Read only with their flags, each setgroups(), setgid() and setuid() in
-	 * the new process, in this order, after the actions and before the $PATH
-	 * search; one the kernel refuses fails the spawn. Nothing is implied: a
-	 * uid alone leaves it this program's gid and groups.
-	 */
-	uint32_t uid, gid;
-	const uint32_t *groups; /* with n_groups 0: no supplementary groups */
-	uint32_t n_groups;
-};
-_Static_assert(sizeof(struct ul_spawn) == 64 && sizeof(struct ul_action) == 20, "layout");
-UL_IMPORT("spawn") int32_t ul_spawn(const struct ul_spawn *);
-
-/*
- * What a signal does. A caught one is noted until ul_sigtake() takes it. It
- * also ends one call that would wait with EINTR (4; that of wasi-libc's
- * errno is another), the one that waits or the next. Later calls wait again,
- * so look for signals after an EINTR.
- */
-enum { UL_SIG_DFL, UL_SIG_IGN, UL_SIG_CATCH };
-#define UL_SIGBIT(n) (1ull << ((n) - 1))
-#define UL_SIG_ALL (~0ull)
-UL_IMPORT("sigaction") int32_t ul_sigaction(uint32_t signal, uint32_t how);
-/* Takes the caught signals in `mask` (UL_SIGBIT()s, or UL_SIG_ALL) and returns them; the others stay. */
-UL_IMPORT("sigtake") uint64_t ul_sigtake(uint64_t mask);
-/*
- * A new descriptor that is readable while any caught signal is not taken,
- * for poll() or epoll in any thread. Only ul_sigtake() makes it unreadable:
- * do not read or write it. Close-on-exec; close it as any other.
- */
-UL_IMPORT("sigfd") int32_t ul_sigfd(void);
-
-/*
- * Who the program was at its start. Later versions add fields at the end:
- * pass sizeof(struct ul_start_info). Fields that the host does not know are
- * 0. Returns the size that it knows.
- */
-struct ul_start_info {
-	uint32_t pid, ppid, uid, euid, gid, egid;
-};
-UL_IMPORT("start_info") int32_t ul_start_info(struct ul_start_info *, uint32_t size);
-/* Its working directory then ("" if unknown). Returns the size with the NUL; nothing is written if that is more than `len`. */
-UL_IMPORT("start_cwd") int32_t ul_start_cwd(char *buf, uint32_t len);
 #endif

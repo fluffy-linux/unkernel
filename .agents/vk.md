@@ -143,7 +143,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   per stream, bytes both ways, close and shutdown, a stream the renderer
   ends closed only after its last frame, a lost device and a new one for
   the next program), `prepareVk`'s refusals, distinct host vsock
-  ports (9p, GL, commands, WASI exec, tty, Vulkan, the page's Wayland), and
+  ports (9p, GL, commands, WASI exec, tty, Vulkan, the page's Wayland),
+  the renderer's frame parsing in any chunking (`Conn.feed`), and
   the translator on `test/vk/guest/double.comp` (skipped without
   `kwvk-naga.wasm`).
 - `node test/vk/host/check.mjs`: the host renderer alone in headless Chrome

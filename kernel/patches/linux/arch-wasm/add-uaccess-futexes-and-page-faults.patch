@@ -16,9 +16,9 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/futex.h   |  70 ++++++
- arch/wasm/include/asm/uaccess.h | 108 ++++++++++
- arch/wasm/mm/fault.c            | 367 ++++++++++++++++++++++++++++++++
- 3 files changed, 545 insertions(+)
+ arch/wasm/include/asm/uaccess.h | 108 +++++++++
+ arch/wasm/mm/fault.c            | 379 ++++++++++++++++++++++++++++++++
+ 3 files changed, 557 insertions(+)
  create mode 100644 arch/wasm/include/asm/futex.h
  create mode 100644 arch/wasm/include/asm/uaccess.h
  create mode 100644 arch/wasm/mm/fault.c
@@ -215,7 +215,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/fault.c
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,379 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Page faults and user memory access.
@@ -412,6 +412,18 @@ new file mode 100644
 +		access == KW_ACCESS_EXEC ? "exec" : "read");
 +}
 +
++/*
++ * A user fault that raises a signal. Only these set badaddr, the signal
++ * frame's fault_address (as arm64's set_thread_esr()): a fault that is
++ * handled must not show in a later signal's frame.
++ */
++static void kw_fault_signal(struct pt_regs *regs, int signo, int code,
++			    unsigned long addr)
++{
++	regs->badaddr = addr;
++	force_sig_fault(signo, code, (void __user *)addr);
++}
++
 +void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
 +			unsigned int access)
 +{
@@ -424,7 +436,7 @@ new file mode 100644
 +
 +	if (addr >= TASK_SIZE) {
 +		kw_show_segv(regs, "fault above TASK_SIZE", addr, access);
-+		force_sig_fault(SIGSEGV, SEGV_MAPERR, (void __user *)addr);
++		kw_fault_signal(regs, SIGSEGV, SEGV_MAPERR, addr);
 +		return;
 +	}
 +
@@ -436,10 +448,10 @@ new file mode 100644
 +		pagefault_out_of_memory();
 +	else if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
 +			  VM_FAULT_HWPOISON_LARGE))
-+		force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *)addr);
++		kw_fault_signal(regs, SIGBUS, BUS_ADRERR, addr);
 +	else {
 +		kw_show_segv(regs, "segfault", addr, access);
-+		force_sig_fault(SIGSEGV, code, (void __user *)addr);
++		kw_fault_signal(regs, SIGSEGV, code, addr);
 +	}
 +}
 +

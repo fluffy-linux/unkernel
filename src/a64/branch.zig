@@ -236,10 +236,10 @@ const SysReg = enum { tpidr_el0, nzcv, fpcr, fpsr, tpidrro_el0, dczid_el0, ctr_e
 /// op2). Not here (ILLEGAL): DAIF (SCTLR_EL1.UMA = 0), CNTPCT_EL0 and the
 /// timers (Linux leaves EL0PCTEN, EL0VTEN, EL0PTEN clear), PMU and debug
 /// registers, CNTVCTSS_EL0 (FEAT_ECV), RNDR/RNDRRS (FEAT_RNG), SSBS, DIT,
-/// TCO, TPIDR2_EL0, and in the ID space CRm = 1 and CRm = 0 other than
-/// MIDR, MPIDR, REVIDR (Linux does not emulate them: SIGILL).
+/// TCO, TPIDR2_EL0, and in the ID space CRm = 1, CRm = 8..15 and CRm = 0
+/// other than MIDR, MPIDR, REVIDR (Linux does not emulate them: SIGILL).
 fn sysreg(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) ?SysReg {
-    if (op0 == 3 and op1 == 0 and crn == 0 and crm >= 2) return .id; // CRm = 2..7
+    if (op0 == 3 and op1 == 0 and crn == 0 and crm >= 2 and crm <= 7) return .id;
     return switch (enc(op0, op1, crn, crm, op2)) {
         enc(3, 3, 13, 0, 2) => .tpidr_el0,
         enc(3, 3, 13, 0, 3) => .tpidrro_el0,
@@ -278,9 +278,11 @@ fn sysOp(s: c.St, inst: u32, op1: u32, crn: u32, crm: u32, op2: u32, rt: u32) c.
 }
 
 /// DC ZVA: zero the aligned `zva_bytes` block that holds va, all or nothing.
+/// A fault reports va itself, not the block's start (as FAR_EL1 does); the
+/// block never crosses a page, so probing va covers it.
 pub fn dcZva(s: c.St, va: u64) c.Error!void {
+    try s.m.probe(va, .write);
     const base = va & ~(zva_bytes - 1);
-    try c.probeWrite(s, base, zva_bytes);
     var i: u64 = 0;
     while (i < zva_bytes) : (i += 8) try c.store(s, u64, base + i, 0);
 }

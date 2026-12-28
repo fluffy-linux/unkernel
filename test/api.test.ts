@@ -2800,6 +2800,70 @@ console.log(r.stdout + r.stderr);
 			(e: Error) => e instanceof sdk.CommandError && e.code === "ENODEV");
 	});
 
+	// Every snapshot parks the guest's tasks, which ends a vsock connect() with EINTR (guest/src/kwconnect.h).
+	describe("a guest tool parked while it connects to the host connects again, one kernel", { concurrency: 1, skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, () => {
+		let calls = 0;
+		const k = sharedKernel(() => ({ log: () => {}, commands: { hello: () => { calls++; return "hi\n"; } } }));
+		/**
+		 * run() with the guest parked every 20 ms. The first REQUEST to `port` is held until the guest, interrupted, sends
+		 * another; then the host gets both, first the one the guest gave up.
+		 */
+		const parked = async <T>(port: number, run: () => Promise<T>): Promise<T> => {
+			assert.ok(k.vm instanceof sdk.KernelInstance);
+			const dev = k.vm.kernel.vsock, onPacket = dev.onPacket!;
+			const held: Uint8Array[] = [];
+			dev.onPacket = (pkt) => {
+				const h = sdk.decodeVsockHeader(pkt);
+				if (h.op !== 1 /* REQUEST */ || h.dstPort !== port) return onPacket(pkt);
+				if (held.push(pkt) < 2) return;
+				dev.onPacket = onPacket;
+				for (const p of held) onPacket(p);
+			};
+			const parks = k.vm.exec("sh", ["-c", "rm -f /tmp/enough; while [ ! -e /tmp/enough ]; do echo 1 > /proc/kwpark; usleep 20000; done"]);
+			try {
+				const r = await run();
+				assert.equal(held.length, 2, "interrupted, then asked again");
+				return r;
+			} finally {
+				dev.onPacket = onPacket;
+				await k.vm.exec("touch", ["/tmp/enough"]);
+				await parks;
+			}
+		};
+
+		test("a host command: it runs, and once", async () => {
+			assert.deepEqual(await parked(1020, () => k.vm.exec("hello")), { stdout: "hi\n", stderr: "", exitCode: 0, signal: null });
+			assert.equal(calls, 1);
+		});
+
+		test("mount()", async () => {
+			const m = await parked(564, () => k.vm.mount("/mnt/m", new MemoryFs({ "m.txt": "memory\n" })));
+			assert.equal((await k.vm.exec("cat", ["/mnt/m/m.txt"])).stdout, "memory\n");
+			await m.unmount();
+		});
+
+		test("kwbox vsock connect", async (t) => {
+			const got: string[] = [];
+			const l = k.vm.vsock!.listen(5000, async (c) => {
+				got.push(await new Response(c.readable).text().catch((e: Error) => e.message));
+				await c.writable.close().catch(() => {});
+			});
+			t.after(() => l.close());
+			const r = await parked(5000, () => k.vm.exec("sh", ["-c", "echo over | kwbox vsock connect 5000"]));
+			assert.deepEqual(r, { stdout: "", stderr: "", exitCode: 0, signal: null });
+			assert.equal(got.at(-1), "over\n");
+		});
+
+		test("a WASI program over a connection", async (t) => {
+			const server = sdk.serveWasiPrograms(k.vm.vsock!);
+			t.after(() => server.close());
+			// A module with a memory and an empty _start.
+			await k.vm.exec("sh", ["-c", "printf '\\0asm\\1\\0\\0\\0\\1\\4\\1\\140\\0\\0\\3\\2\\1\\0\\5\\3\\1\\0\\1\\7\\23\\2\\6memory\\2\\0\\6_start\\0\\0\\12\\4\\1\\2\\0\\13' > /tmp/e.wasm; chmod +x /tmp/e.wasm"]);
+			assert.deepEqual(await parked(1021, () => k.vm.exec("/tmp/e.wasm", [], { env: { KWWASI_RUN: "vsock" } })), { stdout: "", stderr: "", exitCode: 0, signal: null });
+			assert.equal(server.stats.started, 1);
+		});
+	});
+
 	// A distro root (guest/distro/alpine, the kw layer of guest/base/rootfs on top): what only a full userland has.
 	describe("Alpine, one kernel", { concurrency: 1, skip: noAlpine || (!kernelHasVsock && "the kernel under test has no kwvsock") }, () => {
 		const alpLog: string[] = [];
@@ -3668,6 +3732,81 @@ console.log(r.stdout + r.stderr);
 		vm2.write("poweroff\n");
 		assert.equal((await vm2.exited).code, 0);
 	});
+
+	const guest9p = async (vm: { exec: InstanceType<typeof sdk.KernelInstance>["exec"] }) => (await vm.exec("sh", ["-c", "grep ' 9p ' /proc/mounts | cut -d' ' -f2"])).stdout.trim();
+
+	test("mount() during a snapshot whose point is busy waits for it; a second snapshot is refused meanwhile",
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const vm = await boot(t, { log: () => {} });
+		assert.ok(vm instanceof sdk.KernelInstance);
+		await vm.exec("true");
+		// Only the snapshot point asks the vsock device; busy, the guest runs on until the next try.
+		const dev = vm.kernel.vsock;
+		const blocker = dev.blocker.bind(dev);
+		let asked = 0;
+		dev.blocker = () => (++asked <= 5 ? "vsock packets" : blocker());
+		t.after(() => { dev.blocker = blocker; });
+		const saved = vm.snapshot();
+		let settled = false;
+		void saved.then(() => (settled = true), () => (settled = true));
+		const fs = new MemoryFs({ "m.txt": "memory\n" });
+		const getattr = fs.getattr.bind(fs);
+		let early = false;
+		fs.getattr = (...a) => { early ||= !settled; return getattr(...a); };
+		const mounting = vm.mount("/mnt/m", fs);
+		await assert.rejects(vm.mount("/mnt/m", fs), { code: "EBUSY" });
+		await assert.rejects(vm.snapshot(), /^Error: snapshot: \/mnt\/m is being mounted$/);
+		const snap = await saved;
+		assert.ok(asked > 5, "the busy points were tried again");
+		assert.equal(snap.devices.vsock?.mounts, undefined);
+		await mounting;
+		assert.equal(early, false, "the guest asked for the file system only after the snapshot");
+		assert.equal((await vm.exec("cat", ["/mnt/m/m.txt"])).stdout, "memory\n");
+		assert.deepEqual((await vm.snapshot()).devices.vsock?.mounts?.mounts.map((m) => m.path), ["/mnt/m"]);
+	});
+
+	test("worker mode: mount() during a plain snapshot() waits for it: the snapshot has no mount the guest would find dead",
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const vm = await boot(t, { worker: true, log: () => {} });
+		assert.ok(vm instanceof sdk.WorkerKernel);
+		await vm.exec("true");
+		const saved = vm.snapshot();
+		const mounting = vm.mount("/mnt/m", new MemoryFs({ "m.txt": "memory\n" }));
+		assert.equal(vm.mounts.size, 0, "not started: the worker takes this snapshot as one without mounts");
+		const snap = await saved;
+		assert.equal(snap.devices.vsock?.mounts, undefined);
+		await mounting;
+		assert.equal((await vm.exec("cat", ["/mnt/m/m.txt"])).stdout, "memory\n");
+		await vm.stop({ reason: "test" });
+		const vm2 = await boot(t, { worker: true, log: () => {}, restore: snap });
+		assert.ok(vm2 instanceof sdk.WorkerKernel);
+		assert.equal(await guest9p(vm2), "");
+		await vm2.stop({ reason: "test" });
+	});
+
+	for (const worker of [false, true]) {
+		test(`mount() during a snapshot that is held or stops the kernel (${worker ? "worker" : "inline"}): ETIMEDOUT, ECONNABORTED, and none is left half done`,
+			{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+			const vm = await boot(t, { worker, log: () => {} });
+			assert.ok(vm instanceof sdk.KernelInstance || vm instanceof sdk.WorkerKernel);
+			await vm.exec("true");
+			const fs = () => new MemoryFs({ "m.txt": "memory\n" });
+			let go!: () => void;
+			const release = new Promise<void>((r) => (go = r));
+			const held = vm.snapshot({ commit: () => {}, hold: async () => { await release; return "continue" as const; } });
+			await assert.rejects(vm.mount("/mnt/m", fs(), { timeout: 100 }), { code: "ETIMEDOUT" });
+			assert.equal(vm.mounts.size, 0);
+			const later = vm.mount("/mnt/m", fs());
+			go();
+			await held;
+			await later;
+			assert.equal(await guest9p(vm), "/mnt/m");
+			const stopped = vm.snapshot({ stop: true });
+			await assert.rejects(vm.mount("/mnt/n", fs()), { code: "ECONNABORTED" });
+			assert.deepEqual((await stopped).devices.vsock?.mounts?.mounts.map((m) => m.path), ["/mnt/m"]);
+			assert.equal((await vm.exited).kind, "stopped");
+		});
+	}
 
 	test("worker mode: snapshot({ commit }) with a host file system mounted is not failed by packets the host sends on other connections",
 		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {

@@ -378,11 +378,11 @@ region left from.
   region is freed when its last home member goes, when the clock evicts
   it, when it is grown (replaced), or on `resetCache`.
 - **Chaining** (caps bit 9, `Emit.chainOut`). At the single exit of every
-  function (registers stored, pc and `cpu.jit.cur` written), code that is
-  "done" (a region's side exits refunded; a one-block module refunds its
-  own) probes the transfer cache `State.xfer` (1024 sets of 2 ways, MRU
-  first, keyed by target pc; each entry packs the block's offset, its
-  instruction count, its pool entry and its table index). `enter` fills
+  function (registers and pc stored), code that is "done" (a region's side
+  exits refunded; a one-block module refunds its own) probes the transfer
+  cache `State.xfer` (1024 sets of 2 ways, MRU first, keyed by target pc; each entry packs the block's offset, its
+  instruction count, its pool entry and member index, and its table
+  index). `enter` fills
   it, so a target first reached by a chained exit returns to `run` once.
   On a hit where the budget covers the block and `I.poll` says nothing
   stops it, the code charges the block, names it in `cpu.jit.cur` and
@@ -404,8 +404,10 @@ region left from.
   wasm stack flat, so the host stack does not grow with the guest's call
   depth; where chaining does not pay (JavaScriptCore on a phone or in
   Bun: `jitTransfer()`) there is none. Growth along exits goes on:
-  `State.cur_slot` names the module that runs (set by `enter` and by
-  every chained entry), `chainOut` counts an exit from an open region to
+  `State.cur_slot` names the module that runs and the member it was
+  entered at (pool entry in bits 0..11, member in bits 12..15, which the
+  region's prologue dispatches on; set by `enter` and by every chained
+  entry), `chainOut` counts an exit from an open region to
   another module's block in that block's `hits` (emitted only in modules
   that can still grow), and the exit that reaches the threshold returns
   to `run`, whose `noteExit` (with `cur_slot`) grows the region.
@@ -453,7 +455,8 @@ its own thread, on one shared memory. The JIT is per CPU:
   never reachable from another; a task that moves finds a cold cache and
   compiles again. A module names its CPU's `kw_cpu` by address (the
   data-TLB checks take `cpu + tlb_off` as their loads' offset immediate
-  while it is below 2 GiB, `tlbAt`; a64/jit.md): a `kw_cpu` never moves
+  while it is below 2 GiB, `tlbAt`, and on memory32 so do most other
+  accesses to `kw_cpu`, `cpuAddr`; a64/jit.md): a `kw_cpu` never moves
   (a grow moves only the arrays after it), and kw_cpu_init and
   kw_host_reset (a restored snapshot) drop all compiled code. Sharing
   modules would need code without that address, instantiating in every

@@ -287,7 +287,7 @@ export interface CreateKernelOptions {
 	 * as their processes' (/dev/kwprog, prog.ts). A program that computes
 	 * takes a core of the host's, not a CPU of the guest's. At most `max`
 	 * (default 64) run at a time. What cannot run so (one more, threads, the
-	 * Linux module, a host without SharedArrayBuffer, which the log says) goes
+	 * modules posix_proc_v0 and unkernel_linux_v0, a host without SharedArrayBuffer, which the log says) goes
 	 * to serveWasiPrograms(), if that is there, as does a program with
 	 * KWWASI_RUN=vsock in its environment. Default true; false: no device, and
 	 * every program needs serveWasiPrograms(). With `spinUs` (up to 1000,
@@ -701,7 +701,8 @@ export interface KernelHandle {
 	 * 9p and run kw9p in the guest. Resolves with the Mount (unmount(),
 	 * stats) once the guest has it mounted; rejects with a MountError
 	 * (ENODEV without vsock or without 9p in the kernel, ENOENT without kw9p
-	 * in the image, EBUSY, ETIMEDOUT, ...).
+	 * in the image, EBUSY, ETIMEDOUT, ...). Asked for during a snapshot, it
+	 * starts once that has settled, so the snapshot is without it.
 	 */
 	mount(path: string, fs: FsSource, opts?: MountOptions): Promise<Mount>;
 	/** The mounts the guest has now, by guest path. */
@@ -1151,7 +1152,7 @@ export class KernelInstance implements KernelHandle {
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		const why = this.#mounts.snapshotBlocker();
 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
-		return this.kernel.snapshot(opts);
+		return this.#mounts.snapshotting(this.kernel.snapshot(opts));
 	}
 
 	/**

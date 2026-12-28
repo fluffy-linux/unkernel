@@ -43,7 +43,7 @@ export type FsSource = Fs | FsTree;
 export interface MountOptions {
 	/** The host answers every change with EROFS, and the guest mounts it read-only. Default false. */
 	readOnly?: boolean;
-	/** How long mounting (or unmounting) may take, in ms, kwtty's start included. Default 30000; 120000 for createKernel's mounts. */
+	/** How long mounting (or unmounting) may take, in ms, kwtty's start and the wait for a snapshot in progress included. Default 30000; 120000 for createKernel's mounts. */
 	timeout?: number;
 	/**
 	 * How long a handler may take before the guest's request fails with ETIMEDOUT (and a log line), in ms;
@@ -257,6 +257,9 @@ export class MountTable {
 	#mounts = new Map<string, MountHandle>();
 	/** createKernel's mounts while they run: rejects with the first failure. */
 	#boot: Promise<unknown> | undefined;
+	/** Snapshots in progress, each until it settles, and the paths of the mounts that wait for them. */
+	#snapshots = new Set<Promise<void>>();
+	#waiting = new Set<string>();
 	#down = false;
 
 	constructor(vsock: Vsock | undefined, log: (msg: string) => void) {
@@ -275,14 +278,46 @@ export class MountTable {
 	 * while the worker holds the kernel there (WorkerKernel.snapshot()).
 	 */
 	snapshotBlocker(): string | undefined {
+		for (const path of this.#waiting) return `${path} is being mounted`; // it waits for the snapshot before this one
+		return this.#changing();
+	}
+
+	/** The mount or unmount that runs, or undefined. */
+	#changing(): string | undefined {
 		if (this.#boot) return "createKernel's mounts are still being mounted";
 		for (const h of this.#mounts.values()) if (h.state !== "mounted") return `${h.path} is being ${h.state === "mounting" ? "mounted" : "unmounted"}`;
 		return undefined;
 	}
 
+	/**
+	 * `snapshot` was just asked for: a mount() from now on waits until it
+	 * settles. The guest runs on between two tries of a busy snapshot point,
+	 * so a mount could get into the snapshot half done or, in worker mode,
+	 * where WorkerKernel.snapshot() looks at the mounts only when asked,
+	 * without its host side: the restored guest would have a dead mount.
+	 */
+	snapshotting<T>(snapshot: Promise<T>): Promise<T> {
+		const settled: Promise<void> = snapshot.then(() => {}, () => {}).then(() => void this.#snapshots.delete(settled));
+		this.#snapshots.add(settled);
+		return snapshot;
+	}
+
+	/** Wait for the snapshots in progress, at most `timeout` ms; new ones are refused meanwhile (snapshotBlocker()). */
+	async #afterSnapshots(path: string, timeout: number): Promise<void> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		this.#waiting.add(path);
+		try {
+			await Promise.race([Promise.all(this.#snapshots), new Promise<never>((_, rej) => (timer = setTimeout(() =>
+				rej(new MountError("ETIMEDOUT", `mount ${path}: a snapshot is in progress and did not finish within the time given`)), timeout)))]);
+		} finally {
+			clearTimeout(timer);
+			this.#waiting.delete(path);
+		}
+	}
+
 	/** At the snapshot point: why the mounts cannot be saved now (a request in flight), or "". */
 	snapshotBusy(): string {
-		const why = this.snapshotBlocker();
+		const why = this.#changing();
 		if (why) return why;
 		for (const h of this.#mounts.values()) {
 			const b = this.#server!.exportBusy(h.exp);
@@ -373,7 +408,15 @@ export class MountTable {
 		if (this.#down) throw new MountError("ECONNABORTED", "the kernel exited");
 		const p = normalizeMountPath(path);
 		const fs = toFs(src);
-		if (this.#mounts.has(p)) throw new MountError("EBUSY", `${p}: already mounted by this SDK`);
+		if (this.#mounts.has(p) || this.#waiting.has(p)) throw new MountError("EBUSY", `${p}: already mounted by this SDK`);
+		let timeout = opts.timeout ?? DEFAULT_TIMEOUT_MS;
+		const end = performance.now() + timeout;
+		while (this.#snapshots.size) { // checked again: one may have been asked for since the wait ended
+			await this.#afterSnapshots(p, timeout);
+			timeout = Math.max(1, Math.ceil(end - performance.now()));
+			if (this.#down) throw new MountError("ECONNABORTED", `mount ${p}: the kernel exited`);
+			if (this.#mounts.has(p)) throw new MountError("EBUSY", `${p}: already mounted by this SDK`);
+		}
 		if (!this.#server) {
 			try {
 				this.#server = serve9p(vsock, this.#log);
@@ -390,7 +433,6 @@ export class MountTable {
 			h.gone();
 			throw e;
 		};
-		const timeout = opts.timeout ?? DEFAULT_TIMEOUT_MS;
 		let r: ExecResult<string>;
 		try {
 			r = await guestRun(vsock, KWBOX, ["9p", exp.name, p, ...(opts.readOnly ? ["ro"] : [])], timeout);

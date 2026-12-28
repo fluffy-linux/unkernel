@@ -1560,7 +1560,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  {
  	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
  	long nr = (int)regs->user.x[8];
-@@ -242,6 +243,29 @@ static u64 do_user_interrupt(struct pt_regs *regs)
+@@ -241,6 +242,29 @@ static u64 do_user_interrupt(struct pt_regs *regs)
  	return took ? 0 : now;
  }
  
@@ -1590,7 +1590,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  void __noreturn user_mode_loop(struct pt_regs *regs)
  {
  	struct kw_cpu *cpu = wasm_kw_cpu;
-@@ -262,6 +286,12 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -261,6 +285,12 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		if (kw_park_users_pending() && !READ_ONCE(current->vfork_done))
  			kw_park_user();
  
@@ -1603,7 +1603,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  		if (unlikely(__this_cpu_read(kw_slice_recut)))
  			kw_slice_cut(cpu, 0);
  
-@@ -332,9 +362,8 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -331,9 +361,8 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  			}
  		}
  
@@ -1614,7 +1614,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  
  		switch (ev) {
  		case KW_EV_SYSCALL:
-@@ -353,21 +382,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -361,21 +390,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
  			break;
  		case KW_EV_BUDGET:
@@ -1636,8 +1636,8 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  			break;
 -		}
  		default:
+ 			regs->badaddr = 0;
  			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);
- 			break;
 diff --git a/include/uapi/linux/kwprog.h b/include/uapi/linux/kwprog.h
 new file mode 100644
 --- /dev/null

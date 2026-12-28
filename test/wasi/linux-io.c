@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The Linux module's messages with descriptors, epoll, eventfd, timerfd,
-// file locks and other users' processes (unkernel-linux.h), from a WASI
-// program: one check per mode (argv[1]), run and judged by
-// test/wasi-binfmt.ts, as linux.c.
+// The Linux module's messages with descriptors, epoll, eventfd, timerfd and
+// file locks (unkernel-linux.h), from a WASI program: one check per mode
+// (argv[1]), run and judged by test/wasi-binfmt.ts, as linux.c.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -12,17 +11,18 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "posix-proc.h"
 #include "unkernel-linux.h"
 
 // arm64 system call numbers.
 enum {
-	NR_eventfd2 = 19, NR_epoll_create1 = 20, NR_epoll_ctl = 21, NR_epoll_pwait = 22, NR_fcntl = 25, NR_flock = 32, NR_close = 57, NR_pipe2 = 59,
+	NR_eventfd2 = 19, NR_epoll_create1 = 20, NR_epoll_ctl = 21, NR_epoll_pwait = 22, NR_fcntl = 25, NR_flock = 32, NR_close = 57, NR_pipe2 = 59, NR_ppoll = 73,
 	NR_timerfd_create = 85, NR_timerfd_settime = 86, NR_timerfd_gettime = 87, NR_kill = 129, NR_getpid = 172, NR_getuid = 174, NR_socket = 198,
 	NR_socketpair = 199, NR_bind = 200, NR_listen = 201, NR_connect = 203, NR_getsockname = 204, NR_setsockopt = 208, NR_sendmsg = 211, NR_recvmsg = 212, NR_accept4 = 242, NR_wait4 = 260,
 };
 // arm64 Linux errnos, flags and signals (wasi-libc's differ).
-enum { L_EPERM = 1, L_ENOENT = 2, L_EINTR = 4, L_E2BIG = 7, L_EBADF = 9, L_EAGAIN = 11, L_EACCES = 13, L_EFAULT = 14, L_EEXIST = 17, L_EINVAL = 22, L_ENOSYS = 38, L_EMSGSIZE = 90, L_ENOBUFS = 105 };
-enum { L_SIGUSR1 = 10, L_SIGUSR2 = 12 };
+enum { L_ENOENT = 2, L_EINTR = 4, L_E2BIG = 7, L_EBADF = 9, L_EAGAIN = 11, L_EFAULT = 14, L_EEXIST = 17, L_EINVAL = 22, L_ENOSYS = 38, L_EMSGSIZE = 90, L_ENOBUFS = 105 };
+enum { L_SIGUSR1 = 10 };
 #define L_CLOEXEC 02000000
 #define L_NONBLOCK 04000
 enum { AF_UNIX_ = 1, AF_INET_ = 2, STREAM = 1, DGRAM = 2, SOL_SOCKET_ = 1, SCM_RIGHTS_ = 1, SCM_CREDENTIALS_ = 2, SCM_PIDFD_ = 4 };
@@ -252,7 +252,16 @@ static int do_msg(void)
 	return done("msg");
 }
 
-static struct ul_spawn self(const char *const *argv) { return (struct ul_spawn){ .path = argv[0], .argv = argv }; }
+/* argv[0] (a path) with `fd` at `at`; its pid. */
+static int start(const char *const *argv, int fd, int at)
+{
+	struct pp_action act = { .op = PP_DUP2, .fd = (uint32_t)at, .arg = (uint32_t)fd };
+	int32_t pid = -1;
+
+	fflush(stdout);
+	want("spawn", pp_spawn(&(struct pp_spawn){ .path = argv[0], .argv = argv, .actions = &act, .n_actions = 1 }, &pid), 0);
+	return pid;
+}
 static int reap(int pid)
 {
 	int status = -1;
@@ -266,12 +275,7 @@ static int do_pass(const char *me)
 {
 	int s[2];
 	pair(STREAM, s);
-	struct ul_action act = { .op = UL_DUP2, .fd = 5, .arg = (uint32_t)s[1] };
-	struct ul_spawn sp = self((const char *[]){ me, "take", 0 });
-	sp.actions = &act;
-	sp.n_actions = 1;
-	fflush(stdout);
-	int pid = ul_spawn(&sp), f = open("/etc/hostname", O_RDONLY);
+	int pid = start((const char *[]){ me, "take", 0 }, s[1], 5), f = open("/etc/hostname", O_RDONLY);
 	want("send", send_with(s[0], "f", SOL_SOCKET_, SCM_RIGHTS_, &f, 4, 0), 1);
 	want("its status", reap(pid), 0);
 	return done("pass");
@@ -328,10 +332,8 @@ static int do_epoll(void)
 	want("the epoll descriptor in poll_oneoff", poll(&pf, 1, 1000), 1);
 	want("read", read(p[0], &c, 1), 1);
 	// A child's write ends the wait.
-	const char *argv[] = { "sh", "-c", "sleep 0.3; echo", 0 };
-	struct ul_action act = { .op = UL_DUP2, .fd = 1, .arg = (uint32_t)p[1] };
-	struct ul_spawn sp = { .path = "sh", .argv = argv, .flags = UL_SPAWN_PATH, .actions = &act, .n_actions = 1 };
-	int pid = ul_spawn(&sp);
+	const char *argv[] = { "/bin/sh", "-c", "sleep 0.3; echo", 0 };
+	int pid = start(argv, p[1], 1);
 	want("a child writes", ep_wait(ep, e, 8, -1), 1);
 	want("it", reap(pid), 0);
 	want("delete", ep_ctl(ep, DEL, p[0], 0, 0), 0);
@@ -430,11 +432,9 @@ static int do_locks(const char *me)
 	want("LOCK_UN", flock_(a, UN) | flock_(b, UN), 0);
 	want("no operation", flock_(a, 0), -L_EINVAL);
 	// One that waits for another process's.
-	const char *argv[] = { "flock", path, "-c", "echo; sleep 0.4", 0 };
+	const char *argv[] = { "/usr/bin/flock", path, "-c", "echo; sleep 0.4", 0 };
 	want("pipe2", ul_call(NR_pipe2, ul_out(p, 8), ul_imm(L_CLOEXEC)), 0);
-	struct ul_action act = { .op = UL_DUP2, .fd = 1, .arg = (uint32_t)p[1] };
-	struct ul_spawn sp = { .path = "flock", .argv = argv, .flags = UL_SPAWN_PATH, .actions = &act, .n_actions = 1 };
-	int pid = ul_spawn(&sp);
+	int pid = start(argv, p[1], 1);
 	want("it has the lock", read(p[0], &c, 1), 1);
 	want("held by it", flock_(a, EX | NB), -L_EAGAIN);
 	want("wait for it", flock_(a, EX), 0);
@@ -459,10 +459,7 @@ static int do_locks(const char *me)
 	// The process's: no conflict with itself; another process (this module again) has one.
 	want("F_SETLK twice", lk(a, SETLK, 1, 0, 0) | lk(b, SETLK, 1, 0, 0), 0);
 	want("unlock", lk(a, SETLK, 2, 0, 0), 0);
-	sp = self((const char *[]){ me, "hold", path, 0 });
-	sp.actions = &act;
-	sp.n_actions = 1;
-	pid = ul_spawn(&sp);
+	pid = start((const char *[]){ me, "hold", path, 0 }, p[1], 1);
 	want("it has the lock", read(p[0], &c, 1), 1);
 	l = (struct ul_flock){ .type = 1 };
 	want("F_GETLK", ul_call(NR_fcntl, ul_imm(a), ul_imm(GETLK), ul_inout(&l, 32)), 0);
@@ -477,127 +474,27 @@ static int do_locks(const char *me)
 	return done("locks");
 }
 
-/* Run `id` as others: as root, which may, or as a user who may not. */
-static int do_ids(int root)
-{
-	const char *id[] = { "sh", "-c", "echo $(id -u) $(id -g) $(id -G)", 0 };
-	uint32_t groups[] = { 100, 200 };
-	struct ul_spawn sp = { .path = "sh", .argv = id, .flags = UL_SPAWN_PATH | 112, .uid = 1000, .gid = 1001, .groups = groups, .n_groups = 2 };
-	int status;
-
-	fflush(stdout);
-	if (root) {
-		want("uid, gid, groups", reap(ul_spawn(&sp)), 0);
-		sp.n_groups = 0;
-		want("no groups", reap(ul_spawn(&sp)), 0);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETGID;
-		want("a gid alone", reap(ul_spawn(&sp)), 0);
-		// The ids are the new user's before the exec, and the actions this program's: a file of root's, open for the child.
-		const char *sh[] = { "sh", "-c", "wc -l <&5 | grep -q '[1-9]' && ! cat /etc/shadow 2>/dev/null && echo as nobody", 0 };
-		struct ul_action act = { UL_OPEN, 5, 0, 0, "/etc/shadow" };
-		sp = (struct ul_spawn){ .path = "sh", .argv = sh, .flags = UL_SPAWN_PATH | 112, .uid = 65534, .gid = 65534, .actions = &act, .n_actions = 1 };
-		want("a file opened before", reap(ul_spawn(&sp)), 0);
-		const char *priv[] = { "/tmp/w/rootonly", 0 };
-		sp = (struct ul_spawn){ .path = priv[0], .argv = priv, .flags = UL_SPAWN_SETUID, .uid = 65534 };
-		want("a program that only root may run", ul_spawn(&sp), -L_EACCES);
-		want("uid -1", (sp.uid = -1, ul_spawn(&sp)), -L_EINVAL);
-		sp.flags = UL_SPAWN_SETGROUPS;
-		sp.groups = groups;
-		sp.n_groups = 65537;
-		want("too many groups", ul_spawn(&sp), -L_EINVAL);
-		sp.n_groups = 1000;
-		sp.groups = (const uint32_t *)0xfffffff0u;
-		want("groups outside the memory", ul_spawn(&sp), -L_EFAULT);
-		sp.flags = 8;
-		want("a flag of kwwasi's own", ul_spawn(&sp), -L_EINVAL);
-		want("still root here", ul_syscall(NR_getuid, 0, 0), 0);
-	} else {
-		uint32_t uid = ul_syscall(NR_getuid, 0, 0);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETUID;
-		sp.uid = 0;
-		want("root", ul_spawn(&sp), -L_EPERM);
-		sp.uid = 1000;
-		want("another user", ul_spawn(&sp), -L_EPERM);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETGID;
-		sp.gid = 0;
-		want("root's group", ul_spawn(&sp), -L_EPERM);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETGROUPS;
-		want("groups", ul_spawn(&sp), -L_EPERM);
-		sp.flags = UL_SPAWN_PATH | UL_SPAWN_SETUID;
-		sp.uid = uid;
-		want("its own uid", reap(ul_spawn(&sp)), 0);
-	}
-	want("and left no child", ul_call(NR_wait4, ul_imm(-1), ul_out(&status, 4), ul_imm(1), ul_imm(0)), -10 /* ECHILD */);
-	return done("ids");
-}
-
-static int readable(int fd, int ms)
-{
-	struct pollfd p = { .fd = fd, .events = POLLIN };
-	int r = poll(&p, 1, ms);
-	return r < 0 ? -errno : r && (p.revents & POLLIN);
-}
-static void raise_(int sig) { want("kill itself", ul_call(NR_kill, ul_imm(ul_syscall(NR_getpid, 0, 0)), ul_imm(sig)), 0); }
-
-/* ul_sigfd(): readable while a caught signal is not taken. */
+/* The process module's sigfd among the kernel's: epoll, its flags. */
 static int do_sigfd(void)
 {
-	const char *sh[] = { "sh", "-c", "sleep 0.3; kill -USR1 $PPID", 0 };
-	struct ul_spawn sp = { .path = "/bin/sh", .argv = sh };
-	uint64_t one = UL_SIGBIT(L_SIGUSR1), two = UL_SIGBIT(L_SIGUSR2);
 	struct ul_epoll_event e;
+	uint64_t got = 0;
+	int32_t fd = -1;
+	int pid = ul_syscall(NR_getpid, 0, 0), ep = ul_call(NR_epoll_create1, ul_imm(0));
 
-	want("catch", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH) | ul_sigaction(L_SIGUSR2, UL_SIG_CATCH), 0);
-	// One that came before the descriptor.
-	raise_(L_SIGUSR1);
-	int fd = ul_sigfd();
-	want("a descriptor", fd > 3 && fd < 512, 1);
-	want("readable from the start", readable(fd, 0), 1);
-	want("take it", ul_sigtake(UL_SIG_ALL), one);
-	want("not readable", readable(fd, 0), 0);
+	want("catch", pp_sigaction(L_SIGUSR1, PP_SIG_CATCH), 0);
+	want("sigfd", pp_sigfd(&fd), 0);
 	want("close-on-exec", ul_call(NR_fcntl, ul_imm(fd), ul_imm(1), ul_imm(0)), 1);
-	// It ends a poll() and an epoll_pwait() as an event, not with EINTR, and stays until the signal is taken.
-	int pid = ul_spawn(&sp);
-	want("poll", readable(fd, 10000), 1);
-	want("still readable", readable(fd, 0), 1);
-	want("the signal", ul_sigtake(UL_SIG_ALL), one);
-	want("the child", ul_call(NR_wait4, ul_imm(pid), ul_imm(0), ul_imm(0), ul_imm(0)), pid);
-	int ep = ul_call(NR_epoll_create1, ul_imm(0));
 	want("add", ep_ctl(ep, ADD, fd, EPIN, 7), 0);
 	want("epoll, none", ep_wait(ep, &e, 1, 0), 0);
-	pid = ul_spawn(&sp);
+	want("kill itself", ul_call(NR_kill, ul_imm(pid), ul_imm(L_SIGUSR1)), 0);
 	want("epoll", ep_wait(ep, &e, 1, 10000) == 1 && e.data == 7, 1);
-	want("the signal", ul_sigtake(UL_SIG_ALL), one);
-	want("the child", ul_call(NR_wait4, ul_imm(pid), ul_imm(0), ul_imm(0), ul_imm(0)), pid);
+	want("take it", pp_sigtake(PP_SIG_ALL, &got), 0);
+	want("the signal", got, PP_SIGBIT(L_SIGUSR1));
 	want("epoll, none again", ep_wait(ep, &e, 1, 0), 0);
-	// Taken by mask: readable while one is left.
-	raise_(L_SIGUSR1);
-	raise_(L_SIGUSR2);
-	want("take one", ul_sigtake(one), one);
-	want("one is left", readable(fd, 0), 1);
-	want("not the one taken", ul_sigtake(one), 0);
-	want("take the other", ul_sigtake(two), two);
-	want("none left", readable(fd, 0), 0);
-	want("no EINTR after", poll(0, 0, 50), 0);
-	// Ignored before it was taken.
-	raise_(L_SIGUSR2);
-	want("ignore it", ul_sigaction(L_SIGUSR2, UL_SIG_IGN), 0);
-	want("not readable", readable(fd, 0), 0);
 	// Made blocking by the program, taking does not wait on it.
 	want("F_SETFL", ul_call(NR_fcntl, ul_imm(fd), ul_imm(4), ul_imm(0)), 0);
-	want("nothing to take", ul_sigtake(UL_SIG_ALL), 0);
-	// Closed: its number is another file's, which signals do not touch; a second descriptor goes on.
-	int fd2 = ul_sigfd();
-	want("another descriptor", fd2 > 3 && fd2 != fd, 1);
-	want("close", close(fd), 0);
-	want("eventfd2", ul_call(NR_eventfd2, ul_imm(0), ul_imm(L_CLOEXEC)), fd);
-	raise_(L_SIGUSR1);
-	want("the other file", readable(fd, 0), 0);
-	want("the second", readable(fd2, 0), 1);
-	want("the signal", ul_sigtake(UL_SIG_ALL), one);
-	want("close", close(fd) | close(fd2) | close(ep), 0);
-	raise_(L_SIGUSR1);
-	want("with none open", ul_sigtake(UL_SIG_ALL), one);
+	want("nothing to take", pp_sigtake(PP_SIG_ALL, &got) || got, 0);
 	return done("sigfd");
 }
 
@@ -608,13 +505,15 @@ static int do_blocked(const char *mode)
 	char buf[64];
 	int64_t r = 0;
 
-	want("catch SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH), 0);
+	want("catch SIGUSR1", pp_sigaction(L_SIGUSR1, PP_SIG_CATCH), 0);
 	pair(!strcmp(mode, "sendmsg-dgram") ? DGRAM : STREAM, s);
 	want("LOCK_EX", flock_(a, EX), 0);
 	want("F_OFD_SETLK", lk(a, OFD_SETLK, 1, 0, 0), 0);
 	printf("ready\n");
 	fflush(stdout);
-	if (!strcmp(mode, "recvmsg")) {
+	if (!strcmp(mode, "ppoll")) {
+		r = ul_call(NR_ppoll, ul_inout((&(struct pollfd){ 0 }), 0), ul_imm(0), ul_imm(0), ul_imm(0), ul_imm(8));
+	} else if (!strcmp(mode, "recvmsg")) {
 		r = recv_with(s[1], buf, sizeof(buf), 64, 0);
 	} else if (!strcmp(mode, "sendmsg")) {
 		while ((r = send_with(s[0], "0123456789abcdef", 0, 0, 0, 0, 0)) > 0)
@@ -641,7 +540,9 @@ static int do_blocked(const char *mode)
 		r = lk(b, OFD_SETLKW, 0, 0, 1);
 	}
 	want("the blocked call", r, -L_EINTR);
-	want("the signal", ul_sigtake(UL_SIG_ALL), 1 << (L_SIGUSR1 - 1));
+	uint64_t got = 0;
+	want("sigtake", pp_sigtake(PP_SIG_ALL, &got), 0);
+	want("the signal", got, PP_SIGBIT(L_SIGUSR1));
 	return done(mode);
 }
 
@@ -665,7 +566,5 @@ int main(int argc, char **argv)
 		return do_locks(argv[0]);
 	if (!strcmp(mode, "hold"))
 		return do_hold(argv[2]);
-	if (!strcmp(mode, "ids"))
-		return do_ids(!strcmp(argv[2], "root"));
 	return do_blocked(mode);
 }

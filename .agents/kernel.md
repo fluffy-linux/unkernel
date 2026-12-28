@@ -457,7 +457,11 @@ MTE, PAC, BTI, GCS or POE.
   AT_HWCAP3 0, AT_MINSIGSTKSZ 4720 (arm64 without SVE), no
   AT_SYSINFO_EHDR.
 - Signals (signal.c): arm64's rt_sigframe (siginfo, ucontext with x0..x30,
-  sp, pc, pstate = NZCV and EL0t, fault_address = the last user fault)
+  sp, pc, pstate = NZCV and EL0t, and fault_address as arm64's
+  `thread.fault_address`: the address of the last page fault or data
+  alignment fault that raised a signal, set to 0 by an undefined
+  instruction or a misaligned pc or SP, and left as it is by handled page
+  faults, BRK, single-step and signals that no fault raised)
   with an fpsimd_context record (FPSR, FPCR, V0..V31) and the null
   terminator in `__reserved`, and a frame record {x29, x30} above it that
   x29 points to; no ESR record. x30 is `sa_restorer` when SA_RESTORER is

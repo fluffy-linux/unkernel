@@ -11,9 +11,9 @@ svc #0), which mm/sigpage.c maps into every process at exec.
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/kernel/signal.c | 324 ++++++++++++++++++++++++++++++++++++++
+ arch/wasm/kernel/signal.c | 327 ++++++++++++++++++++++++++++++++++++++
  arch/wasm/mm/sigpage.c    |  76 +++++++++
- 2 files changed, 400 insertions(+)
+ 2 files changed, 403 insertions(+)
  create mode 100644 arch/wasm/kernel/signal.c
  create mode 100644 arch/wasm/mm/sigpage.c
 
@@ -21,7 +21,7 @@ diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/signal.c
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,327 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Signal delivery with arm64's rt_sigframe. Based on
@@ -218,7 +218,10 @@ new file mode 100644
 +	err |= __put_user(regs->user.sp, &sc->sp);
 +	err |= __put_user(regs->user.pc, &sc->pc);
 +	err |= __put_user((u64)regs->user.nzcv, &sc->pstate);
-+	/* The last user fault's address, as arm64's thread.fault_address. */
++	/*
++	 * As arm64's thread.fault_address: set by the last fault or trap that
++	 * raised a signal (user_mode_loop(), do_user_page_fault()).
++	 */
 +	err |= __put_user(regs->badaddr, &sc->fault_address);
 +	err |= __copy_to_user(&sf->uc.uc_sigmask, set, sizeof(*set));
 +

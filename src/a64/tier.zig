@@ -14,6 +14,18 @@
 //! single-stepped through the reference interpreter), faults are precise
 //! (pc from `pcAt`, the op had no effect), *irq_pending is polled at every
 //! block end.
+//!
+//! SP alignment (common.zig `checkSp`) is checked once per block, not per
+//! access. An instruction that may leave SP misaligned (`ops.spUse`) either
+//! is a `mov_sp` op, which stops the block if it does (ADD and SUB
+//! immediate: the MOV SP, X29 of an epilogue), or ends its block (`decode`),
+//! so SP is a multiple of 16 at every access of a block that starts with an
+//! aligned SP. A block with such an access (Block.sp_mask) that starts with a
+//! misaligned one is single-stepped through the reference interpreter, which
+//! raises the fault. Compiled code runs only while SP is aligned: `run` does
+//! not enter it otherwise, a `mov_sp` that would misalign it is handed back,
+//! and after another such instruction the block's `goto` (Op.a = 1) tests SP
+//! and is handed back.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -72,9 +84,19 @@ pub const Blocks = struct {
         var cur = pc;
         var end = false;
         var mask: u64 = 0;
+        var sp_mask: u8 = 0;
+        var breaks = false; // the block ends as its last instruction may leave SP misaligned
         while (n < max_block) {
             const inst = Cpu.hostRead(u32, page + (cur & page_mask));
             var d = ops.decode(inst, cur);
+            const su = ops.spUse(inst);
+            const sp_ends = su.breaks and d.h() != .mov_sp;
+            // Not right before the block's own start (reached through a
+            // followed branch): the block would be a self-loop, whose next
+            // pass checks nothing. Nor as the last of `max_block`: the
+            // `goto` would be op 64, which compiled code cannot hand back
+            // (jc.code_done).
+            if (sp_ends and (cur +% 4 == pc or n == max_block - 1)) break;
             raw[n] = inst;
             mask |= @as(u64, 1) << @intCast((cur & page_mask) >> 6);
             const next = cur +% 4;
@@ -106,11 +128,13 @@ pub const Blocks = struct {
             const slot: *[2]u64 = @ptrCast(&o[n]);
             slot.* = .{ d.lo, d.imm };
             n += 1;
-            if (end or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
+            if (su.base) sp_mask = 15;
+            breaks = sp_ends;
+            if (end or breaks or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
         }
         const ninsn = n;
         if (!end or o[n - 1].h == .generic) {
-            o[n] = .{ .h = .goto, .imm = cur };
+            o[n] = .{ .h = .goto, .a = @intFromBool(breaks), .imm = cur };
             n += 1;
         }
         // Volatile: a plain copy loop becomes a memcpy call (an import).
@@ -125,6 +149,7 @@ pub const Blocks = struct {
             .end_pc = cur,
             .op = start,
             .n = @intCast(n),
+            .sp_mask = sp_mask,
             .ninsn = @intCast(ninsn),
             .mask = mask,
         };
@@ -259,6 +284,7 @@ pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
         },
         .breakpoint => event(cpu, .breakpoint, 0, regs.pc, h.trap_val),
         .misaligned => event(cpu, .misaligned, 0, h.trap_val, 0),
+        .sp_misaligned => event(cpu, .misaligned, 1, h.trap_val, 0),
         else => event(cpu, .illegal, 0, regs.pc, h.trap_val),
     };
 }
@@ -318,8 +344,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             // up again (jitcore.zig, windowClose).
             if (jit.C.noteExit(cpu, xs, b)) continue;
         }
-        if (b.ninsn > left) {
-            // Single-step: the budget ends inside this block.
+        if (b.ninsn > left or regs.sp & b.sp_mask != 0) {
+            // Single-step: the budget ends inside this block, or it uses SP
+            // as a base while SP is misaligned.
             kwemu.count(cpu, "single_steps", 1);
             const e = decode.step(s) catch {
                 cpu.priv.smc = 0;
@@ -354,7 +381,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         // Budget runOps may spend on further self-loop passes.
         var cap = left;
         if (kwemu.stats_on) axReason(cpu, Ax.never);
-        if (jc.enabled) {
+        if (jc.enabled and regs.sp & 15 == 0) {
             const go = jit.C.ready(cpu, blk);
             if (go == .again) {
                 // It compiled, and a flush came during the compile, or the

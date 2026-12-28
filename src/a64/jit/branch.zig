@@ -24,6 +24,8 @@
 //!    exist), budget, charge, loop (in a region: the member's own loop); a
 //!    conditional one only on the taken path, then it leaves to b.end_pc
 //!    (in a region: `memberTail`);
+//!  - mov_sp writes SP and goes on, or is handed back before it if SP
+//!    would be misaligned (tier.zig, SP alignment);
 //!  - b_f emits nothing, bl_f and bl set x30, blr sets x30 after reading
 //!    its target (BLR X30 jumps to the old x30).
 //! Conditions come from alu.zig's NZCV model, only through `alu.cond(e,
@@ -50,7 +52,7 @@ const W = jc.W;
 const alu = @import("alu.zig");
 
 pub const kinds = [_]ops.H{
-    .bcond_x, .cbz_x, .tbz_x, .b_f, .bl_f, .bcond, .cbz, .tbz, .b, .bl, .br, .blr, .goto,
+    .bcond_x, .cbz_x, .tbz_x, .b_f, .bl_f, .bcond, .cbz, .tbz, .b, .bl, .br, .blr, .goto, .mov_sp,
 };
 
 /// This family's part of the module's emission state (`e.x.branch`).
@@ -58,7 +60,7 @@ pub const Ext = struct {};
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
-        .bcond_x, .cbz_x, .tbz_x, .b_f, .bl_f, .bcond, .cbz, .tbz, .b, .bl, .br, .blr, .goto => true,
+        .bcond_x, .cbz_x, .tbz_x, .b_f, .bl_f, .bcond, .cbz, .tbz, .b, .bl, .br, .blr, .goto, .mov_sp => true,
         else => false,
     };
 }
@@ -71,6 +73,7 @@ pub fn usage(o: Op) Use {
         .bl_f, .bl => cm.wr(30),
         .br => cm.rd(o.b),
         .blr => cm.rd(o.b).with(cm.wr(30)),
+        .mov_sp => cm.rd(o.b).with(cm.wr(ops.sp)),
         else => unreachable,
     };
 }
@@ -207,6 +210,23 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.k64(at.b.end_pc);
                 cm.set(e, 30);
             }
+            if (o.h == .goto and o.a != 0) {
+                // The instruction before it may have left SP misaligned:
+                // no compiled code runs then (tier.zig, SP alignment).
+                std.debug.assert(at.k < jc.code_done); // (`decode`)
+                const u = e.use.?.*;
+                if ((u.read | u.write) >> ops.sp & 1 != 0) cm.get(e, ops.sp) else {
+                    e.get(jc.l_x);
+                    e.addr();
+                    e.mem(W.i64_load, 3, cm.off(ops.sp));
+                }
+                e.op(W.i32_wrap);
+                e.k32(15);
+                e.op(W.i32_and);
+                e.open(W.@"if", W.void_t);
+                e.handBack(at.k, at.pc);
+                e.close();
+            }
             if (at.self_loop) {
                 e.backEdge(at.b);
             } else if (e.rg) |rg| {
@@ -214,6 +234,30 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             } else {
                 e.exit(o.imm, jc.code_done);
             }
+        },
+        .mov_sp => {
+            // SP = (b + imm) & (~0 >> d); one that misaligns SP is handed
+            // back before it writes: no compiled code runs then.
+            cm.get(e, o.b);
+            if (o.imm != 0) {
+                e.k64(o.imm);
+                e.op(W.i64_add);
+            }
+            if (o.d != 0) {
+                e.k64(~@as(u64, 0) >> @intCast(o.d));
+                e.op(W.i64_and);
+            }
+            e.tee(cm.l_t);
+            e.k64(15);
+            e.op(W.i64_and);
+            e.k64(0);
+            e.op(W.i64_ne);
+            e.hintUnlikely();
+            e.open(W.@"if", W.void_t);
+            e.handBack(at.k, at.pc);
+            e.close();
+            e.get(cm.l_t);
+            cm.set(e, ops.sp);
         },
         .br, .blr => {
             jit.sync(e);
@@ -386,6 +430,25 @@ test "a64 jit branch: goto (blocks cut at max_block instructions)" {
             return 1;
         }
     }.g, .{ .words = 150 });
+}
+test "a64 jit branch: mov_sp" {
+    try kt.kind(.mov_sp, struct {
+        fn g(r: std.Random, out: []u32, pc: u64) usize {
+            _ = pc;
+            // ADD/SUB (immediate) into SP, from SP or a base off by 0..15
+            const n: u32 = switch (r.uintLessThan(u32, 4)) {
+                0 => 31,
+                1 => kt.anyReg(r),
+                else => 20 + r.uintLessThan(u32, 3),
+            };
+            const imm: u32 = if (r.uintLessThan(u32, 3) != 0) 16 * r.uintLessThan(u32, 8) else r.uintLessThan(u32, 4096);
+            out[0] = 0x1100_001f | (if (r.uintLessThan(u32, 8) != 0) @as(u32, 1) << 31 else 0) | (r.uintLessThan(u32, 2) << 30) |
+                (@as(u32, @intFromBool(r.uintLessThan(u32, 8) == 0)) << 22) | (imm << 10) | (n << 5);
+            out[1] = 0xf940_03e0 | (r.uintLessThan(u32, 4) << 10) | kt.dst(r); // ldr xd, [sp, #..]
+            out[2] = 0xf100_001f | (r.uintLessThan(u32, 16) << 10) | (kt.anyReg(r) << 5); // cmp: flags live across a hand-back
+            return 3;
+        }
+    }.g, .{ .words = 36 });
 }
 
 // ---- encodings (tests) ----------------------------------------------------------------

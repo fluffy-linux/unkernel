@@ -54,7 +54,8 @@
 //! a miss (fault, straddle, store into a page holding code, ...) hands the op
 //! back to the interpreter. The code depends only on pc and the raw
 //! instruction bits (via the ops), never on host addresses (but its CPU's,
-//! `tlbAt`) or generations, so a block that is revalidated keeps its slot.
+//! `tlbAt`, `cpuAddr`) or generations, so a block that is revalidated keeps
+//! its slot.
 //!
 //! A module may hold a region of several blocks, also of several pages (see
 //! "regions" below); the code then refers to the block it left from, which
@@ -83,7 +84,8 @@ const xfer_log_cap = 256;
 pub const Xfer = extern struct {
     pc: u64,
     /// bits 0..23: target Block offset from cpu; bits 24..31: ninsn;
-    /// bits 32..47: pool slot index; bits 48..63: wasm table index.
+    /// bits 32..43: pool slot index; bits 44..47: the block's member index
+    /// in that slot's region; bits 48..63: wasm table index.
     info: u64,
 };
 /// Module emit buffer.
@@ -363,9 +365,10 @@ pub const State = if (enabled) extern struct {
     /// KiB of the region's module, after which that block joins the region
     /// (`noteHot`; -Dkwemu-jit-grow, tests change it).
     grow_threshold: u32,
-    /// Pool entry of the module that runs (or ran last): set by `enter` and
-    /// by `chainOut`. The v1 loop in `enter` reads it to call the next module,
-    /// and `noteExit` uses it to identify the last one.
+    /// The module that runs (or ran last): its pool entry in bits 0..11 and
+    /// the entered block's member index in bits 12..15 (region prologues
+    /// dispatch on it). Set by `enter` and by `chainOut`. The v1 loop in
+    /// `enter` reads it to call the next module, and `noteExit` uses it to identify the last one.
     cur_slot: u32,
     /// Dirty set count in `xfer` (0 = empty, <= xfer_log_cap = listed in `xfer_log`, > = full clear).
     xfer_log_n: u32,
@@ -929,11 +932,14 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     const s = b.jx.st;
     b.jx.st = s | ref_bit; // referenced (clock)
     const slot = s & slot_mask;
+    const member: u32 = (s >> member_shift) & 0xff;
+    comptime std.debug.assert(npool_max <= 4096 and max_members <= 16);
+    const sm: u32 = slot | (member << 12);
     const st = &cpu.priv.jit;
     const tidx: u64 = tableSlot(slot);
     const boff: u64 = @intFromPtr(b) - @intFromPtr(cpu);
     if (tidx < (1 << 16) and boff < (1 << 24) and b.ninsn < 256) {
-        const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, slot) << 32) | (tidx << 48);
+        const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, sm) << 32) | (tidx << 48);
         const xs = xferSet(b.pc);
         const set = &st.xfer[xs];
         if (set[0].pc == b.pc) {
@@ -954,7 +960,7 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     }
     st.entries += 1;
     st.cur = @intFromPtr(b);
-    st.cur_slot = slot;
+    st.cur_slot = sm;
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
     var next = slot;
     var budget = jl;
@@ -962,7 +968,7 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
         const result = stubs[next](@intFromPtr(x), @intFromPtr(cpu), irqp, budget);
         if (result & 0xff != code_chain) return result;
 
-        next = st.cur_slot;
+        next = st.cur_slot & 0xfff;
         budget = result >> 8;
     }
 }
@@ -970,7 +976,7 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
 /// Pool entry of the module whose code returned from `enter` (the entered
 /// one, or the last one chained to): the region an exit left (`noteExit`).
 pub inline fn lastSlot(cpu: *Cpu) u32 {
-    return cpu.priv.jit.cur_slot;
+    return cpu.priv.jit.cur_slot & 0xfff;
 }
 
 /// `enter` returned "handed back" (the interpreter finishes the pass).
@@ -1640,6 +1646,9 @@ fn addMember(rg: *Region, i: u32) void {
 ///                               (`Emit.x`), default-initialised
 ///   l_npc, l_code, l_va, l_e    i64 locals the core uses: next pc, result
 ///                               code, a data address and its TLB entry
+///   l_x32, l_e32                i32 locals for a memory32 kernel: the low
+///                               half of `x` (set by `prologue`) and the
+///                               TLB entry's or transfer-cache set's offset
 ///   l_region                    first of `n_region_locals` i64 locals,
 ///                               declared by `locals` when `region`
 ///   ops(cpu, b) []const Op      b's ops (b.n of them, terminator last)
@@ -1918,13 +1927,15 @@ pub fn Jit(comptime I: type) type {
             /// Leave the function: hand op k (at pc) back to the interpreter,
             /// or the earlier op that the ISA goes back to (`handBackStart`:
             /// it has put the registers back, and `missedOp` tells k).
+            /// Op `code_done` is the `goto` of a full block, handed back when
+            /// the module has no room for it: the code then reads as done,
+            /// which is what a `goto` to pc is.
             pub fn handBack(e: *Emit, k: usize, pc: u64) void {
                 if (@hasDecl(I, "handBackStart")) if (I.handBackStart(e)) |s| {
                     if (s.k != k) {
-                        e.get(l_cpu);
-                        e.addr();
+                        const off = e.cpuAddr(jit_off + @offsetOf(State, "miss_op"));
                         e.k32(@intCast(k + 1));
-                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "miss_op"));
+                        e.mem(W.i32_store, 2, off);
                     }
                     e.exit(s.pc, s.k);
                     e.brExit();
@@ -1987,11 +1998,23 @@ pub fn Jit(comptime I: type) type {
                 return if (v < 1 << 7) 1 else if (v < 1 << 14) 2 else 3;
             }
 
+            /// Push the memory address operand for `cpu + off` and return the
+            /// load/store offset immediate. On a memory32 kernel below 2 GiB,
+            /// bake `cpu + off` into the offset immediate (`i32.const 0`).
+            pub fn cpuAddr(e: *Emit, off: u64) u64 {
+                const abs = @intFromPtr(e.cpu()) + off;
+                if (e.mem32 and abs < (1 << 31)) {
+                    e.k32(0);
+                    return abs;
+                }
+                e.get(l_cpu);
+                e.addr();
+                return off;
+            }
+
             /// Push the tag of the data-TLB entry for the address in `I.l_va`
             /// (TLB at `tlb_off`) and keep the entry's offset from `tlbAt` in
-            /// `I.l_e`. On a memory32 kernel the offset is computed as i32: V8
-            /// zero-extends a wrapped i64 in an instruction of its own before
-            /// it loads.
+            /// `I.l_e32` (memory32) or `I.l_e` (memory64).
             fn tlbTag(e: *Emit, tlb_off: u64) void {
                 const add_cpu = !e.cpuInOffset();
                 if (e.mem32) {
@@ -2006,7 +2029,8 @@ pub fn Jit(comptime I: type) type {
                     e.k32(@intCast(dtlb_mask));
                     e.op(W.i32_and);
                     if (add_cpu) e.op(W.i32_add);
-                    e.op(W.i64_ext_u);
+                    e.tee(I.l_e32);
+                    e.mem(W.i64_load, 3, e.tlbAt(tlb_off));
                 } else {
                     if (add_cpu) e.get(l_cpu);
                     e.get(I.l_va);
@@ -2015,10 +2039,10 @@ pub fn Jit(comptime I: type) type {
                     e.k64(dtlb_mask);
                     e.op(W.i64_and);
                     if (add_cpu) e.op(W.i64_add);
+                    e.tee(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load, 3, e.tlbAt(tlb_off));
                 }
-                e.tee(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, e.tlbAt(tlb_off));
             }
             /// The CPU's address goes into the offset immediate of the loads
             /// from TLB entries (`tlbAt`), so that a check adds no `cpu`, when
@@ -2029,23 +2053,22 @@ pub fn Jit(comptime I: type) type {
                 return @intFromPtr(e.cpu()) + @max(tlb_r_off, tlb_w_off) + 8 < 1 << 31;
             }
             /// The offset immediate of the loads from the TLB at `tlb_off`,
-            /// to which `I.l_e` adds the entry's offset (`tlbTag`).
+            /// to which `I.l_e` / `I.l_e32` adds the entry's offset (`tlbTag`).
             pub fn tlbAt(e: *const Emit, tlb_off: u64) u64 {
                 return if (e.cpuInOffset()) @intFromPtr(e.cpu()) + tlb_off else tlb_off;
             }
-            /// After the tag of the entry in `I.l_e` matched: push the host
-            /// address of `I.l_va` as a memory operand. On a memory32 kernel
-            /// it is the i32 sum of the low halves of the entry's `add` and
-            /// of the address (V8 zero-extends a wrapped i64 sum, `tlbTag`).
+            /// After the tag of the entry in `I.l_e` / `I.l_e32` matched: push
+            /// the host address of `I.l_va` as a memory operand.
             fn tlbHost(e: *Emit, tlb_off: u64) void {
-                e.get(I.l_e);
-                e.addr();
                 if (e.mem32) {
+                    e.get(I.l_e32);
                     e.mem(W.i32_load, 2, e.tlbAt(tlb_off) + 8);
                     e.get(I.l_va);
                     e.op(W.i32_wrap);
                     e.op(W.i32_add);
                 } else {
+                    e.get(I.l_e);
+                    e.addr();
                     e.mem(W.i64_load, 3, e.tlbAt(tlb_off) + 8);
                     e.get(I.l_va);
                     e.op(W.i64_add);
@@ -2084,8 +2107,7 @@ pub fn Jit(comptime I: type) type {
             /// `spanHandBack`.
             pub fn tlbCheckSpan(e: *Emit, k: usize, pc: u64, tlb_off: u64, size: u64) void {
                 e.tlbMiss(tlb_off, size);
-                e.get(l_cpu);
-                e.addr();
+                const sf_off = e.cpuAddr(jit_off + @offsetOf(State, "span_flag"));
                 e.get(I.l_va);
                 e.k64(4095);
                 e.op(W.i64_and);
@@ -2094,7 +2116,7 @@ pub fn Jit(comptime I: type) type {
                 e.k64(12);
                 e.op(W.i64_shr_u);
                 e.op(W.i32_wrap);
-                e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
+                e.mem(W.i32_store, 2, sf_off);
                 e.handBack(k, pc);
                 e.close();
                 e.tlbHost(tlb_off);
@@ -2337,8 +2359,9 @@ pub fn Jit(comptime I: type) type {
                 e.brExit();
             }
 
-            /// At a function's single exit (registers stored, x[32] = l_npc,
-            /// cpu.jit.cur named), with cap_chain: if the code is "done" (not
+            /// At a function's single exit (registers stored, x[32] = l_npc),
+            /// before `regionExit` names the member in cpu.jit.cur (l_cur must
+            /// survive this code), with cap_chain: if the code is "done" (not
             /// code_syscall) and the transfer cache (`State.xfer`) has l_npc,
             /// go on to its block without returning to `run`: the region need
             /// not grow, the budget covers the block, `I.poll` (interrupts,
@@ -2380,46 +2403,90 @@ pub fn Jit(comptime I: type) type {
                 e.open(W.block, W.void_t); // leave: return to run
                 // 2-way MRU transfer cache probe (populated by `enter`,
                 // invalidated on TLB flush / slot free / code invalidation):
-                // l_e = cpu + (((l_npc << 3) ^ (l_npc >> 8)) & ((xfer_sets - 1) << 5))
-                e.get(l_cpu);
-                e.get(I.l_npc);
-                e.k64(3);
-                e.op(W.i64_shl);
-                e.get(I.l_npc);
-                e.k64(8);
-                e.op(W.i64_shr_u);
-                e.op(W.i64_xor);
-                e.k64(xfer_mask);
-                e.op(W.i64_and);
-                e.op(W.i64_add);
-                e.set(I.l_e);
-                e.open(W.block, W.void_t); // hit
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, xfer_off);
-                e.get(I.l_npc);
-                e.op(W.i64_eq);
-                e.open(W.@"if", W.void_t);
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, xfer_off + 8);
-                e.set(lt);
-                e.op(W.br);
-                e.uleb(1); // hit
-                e.close();
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, xfer_off + 16);
-                e.get(I.l_npc);
-                e.op(W.i64_ne);
-                e.op(W.br_if);
-                e.uleb(1); // miss -> leave (return to run, populates xfer)
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, xfer_off + 24);
-                e.set(lt);
-                e.close(); // hit
-                // Hit: lt holds packed target info (boff:24 | ninsn:8 | slot:16 | tidx:16)
+                if (e.mem32) {
+                    const xfer_abs = @intFromPtr(e.cpu()) + xfer_off;
+                    const add_cpu = xfer_abs + 24 >= (1 << 31);
+                    const xbase = if (add_cpu) xfer_off else xfer_abs;
+                    if (add_cpu) {
+                        e.get(l_cpu);
+                        e.op(W.i32_wrap);
+                    }
+                    e.get(I.l_npc);
+                    e.op(W.i32_wrap);
+                    e.tee(I.l_e32);
+                    e.k32(3);
+                    e.op(W.i32_shl);
+                    e.get(I.l_e32);
+                    e.k32(8);
+                    e.op(W.i32_shr_u);
+                    e.op(W.i32_xor);
+                    e.k32(@intCast(xfer_mask));
+                    e.op(W.i32_and);
+                    if (add_cpu) e.op(W.i32_add);
+                    e.set(I.l_e32);
+                    e.open(W.block, W.void_t); // hit
+                    e.get(I.l_e32);
+                    e.mem(W.i64_load, 3, xbase);
+                    e.get(I.l_npc);
+                    e.op(W.i64_eq);
+                    e.open(W.@"if", W.void_t);
+                    e.get(I.l_e32);
+                    e.mem(W.i64_load, 3, xbase + 8);
+                    e.set(lt);
+                    e.op(W.br);
+                    e.uleb(1); // hit
+                    e.close();
+                    e.get(I.l_e32);
+                    e.mem(W.i64_load, 3, xbase + 16);
+                    e.get(I.l_npc);
+                    e.op(W.i64_ne);
+                    e.op(W.br_if);
+                    e.uleb(1); // miss -> leave (return to run, populates xfer)
+                    e.get(I.l_e32);
+                    e.mem(W.i64_load, 3, xbase + 24);
+                    e.set(lt);
+                    e.close(); // hit
+                } else {
+                    e.get(l_cpu);
+                    e.get(I.l_npc);
+                    e.k64(3);
+                    e.op(W.i64_shl);
+                    e.get(I.l_npc);
+                    e.k64(8);
+                    e.op(W.i64_shr_u);
+                    e.op(W.i64_xor);
+                    e.k64(xfer_mask);
+                    e.op(W.i64_and);
+                    e.op(W.i64_add);
+                    e.set(I.l_e);
+                    e.open(W.block, W.void_t); // hit
+                    e.get(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load, 3, xfer_off);
+                    e.get(I.l_npc);
+                    e.op(W.i64_eq);
+                    e.open(W.@"if", W.void_t);
+                    e.get(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load, 3, xfer_off + 8);
+                    e.set(lt);
+                    e.op(W.br);
+                    e.uleb(1); // hit
+                    e.close();
+                    e.get(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load, 3, xfer_off + 16);
+                    e.get(I.l_npc);
+                    e.op(W.i64_ne);
+                    e.op(W.br_if);
+                    e.uleb(1); // miss -> leave (return to run, populates xfer)
+                    e.get(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load, 3, xfer_off + 24);
+                    e.set(lt);
+                    e.close(); // hit
+                }
+                // Hit: lt holds packed target info (boff:24 | ninsn:8 | slot:12 | member:4 | tidx:16)
                 e.get(lt);
                 e.k64(24);
                 e.op(W.i64_shr_u);
@@ -2429,16 +2496,17 @@ pub fn Jit(comptime I: type) type {
                 // Open regions count exit-growth hits on targets of another slot.
                 if (can_grow) {
                     const own = l_next;
-                    const h = l_cur;
+                    const h = l_g; // l_cur must survive for regionExit if chaining leaves
                     const hits_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
-                    e.get(l_cpu);
-                    e.addr();
-                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
+                    const cs_off = e.cpuAddr(jit_off + @offsetOf(State, "cur_slot"));
+                    e.mem(W.i64_load32_u, 2, cs_off);
+                    e.k64(0xfff);
+                    e.op(W.i64_and);
                     e.set(own);
                     e.get(lt);
                     e.k64(32);
                     e.op(W.i64_shr_u);
-                    e.k64(0xffff);
+                    e.k64(0xfff);
                     e.op(W.i64_and);
                     e.get(own);
                     e.op(W.i64_ne);
@@ -2448,6 +2516,7 @@ pub fn Jit(comptime I: type) type {
                     e.k64(@sizeOf(PoolEntry));
                     e.op(W.i64_mul);
                     e.op(W.i64_add);
+                    e.tee(own);
                     e.addr();
                     e.mem(W.i64_load, 3, e.cpu().priv.lay.pool + @offsetOf(PoolEntry, "page"));
                     e.k64(page_closed);
@@ -2466,15 +2535,10 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_add);
                     e.set(h);
                     e.get(h);
-                    e.get(l_cpu);
-                    e.addr();
-                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
+                    const gt_off = e.cpuAddr(jit_off + @offsetOf(State, "grow_threshold"));
+                    e.mem(W.i64_load32_u, 2, gt_off);
                     // max(1, size >> 10)
-                    e.get(l_cpu);
                     e.get(own);
-                    e.k64(@sizeOf(PoolEntry));
-                    e.op(W.i64_mul);
-                    e.op(W.i64_add);
                     e.addr();
                     e.mem(W.i64_load16_u, 1, e.cpu().priv.lay.pool + @offsetOf(PoolEntry, "size"));
                     e.k64(10);
@@ -2514,22 +2578,20 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_va);
                 e.op(W.i64_sub);
                 e.set(l_jl);
-                e.get(l_cpu);
-                e.addr();
+                const cur_off = e.cpuAddr(jit_off + @offsetOf(State, "cur"));
                 e.get(l_cpu);
                 e.get(lt);
                 e.k64(0xffffff);
                 e.op(W.i64_and);
                 e.op(W.i64_add);
-                e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
-                e.get(l_cpu);
-                e.addr();
+                e.mem(W.i64_store, 3, cur_off);
+                const slot_off = e.cpuAddr(jit_off + @offsetOf(State, "cur_slot"));
                 e.get(lt);
                 e.k64(32);
                 e.op(W.i64_shr_u);
                 e.k64(0xffff);
                 e.op(W.i64_and);
-                e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
+                e.mem(W.i64_store32, 2, slot_off);
                 e.statCx(Cx.chained);
                 if (e.tail) {
                     e.tailCallSlot(lt);
@@ -2574,14 +2636,12 @@ pub fn Jit(comptime I: type) type {
             }
 
             fn statAt(e: *Emit, off: u64) void {
-                e.get(l_cpu);
-                e.addr();
-                e.get(l_cpu);
-                e.addr();
-                e.mem(W.i64_load, 3, off);
+                const a1 = e.cpuAddr(off);
+                const a2 = e.cpuAddr(off);
+                e.mem(W.i64_load, 3, a2);
                 e.k64(1);
                 e.op(W.i64_add);
-                e.mem(W.i64_store, 3, off);
+                e.mem(W.i64_store, 3, a1);
             }
         };
 
@@ -3176,12 +3236,16 @@ pub fn Jit(comptime I: type) type {
 
             // epilogue: write back, pc, return (jl << 8) | code
             I.epilogue(e, use);
-            e.get(l_x);
-            e.addr();
+            if (e.mem32) {
+                e.get(I.l_x32);
+            } else {
+                e.get(l_x);
+                e.addr();
+            }
             e.get(I.l_npc);
             e.mem(W.i64_store, 3, 32 * 8);
-            if (rg != null) regionExit(e);
             e.chainOut(if (rg == null) b.ninsn else null, can_grow);
+            if (rg != null) regionExit(e);
             e.get(l_jl);
             e.k64(8);
             e.op(W.i64_shl);
@@ -3315,16 +3379,11 @@ pub fn Jit(comptime I: type) type {
                     e.gset();
                 }
                 for (0..n) |_| e.open(W.block, W.void_t);
-                // the entered member: (cur.st >> member_shift) & 0xff
-                e.get(l_cpu);
-                e.addr();
-                e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-                e.addr();
-                e.mem(W.i32_load, 2, jst_off);
-                e.k32(member_shift);
+                // the entered member: cur_slot >> 12
+                const cs_off = e.cpuAddr(jit_off + @offsetOf(State, "cur_slot"));
+                e.mem(W.i32_load, 2, cs_off);
+                e.k32(12);
                 e.op(W.i32_shr_u);
-                e.k32(0xff);
-                e.op(W.i32_and);
                 e.op(W.br_table);
                 e.uleb(n);
                 for (0..n) |i| e.uleb(i);
@@ -3419,8 +3478,8 @@ pub fn Jit(comptime I: type) type {
                 e.addr();
                 e.get(I.l_npc);
                 e.mem(W.i64_store, 3, 32 * 8);
-                regionExit(e);
                 e.chainOut(null, !closed);
+                regionExit(e);
                 e.get(l_jl);
                 e.k64(8);
                 e.op(W.i64_shl);
@@ -3607,18 +3666,13 @@ pub fn Jit(comptime I: type) type {
         /// a checked entry falls through into its member, and a member never falls
         /// through (every path of it ends in a branch).
         fn emitMembers(e: *Emit, cpu: *Cpu, rg: *Region) void {
-            // l_cur = cpu.jit.cur (the entered member), l_g = 1 << m (entered
-            // member is checked), l_next = 2 * m + 1. Load cur->jx.st once.
-            e.get(l_cpu);
-            e.addr();
-            e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-            e.tee(l_cur);
-            e.addr();
-            e.mem(W.i64_load32_u, 2, jst_off);
-            e.k64(member_shift);
+            // l_g = 1 << m (entered member is checked), l_next = 2 * m + 1.
+            // cur_slot packs slot (bits 0..11) | member (bits 12..15), avoiding
+            // a dependent load of cur->jx.st from the block table on every entry.
+            const cs_off = e.cpuAddr(jit_off + @offsetOf(State, "cur_slot"));
+            e.mem(W.i64_load32_u, 2, cs_off);
+            e.k64(12);
             e.op(W.i64_shr_u);
-            e.k64(0xff);
-            e.op(W.i64_and);
             e.tee(l_next);
             e.k64(1);
             e.get(l_next);
@@ -3665,9 +3719,7 @@ pub fn Jit(comptime I: type) type {
             rg.cur = m;
             // A member may be entered first: its own state starts afresh.
             I.beginMember(e, all[0..u]);
-            e.get(l_cpu);
-            e.k64(blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block));
-            e.op(W.i64_add);
+            e.k64(@intFromPtr(cpu) + blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block));
             e.set(l_cur);
             if (@hasDecl(I, "fpEntry")) I.fpEntry(e, b, all[0..u]);
             // A self-loop (a guest: its home is a module of its own) branches
@@ -3726,26 +3778,22 @@ pub fn Jit(comptime I: type) type {
             e.op(W.i64_and);
             e.op(W.i64_eqz);
             e.open(W.@"if", W.void_t);
-            e.get(l_cpu);
-            e.addr();
-            e.mem(W.i32_load, 2, at + @offsetOf(Block, "op"));
+            const op_off = e.cpuAddr(at + @offsetOf(Block, "op"));
+            e.mem(W.i32_load, 2, op_off);
             e.op(W.i32_const);
             rg.op_patch[m] = e.reserve();
             if (e.ok) Emit.patchSleb32(e.buf, rg.op_patch[m], @bitCast(b.op));
             e.op(W.i32_ne);
             const set: u64 = tlb_x_off + 2 * ((b.pc >> 12) % xtlb_sets) * @sizeOf(XTlb) + @offsetOf(XTlb, "gen");
-            e.get(l_cpu);
-            e.addr();
-            e.mem(W.i64_load, 3, at + @offsetOf(Block, "tgen"));
+            const tg_off = e.cpuAddr(at + @offsetOf(Block, "tgen"));
+            e.mem(W.i64_load, 3, tg_off);
             e.tee(l_tg);
-            e.get(l_cpu);
-            e.addr();
-            e.mem(W.i64_load, 3, set);
+            const s0_off = e.cpuAddr(set);
+            e.mem(W.i64_load, 3, s0_off);
             e.op(W.i64_ne);
             e.get(l_tg);
-            e.get(l_cpu);
-            e.addr();
-            e.mem(W.i64_load, 3, set + @sizeOf(XTlb));
+            const s1_off = e.cpuAddr(set + @sizeOf(XTlb));
+            e.mem(W.i64_load, 3, s1_off);
             e.op(W.i64_ne);
             e.op(W.i32_and);
             e.op(W.i32_or);
@@ -3768,10 +3816,9 @@ pub fn Jit(comptime I: type) type {
 
         /// Epilogue part: name the member the code leaves from.
         fn regionExit(e: *Emit) void {
-            e.get(l_cpu);
-            e.addr();
+            const cur_off = e.cpuAddr(jit_off + @offsetOf(State, "cur"));
             e.get(l_cur);
-            e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
+            e.mem(W.i64_store, 3, cur_off);
         }
     };
 }

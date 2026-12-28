@@ -28,9 +28,9 @@
 // the owner's, not the kernel worker's, because the connection is here: a
 // request crosses one thread boundary, not two.
 //
-// Imports: WASI preview 1 and 0, the Linux module (LINUX_MODULE: system
-// calls, processes and signals of the guest; kwwasi.c's top), the
-// embedder's (WasiExecOptions.imports), and for wasi-threads
+// Imports: WASI preview 1 and 0, the process module and the Linux module
+// (POSIX_MODULE: processes, signals and pipes; LINUX_MODULE: system calls of
+// the guest; kwwasi.c's top), the embedder's (WasiExecOptions.imports), and for wasi-threads
 // wasi.thread-spawn and env.memory. A shared env.memory is made here, with
 // the limits read from the module's import section (importedMemory();
 // Module.imports() has no limits), and posted to every thread's worker; one that is not shared is
@@ -62,7 +62,7 @@
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
 	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
-	LINUX_FUNCTIONS, LINUX_MODULE, OP_DATA, OP_END, OP_EXIT, OP_LINUX, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	HOST_FUNCTIONS, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
@@ -249,7 +249,7 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 	const shared = opts.sharedMemory ?? wasiSharedChannelAvailable();
 	const imports = new Map<string, string>();
 	for (const [mod, url] of Object.entries(opts.imports ?? {})) {
-		if (WASI_MODULES.includes(mod) || mod === LINUX_MODULE || mod === WASI_MEMORY.module || mod === WASI_THREAD_SPAWN.module)
+		if (WASI_MODULES.includes(mod) || HOST_FUNCTIONS.has(mod) || mod === WASI_MEMORY.module || mod === WASI_THREAD_SPAWN.module)
 			throw new TypeError(`serveWasiPrograms: the import module ${mod} is the host's own`);
 		imports.set(mod, new URL(url).href);
 	}
@@ -700,16 +700,19 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		}
 	}
 	const { module } = compiled;
-	let threads = false, memoryImport = false, linux = false;
+	let threads = false, memoryImport = false, extended = false, posix = false;
 	const imports: Record<string, string> = {};
 	for (const imp of WebAssembly.Module.imports(module)) {
 		if (WASI_MODULES.includes(imp.module)) continue;
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;
 		else if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") threads = true;
-		else if (imp.module === LINUX_MODULE && LINUX_FUNCTIONS.includes(imp.name) && imp.kind === "function") linux = true;
+		else if (HOST_FUNCTIONS.get(imp.module)?.includes(imp.name) && imp.kind === "function") {
+			extended = true;
+			posix ||= imp.module === POSIX_MODULE;
+		}
 		else if (ctx.imports.has(imp.module) && imp.kind === "function") imports[imp.module] = ctx.imports.get(imp.module)!;
 		else {
-			return link.exit(126, `kwwasi: ${name}: imports ${imp.module}.${imp.name}; only wasi_snapshot_preview1, wasi_unstable, ${LINUX_MODULE}, ` +
+			return link.exit(126, `kwwasi: ${name}: imports ${imp.module}.${imp.name}; only wasi_snapshot_preview1, wasi_unstable, ${[...HOST_FUNCTIONS.keys()].join(", ")}, ` +
 				`${[...ctx.imports.keys()].map((m) => `${m}, `).join("")}and for wasi-threads wasi.thread-spawn and env.memory, are provided`);
 		}
 	}
@@ -735,8 +738,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			return link.exit(126, `kwwasi: ${name}: cannot make its shared memory: ${(e as Error)?.message ?? e}`);
 		}
 	}
-	if (linux) link.send(new Enc().frame(OP_LINUX));
-	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, linux: linux ? { ids, cwd } : undefined }, memory);
+	if (extended) link.send(new Enc().frame(OP_EXTEND));
+	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, posix: posix ? { ids, cwd } : undefined }, memory);
 	prog.run(link);
 }
 
@@ -906,7 +909,7 @@ class Link {
 			return { h, len: op === OP_REPLY ? len : -1 };
 		}
 	}
-	/** The next REPLY's header, read ahead: for the program's own connection when it imports the Linux module, as its signals come between requests too. */
+	/** The next REPLY's header, read ahead: for the program's own connection when it imports the process module, as its signals come between requests too. */
 	#next: Promise<{ h: boolean; len: number }> | undefined;
 	watch(): void {
 		this.#next = this.#head();
@@ -985,7 +988,7 @@ class Link {
 }
 
 /** What every thread's "start" brings of its program's START. */
-type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock" | "imports" | "linux">;
+type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock" | "imports" | "posix">;
 
 /** One of a program's threads: its connection and its worker (tid 0: the program's own, `_start`). */
 interface Part {
@@ -1100,7 +1103,7 @@ class Program {
 			ctx.stats.running++;
 		}
 		const channel = ctx.shared ? link.channel() : undefined;
-		if (this.#start.linux && !thread) link.watch();
+		if (this.#start.posix && !thread) link.watch();
 		if (channel && this.#cpu) {
 			// Counted before its worker starts (CPU_LIVE), from its start on (CH_CPU0, the worker writes it).
 			part.cpu0 = new BigInt64Array(channel, 0, CH_DATA / 8);

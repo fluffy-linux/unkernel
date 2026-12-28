@@ -262,8 +262,8 @@ kernel does their system calls as their processes' (/dev/kwprog); at most 64
 at a time. --no-wasm-programs turns that off.
 
 --wasi (prototype) runs the others: those that cannot run so (wasi-threads,
-the Linux module unkernel_linux_v0), those with KWWASI_RUN=vsock in their
-environment, or with --no-wasm-programs all of them, each in a worker thread
+the modules posix_proc_v0 and unkernel_linux_v0), those with KWWASI_RUN=vsock
+in their environment, or with --no-wasm-programs all of them, each in a worker thread
 of its own (one per wasm thread): the guest's binfmt_misc hands them to kwwasi (/usr/lib/kw/kwwasi, a link to
 kwbox), which talks to the host over vsock port 1021 and does the program's
 file and socket I/O in the guest, as that process; killing kwwasi ends the

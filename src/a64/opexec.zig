@@ -35,7 +35,7 @@ pub const Next = enum(u8) {
     /// This (generic) op trapped (Hart.trap says why); pc is on it.
     trap,
     /// This op retired and the block must stop after it (a store hit
-    /// decoded code, IC IVAU).
+    /// decoded code, IC IVAU, a `mov_sp` misaligned SP).
     stop,
     /// This (generic) op is MRS CNTVCT_EL0; `run` supplies the count
     /// (branch.finishCounter) and resumes after it.
@@ -176,7 +176,7 @@ noinline fn stNSlow(comptime T: type, comptime n: usize, cpu: *Cpu, va: u64, v0:
     // that tracks stores into decoded code).
     cpu.probe(va, .write) catch return st_fault;
     const last = va +% (n * @sizeOf(T) - 1);
-    if (last >> 12 != va >> 12) cpu.probe(last, .write) catch return st_fault;
+    if (last >> 12 != va >> 12) cpu.probe(last & ~@as(u64, 0xfff), .write) catch return st_fault;
     const v = [4]u64{ v0, v1, v2, v3 };
     var smc = false;
     inline for (0..n) |i| smc = (cpu.storeChk(T, va +% i * @sizeOf(T), @truncate(v[i])) catch return st_fault) or smc;
@@ -331,6 +331,11 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
         .add_i => {
             slot(x, w, 1).* = (slot(x, w, 2).* +% imm) & (ones >> sh(w, 4));
             return .cont;
+        },
+        .mov_sp => {
+            const v = (slot(x, w, 2).* +% imm) & (ones >> sh(w, 4));
+            x[ops.sp] = v;
+            return if (v & 15 == 0) .cont else .stop;
         },
         .adds_i => {
             const cw = sh(w, 4);

@@ -22,9 +22,17 @@ CBZ/CBNZ and TBZ/TBNZ are side exits; B and BL to the same page are
 followed (`b_f`, `bl_f`: the op stays, so the instruction count stays
 exact, and BL's link is in the op). A block ends at BR/BLR/RET, a branch
 to another page or to its own start, SVC, BRK, HVC/SMC/HLT, UDF and the
-unallocated space, ISB, or the page end; a block that does not end in a
-branch gets a `goto`. In the arena a block's ops are followed by its raw
-words, four per 16-byte slot, which `validate` compares.
+unallocated space, ISB, after an instruction that may leave SP misaligned
+(`ops.spUse`: SUB SP, SP, Xn, a writeback that is no multiple of 16), or at
+the page end; a block that does not end in a branch gets a `goto`. ADD and
+SUB (immediate) into SP, so the MOV SP, X29 of an epilogue, do not end it:
+they are `mov_sp`, which stops the block (`.stop`) only if SP is then
+misaligned. So SP stays a multiple of 16 through a block that starts with it
+so, and a block with SP-based accesses (`Block.sp_mask`) that starts with a
+misaligned SP is single-stepped through the reference, which raises the SP
+alignment fault: no access checks SP. In the arena a block's
+ops are followed by its raw words, four per 16-byte slot, which
+`validate` compares.
 
 ## Ops
 
@@ -85,12 +93,12 @@ table.
   are generic. Optional features are generic only, so decoded blocks do
   not depend on `kw_set_isa`.
 
-### Op set (90 kinds)
+### Op set (91 kinds)
 
 | Kinds | Instructions |
 | --- | --- |
 | `nop`, `movi`, `movk`, `mov` | hints, PRFM, non-flag ops to XZR; MOVZ, MOVN, ADR, ADRP, MOV (bitmask imm); MOVK; MOV (register), MRS/MSR TPIDR_EL0, EXTR #0 |
-| `add_i`, `adds_i` | ADD/SUB (immediate, SP forms); ADDS/SUBS/CMP/CMN (immediate) |
+| `add_i`, `mov_sp`, `adds_i` | ADD/SUB (immediate, SP forms); those that may misalign SP; ADDS/SUBS/CMP/CMN (immediate) |
 | `logic_i`, `ands_i` | AND/ORR/EOR (immediate, SP destination); ANDS/TST (immediate) |
 | `add_rr`, `adds_rr` | ADD/SUB, ADDS/SUBS/CMP/CMN, NEG (register, no shift) |
 | `addsub_r`, `addsubs_r` | the same with a shifted or extended register |
@@ -256,6 +264,11 @@ mark 0-11 times per command.
   rewrites, COW copies and unmaps. 300 programs in `zig build test`; it
   also runs as the JIT fuzz (a64/jit.md, Tests). 2026-11-17: 30000
   programs after the last fixes, no difference.
+- **The SP fuzz** (`spFuzz`, same file): random programs of accesses
+  through SP, changes of SP that mostly keep it aligned, branches, calls
+  and runs that fill a block, in every region and chaining setup, with SP
+  and the values it is set from changed between slices, against the
+  reference; 300 programs, or a tenth of the block fuzz's if that is more.
 - `kwemu-harness --lockstep SEED guest.elf ...`: a whole guest on the tier
   and the reference, random slices, compared at every event (memory every
   64 events and at exit); `a64-test.mjs` runs every guest so (seed 1).

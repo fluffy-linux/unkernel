@@ -1169,9 +1169,9 @@ class Session {
 			checkName(name);
 			const path = join(f.path, name);
 			let file: FsFile;
-			let how = { read: true, write: true, append: false };
+			let how = { read: true, write: true, append: (flags & O_APPEND) !== 0 };
 			try {
-				file = await this.#open(f, state, this.#need("create")(path, mode & 0o7777), false);
+				file = await this.#open(f, state, this.#need("create")(path, mode & 0o7777, { append: how.append }), false);
 			} catch (e) {
 				// The guest sends Tlcreate for a name it believes missing; if it exists now (the host made
 				// it meanwhile), open(O_CREAT) without O_EXCL opens it, as on a local file system.
