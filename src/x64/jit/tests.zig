@@ -8056,3 +8056,77 @@ test "x64 jit: revalidation sees a change of any byte of a block, and of none ar
         }
     };
 }
+
+test "x64 jit: inline SSE4.2 CRC32 matches the reference across widths, registers, memory and faults" {
+    const cases = [_]struct { bytes: []const u8, compat_ok: bool }{
+        .{ .bytes = &.{ 0xf2, 0x0f, 0x38, 0xf0, 0xc3 }, .compat_ok = true }, // crc32 eax, bl
+        .{ .bytes = &.{ 0xf2, 0x0f, 0x38, 0xf0, 0xc4 }, .compat_ok = true }, // crc32 eax, ah (high byte)
+        .{ .bytes = &.{ 0x66, 0xf2, 0x0f, 0x38, 0xf1, 0xc3 }, .compat_ok = true }, // crc32 eax, bx
+        .{ .bytes = &.{ 0xf2, 0x0f, 0x38, 0xf1, 0xc3 }, .compat_ok = true }, // crc32 eax, ebx
+        .{ .bytes = &.{ 0xf2, 0x48, 0x0f, 0x38, 0xf0, 0xc3 }, .compat_ok = false }, // crc32 rax, bl
+        .{ .bytes = &.{ 0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc3 }, .compat_ok = false }, // crc32 rax, rbx
+        .{ .bytes = &.{ 0xf2, 0x0f, 0x38, 0xf0, 0x06 }, .compat_ok = true }, // crc32 eax, byte [rsi]
+        .{ .bytes = &.{ 0x66, 0xf2, 0x0f, 0x38, 0xf1, 0x06 }, .compat_ok = true }, // crc32 eax, word [rsi]
+        .{ .bytes = &.{ 0xf2, 0x0f, 0x38, 0xf1, 0x06 }, .compat_ok = true }, // crc32 eax, dword [rsi]
+        .{ .bytes = &.{ 0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x06 }, .compat_ok = false }, // crc32 rax, qword [rsi]
+    };
+    const addrs = [_]u64{ 0x20000, 0x20003, 0x20ffd, 0x30000 };
+    for ([_]bool{ false, true }) |compat| {
+        for (cases) |tc| {
+            if (compat and !tc.compat_ok) continue;
+            var code: [16]u8 = undefined;
+            @memcpy(code[0..tc.bytes.len], tc.bytes);
+            code[tc.bytes.len] = 0xcc;
+            for (addrs) |addr| {
+                var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+                defer for (&ms) |*m| m.deinit();
+                for (&ms) |*m| {
+                    m.code(0x10000, code[0 .. tc.bytes.len + 1]);
+                    const p0 = m.mapPage(0x20000, PTE_R);
+                    const p1 = m.mapPage(0x21000, PTE_R);
+                    for (0..4096) |i| {
+                        p0[i] = @truncate(i *% 73 +% 19);
+                        p1[i] = @truncate(i *% 41 +% 7);
+                    }
+                    m.regs.rip = 0x10000;
+                    m.regs.gpr[state.RAX] = 0xdead_beef_1234_5678;
+                    m.regs.gpr[state.RBX] = 0x0123_4567_89ab_cdef;
+                    m.regs.gpr[state.RSI] = addr;
+                    m.regs.rflags = 0x246;
+                }
+                const a = ms[0].run(100);
+                const b = ms[1].runRef(100);
+                try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+            }
+        }
+    }
+    // Loop of 64-bit CRC32 compiles and matches reference; SSE4.2 disabled still raises #UD.
+    const loop_code = [_]u8{
+        0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x06, // crc32 rax, qword [rsi]
+        0x48, 0x83, 0xc6, 0x08, // add rsi, 8
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf2, // jnz -14
+        0xcc,
+    };
+    for ([_]bool{ true, false }) |has_sse42| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            if (!has_sse42) m.cpu.priv.x64.isa &= ~(@as(u64, 1) << @intFromEnum(state.Feature.sse4_2));
+            m.code(0x10000, &loop_code);
+            const p = m.mapPage(0x20000, PTE_R);
+            for (0..4096) |i| p[i] = @truncate(i *% 131 +% 5);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RAX] = 0x9876_5432;
+            m.regs.gpr[state.RSI] = 0x20000;
+            m.regs.gpr[state.RCX] = 200;
+        }
+        const a = ms[0].run(5000);
+        const b = ms[1].runRef(5000);
+        try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+        if (has_sse42 and jc.enabled) {
+            try t.expect(jitStats(&ms[0]).compiles != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    }
+}
