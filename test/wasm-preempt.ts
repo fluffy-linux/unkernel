@@ -5,6 +5,7 @@
 //
 //   node test/wasm-preempt.ts [FILE.wasm...]
 //   FUZZ=N SEED=N   random modules to compare (default 300)
+//   BINARYEN=DIR    where wasm-as and wasm-opt are (default: the toolchain's)
 //
 //  1. Every opcode and sub-opcode there can be, with several immediates: the
 //     rewriter must find the same length as the engine, or refuse it. What
@@ -28,11 +29,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { compilePreemptible, ENTRY_EXPORT, makePreemptible, REFUEL_EXPORT, UnsupportedModule } from "../js/core/prog-preempt.ts";
-import { progFuelWasm } from "../js/core/prog-shim.ts";
 import { attacks, build, num, wander } from "./wasi/attacks.ts";
 
+/** What the program gets for each poll. */
+const FUEL = 1 << 16;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const bin = (name: string) => path.join(root, "vendor/toolchain/binaryen/bin", name);
+const bin = (name: string) => path.join(process.env.BINARYEN ?? path.join(root, "vendor/toolchain/binaryen/bin"), name);
 
 if (!isMainThread) {
 	await attacked(workerData as number);
@@ -120,7 +122,7 @@ check("every opcode has the engine's length, or is refused", () => {
 	// unreachable: any operands. Then in an if, a try, its catch_all, a block of an eqref.
 	const contexts = [[0], [0, 0x04, 0x40, 0], [0, 0x06, 0x40, 0], [0, 0x06, 0x40, 0x19, 0], [0, 0x02, 0x6d, 0]];
 	/** They need a struct or array type, and a module with one is refused. */
-	const refusedByType = (op: number[]) => op[0] === 0xfb && op[1]! <= 0x13;
+	const refusedByType = (op: number[]) => op[0] === 0xfb && (op[1]! <= 0x13 || (op[1]! >= 0x20 && op[1]! < 0x30)); // 0x20...: with descriptors
 	const known: string[] = [], onlyEngine: string[] = [], onlyOwn: string[] = [], unsure: string[] = [];
 	let types = 0;
 	const one = (op: number[]) => {
@@ -225,13 +227,17 @@ function same(bytes: Uint8Array<ArrayBuffer>, fuel: number): { polls: number; lo
 	return { polls: b.polls, log: b.log, overflow: a.overflow || b.overflow };
 }
 
-const features = assemble(readFileSync(path.join(root, "test/wasi/features.wat"), "utf8"));
-for (const fuel of [1, 1000, 1000000]) check(`every feature gives the same results, ${fuel} units of fuel at a time`, () => {
-	const { polls, log } = same(features, fuel);
-	assert.equal(log.length, 8 + 2, log.join("\n")); // the exports, fd_write, _start
-	assert.ok(polls > 20, `${polls} polls`);
-	return `${polls} polls`;
-});
+// With the old instructions for exceptions, and with the new ones: V8 14 takes no module that has both.
+const wat = readFileSync(path.join(root, "test/wasi/features.wat"), "utf8");
+for (const [which, without, empty] of [["old", /^  \(func \$exnref .*?(?=^  \(func )/ms, "exnref"], ["new", /^  \(func \$legacy .*?(?=^  \(func )/ms, "legacy"]] as const) {
+	const features = assemble(wat.replace(without, () => `  (func $${empty} (export "${empty}") (result i32) (i32.const 0))\n`));
+	for (const fuel of [1, 1000, 1000000]) check(`every feature gives the same results, ${which} exceptions, ${fuel} units of fuel at a time`, () => {
+		const { polls, log } = same(features, fuel);
+		assert.equal(log.length, 8 + 2, log.join("\n")); // the exports, fd_write, _start
+		assert.ok(polls > 20, `${polls} polls`);
+		return `${polls} polls`;
+	});
+}
 
 check("a range past the end traps, 4 GiB of memory included", () => {
 	const wat = (pages: number, body: string) => assemble(`(module (memory (export "memory") ${pages}) (func (export "_start") ${body}))`);
@@ -276,7 +282,8 @@ check("random modules give the same results", () => {
 			counts.bytes += bytes.length;
 			if (r.overflow) counts.overflows++;
 		} catch (e) {
-			if (e instanceof UnsupportedModule && /memory.atomic.wait|no functions|a table of exceptions|a global that holds an exception/.test(e.message)) {
+			if (e instanceof UnsupportedModule && /memory.atomic.wait|no functions|a table of exceptions|a global that holds an exception/.test(e.message)
+				|| /mix of legacy and new exception/.test((e as Error).message)) { // V8 14's threads don't always see that at once
 				counts.refused++;
 				continue;
 			}
@@ -359,8 +366,10 @@ async function attacked(i: number): Promise<void> {
 	const trap = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, 8, 2, 0x60, 0, 1, 0x7f, 0x60, 0, 0,
 		2, 7, 1, 1, 104, 1, 102, 0, 0, 3, 2, 1, 1, 7, 5, 1, 1, 102, 0, 1, 10, 10, 1, 8, 0, 0x10, 0, 0x04, 0x40, 0x00, 0x0b, 0x0b])), { h: { f: poll } }).exports;
 	const { exports } = new WebAssembly.Instance(module);
-	const fuel = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(progFuelWasm, "base64")), { tramp: { poll: trap.f! }, host: { now: () => performance.now() } } as WebAssembly.Imports).exports;
-	(exports[REFUEL_EXPORT] as WebAssembly.Table).set(0, fuel.refuel);
+	// As the shims give fuel, always the same: (h.f(), FUEL).
+	const give = [0, 0x10, 0, ...num(FUEL), 0x0b], refuel = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, 8, 2, 0x60, 0, 0, 0x60, 0, 1, 0x7f,
+		2, 7, 1, 1, 104, 1, 102, 0, 0, 3, 2, 1, 1, 7, 5, 1, 1, 102, 0, 1, 10, give.length + 2, 1, give.length, ...give])), { h: { f: trap.f! } }).exports.f;
+	(exports[REFUEL_EXPORT] as WebAssembly.Table).set(0, refuel);
 	last = performance.now();
 	end = last + 1000;
 	try {

@@ -55,6 +55,7 @@
     "test:block": "node --test test/block.test.ts test/opfs-disk.test.ts",
     "test:btrfs-park": "node --test test/btrfs-park.test.ts",
     "test:progs": "node --test test/progs.test.ts",
+    "test:wasm-preempt": "node test/wasm-preempt.ts",
     "test:net": "node --test test/net.test.ts test/net-policy.test.ts",
     "test:tty": "node --test test/tty.test.ts test/guest-files.test.ts",
     "test:kwbox": "node --test test/kwbox.test.ts",

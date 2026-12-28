@@ -121,7 +121,7 @@ const fast = repeat(1, 3000000, []);
  */
 export function wander(random: () => number): Uint8Array<ArrayBuffer> {
 	const pick = (n: number): number => Math.floor(random() * n), functions = 1 + pick(6), X = 0;
-	const exceptions = pick(2) === 1, budget = { left: 60 };
+	const exceptions = pick(2) === 1, old = pick(2) === 1, budget = { left: 60 }; // (V8 14 takes no module with old and new ones)
 	const work = (): Bytes => {
 		const n = pick(5) ? pick(40) : pick(3000);
 		return join(num(n), [CALL, 0, SET, X], times(n, [0x01]));
@@ -143,8 +143,10 @@ export function wander(random: () => number): Uint8Array<ArrayBuffer> {
 				case 8: parts.push([GET, X, ...num(1), AND, IF, VOID, RETURN_CALL, 1 + pick(functions), END]); break;
 				case 9: parts.push([...num(pick(functions)), CALL_INDIRECT, 0, 0]); break;
 				case 10: parts.push(work()); break;
-				case 11: parts.push([TRY, VOID], inner(), pick(2) ? [CATCH_ALL] : [0x07, 0], inner(), [END]); break;
-				case 12: parts.push([BLOCK, VOID, 0x1f, VOID, 1, 0x02, pick(depth + 2)], inner(2), [END, END]); break;
+				case 11: case 12:
+					if (old) parts.push([TRY, VOID], inner(), pick(2) ? [CATCH_ALL] : [0x07, 0], inner(), [END]);
+					else parts.push([BLOCK, VOID, 0x1f, VOID, 1, 0x02, pick(depth + 2)], inner(2), [END, END]);
+					break;
 				case 13: parts.push(bit(), [IF, VOID, THROW, 0, END]); break;
 			}
 			if (pick(2)) parts.push(work());
@@ -153,7 +155,7 @@ export function wander(random: () => number): Uint8Array<ArrayBuffer> {
 	};
 	const funcs = Array.from({ length: functions }, (_, i): Func => {
 		budget.left = 60;
-		return { locals: [[1, I32]], code: i ? code(0) : forever(exceptions ? [TRY, VOID] : [BLOCK, VOID], code(2), exceptions ? [CATCH_ALL, END] : [END]) };
+		return { locals: [[1, I32]], code: i ? code(0) : exceptions && !old ? forever([BLOCK, VOID, 0x1f, VOID, 1, 0x02, 0], code(3), [END, END]) : forever(exceptions ? [TRY, VOID] : [BLOCK, VOID], code(2), exceptions ? [CATCH_ALL, END] : [END]) };
 	});
 	return build({ imports: ["work"], funcs, tables: [funcTable(functions)], elems: [active(1, functions)], tags: [0] });
 }
