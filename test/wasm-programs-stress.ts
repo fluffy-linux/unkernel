@@ -158,6 +158,11 @@ try {
 		before = await left();
 		await check("memories of 4 GiB, five at a time", "for i in 1 2 3 4 5; do $W/hostile.wasm max & done; wait", "65536 pages\n".repeat(5));
 		clean("those", before, await left());
+		// No worker that had such a memory waits for the next program with it: nobody calls its V8's gc().
+		const rss = () => process.memoryUsage.rss() >> 20, had = rss();
+		await check("two more, one after another", "$W/hostile.wasm max; $W/hostile.wasm max", "65536 pages\n".repeat(2));
+		for (const t = performance.now(); rss() > had + 100 && performance.now() - t < 5000;) await sleep(50);
+		report("... whose memory the host has back at once", rss() > had + 100 && `${rss() - had} MiB more`);
 	}
 	if (rounds > 1) clean(`${rounds} rounds`, start, await left());
 

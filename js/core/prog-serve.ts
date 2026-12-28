@@ -19,7 +19,7 @@
 // too, so nothing here uses them later.
 // Universal: no node: imports, no DOM.
 
-import { type DirectStart, CALL, CALL_BYTES, CALL_RET, CALLS_MAX, CLOCK, CLOCK_BYTES, COUNT, DEAD, DONE, EXITED, IN, keepBytes, lastWords, LINKED, NR_exit_group, NR_write, OUT, RANGES, REP, REQ, result, shimImports, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
+import { type DirectStart, CALL, CALL_BYTES, CALL_RET, CALLS_MAX, CLOCK, CLOCK_BYTES, COUNT, DEAD, DONE, EXITED, IN, keepBytes, lastWords, LINKED, NR_exit_group, NR_write, OUT, PAGES, RANGES, REP, REQ, result, shimImports, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
 import { type Compiled, type ProgramWorker, WorkerPool } from "./wasi-exec.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 
@@ -30,8 +30,12 @@ const ARGS_HEADER = 32, SCRATCH_MIN = 65536;
 const STARTING = 0, RUNS = 1, CALLS = 2, DIED = 3;
 /** Programs at a time, unless told otherwise: each is a thread, and any user can start them. */
 export const RUNNING_MAX = 64;
-/** Workers kept for the next program. */
-const IDLE_WORKERS = 2;
+/**
+ * Workers kept for the next program, for so long (ms), and only with a memory of at most so many pages of 64 KiB: a
+ * worker holds what its last program had until the engine looks, which without another program it does not do. A new
+ * one takes some 25 ms more to start. Zig's programs begin with 257 pages, a stack of 16 MiB.
+ */
+const IDLE_WORKERS = 2, IDLE_MS = 30000, IDLE_PAGES = 512;
 
 /**
  * V8 13.6 (Node 24) may free the machine code between wasm and an imported
@@ -204,7 +208,7 @@ export class ProgServer {
 				const done = s.gate ? was === SHUT : state < 0 || (state === EXITED && (s.refused || this.#called(s)));
 				// The kernel's memory: a wait of #speak()'s would stay for as long as nobody uses that address.
 				if (s.gate && s.words) Atomics.notify(s.ctl, REP >> 2);
-				this.#pool!.release(s.worker, done);
+				this.#pool!.release(s.worker, done && s.ctl[PAGES >> 2]! >>> 0 <= IDLE_PAGES);
 				return 0;
 			},
 		};
@@ -307,7 +311,7 @@ export class ProgServer {
 		const strings = window.subarray(ARGS_HEADER, ARGS_HEADER + argvLen), end = strings.indexOf(0);
 
 		if (!shared) this.bell ??= new Int32Array(new SharedArrayBuffer(4));
-		this.#pool ??= new WorkerPool(spawn, IDLE_WORKERS, this.#counts);
+		this.#pool ??= new WorkerPool(spawn, IDLE_WORKERS, this.#counts, IDLE_MS);
 		let worker: ProgramWorker | undefined;
 		try {
 			keep();

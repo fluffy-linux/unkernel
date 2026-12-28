@@ -43,6 +43,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProgHost } from "../js/core/prog.ts";
 import { keepBytes, shimBytes, shimImports } from "../js/core/prog-worker.ts";
+import { WorkerPool } from "../js/core/wasi-exec.ts";
 import { attacks, num } from "./wasi/attacks.ts";
 import { browser, TRAP } from "./wasi/engines.ts";
 import { LEFT, STARTED } from "./wasi/guest.ts";
@@ -224,6 +225,26 @@ function keepCheck() {
 	assert.deepEqual(calls.sort(), [...Object.keys(hop), ...Object.keys(hop)].sort());
 }
 
+/** An idle worker ends by itself after a while, unless a program takes it. */
+async function idleCheck() {
+	const stats = { workers: 0, idle: 0 }, ended: number[] = [];
+	let n = 0;
+	const pool = new WorkerPool(() => {
+		const id = n++;
+		let exit = () => {};
+		return { post: () => {}, listen: (h) => void (exit = h.exit), terminate: () => (ended.push(id), exit()) };
+	}, 2, stats, 100);
+	const a = pool.take(), b = pool.take();
+	pool.release(a, true);
+	pool.release(b, true);
+	assert.equal(pool.take(), b);
+	await sleep(200);
+	assert.deepEqual([ended, stats], [[0], { workers: 1, idle: 0 }]);
+	pool.release(b, true);
+	await sleep(200);
+	assert.deepEqual([ended, stats], [[0, 1], { workers: 0, idle: 0 }]);
+}
+
 const HELLO = "argv[0]=/root/w/hello.wasm\nargv[1]=again\nKW_GREETING=(unset)\ngetcwd=/\n";
 
 async function checks() {
@@ -232,6 +253,12 @@ async function checks() {
 		report("at most 128 MiB of modules wait for their compilation");
 	} catch (e) {
 		report("at most 128 MiB of modules wait for their compilation", e);
+	}
+	try {
+		await idleCheck();
+		report("idle workers end after a while");
+	} catch (e) {
+		report("idle workers end after a while", e);
 	}
 	try {
 		keepCheck();

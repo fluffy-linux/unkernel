@@ -1228,6 +1228,8 @@ export interface ProgramWorker {
 	/** The running program's handlers (undefined while idle). */
 	on: { message(m: WasiFromProgram): void; gone(err?: unknown): void } | undefined;
 	alive: boolean;
+	/** Idle: ends it. */
+	timer?: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -1243,9 +1245,12 @@ export class WorkerPool {
 	#idle: ProgramWorker[] = [];
 	#max: number;
 	#stats: Pick<WasiExecStats, "workers" | "idle">;
+	#idleMs: number | undefined;
 	#closed = false;
 
-	constructor(spawn: () => WasiProgramEndpoint, max: number, stats: Pick<WasiExecStats, "workers" | "idle">) {
+	/** `idleMs`: how long a worker is kept; default: for good. */
+	constructor(spawn: () => WasiProgramEndpoint, max: number, stats: Pick<WasiExecStats, "workers" | "idle">, idleMs?: number) {
+		this.#idleMs = idleMs;
 		this.#spawn = spawn;
 		this.#max = max;
 		this.#stats = stats;
@@ -1255,6 +1260,7 @@ export class WorkerPool {
 		const idle = this.#idle.pop();
 		if (idle) {
 			this.#stats.idle--;
+			clearTimeout(idle.timer);
 			return idle;
 		}
 		const w: ProgramWorker = { ep: this.#spawn(), on: undefined, alive: true };
@@ -1289,6 +1295,10 @@ export class WorkerPool {
 		if (reusable && !this.#closed && this.#idle.length < this.#max) {
 			this.#idle.push(w);
 			this.#stats.idle++;
+			if (this.#idleMs) {
+				w.timer = setTimeout(() => w.ep.terminate(), this.#idleMs);
+				(w.timer as { unref?: () => void }).unref?.(); // Node: it keeps nobody waiting
+			}
 		} else {
 			w.ep.terminate();
 		}

@@ -1334,7 +1334,11 @@ parts that are easy to get wrong.
   kernel's thread (`Platform.spawnWasi`), so in worker mode they are nested
   ones of the kernel worker, and no call passes the owner's thread. At most
   `wasmPrograms.max` (64) programs run at a time; one more is ENOMEM, and
-  kwwasi takes its connection. Two idle workers are kept.
+  kwwasi takes its connection. Two idle workers are kept for 30 s, and none
+  whose program's memory grew beyond 32 MiB (Zig's begin with 16): V8 frees what an idle thread's program
+  had only when the thread runs again (two programs of 750 MiB each: still there after
+  40 s, 2026-12-28), and its other memories and garbage-collected heap are not
+  known here. A new worker takes some 25 ms more to start.
 - The carrier is kwwasi (`direct()` in `guest/src/kwwasi.c`), with all its
   knobs, and takes this path where the device is; `KWWASI_RUN=vsock` in a
   program's environment selects the connection. A program that LOAD or RUN

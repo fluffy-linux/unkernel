@@ -43,7 +43,8 @@ import { endedBy, threadCpuUs, WASI_MEMORY } from "./wasi-common.ts";
  * its own: the calls made and answered. WORD: the address of the interrupt
  * word to raise, 0 while the task is awake (SMP). STATE: Int32, 0 at first, < 0 an
  * errno: the program cannot begin, and why is said at the window's start, in as
- * many bytes as the first range is long. RANGES: of a request, in[2] and out[2],
+ * many bytes as the first range is long. PAGES: u32, the program's memory at its
+ * last call (64 KiB). RANGES: of a request, in[2] and out[2],
  * each a u32 offset from the shim's window and a u32 length, UP_TO_RET: at most
  * what the last call returns. COUNT: u32, the calls of the request, CALLS_MAX at
  * most; FAIL: u32, bit i: the next call is done if call i failed, else if it did
@@ -51,7 +52,7 @@ import { endedBy, threadCpuUs, WASI_MEMORY } from "./wasi-common.ts";
  * results, each s64 nr, s64 args[6], s64 ret (kwprog.c, struct kw_prog_calls).
  * CLOCK: with one CPU, the kernel's struct kw_prog_clock.
  */
-export const REQ = 0, REP = 64, WORD = 68, STATE = 136, RANGES = 144, COUNT = 176, FAIL = 180, DONE = 184, CALL = 192, CLOCK = 512, UP_TO_RET = 0x80000000;
+export const REQ = 0, REP = 64, WORD = 68, STATE = 136, PAGES = 140, RANGES = 144, COUNT = 176, FAIL = 180, DONE = 184, CALL = 192, CLOCK = 512, UP_TO_RET = 0x80000000;
 /** @internal A call's size, and in it the result. */
 export const CALL_BYTES = 64, CALL_RET = 56;
 /** @internal */
@@ -263,7 +264,10 @@ export function runDirect(start: DirectStart): void {
 		// Never from within a call; and nothing comes after the last one.
 		if (ended || Atomics.load(ctl, rep) !== Atomics.load(ctl, req)) throw new Error("unkernel: a system call within another");
 		// The engine's stack may end in each of these calls (the catch at the end).
-		if (last) Atomics.store(ctl, state, EXITED);
+		if (last) {
+			ctl[PAGES >> 2] = progMemory!.buffer.byteLength / 65536;
+			Atomics.store(ctl, state, EXITED);
+		}
 		Atomics.store(ctl, req, n);
 		if (last) ended = true;
 		ring();
@@ -281,7 +285,7 @@ export function runDirect(start: DirectStart): void {
 	// As the kernel's threads compute it (wasi.ts, cpu.ts), so that no clock is behind another.
 	const originDelta = performance.timeOrigin - start.clocksource.timeOrigin, offset = new Float64Array(start.clocksource.offset);
 	const cpu0 = threadCpuUs?.() ?? 0, time0 = performance.now();
-	let run: () => void, broken: WebAssembly.Global;
+	let run: () => void, broken: WebAssembly.Global, progMemory: WebAssembly.Memory | undefined;
 	try {
 		const { table, ...all } = new WebAssembly.Instance(trampModule()).exports;
 		const wasi = Object.fromEntries(Object.entries(wasiImports(new Map(Object.entries(all)))).map(([module, fns]) => [module, Object.fromEntries(fns)]));
@@ -290,6 +294,7 @@ export function runDirect(start: DirectStart): void {
 			...wasi,
 			...(imported ? { [WASI_MEMORY.module]: { [WASI_MEMORY.name]: imported } } : {}),
 		} as WebAssembly.Imports).exports;
+		progMemory = imported ?? program.memory as WebAssembly.Memory;
 		broken = new WebAssembly.Instance((shim ??= new WebAssembly.Module(shimBytes())), {
 			hop: {
 				memory, channel: constant(channel), clock: constant(start.clock),
@@ -300,7 +305,7 @@ export function runDirect(start: DirectStart): void {
 					cpu: (task) => threadCpuUs ? (threadCpuUs() - cpu0) * 1000 + task : (performance.now() - time0) * 1e6,
 				}),
 			},
-			prog: { memory: (imported ?? program.memory)! },
+			prog: { memory: progMemory },
 			tramp: { table: table! },
 			window: { pa: constant(window.pa), va: constant(window.va), len: constant(window.len) },
 			args: {
