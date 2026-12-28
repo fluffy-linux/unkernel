@@ -42,6 +42,7 @@ import type { CreateKernelOptions, KernelSnapshot, Pty } from "../js/node.ts";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProgHost } from "../js/core/prog.ts";
+import { keepBytes, shimBytes, shimImports } from "../js/core/prog-worker.ts";
 import { attacks, num } from "./wasi/attacks.ts";
 import { browser, TRAP } from "./wasi/engines.ts";
 import { LEFT, STARTED } from "./wasi/guest.ts";
@@ -201,6 +202,20 @@ function pendingCheck() {
 	assert.ok(held <= 128 << 20, `${held >> 20} MiB of freed modules are held`);
 }
 
+/**
+ * ProgServer's keep() has V8's import wrappers of all that the shim calls: of the same types, and by the same functions
+ * (shimImports(): the parameters that a function declares count too).
+ */
+function keepCheck() {
+	const functions = (bytes: Uint8Array<ArrayBuffer>) => WebAssembly.Module.imports(new WebAssembly.Module(bytes)).filter((i) => i.kind === "function").map((i) => `${i.module}.${i.name}`);
+	const calls: string[] = [], note = (name: string) => () => void calls.push(name);
+	const hop = shimImports({ hop: note("hop"), enter: note("enter"), leave: note("leave"), cpu: (t) => (calls.push("cpu"), t), cycles: () => calls.push("cycles") });
+	assert.deepEqual(functions(keepBytes()), functions(shimBytes()));
+	assert.deepEqual(Object.keys(hop).map((n) => `hop.${n}`).sort(), functions(shimBytes()).sort());
+	(new WebAssembly.Instance(new WebAssembly.Module(keepBytes()), { hop }).exports.run as (n: number) => void)(2);
+	assert.deepEqual(calls.sort(), [...Object.keys(hop), ...Object.keys(hop)].sort());
+}
+
 const HELLO = "argv[0]=/root/w/hello.wasm\nargv[1]=again\nKW_GREETING=(unset)\ngetcwd=/\n";
 
 async function checks() {
@@ -209,6 +224,12 @@ async function checks() {
 		report("at most 128 MiB of modules wait for their compilation");
 	} catch (e) {
 		report("at most 128 MiB of modules wait for their compilation", e);
+	}
+	try {
+		keepCheck();
+		report("the host keeps V8's wrappers of all that the shim calls");
+	} catch (e) {
+		report("the host keeps V8's wrappers of all that the shim calls", e);
 	}
 	await check("argv, env, exit status", "KW_GREETING=hola S hello.wasm one 'two words'",
 		{ stdout: "argv[0]=/root/w/hello.wasm\nargv[1]=one\nargv[2]=two words\nKW_GREETING=hola\ngetcwd=/\n", code: 43 });

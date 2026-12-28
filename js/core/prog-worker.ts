@@ -162,6 +162,29 @@ function spinner(max: number, value: () => number): (n: number) => boolean {
 	};
 }
 
+/** What the shim calls: JavaScript functions of this thread's. */
+interface ShimCalls {
+	hop(last: number): void;
+	enter(): void;
+	leave(): void;
+	cpu(task: number): number;
+	cycles(): number;
+}
+/**
+ * @internal The functions that the shim imports. V8 compiles a wrapper for each
+ * type of function and number of parameters that it declares, those with a
+ * default too, and may free one twice (prog-serve.ts, keep()): so these are
+ * made here only, for a program's worker and for keep(), and are the only
+ * JavaScript functions that a program or its shim can call.
+ */
+export const shimImports = (f: ShimCalls): Record<keyof ShimCalls, WebAssembly.ImportValue> => ({
+	hop: (last: number) => f.hop(last),
+	enter: () => f.enter(),
+	leave: () => f.leave(),
+	cpu: (task: number) => f.cpu(task),
+	cycles: () => f.cycles(),
+});
+
 const constant = (value: number | bigint): WebAssembly.Global =>
 	new WebAssembly.Global({ value: typeof value === "bigint" ? "i64" : "i32" } as WebAssembly.GlobalDescriptor, value);
 
@@ -194,11 +217,12 @@ export function runDirect(start: DirectStart): void {
 		if (Atomics.compareExchange(gate, 0, OUT, IN) !== OUT) throw new Error("unkernel: the program's gate is not open");
 		inside = true;
 	};
-	const leave = (to = OUT) => {
+	const leaveTo = (to: number) => {
 		if (!gate) return;
 		Atomics.store(gate, 0, to);
 		inside = false;
 	};
+	const leave = () => leaveTo(OUT);
 	/** The program was ended from outside, or this side is done. */
 	const shut = () => !!gate && Atomics.load(gate, 0) === SHUT;
 	/** The last call is posted: what is left of the program only unwinds, and `memory` is not to be touched. */
@@ -223,7 +247,7 @@ export function runDirect(start: DirectStart): void {
 		Atomics.store(ctl, req, n);
 		if (last) ended = true;
 		ring();
-		if (last) leave(SHUT);
+		if (last) leaveTo(SHUT);
 		else answered(n);
 	};
 	/** A call of this file's own (writeCall()); its result. */
@@ -256,10 +280,13 @@ export function runDirect(start: DirectStart): void {
 		} as WebAssembly.Imports).exports;
 		broken = new WebAssembly.Instance((shim ??= new WebAssembly.Module(shimBytes())), {
 			hop: {
-				memory, hop, channel: constant(channel), enter, leave,
-				clock: constant(start.clock), cycles: () => Math.round((performance.now() + originDelta + offset[0]!) * 1e6),
-				// Its task's time is that of its system calls, as a process's system time is. Without threadCpuUs all time counts.
-				cpu: (task: number) => threadCpuUs ? (threadCpuUs() - cpu0) * 1000 + task : (performance.now() - time0) * 1e6,
+				memory, channel: constant(channel), clock: constant(start.clock),
+				...shimImports({
+					hop, enter, leave,
+					cycles: () => Math.round((performance.now() + originDelta + offset[0]!) * 1e6),
+					// Its task's time is that of its system calls, as a process's system time is. Without threadCpuUs all time counts.
+					cpu: (task) => threadCpuUs ? (threadCpuUs() - cpu0) * 1000 + task : (performance.now() - time0) * 1e6,
+				}),
 			},
 			prog: { memory: (imported ?? program.memory)! },
 			tramp: { table: table! },
@@ -281,7 +308,7 @@ export function runDirect(start: DirectStart): void {
 		new Uint32Array(buffer, channel + RANGES, 8)[1] = written;
 		Atomics.store(ctl, state, e instanceof RangeError ? -ENOMEM : -ENOEXEC);
 		ring();
-		leave(SHUT);
+		leaveTo(SHUT);
 		return;
 	}
 	try {
@@ -297,7 +324,7 @@ export function runDirect(start: DirectStart): void {
 			if (!inside) enter();
 			// The engine's stack may have ended with a call half made: posted, but the bell did not ring;
 			ring();
-			if (ended) return leave(SHUT);
+			if (ended) return leaveTo(SHUT);
 			Atomics.store(ctl, state, LINKED); // or before it was posted: a last one is none yet.
 			answered(Atomics.load(ctl, req));
 			for (let words = lastWords(start.name, endedBy(broken.value ? stackEnd() : e)); words.length;) {

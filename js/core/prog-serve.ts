@@ -19,7 +19,7 @@
 // too, so nothing here uses them later.
 // Universal: no node: imports, no DOM.
 
-import { type DirectStart, CALL, CALL_BYTES, CALL_RET, CALLS_MAX, CLOCK, CLOCK_BYTES, COUNT, DEAD, DONE, EXITED, IN, keepBytes, lastWords, LINKED, NR_exit_group, NR_write, OUT, RANGES, REP, REQ, result, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
+import { type DirectStart, CALL, CALL_BYTES, CALL_RET, CALLS_MAX, CLOCK, CLOCK_BYTES, COUNT, DEAD, DONE, EXITED, IN, keepBytes, lastWords, LINKED, NR_exit_group, NR_write, OUT, RANGES, REP, REQ, result, shimImports, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
 import { type Compiled, type ProgramWorker, WorkerPool } from "./wasi-exec.ts";
 import type { WasiProgramEndpoint } from "./wasi-program.ts";
 
@@ -38,13 +38,12 @@ const IDLE_WORKERS = 2;
  * JavaScript function twice, and end the process, when a thread stops using it
  * while another begins to. All threads share that code, one for each type of
  * function, compiled after 1000 calls. An instance that stays here has those
- * of the shim's imports in use for good.
+ * of the shim's imports in use for good (shimImports()).
  */
 let kept: WebAssembly.Exports | undefined;
 function keep(): void {
 	if (kept) return;
-	// As many parameters as runDirect()'s: it is part of the type.
-	const hop = { hop: (_: number) => {}, enter: () => {}, leave: () => {}, cpu: (task: number) => task, cycles: () => 0 };
+	const hop = shimImports({ hop: () => {}, enter: () => {}, leave: () => {}, cpu: (task) => task, cycles: () => 0 });
 	kept = new WebAssembly.Instance(new WebAssembly.Module(keepBytes()), { hop }).exports;
 	(kept.run as (n: number) => void)(2000);
 }

@@ -1418,10 +1418,14 @@ parts that are easy to get wrong.
   jit_page.has_value()", under `Runtime_TierUpWasmToJSWrapper`) or glibc finds
   its heap corrupted. Threads that instantiate one small module are enough: 13
   of 80 runs of 25 s failed on Node 24, none of 80 on Node 26 or 16 on Node 22.
-  The wrappers are the process's, one for each type of function. `ProgServer`
-  keeps an instance (`prog-keep.wat`) that has those of the shim's imports in
-  use, with which none of 80 failed: a new import of the shim's of another
-  type goes there too. Programs over the connection have no such thing.
+  The wrappers are the process's, one for each type of function and number of
+  parameters that the JavaScript function declares (one with a default
+  counts). `ProgServer` keeps an instance (`prog-keep.wat`, whose imports the
+  build takes from the shim's) that has those of the shim's imports in use, with
+  which none of 80 failed (2026-12-28). `shimImports()` (`prog-worker.ts`) makes
+  the functions for both, and no program or shim is given another JavaScript
+  function: any guest user could then end the host's process. Programs over
+  the connection have no such thing.
 - The program's imports are the exports of `prog-tramp.wat`, which call the
   shim (`prog-shim.wat`) through a table: the program needs the shim's
   functions and the shim the program's memory. The shim translates WASI to

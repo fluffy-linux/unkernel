@@ -62,9 +62,16 @@ const errnos = `(func $wasi_errno (param $e i32) (result i32)
     (local.set $w ${words.slice(0, -1).reduceRight((rest, w, i) => `(if (result i64) (i32.eq (i32.shr_u (local.get $e) (i32.const 3)) (i32.const ${i})) (then (i64.const ${w})) (else ${rest}))`, `(i64.const ${words.at(-1)})`)})
     (i32.wrap_i64 (i64.and (i64.shr_u (local.get $w) (i64.shl (i64.extend_i32_u (i32.and (local.get $e) (i32.const 7))) (i64.const 3))) (i64.const 255))))`;
 
+// The JavaScript functions that the shim imports, for prog-keep.wat.
+const hops = [...shimText.matchAll(/\(import "hop" "(\w+)" \(func (\$\w+)((?: \((?:param|result) [^)]*\))*)\)\)/g)].map(([text, , name, type]) => {
+	const args = (/\(param ([^)]*)\)/.exec(type)?.[1].split(" ") ?? []).map((t) => ` (${t}.const 0)`).join(""), call = `(call ${name}${args})`;
+	return { text, call: type.includes("(result") ? `(drop ${call})` : call };
+});
+
 const dir = mkdtempSync(path.join(tmpdir(), "prog-shim-"));
 function assemble(name) {
 	const wat = readFileSync(path.join(here, name), "utf8").replace(";;@exports@", exportsText).replaceAll("@SLOTS@", String(EXPORTS.length)).replace(";;@errnos@", errnos).replace(";;@gated@", gatedText)
+		.replace(";;@hops@", hops.map((h) => h.text).join("\n")).replace(";;@calls@", hops.map((h) => h.call).join("\n"))
 		.replace("@ELEM@", EXPORTS.map((n) => (gated(n) ? "$gated_" : "$") + n).join(" "));
 	writeFileSync(path.join(dir, "in.wat"), wat);
 	execFileSync(wasmAs, [path.join(dir, "in.wat"), "--enable-simd", "--enable-mutable-globals", "--enable-bulk-memory",
