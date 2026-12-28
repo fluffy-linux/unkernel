@@ -55,11 +55,11 @@ Without a host that offers it nothing is registered.
  arch/wasm/include/asm/kwprog.h                |   46 +
  arch/wasm/include/asm/processor.h             |    5 +
  arch/wasm/kernel/Makefile                     |    1 +
- arch/wasm/kernel/kwprog.c                     | 1289 +++++++++++++++++
+ arch/wasm/kernel/kwprog.c                     | 1305 +++++++++++++++++
  arch/wasm/kernel/process.c                    |   11 +
  arch/wasm/kernel/traps.c                      |   67 +-
  include/uapi/linux/kwprog.h                   |   87 ++
- 10 files changed, 1505 insertions(+), 16 deletions(-)
+ 10 files changed, 1521 insertions(+), 16 deletions(-)
  create mode 100644 arch/wasm/include/asm/kwprog.h
  create mode 100644 arch/wasm/kernel/kwprog.c
  create mode 100644 include/uapi/linux/kwprog.h
@@ -104,7 +104,7 @@ diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
  #define WASM_IRQ_SERIAL			12	/* host: a kwserial port has events (data, room, signals, errors) */
  #define WASM_IRQ_USB			13	/* host: kwusb transfers completed, or a port changed */
  #define WASM_IRQ_BT			14	/* host: kwbt packets received, room to send, or a controller attached or detached */
-+#define WASM_IRQ_PROG			15	/* host: a kwprog module was compiled, or could not be */
++#define WASM_IRQ_PROG			15	/* host: a kwprog module was compiled, or could not be, or a program's thread died */
 +#define WASM_IRQ_PROG_CALL		16	/* host: a program in a host thread has a system call, or ended */
  
  /*
@@ -197,7 +197,7 @@ diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -0,0 +1,1289 @@
+@@ -0,0 +1,1305 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwprog: WebAssembly programs in threads of the host's.
@@ -264,14 +264,15 @@ new file mode 100644
 + *    stores its CPU's word there, then loads chan->req (kw_prog_changed()). One
 + *    of them sees the other's store: the task the request, or the worker whom
 + *    to interrupt. The interrupt may come to any CPU, for a task that is by now
-+ *    on another one: the handler looks at every program, and wakes the task
-+ *    wherever it is.
++ *    on another one: the handler looks at every program whose task sleeps, and
++ *    wakes it wherever it is.
 + *  - An answer: chan->rep last, which the worker loads first.
 + *  - The list, and p->task while p is on it: kw_prog_serving_lock. The task
 + *    leaves the list itself, before it is gone.
-+ *  - p->phase is the task's. The handler reads it to know if a call is under way
-+ *    whose program died: chan->state changed before the interrupt, and the task
-+ *    looks at that once more after it set the phase.
++ *  - p->phase is the task's. WASM_IRQ_PROG's handler, which comes when a worker
++ *    died, reads it to know if a call is under way whose program did:
++ *    chan->state changed before the interrupt, and the task looks at that once
++ *    more after it set the phase.
 + *  - Everything else in struct kw_prog from the first step on is the task's
 + *    alone, which between two steps, and in the middle of one while it is on
 + *    its way out of a system call, may go on on another CPU, on a new stack.
@@ -399,7 +400,8 @@ new file mode 100644
 +static struct kw_prog_clock kw_prog_clock;
 +/*
 + * How a program is, or < 0: it could not start, or the host lost it. The host
-+ * raises WASM_IRQ_PROG_CALL when this changes.
++ * raises WASM_IRQ_PROG_CALL when this changes, and WASM_IRQ_PROG too when it is
++ * because the program's thread died.
 + */
 +#define KW_PROG_STARTING	0
 +#define KW_PROG_RUNS		1
@@ -452,7 +454,7 @@ new file mode 100644
 +	u32 word;		/* address of the interrupt word to raise, 0: the task is awake */
 +	u32 pad1[16];
 +	s32 state;		/* 0, KW_PROG_LINKED, _EXITED, _DEAD or an error */
-+	u32 pad2;
++	u32 pages;		/* the host's */
 +	u32 ranges[8];		/* for UP's host; how long the message at the window is */
 +	struct kw_prog_calls calls;
 +};
@@ -715,14 +717,19 @@ new file mode 100644
 +static int kw_prog_ready(struct kw_prog *p)
 +{
 +	struct kw_prog_chan *c = p->chan;
-+	/* Before req: the last call's state is there before it. */
++	/*
++	 * Before the state, which is there before the call it belongs to: the last
++	 * one's, or that of the first one the host makes for a dead worker, which
++	 * is not KW_PROG_DEAD any more.
++	 */
++	u32 req = smp_load_acquire(&c->req);
 +	int state = smp_load_acquire(&c->state);
 +
 +	if (state <= 0)
 +		return state;
 +	if (READ_ONCE(p->refused))
 +		return -ESTALE;
-+	if (smp_load_acquire(&c->req) == READ_ONCE(c->rep))
++	if (req == READ_ONCE(c->rep))
 +		return KW_PROG_RUNS;
 +	return state == KW_PROG_DEAD ? KW_PROG_DIED : KW_PROG_CALLS;
 +}
@@ -955,7 +962,7 @@ new file mode 100644
 +		regs->user.x[8] = c->nr;
 +		for (int i = 0; i < ARRAY_SIZE(c->args); i++)
 +			regs->user.x[i] = c->args[i];
-+		/* Pairs with kw_prog_call_irq(), which looks at them the other way round. */
++		/* Pairs with kw_prog_irq(), which looks at them the other way round. */
 +		smp_store_mb(p->phase, KW_PROG_TAKEN);
 +		if (unlikely(kw_prog_ready(p) == KW_PROG_DIED))
 +			return;
@@ -973,8 +980,8 @@ new file mode 100644
 +
 +/*
 + * A program started, ended or has a system call: wake the tasks that wait for
-+ * theirs. One whose program died in a call leaves that, as for a signal that
-+ * is ignored. SMP: on any CPU, on several at once.
++ * theirs. Those that are in a call do not, and are not looked at: on UP that is
++ * a call of the host. SMP: on any CPU, on several at once.
 + */
 +static irqreturn_t kw_prog_call_irq(int irq, void *dev_id)
 +{
@@ -982,17 +989,25 @@ new file mode 100644
 +
 +	spin_lock(&kw_prog_serving_lock);
 +	list_for_each_entry(p, &kw_prog_serving_list, serving) {
-+		int state = kw_prog_ready(p);
-+
-+		if (wq_has_sleeper(&p->wait)) {
-+			if (state != READ_ONCE(p->state))
-+				wake_up_interruptible(&p->wait);
-+		} else if (state == KW_PROG_DIED && READ_ONCE(p->phase) != KW_PROG_IDLE) {
-+			set_notify_signal(p->task);
-+		}
++		/* Before its state: pairs with prepare_to_wait() in the task's kw_prog_sleep(). */
++		if (wq_has_sleeper(&p->wait) && kw_prog_ready(p) != READ_ONCE(p->state))
++			wake_up_interruptible(&p->wait);
 +	}
 +	spin_unlock(&kw_prog_serving_lock);
 +	return IRQ_HANDLED;
++}
++
++/* A program's thread died: a task that is in a call of its leaves that, as for a signal that is ignored. */
++static void kw_prog_interrupt_dead(void)
++{
++	struct kw_prog *p;
++
++	spin_lock(&kw_prog_serving_lock);
++	list_for_each_entry(p, &kw_prog_serving_list, serving) {
++		if (kw_prog_ready(p) == KW_PROG_DIED && READ_ONCE(p->phase) != KW_PROG_IDLE)
++			set_notify_signal(p->task);
++	}
++	spin_unlock(&kw_prog_serving_lock);
 +}
 +
 +/*
@@ -1441,7 +1456,7 @@ new file mode 100644
 +	.mode	= 0666,
 +};
 +
-+/* On CPU 0, as every interrupt of the host's. */
++/* A module was compiled, or a worker died. On CPU 0, as every interrupt of the host's. */
 +static irqreturn_t kw_prog_irq(int irq, void *dev_id)
 +{
 +	struct kw_prog *p, *next;
@@ -1458,6 +1473,7 @@ new file mode 100644
 +	}
 +	spin_unlock(&kw_prog_loading_lock);
 +	wake_up_all(&kw_prog_wait);
++	kw_prog_interrupt_dead();
 +	return IRQ_HANDLED;
 +}
 +

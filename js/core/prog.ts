@@ -130,7 +130,7 @@ export class ProgHost {
 		this.#opts = opts;
 		this.server = new ProgServer({
 			memory: opts.memory, log: opts.log, spawn: opts.spawnWasi, max: opts.max, spinUs: opts.spinUs, cpus: opts.cpus,
-			compiled: (id) => this.#progs.get(id)?.compiled, raise: () => opts.raiseCall?.(), clockOffset: opts.clockOffset,
+			compiled: (id) => this.#progs.get(id)?.compiled, raise: () => opts.raiseCall?.(), died: opts.raise, clockOffset: opts.clockOffset,
 		});
 	}
 

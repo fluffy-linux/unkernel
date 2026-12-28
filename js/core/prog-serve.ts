@@ -90,6 +90,8 @@ export interface ProgServerOptions {
 	compiled: (id: number) => Compiled | undefined;
 	/** Raise WASM_IRQ_PROG_CALL. */
 	raise: () => void;
+	/** Raise WASM_IRQ_PROG: a program's worker died. */
+	died: () => void;
 	/** What is added to performance.now() for the guest's monotonic clock (Kernel.sharedClock()). */
 	clockOffset: () => Float64Array;
 	/** How long a program and its task look for the other before they sleep (us); default 0. */
@@ -347,6 +349,7 @@ export class ProgServer {
 						this.#speak(id, s);
 					} else if (s.gate && !state) Atomics.store(s.ctl, STATE >> 2, ESTALE);
 					this.#opts.raise();
+					this.#opts.died();
 				},
 			};
 			// Not where a thread that looks takes the core of the one it looks for.
