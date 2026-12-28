@@ -18,8 +18,8 @@
 // virtio-gpu.ts), kwserial (serial.ts), kwbt (bluetooth.ts), kwusb (usb.ts), the console window size, the host stack
 // trace and kwemu's JIT tier (kw_host_jit_*, jit.ts) are module "unkernel".
 // Every
-// import except the suspending ones (wasm_switch_to, poll_oneoff,
-// sched_yield, proc_exit) must return synchronously.
+// import except the suspending ones (wasm_switch_to, wasm_cpu_stop,
+// poll_oneoff, sched_yield, proc_exit) must return synchronously.
 //
 // An SMP kernel (CONFIG_SMP: it imports wasm_cpu_start, and its memory is
 // shared) runs this instance as CPU 0, with every device, and asks for
@@ -34,10 +34,10 @@
 
 import { BlockHost, CowDisk, DIRECT_COUNTER_WORDS, FlushTracker, isReadOnlyDisk, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing, type ConsoleFull } from "./console-ring.ts";
-import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage } from "./cpu.ts";
+import { ConsoleOrder, MAX_CPUS, stopCpus, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage, type Cpus } from "./cpu.ts";
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
 import { InputHost, type InputState } from "./input.ts";
-import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
+import { Profiler, cpuWords, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
 import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJitStats, type JitStats, type KwemuStats } from "./jit.ts";
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
@@ -557,7 +557,6 @@ export class Kernel {
 			// A camera still streaming, or a capture still open: the source lets its device go (a page's
 			// camera or microphone light).
 			this.camera?.close();
-			this.prog.stop();
 			this.sound?.closeCapture();
 			try { this.onStage("exit", res); } catch {}
 			r(res);
@@ -623,6 +622,9 @@ export class Kernel {
 		void this.exited.then(() => {
 			this.vsock.close();
 			this.shm.close();
+			const cpus = this.allCpus;
+			if (cpus) stopCpus(cpus);
+			this.prog.stop();
 			for (const c of this.secondaries) c.terminate();
 			for (const c of this.standby.values()) c.ep.terminate();
 			this.standby.clear();
@@ -636,6 +638,12 @@ export class Kernel {
 		this.netRx.push(frame);
 		this.setIrqBits(1 << IRQ_NET);
 		this.wake();
+	}
+
+	/** With more than one CPU, once instantiated: what stopCpus() wants to know. */
+	get allCpus(): Cpus | undefined {
+		const words = this.cpus > 1 ? cpuWords(this) : undefined, memory = this.memory?.buffer;
+		return words !== undefined && memory instanceof SharedArrayBuffer ? { memory, words, count: this.cpus } : undefined;
 	}
 
 	/** Set a host IRQ bit in wasm_host_irqs (once instantiated) and wake the kernel. */
@@ -1366,6 +1374,8 @@ export class Kernel {
 				k.stacks.delete(task);
 				dropStack(k.resumers, task);
 			},
+			// (JSPI) CPU 0 has stopped (another CPU's panic or exit): this thread takes the exit, which drops the stack.
+			wasm_cpu_stop: new WebAssembly.Suspending(() => k.exited.then(stackDropped)),
 			// IRQ_SYNC's work item, on CPU 0, around its ksys_sync() (kernel sync.c).
 			wasm_sync_begin: (): void => k.syncBegan(),
 			wasm_sync_end: (): void => k.syncEnded(),

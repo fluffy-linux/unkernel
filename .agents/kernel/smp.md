@@ -273,15 +273,16 @@ times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
   so the yield comes after the pending interrupts are taken, and TLB
   flushes do not wait for a yielding CPU (MM). Only CPU 0 checks stdin
   there.
-- `smp_send_stop()` parks the others. CPU 0 waits in `wasm_idle(-1)`, so
-  its host can still take a secondary's exit, and clears its pending word
-  before each such wait: the host's idle ends at once while that word is
-  not 0, and a stop bit left there would keep CPU 0 resuming in a loop of
-  microtasks that starves the host's event loop. A CPU takes the stop IPI
+- `smp_send_stop()` parks the others: each suspends for good
+  (`wasm_cpu_stop`), so its thread is in its host's event loop. There CPU
+  0's host can still take a secondary's exit, and a browser can end a
+  thread (js.md, CPU threads). A CPU takes the stop IPI
   in `cpu_relax()` even with interrupts off, and a secondary's host raises
   it on CPU 0 when the session ends there (exit, trap, fatal; js.md): CPU
   0's host takes that CPU's message only once CPU 0 suspends, and CPU 0 may
-  be spinning for the CPU that ended.
+  be spinning for the CPU that ended. When the machine ends, its host
+  raises it on every CPU, but in their pending words alone: the first CPU
+  that stops kicks the WebAssembly programs of the others.
 
 ## MM
 

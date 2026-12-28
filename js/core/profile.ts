@@ -292,6 +292,12 @@ function profAddr(k: ProfiledKernel): number | undefined {
 	return new DataView(k.memory.buffer).getUint32(addr, true) === KW_PROF_VERSION ? addr : undefined;
 }
 
+/** Where in the kernel's memory the addresses of the CPUs' words of pending interrupts are (0 until the kernel fills them, before it starts another CPU). */
+export function cpuWords(k: ProfiledKernel): number | undefined {
+	const addr = profAddr(k);
+	return addr === undefined ? undefined : addr + P_WORDS;
+}
+
 /** Turn the kernel's sampling off (a restored snapshot that was taken while profiling, booted without it). */
 export function profileOff(k: ProfiledKernel): void {
 	const addr = profAddr(k);

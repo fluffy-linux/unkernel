@@ -4,7 +4,9 @@
 // says for each "run: NUMBER: WHAT IT WROTE (its status)" and how long it took, then powers off.
 // "SOURCE:PROGRAM" is the program from a file system of its own that was mounted from SOURCE (mounted()).
 // Lines that begin with "&" run beside the next one that doesn't, and are killed after that; with "&1" on CPU 1.
-// "ro DIR" and "rw DIR" change how the file system there is mounted.
+// "ro DIR" and "rw DIR" change how the file system there is mounted. "wait N" waits N seconds, once
+// each program that runs beside it has written something, and leaves those alone. "die N" ends this
+// program itself, on CPU N, at which the kernel panics.
 //
 // All others run on CPU 0, one after the other, so that the memory of one is there for the next. The root
 // file system is made read-only first, as a distribution's packages are; /tmp stays writable, with
@@ -173,6 +175,21 @@ int main(int argc, char **argv)
 				perror(argv[i]);
 			printf("run: %d: \n", i);
 			continue;
+		}
+		if (argv[i][0] == 'w') {
+			for (int j = 0; j < count; j++)
+				if (read(beside[j].says, from, 1) < 1)
+					perror(argv[i]);
+			printf("run: %d: \n", i);
+			sleep(atoi(argv[i] + 5));
+			continue;
+		}
+		if (argv[i][0] == 'd') {
+			CPU_ZERO(&one);
+			CPU_SET(atoi(argv[i] + 4), &one);
+			sched_setaffinity(0, sizeof one, &one);
+			printf("run: %d: \n", i);
+			return 1;
 		}
 		if (argv[i][0] == '&' && count < 16) {
 			beside[count++] = start(i, argv[i]);

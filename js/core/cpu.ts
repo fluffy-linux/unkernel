@@ -132,6 +132,35 @@ export function cpuTransfer(init: CpuInit): MessagePort[] {
 	return init.progs?.peers.map(([, port]) => port) ?? [];
 }
 
+/** A machine's CPUs, for any thread that is to stop them (structured-cloneable). */
+export interface Cpus {
+	/** The kernel's memory, and where the addresses of their words of pending interrupts are in it (kw_prof.irq_word[]). */
+	memory: SharedArrayBuffer;
+	words: number;
+	count: number;
+}
+
+/**
+ * The end of a machine: every CPU stops, and its thread is in its event
+ * loop from then on (kw_ipi_stop()). A browser ends a thread only there:
+ * one that blocks in the kernel, or computes, it ends by force after 2 s,
+ * until when the machine keeps its memory, and now and then not at all. A
+ * CPU that runs a program takes this when that calls its kernel: after
+ * ProgsHost.stop(), when the first other CPU has stopped, or at the next
+ * tick of the programs' clock.
+ */
+export function stopCpus({ memory, words, count }: Cpus): void {
+	const m = new Int32Array(memory);
+	for (let cpu = 0; cpu < count; cpu++) stopCpu(m, m[(words >> 2) + cpu]!);
+}
+
+/** The stop IPI for the CPU whose word is at `word` (0: the kernel has not said yet where). */
+function stopCpu(m: Int32Array, word: number): void {
+	if (!word) return;
+	Atomics.or(m, word >> 2, IPI_STOP);
+	Atomics.notify(m, word >> 2);
+}
+
 /** What the platform's CPU entry adds (Node: cpu-entry.ts). */
 export interface CpuHooks {
 	/** Open a disk of CpuInit.blocks for synchronous reads on this thread, or undefined if this platform cannot. */
@@ -232,11 +261,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	// The session ends here: stop CPU 0 (the stop IPI, which the kernel
 	// takes even while spinning with interrupts off), which may wait for
 	// this CPU and then never take the message.
-	const stopCpu0 = () => {
-		if (!init.irqWord0) return;
-		Atomics.or(i32, init.irqWord0 >> 2, IPI_STOP);
-		Atomics.notify(i32, init.irqWord0 >> 2);
-	};
+	const stopCpu0 = () => stopCpu(i32, init.irqWord0);
 	// A thread still waiting for its turn (CpuInit.go) that fails claims
 	// its go word (2) instead: the host drops it and starts its CPU afresh,
 	// and the session, CPU 0 included, runs on.
@@ -363,6 +388,8 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 			stacks.delete(task);
 			dropStack(resumers, task);
 		},
+		// (JSPI) This CPU has stopped: its thread waits here for its end.
+		wasm_cpu_stop: new WebAssembly.Suspending(never),
 		wasm_dump_stacktrace(buf: bigint, max: bigint): void {
 			const s = new TextEncoder().encode(new Error().stack ?? "");
 			const n = Math.min(s.length, Number(max) - 1);

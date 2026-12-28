@@ -870,7 +870,11 @@ parts that are easy to get wrong.
   it waits (no JSPI in a worker) sets the flag to 2 instead of stopping
   CPU 0; the host drops it and starts that CPU afresh at its turn (the
   kernel may never ask: `maxcpus=`). Exit terminates them, waiting ones
-  too.
+  too, after it has raised the stop IPI on every CPU (`stopCpus()`, by the
+  addresses in `kw_prof.irq_word[]`): a browser ends a worker only in its
+  event loop. One that blocks in the kernel, as an idle CPU does, or that
+  computes ends by force after 2 s (Chrome 158), and until then the machine
+  keeps its memory.
 - Defaults: the SDK and the CLI boot one CPU on the calling thread (the
   kwtest and abitest runs of testing.md expect the UP kernel), except a
   restore, which takes the snapshot's CPU count. For a host that serves other work, `worker:

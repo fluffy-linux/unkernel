@@ -344,7 +344,7 @@ kernel registers nothing for it; any other throws when called (a trap).
 `wasm_sync_begin` and `wasm_sync_end` (the sync IRQ's work item; devices.md),
 `wasm_init_flag`, `wasm_cpu_count`, `wasm_cpu_start` (also from a
 restored snapshot's `__kw_resume()`, which the host answers with
-`kw_secondary_resume`) and `wasm_stack_drop` (SMP kernels only),
+`kw_secondary_resume`), `wasm_cpu_stop` and `wasm_stack_drop` (SMP kernels only),
 `wasm_driver_console_size`, `wasm_dump_stacktrace`, the device imports (`wasm_driver_block_*`, `_net_*`, `_fb_*`, `_input_*`,
 `_sound_*`, `_camera_*`, `_vsock_*`, `_shm_*`, `_virtio_*`, `_serial_*`, `_bt_*`, `_usb_*`; devices.md) and kwemu's
 `kw_host_jit_caps`/`compile`/`free` (host `js/core/jit.ts`). **`env`**

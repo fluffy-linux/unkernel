@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toushun <toushun@hare.here>
+Date: Mon, 28 Dec 2026 11:59:53 -0500
+Subject: [PATCH] arch/wasm: smp: a CPU that stops leaves its thread to its
+ host
+
+The stop IPI blocked the thread of any CPU but the first for good, in
+memory.atomic.wait32.  But a browser ends a thread of a page only in its event
+loop.  One that blocks, or computes, it ends by force after a while, 2 s in
+Chrome, and until then a machine that has ended keeps its memory.
+
+So a CPU that stops now suspends, in a call that its host never answers:
+wasm_cpu_stop().  CPU 0 does the same, and its host can take an exit there as
+before.  (It used the idle wait for that, which ends at once if a bit is left
+in the CPU's word; that special case goes.)
+
+That lets a host end a machine: it raises the stop IPI itself, by the bit in
+each CPU's word of pending interrupts.  A CPU that runs a WebAssembly program
+looks at that word only when the program calls its kernel, so each CPU that
+stops kicks the programs of the others.
+---
+ arch/wasm/include/asm/wasm.h |  4 ++++
+ arch/wasm/kernel/smp.c       | 30 +++++++++++++-----------------
+ 2 files changed, 17 insertions(+), 17 deletions(-)
+
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -116,6 +116,10 @@ int wasm_cpu_start(int cpu, struct task_struct *idle)
+ void wasm_stack_drop(struct task_struct *task)
+ 	__unkernel_import(wasm_stack_drop);
+ 
++/* (JSPI) This CPU has stopped (smp.c, kw_ipi_stop()): its host suspends it for good. */
++void __noreturn wasm_cpu_stop(void)
++	__unkernel_import(wasm_cpu_stop);
++
+ /*
+  * The host's device imports answer on CPU 0 alone (its devices live in
+  * CPU 0's thread; another CPU's host ends the session if one is called
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -254,28 +254,24 @@ void arch_send_call_function_ipi_mask(const struct cpumask *mask)
+ 		kw_irq_raise(cpu, BIT(KW_IPI_CALL_FUNC));
+ }
+ 
++/*
++ * This CPU runs nothing any more, and its thread is in its host's event
++ * loop from now on. CPU 0's host can take an exit there (a panic) from the
++ * CPU that stopped it, and any thread can end there: a browser waits 2 s
++ * before it ends one that blocks in the kernel, or computes.
++ *
++ * A host that ends the machine raises this IPI too, on all CPUs at once.
++ * One that runs a WebAssembly program sees it when that calls its kernel.
++ */
+ static void __noreturn kw_ipi_stop(void)
+ {
+-	static int never;
++	int cpu;
+ 
+ 	set_cpu_online(smp_processor_id(), false);
+ 	local_irq_disable();
+-	for (;;) {
+-		/*
+-		 * CPU 0 suspends instead of blocking its thread: the host
+-		 * there still has to take the exit (a panic) from the CPU that
+-		 * stopped it. Its idle wait ends as soon as its word of pending
+-		 * interrupts is not 0, so clear the word first: a stop bit left
+-		 * there (taken in cpu_relax(), or raised again by a CPU whose
+-		 * session ended) would end every wait at once, and the host,
+-		 * resuming CPU 0 without end, would never get to that exit.
+-		 */
+-		if (smp_processor_id() == 0) {
+-			xchg(kw_irq_word_of(0), 0);
+-			wasm_idle(-1);
+-		} else
+-			__builtin_wasm_memory_atomic_wait32(&never, 0, -1);
+-	}
++	for_each_online_cpu(cpu)
++		kw_prog_kick(cpu);
++	wasm_cpu_stop();
+ }
+ 
+ void kw_handle_ipis(u32 bits)

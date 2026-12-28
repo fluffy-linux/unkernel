@@ -17,8 +17,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { cpuTransfer, stopCpus, type CpuEndpoint, type CpuInit } from "../js/core/cpu.ts";
 import { createKernelOn } from "../js/core/create-kernel.ts";
-import type { Platform } from "../js/core/instance.ts";
+import type { KernelHandle, KernelInstance, Platform } from "../js/core/instance.ts";
 import { ENTRY_EXPORT } from "../js/core/prog-preempt.ts";
 import { bundledKernelUrl, type CreateKernelOptions } from "../js/node.ts";
 import { nodePlatform } from "../js/node/platform.ts";
@@ -143,7 +144,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 			["run", 0o100755, readFileSync(path.join(dir, "run"))],
 			...["plugins", "limit", "past", "spin", "start", "grabs"].map((name): [string, number, Uint8Array] => [name, 0o100755, program(name, dir)]),
 			["late", 0o100755, program("late", dir, assemble("late.resume", dir)[0])],
-			...["thief", "forks", "plugins", "counts", "waits", "copies"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
+			...["thief", "forks", "plugins", "counts", "waits", "copies", "spin"].map((name): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program(name, dir)]),
 			["home/large", 0o100755, program("plugins", dir)], // run.c makes it so
 			...[["hogs", "hogs.resume"], ["greedy", "hogs.greedy"]].map(([name, second]): [string, number, Uint8Array] => [`home/${name}`, 0o100755, program("hogs", dir, assemble(second!, dir)[0])]),
 		]);
@@ -338,5 +339,79 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 			["its own function (0)", "its own function (0)"]);
 		assert.deepEqual(kept.map(([name]) => name.replace(/-.*/, "")), [root]);
 		assert.ok(!changed(new WebAssembly.Module(kept[0]![1])));
+	});
+
+	// From here on: the end of a machine. A browser ends a thread only in its event loop, so there each
+	// CPU's has to be then, whatever it does (js/core/cpu.ts, stopCpus()).
+
+	const several = { skip: cpus === 1 && "there is one CPU" };
+	/** One program that is the system's own, and one that a user brought. */
+	const compute = ["& 0 /spin on", "&1 1000 /tmp/spin on"];
+
+	/** The machine as its last line begins to wait ("wait N"). */
+	async function waits(t: TestContext, lines: string[], platform: Partial<Platform>): Promise<KernelHandle> {
+		let text = "";
+		const vm: KernelHandle = await createKernelOn({ ...nodePlatform(bundledKernelUrl), ...platform }, { kernel, cpus, vsock: false, log: (m) => { text += `[host] ${m}\n`; }, initrd, cmdline: `console=hvc0 rdinit=/run -- ${lines.map((l) => `"${l}"`).join(" ")}`, memoryMiB: 256 });
+		t.after(() => vm.stop());
+		const there = new Promise<void>((ok) => vm.onOutput((b) => {
+			text += Buffer.from(b).toString();
+			if (text.includes(`run: ${lines.length}: `)) ok();
+		}));
+		await Promise.race([there, vm.exited.then(() => assert.fail(text)), sleep(60000, undefined, { ref: false }).then(() => assert.fail(text))]);
+		return vm;
+	}
+
+	/** Threads for the CPUs, which nobody ends: but Node's threads end themselves in their event loops, when they have nothing to do. */
+	function alone(t: TestContext): { spawnCpu: (init: CpuInit) => CpuEndpoint; end: () => Promise<void> } {
+		let started = 0, ended = 0;
+		return {
+			spawnCpu(init) {
+				const thread = new threads.Worker(new URL("../js/node/cpu-entry.ts", import.meta.url));
+				started++;
+				thread.once("exit", () => ended++);
+				t.after(() => thread.terminate());
+				thread.unref();
+				thread.postMessage(init, cpuTransfer(init) as never);
+				return { listen: (h) => void thread.on("message", h.message).on("error", h.error), terminate() {} };
+			},
+			async end() {
+				assert.equal(started, cpus - 1);
+				for (const late = Date.now() + 20000; ended < started && Date.now() < late; ) await sleep(5);
+				assert.equal(ended, started);
+			},
+		};
+	}
+
+	for (const [what, lines] of [["wait", []], ["compute", compute]] as const) test(`when a machine is stopped all its CPUs leave the kernel, while they ${what}`, several, async (t) => {
+		const { spawnCpu, end } = alone(t), vm = await waits(t, [...lines, "wait 1000"], { spawnCpu });
+		await vm.stop();
+		await end();
+	});
+
+	test("and when it ends itself", several, async (t) => {
+		const { spawnCpu, end } = alone(t), vm = await waits(t, [...compute, "wait 1"], { spawnCpu });
+		assert.equal((await vm.exited).code, 0);
+		await end();
+	});
+
+	for (const cpu of ["0", "1"]) test(`and when its kernel panics on CPU ${cpu}`, several, async (t) => {
+		const { spawnCpu, end } = alone(t), vm = await waits(t, [...compute, "wait 0", `die ${cpu}`], { spawnCpu });
+		assert.equal((await vm.exited).kind, "panic");
+		await end();
+	});
+
+	test("and when others stop them, though the programs' clock has ended before", several, async (t) => {
+		const { Worker } = threads, clocks: threads.Worker[] = [];
+		t.after(() => { threads.Worker = Worker; });
+		threads.Worker = class extends Worker {
+			constructor(source: string | URL, opts?: WorkerOptions) {
+				super(source, opts);
+				if (opts?.eval) clocks.push(this);
+			}
+		};
+		const { spawnCpu, end } = alone(t), vm = await waits(t, ["&1 0 /spin on", "wait 1000"], { spawnCpu });
+		await clocks[0]!.terminate();
+		stopCpus((vm as KernelInstance).kernel.allCpus!);
+		await end();
 	});
 });
