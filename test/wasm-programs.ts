@@ -42,7 +42,7 @@ import type { CreateKernelOptions, KernelSnapshot, Pty } from "../js/node.ts";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProgHost } from "../js/core/prog.ts";
-import { keepBytes, shimBytes, shimImports } from "../js/core/prog-worker.ts";
+import { CALL, CALL_BYTES, CALLS_MAX, CLOCK, CLOCK_BYTES, keepBytes, shimBytes, shimImports, WINDOW } from "../js/core/prog-worker.ts";
 import { ProgServer } from "../js/core/prog-serve.ts";
 import { type Compiled, WorkerPool } from "../js/core/wasi-exec.ts";
 import { attacks, num } from "./wasi/attacks.ts";
@@ -294,6 +294,7 @@ async function checks() {
 	} catch (e) {
 		report("threads that do not end count, up to twice as many as may run", e);
 	}
+	report("the calls, the clocks and the window do not overlap in the channel (kwprog.c has the kernel's side)", !(CALL + CALLS_MAX * CALL_BYTES <= CLOCK && CLOCK + CLOCK_BYTES <= WINDOW));
 	try {
 		keepCheck();
 		report("the host keeps V8's wrappers of all that the shim calls");

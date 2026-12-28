@@ -56,11 +56,11 @@ Without a host that offers it nothing is registered.
  arch/wasm/include/asm/processor.h             |    5 +
  arch/wasm/include/asm/wasm.h                  |    2 +
  arch/wasm/kernel/Makefile                     |    1 +
- arch/wasm/kernel/kwprog.c                     | 1282 +++++++++++++++++
+ arch/wasm/kernel/kwprog.c                     | 1287 +++++++++++++++++
  arch/wasm/kernel/process.c                    |   11 +
  arch/wasm/kernel/traps.c                      |   51 +-
  include/uapi/linux/kwprog.h                   |   86 ++
- 11 files changed, 1482 insertions(+), 17 deletions(-)
+ 11 files changed, 1487 insertions(+), 17 deletions(-)
  create mode 100644 arch/wasm/include/asm/kwprog.h
  create mode 100644 arch/wasm/kernel/kwprog.c
  create mode 100644 include/uapi/linux/kwprog.h
@@ -210,7 +210,7 @@ diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -0,0 +1,1282 @@
+@@ -0,0 +1,1287 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwprog: WebAssembly programs in threads of the host's.
@@ -411,6 +411,11 @@ new file mode 100644
 +	s64 real;
 +};
 +static struct kw_prog_clock kw_prog_clock;
++/* As js/core/prog-worker.ts has them (CALL, CALL_BYTES, CALL_RET, CLOCK_BYTES), and the shim. */
++static_assert(sizeof(struct kw_prog_call_regs) == 64 && offsetof(struct kw_prog_call_regs, ret) == 56);
++static_assert(offsetof(struct kw_prog_calls, call) == 16);
++static_assert(offsetof(struct kw_prog_clock, valid) == 4 && offsetof(struct kw_prog_clock, mono) == 8 &&
++	      offsetof(struct kw_prog_clock, real) == 16 && sizeof(struct kw_prog_clock) == 24);
 +/*
 + * How a program is, or < 0: it could not start, or the host lost it. The host
 + * raises WASM_IRQ_PROG_CALL when this changes, and WASM_IRQ_PROG too when it is
