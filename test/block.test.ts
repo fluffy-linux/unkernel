@@ -19,7 +19,7 @@ import { BaseDisk, CowDisk, DirectBlocks, HttpBase, HttpPartsBase, SUBMIT_DEFER,
 import { webDevices } from "../js/web/devices.ts";
 import { openDistroDisk, openHttpDisk } from "../js/web/disk.ts";
 import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
-import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
+import { decodeKwsparse, encodeKwsparse, isZeroBlock, openKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
 import { createKernel } from "../js/node.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
 import { isZeroBytes } from "../js/core/zero-scan.ts";
@@ -442,6 +442,33 @@ test("kwsparse round trip (zero blocks dropped, gzip, validation)", async () => 
 	const base = SparseBase.fromKwsparse(img);
 	assert.deepEqual(base.read(7 * B, B), rnd(7));
 	assert.deepEqual(base.read(6 * B, B), new Uint8Array(B));
+});
+
+test("openKwsparse: an image from a Blob, gzipped or not, some blocks at a time; a damaged one is refused", async () => {
+	const blocks = Array.from({ length: 600 }, (_, i): [number, Uint8Array] => [i * 3, Uint8Array.from({ length: B }, (_, j) => (i * 31 + j * 7 + (j >> 8)) & 255)]);
+	const raw = encodeKwsparse({ size: 4096 * B, blocks }), gz = gzipSync(raw);
+	const read = async (bytes: Uint8Array) => {
+		const img = await openKwsparse(new Blob([Uint8Array.from(bytes)]));
+		const got: Array<[number, Uint8Array]> = [], parts: number[] = [];
+		for await (const part of img.blocks(250)) {
+			parts.push(part.length);
+			got.push(...part);
+		}
+		return { size: img.size, blockSize: img.blockSize, indices: img.indices, parts, got };
+	};
+	for (const bytes of [raw, gz])
+		assert.deepEqual(await read(bytes), { size: 4096 * B, blockSize: B, indices: blocks.map(([b]) => b), parts: [250, 250, 100], got: blocks });
+	assert.deepEqual((await read(encodeKwsparse({ size: B, blocks: [] }))).got, []);
+	await assert.rejects(read(raw.subarray(0, 20)), /ends early/);
+	await assert.rejects(read(raw.subarray(0, raw.length - 1)), /ends early/);
+	await assert.rejects(read(Buffer.concat([raw, Buffer.of(0)])), /goes on after its blocks/);
+	const swapped = raw.slice();
+	swapped.copyWithin(24, 32, 40);
+	await assert.rejects(read(swapped), /unsorted block index 3/);
+	await assert.rejects(read(gz.subarray(0, gz.length - 4)), "a gzip stream cut in its trailer");
+	const flipped = Uint8Array.from(gz);
+	flipped[gz.length - 8]! ^= 1;
+	await assert.rejects(read(flipped), "gzip's checksum");
 });
 
 /** A module that only imports `unkernel` functions of type () -> (): the constructor reads its imports (which drivers the kernel has). */

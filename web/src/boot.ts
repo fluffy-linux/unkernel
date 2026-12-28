@@ -587,12 +587,12 @@ export function start(): void {
 	const dataBackend = (): DataDiskBackend => data?.backend ?? cfg.datastore;
 	/** Replace the saved data disk with a .kwsparse[.gz] file (File, Blob or bytes), then reload. */
 	KW.importData = async (file) => {
-		const bytes = file instanceof Uint8Array ? file : new Uint8Array(await file.arrayBuffer());
+		const image = file instanceof Uint8Array ? new Blob([file as Uint8Array<ArrayBuffer>]) : file;
 		await takeOverData();
 		// Any size: the next boot grows it to ?datasize=, if larger. OPFS: in a worker of its own (synchronous handles).
 		const r = dataBackend() === "opfs"
-			? await runDataJob<{ size: number; blocks: number }>({ op: "import", bytes }, { log: dataLog })
-			: await importDataDisk(bytes, { log: dataLog });
+			? await runDataJob<{ size: number; blocks: number }>({ op: "import", image }, { log: dataLog })
+			: await importDataDisk(image, { log: dataLog });
 		ui.hostLog(`[host] data disk: imported ${r.blocks} blocks into ${storeName(dataBackend())}; reloading`);
 		reloadPage();
 		return r;

@@ -6,7 +6,7 @@
 // OPFS extent files: core/opfs-disk.ts, web/opfs.ts).
 import { BaseDisk, CowDisk, HttpBase, SparseBase, ZeroBase, type OverlayStore, type StoreIndex } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
-import { decodeKwsparse, gunzipIfNeeded, isZeroBlock, type KwsparseImage } from "../core/kwsparse.ts";
+import { decodeKwsparse, gunzipIfNeeded, isZeroBlock, openKwsparse, type KwsparseImage } from "../core/kwsparse.ts";
 import { OPFS_EXTENT, OpfsDisk, type OpfsDiskDir } from "../core/opfs-disk.ts";
 import { OpfsUnavailableError, opfsDiskBlocker, opfsDiskDir, readOpfsHeader, removeOpfsDisk } from "./opfs.ts";
 
@@ -216,6 +216,48 @@ export class IdbStore implements OverlayStore {
 			meta.delete("gen");
 			meta.delete("reset");
 		});
+		return uid;
+	}
+
+	/**
+	 * seed() with blocks that come some at a time, so that they need not be
+	 * in memory together; still one transaction, so that the old ones stay
+	 * if anything fails (and no second try, as the blocks come only once). A
+	 * transaction ends by itself once it has nothing to do, so it is kept
+	 * busy while it waits for the next blocks.
+	 */
+	async seedFrom(parts: AsyncIterable<Array<[number, Uint8Array]>>, identity: string): Promise<string> {
+		const uid = newUid(), from = parts[Symbol.asyncIterator]();
+		let failed: { e: unknown } | undefined;
+		try {
+			await this.#run(["blocks", "meta"], "readwrite", async (tx) => {
+				const s = tx.objectStore("blocks"), meta = tx.objectStore("meta");
+				try {
+					s.clear();
+					for (;;) {
+						let next: IteratorResult<Array<[number, Uint8Array]>> | undefined;
+						from.next().then((r) => { next = r; }, (e) => { failed = { e }; });
+						while (!next && !failed) await reqP(meta.get("uid"));
+						if (failed) throw failed.e;
+						if (next!.done) break;
+						await Promise.all(next!.value.map(([b, v]) => reqP(s.put(v.slice(), b))));
+					}
+					meta.put(identity, "identity");
+					meta.put(true, "initialized");
+					meta.put(uid, "uid");
+					meta.delete("gen");
+					meta.delete("reset");
+				} catch (e) {
+					failed ??= { e };
+					try { tx.abort(); } catch {} // aborted already
+				}
+			}, false);
+		} catch (e) {
+			// A transaction that the browser ended says why itself (the quota, say); the request it cut off does not.
+			throw failed && (e as Error)?.name === "AbortError" ? failed.e : e;
+		} finally {
+			void from.return?.();
+		}
 		return uid;
 	}
 
@@ -647,27 +689,36 @@ async function warnOtherVersions(name: string, version: string, log: (msg: strin
 }
 
 /**
- * Replace the persisted data disk with a kwsparse image (gzipped or not).
- * The disk must not be attached (or be detached, followed by a reload).
- * With backend "opfs" this runs only in a dedicated worker (OpenDataDiskOptions).
+ * Replace the persisted data disk with a kwsparse image (gzipped or not),
+ * best a File: it is read a few MiB at a time, once to check it, so that a
+ * damaged one leaves the saved disk as it is, and once to store it. An
+ * import that fails while it is stored leaves the old disk in IndexedDB
+ * (one transaction) and none in OPFS. The disk must not be attached (or be
+ * detached, followed by a reload). With backend "opfs" this runs only in a
+ * dedicated worker (OpenDataDiskOptions).
  */
-export async function importDataDisk(bytes: Uint8Array | ArrayBuffer, { name = DATA_DISK_NAME, version = DATA_DISK_VERSION, size, log, backend = "idb", waitMs, dir }: DataDiskNameOptions & { size?: number; waitMs?: number } = {}): Promise<{ size: number; blocks: number }> {
-	const img = decodeKwsparse(await gunzipIfNeeded(bytes));
+export async function importDataDisk(image: Blob | Uint8Array | ArrayBuffer, { name = DATA_DISK_NAME, version = DATA_DISK_VERSION, size, log, backend = "idb", waitMs, dir }: DataDiskNameOptions & { size?: number; waitMs?: number } = {}): Promise<{ size: number; blocks: number }> {
+	const file = image instanceof Blob ? image : new Blob([image as BlobPart]);
+	let img = await openKwsparse(file);
 	if (img.blockSize !== BLOCK) throw new Error(`block size ${img.blockSize}, need ${BLOCK}`);
 	if (size !== undefined && img.size !== size)
 		throw new Error(`the image is ${img.size} bytes, the data disk is ${size}`);
+	for await (const _ of img.blocks()); // only its end shows a damage
+	img = await openKwsparse(file);
 	const { store, identity } = dataDiskStore(img.size, { name, version, log });
 	if (backend === "opfs") {
 		const disk = await openOpfsDisk(name, version, { dir, log, waitMs });
 		try {
-			await disk.format({ identity, size: img.size, image: img, origin: "imported" });
+			await disk.beginFormat({ identity, size: img.size, origin: "imported" });
+			for await (const part of img.blocks()) await disk.putBlocks(part);
+			await disk.completeFormat();
 		} finally {
 			disk.close();
 		}
 		return { size: img.size, blocks: img.indices.length };
 	}
 	try {
-		await store.seed(img.indices.map((b, i) => [b, img.block(i).slice()]), identity);
+		await store.seedFrom(img.blocks(1024), identity);
 	} finally {
 		await store.close();
 	}

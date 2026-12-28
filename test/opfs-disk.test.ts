@@ -10,9 +10,12 @@
 //   node --test test/opfs-disk.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
+import { gzipSync } from "node:zlib";
 import { CowDisk, ZeroBase, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { decodeKwsparse, encodeKwsparse } from "../js/core/kwsparse.ts";
 import { DiskInUseError, OPFS_EXTENT, OpfsDisk, decodeHeader, encodeHeaderSlot, type OpfsDiskDir, type OpfsHeader, type OpfsSyncFile } from "../js/core/opfs-disk.ts";
+import { FakeIdb, assertSame } from "./disk-helpers.ts";
+import { until } from "./net-helpers.ts";
 import { DATA_DISK_FENCE, fencedIdentity, importDataDisk, isFencedIdentity, openDataDisk } from "../js/web/disk.ts";
 import { opfsDir } from "../js/web/opfs.ts";
 
@@ -588,6 +591,100 @@ test("export: kwsparse of the blocks that are not all zeros; import replaces the
 	assert.deepEqual(await rd(back, 7 * B, B), fill(7));
 	assert.deepEqual(dir.extents(), [0]);
 	back.close();
+});
+
+test("import: a file is read a batch at a time, and a damaged one leaves the saved disk as it is", async () => {
+	const dir = new FakeDir();
+	const t = template();
+	(await openDataDisk({ backend: "opfs", dir, template: t.bytes, ...quiet })).close();
+	const files = () => Buffer.concat([...dir.files].flatMap(([n, f]) => [Buffer.from(n), f.data]));
+	const before = files();
+	const blocks = Array.from({ length: 700 }, (_, i): [number, Uint8Array] => [i * 5, fill((i % 255) + 1)]);
+	const image = gzipSync(encodeKwsparse({ size: t.size, blocks }));
+	const load = (bytes: Uint8Array) => importDataDisk(new Blob([Uint8Array.from(bytes)]), { backend: "opfs", dir, ...quiet });
+	const flipped = Uint8Array.from(image);
+	flipped[image.length - 8]! ^= 1;
+	for (const bad of [image.subarray(0, 1000), image.subarray(0, image.length - 1), flipped, t.bytes.subarray(0, t.bytes.length - B)]) await assert.rejects(load(bad));
+	assertSame(files(), before, "the saved disk");
+	assert.deepEqual(await load(image), { size: t.size, blocks: 700 });
+	const d = await openDataDisk({ backend: "opfs", dir, template: t.bytes, ...quiet });
+	for (const [b, v] of blocks) assertSame(await rd(d, b * B, 2 * B), Buffer.concat([v, fill(0)]), `block ${b} and the next`);
+	d.close();
+});
+
+test("import into IndexedDB: a batch of blocks at a time in one transaction, so the old disk stays if it is cut off, does not fit, or the file ends early", async (t) => {
+	const tpl = template(), blocks = Array.from({ length: 5000 }, (_, i): [number, Uint8Array] => [i * 2, fill((i % 255) + 1)]);
+	const raw = encodeKwsparse({ size: 2 * tpl.size, blocks }), image = new Blob([gzipSync(raw)]);
+	const open = () => openDataDisk({ template: tpl.bytes, ...quiet });
+	const first = new FakeIdb();
+	t.after(first.install());
+	const { storeUid: uid } = await open(), { store } = first;
+	/** A page whose store holds that disk, and what the next one finds there. */
+	const page = (o: Partial<FakeIdb> = {}) => {
+		const idb = Object.assign(new FakeIdb(), { store: { ...store } }, o);
+		idb.install();
+		return idb;
+	};
+	const next = async (idb: FakeIdb) => {
+		page({ store: idb.store });
+		const d = await open(), old = d.storeUid === uid;
+		const want = old ? tpl.blocks : blocks;
+		assert.equal(d.seeded, false);
+		assert.deepEqual([...d.stored], want.map(([b]) => b));
+		for (const [b, v] of want) assert.deepEqual(await rd(d, b * B, B), v);
+		return old ? "the old disk" : "the new one";
+	};
+	const cut = page({ cut: 0 });
+	let ended = false;
+	void importDataDisk(image, quiet).then(() => { ended = true; });
+	await until(() => cut.most > 1000);
+	for (let i = 0; i < 200; i++) await tick();
+	assert.equal(ended, false);
+	assert.equal(await next(cut), "the old disk");
+
+	const full = page({ room: 4000 });
+	await assert.rejects(importDataDisk(image, quiet), { name: "QuotaExceededError" });
+	assert.equal(await next(full), "the old disk");
+
+	/** A file whose second reading, for which `then` gives the stream, goes wrong. */
+	const twice = (then: () => ReadableStream) => {
+		let passes = 0;
+		return Object.assign(new Blob([Uint8Array.from(raw)]), { stream: () => ++passes === 1 ? new Blob([Uint8Array.from(raw)]).stream() : then() });
+	};
+	const short = page();
+	await assert.rejects(importDataDisk(twice(() => new Blob([Uint8Array.from(raw.subarray(0, raw.length - B))]).stream()), quiet), /ends early/);
+	assert.equal(await next(short), "the old disk");
+	const mute = page();
+	await assert.rejects(importDataDisk(twice(() => {
+		let at = 0;
+		return new ReadableStream({ pull(c) { if (at > 1e6) c.error(undefined); else c.enqueue(raw.slice(at, at += 65536)); } });
+	}), quiet), (e) => e === undefined);
+	assert.equal(await next(mute), "the old disk");
+
+	const whole = page();
+	assert.deepEqual(await importDataDisk(image, quiet), { size: 2 * tpl.size, blocks: 5000 });
+	assert.ok(whole.most < 1100, `${whole.most} requests at once`);
+	assert.equal(whole.commits, 1);
+	assert.equal(await next(whole), "the new one");
+});
+
+test("import: the file is read no further than what is stored, but for a few batches", async () => {
+	const raw = Uint8Array.from(encodeKwsparse({ size: 64 * MiB, blocks: Array.from({ length: 3000 }, (_, i): [number, Uint8Array] => [i, fill((i % 255) + 1)]) }));
+	const dir = new FakeDir();
+	let passes = 0, most = 0;
+	const file = Object.assign(new Blob([raw]), { stream() {
+		let at = 0;
+		passes++;
+		return new ReadableStream<Uint8Array>({ pull(c) {
+			if (at >= raw.length) return c.close();
+			c.enqueue(raw.slice(at, at += 65536));
+			const stored = [...dir.files].reduce((n, [name, f]) => n + (name === "meta" ? 0 : f.data.length), 0);
+			if (passes === 2) most = Math.max(most, at - stored);
+		} }, { highWaterMark: 0 });
+	}, arrayBuffer: () => { throw new Error("read as a whole"); } });
+	assert.equal((await importDataDisk(file, { backend: "opfs", dir, ...quiet })).blocks, 3000);
+	assert.equal(passes, 2);
+	assert.ok(most > 0 && most < 3 * MiB, `${most} bytes ahead`);
 });
 
 test("detach: the requests in flight finish, then every request fails and the files are let go", async () => {

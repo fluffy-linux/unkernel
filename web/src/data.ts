@@ -188,7 +188,7 @@ export function runDataJob<T>(job: DataJob, { onProgress, log }: { onProgress?: 
 			else reject(Object.assign(new Error(m.message), { name: m.name }));
 		};
 		w.onerror = (e) => reject(new Error(`the data disk worker failed: ${e.message || "it did not start"}`));
-		w.postMessage(job, job.op === "import" ? [job.bytes.buffer as ArrayBuffer] : []);
+		w.postMessage(job);
 	}).finally(() => w.terminate());
 }
 

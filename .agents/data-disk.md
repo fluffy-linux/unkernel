@@ -230,7 +230,11 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
   finish, flushes and closes every handle, and later requests fail), and
   refuse while the kernel is still starting. An OPFS import runs in a
   worker of the page's own (`web/src/data-worker.ts`); an OPFS reset
-  removes the directory, `meta` first. The worker reports the kernel's exit only after the saves
+  removes the directory, `meta` first. An import (`importDataDisk()`)
+  reads its file twice, once to check it and once to store it: in
+  IndexedDB in one transaction, so that the old disk stays if anything
+  fails, while in OPFS one that is cut off leaves a disk whose header is
+  not complete. The worker reports the kernel's exit only after the saves
   in flight have settled, because ending a worker aborts its transactions.
 - Migration, one way (`web/src/boot.ts` migrationCheck(), the SDK's
   `migrateDataDisk()` and `clearMovedDataDisk()`): in worker mode on OPFS,
@@ -305,6 +309,6 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
 - Set-aside directories (`discarded-*`) are never deleted automatically.
 - There is no e2fsck in the base. After an unclean stop, the journal is
   replayed on the next mount.
-- An export or import of the data disk is held in memory as a whole.
+- An export of the data disk is held in memory as a whole.
 - Without a data disk the changes are in RAM (a tmpfs upper), so `apk
   add` must fit in it.
