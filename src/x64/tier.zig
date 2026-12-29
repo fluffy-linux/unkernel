@@ -417,13 +417,17 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     cpu.priv.x64.debug_changed = false;
     const irq = cpu.irq_pending;
     if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .entry, 0);
+    if (jc.enabled) cpu.priv.jit.run_regs = @intFromPtr(regs);
+    defer if (jc.enabled) {
+        cpu.priv.jit.run_regs = 0;
+    };
     if (jc.enabled) jit.C.fpRelevel(cpu);
     const x: [*]u64 = @ptrCast(&regs.gpr);
     const h = &cpu.priv.hart;
     const s: c.St = .{ .r = regs, .h = h, .m = cpu };
     c.noteEasy(s);
     var arena = cpu.opArena(Op);
-    var xs: u32 = 0;
+    var xs: u32 = std.math.maxInt(u32);
     var left_region = false;
     var xk: u32 = 0;
     var xb: *const Block = undefined;
@@ -431,7 +435,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     while (true) {
         left -|= takeRepCharge(cpu);
         if (cpu.priv.x64.debug_changed) return stopEvent(cpu, .interrupt, .decoded, 0);
-        if (left == 0) return stopEvent(cpu, .budget, .budget, 0);
+        if (left == 0) {
+            if (jc.enabled) jit.C.fpSample(cpu, xs);
+            return stopEvent(cpu, .budget, .budget, 0);
+        }
         cpu.priv.x64.mem_segment = 0;
         const pc_va = c.maskVa(regs, regs.rip);
         _ = c.checkAccessVa(s, pc_va) catch {
@@ -553,13 +560,17 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 if (code >= jc.code_done) {
                     if (code >= jc.code_side) left += blk.ninsn - (code - jc.code_side + 1);
                     left_region = true;
-                    if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .compiled, blk_va);
+                    if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) {
+                        jit.C.fpSample(cpu, xs);
+                        return stopEvent(cpu, .interrupt, .compiled, blk_va);
+                    };
                     _ = epochCheck(cpu);
                     continue;
                 }
                 jc.handedBack(cpu);
-                jc.ivHandBack(cpu, xs, blk, jc.missedOp(cpu, code), false);
-                jc.spanHandBack(cpu, xs, blk, code, cpu.icount +% (start - left), true);
+                const fp_fail = jc.fpHandBack(cpu, xs, blk, cpu.icount +% (start - left));
+                jc.ivHandBack(cpu, xs, blk, jc.missedOp(cpu, code), fp_fail);
+                if (!fp_fail) jc.spanHandBack(cpu, xs, blk, code, cpu.icount +% (start - left), true);
                 o = first_op + code;
                 cap = 0;
             } else if (blk.jx.st != jc.never) {

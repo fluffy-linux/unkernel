@@ -55,7 +55,10 @@ pub const l_vhi_base: u32 = l_vlo_base + 16;
 pub const n_locals: u32 = l_vlo_base;
 pub const l_q: u32 = l_vhi_base + 16;
 pub const n_q = 8;
-pub const l_w: u32 = l_q + n_q;
+/// Preloaded v128 constants for FP level 1 (0, 2*minNormal f32x4, +Inf f32x4).
+pub const l_fpk: u32 = l_q + n_q;
+pub const n_fpk = 3;
+pub const l_w: u32 = l_fpk + n_fpk;
 pub const n_w = 8;
 pub const l_mxcsr: u32 = l_w + n_w;
 pub const n_locals_simd: u32 = l_mxcsr + 1;
