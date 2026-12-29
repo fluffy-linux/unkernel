@@ -520,7 +520,7 @@ fn reload(e: *Emit) void {
     };
     if (!e.simd) part.vread = 0;
     loadRegs(e, part);
-    if (st.other) e.x.vec.mxcsr_cached = false;
+    if (st.other) vec.invalidateMxcsr(e);
 }
 
 pub const l_npc = cm.l_npc;

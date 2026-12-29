@@ -86,6 +86,10 @@ const F = struct {
     const f32x4_convert_i32x4_s = 0xfa;
     const i32x4_trunc_sat_f64x2_s_zero = 0xfc;
     const f64x2_convert_low_i32x4_s = 0xfe;
+    const f32x4_relaxed_madd = 0x105;
+    const f32x4_relaxed_nmadd = 0x106;
+    const f64x2_relaxed_madd = 0x107;
+    const f64x2_relaxed_nmadd = 0x108;
     // scalar
     const f32_ne = 0x5c;
     const f32_gt = 0x5e;
@@ -1280,4 +1284,187 @@ fn move(e: *Emit, o: Op, b: Src, is_vex: bool, is_256: bool) void {
     }
     const both = is_256 or of.kind(o) == .halves or of.kind(o) == .perm4x64 or of.kind(o) == .permd;
     writeResult(e, dst, is_vex, both);
+}
+
+// ---- FMA3 ------------------------------------------------------------------
+
+const fma_mem_src: Src = .{ .lo = cm.l_q + 6, .hi = cm.l_q + 7 };
+const FmaSrc = union(enum) { reg: u8, mem: void };
+
+fn fmaLoadOp(e: *Emit, src: FmaSrc, h: usize, is_scalar: bool, wide: bool, dst_q: u32) void {
+    switch (src) {
+        .mem => {
+            e.get(if (h == 0) fma_mem_src.lo else fma_mem_src.hi);
+            e.set(dst_q);
+        },
+        .reg => |r| {
+            const loc = if (h == 0) lo(r) else hi(r);
+            if (is_scalar) {
+                e.get(loc);
+                e.get(loc);
+                e.vop(S.i8x16_shuffle);
+                e.ops(if (wide)
+                    &.{ 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7 }
+                else
+                    &.{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 });
+            } else e.get(loc);
+            e.set(dst_q);
+        },
+    }
+}
+
+/// FMA3 (VFMADD*, VFMSUB*, VFNMADD*, VFNMSUB*, VFMADDSUB*, VFMSUBADD*,
+/// scalar SS/SD and packed 128/256-bit PS/PD) via host Relaxed SIMD fused
+/// multiply-add (`jc.fma_ok`).
+pub fn emitFma(e: *Emit, o: Op, at: At) void {
+    const dst: u8 = o.d;
+    const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
+    const is_mem = (o.aux & 0x80) != 0;
+    const rm: u8 = o.e & 0xf;
+    const op: u8 = @truncate(o.imm >> 40);
+    const wide = (o.imm >> 48) & 1 != 0;
+    const is_256 = (o.imm >> 49) & 1 != 0;
+    const low = op & 0x0f;
+    const is_alt = (low == 0x06 or low == 0x07);
+    const is_scalar = !is_alt and (low & 1) != 0;
+    const halves: usize = if (!is_scalar and is_256) 2 else 1;
+    const prod_neg = !is_alt and (low >= 0x0c);
+    const c_neg_all = !is_alt and (low == 0x0a or low == 0x0b or low == 0x0e or low == 0x0f);
+
+    if (is_mem) {
+        const address = ops.immediateMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
+        const off = jit.mem.vecOperand(e, address, at, ops.fmaBytes(o), 0);
+        if (is_scalar) {
+            e.vop(if (wide) S.v128_load64_splat else S.v128_load32_splat);
+            e.uleb(0);
+            e.uleb(off);
+            e.set(fma_mem_src.lo);
+        } else if (!is_256) {
+            e.vop(S.v128_load);
+            e.uleb(0);
+            e.uleb(off);
+            e.set(fma_mem_src.lo);
+        } else {
+            const lt = cm.l_mem;
+            if (e.mem32) e.op(W.i64_ext_u);
+            e.set(lt);
+            e.get(lt);
+            e.addr();
+            e.vop(S.v128_load);
+            e.uleb(0);
+            e.uleb(off);
+            e.set(fma_mem_src.lo);
+            e.get(lt);
+            e.addr();
+            e.vop(S.v128_load);
+            e.uleb(0);
+            e.uleb(off + 16);
+            e.set(fma_mem_src.hi);
+        }
+    }
+
+    // Require all exceptions masked, RC = round-to-nearest, and sticky PE
+    // already set (so inexact results cannot change MXCSR). Once checked on
+    // the member's main path, nothing compiled clears PE until invalidateMxcsr.
+    if (!e.x.vec.mxcsr_pe_cached) {
+        if (!e.x.vec.mxcsr_cached) {
+            cm.xAddr(e);
+            e.mem(W.i32_load, 2, vec.mxcsr_off);
+            e.tee(vec.fp_mxcsr);
+            e.k32(0x7fa0);
+            e.op(W.i32_and);
+            e.k32(0x1fa0);
+            e.op(W.i32_ne);
+        } else {
+            e.get(vec.fp_mxcsr);
+            e.k32(0x20);
+            e.op(W.i32_and);
+            e.op(W.i32_eqz);
+        }
+        e.open(W.@"if", W.void_t);
+        e.handBack(at.k, at.pc);
+        e.close();
+        e.x.vec.mxcsr_cached = true;
+        e.x.vec.mxcsr_pe_cached = true;
+    }
+
+    const s_dst: FmaSrc = .{ .reg = dst };
+    const s_vvvv: FmaSrc = .{ .reg = vvvv };
+    const s_rm: FmaSrc = if (is_mem) .mem else .{ .reg = rm };
+    const sel: [3]FmaSrc = switch (op & 0xf0) {
+        0x90 => .{ s_dst, s_rm, s_vvvv },
+        0xa0 => .{ s_vvvv, s_dst, s_rm },
+        else => .{ s_vvvv, s_rm, s_dst },
+    };
+
+    for (0..halves) |h| {
+        fmaLoadOp(e, sel[0], h, is_scalar, wide, q_a);
+        fmaLoadOp(e, sel[1], h, is_scalar, wide, q_b);
+        fmaLoadOp(e, sel[2], h, is_scalar, wide, q_t);
+        if (c_neg_all) {
+            e.get(q_t);
+            if (wide) cm.k128(e, 0x8000_0000_0000_0000, 0x8000_0000_0000_0000) else cm.k128(e, 0x8000_0000_8000_0000, 0x8000_0000_8000_0000);
+            e.vop(S.v128_xor);
+            e.set(q_t);
+        } else if (is_alt) {
+            e.get(q_t);
+            if (low == 0x06) {
+                if (wide) cm.k128(e, 0x8000_0000_0000_0000, 0) else cm.k128(e, 0x8000_0000, 0x8000_0000);
+            } else {
+                if (wide) cm.k128(e, 0, 0x8000_0000_0000_0000) else cm.k128(e, 0x8000_0000_0000_0000, 0x8000_0000_0000_0000);
+            }
+            e.vop(S.v128_xor);
+            e.set(q_t);
+        }
+        const r_l = if (h == 0) q_r0 else q_r1;
+        e.get(q_a);
+        e.get(q_b);
+        e.get(q_t);
+        e.vop(if (wide)
+            (if (prod_neg) F.f64x2_relaxed_nmadd else F.f64x2_relaxed_madd)
+        else if (prod_neg) F.f32x4_relaxed_nmadd else F.f32x4_relaxed_madd);
+        e.set(r_l);
+        // Every input must be zero, normal or infinite (no denormal/NaN);
+        // every result must be normal away from edge binades (no OE/UE/FTZ,
+        // also rules out any Inf input) or a trivially exact zero (c == 0
+        // and (a == 0 or b == 0)).
+        okInput(e, q_a, wide);
+        okInput(e, q_b, wide);
+        e.vop(S.v128_and);
+        okInput(e, q_t, wide);
+        e.vop(S.v128_and);
+        safeResult(e, r_l, wide);
+        isZero(e, r_l, wide);
+        isZero(e, q_t, wide);
+        e.vop(S.v128_and);
+        isZero(e, q_a, wide);
+        isZero(e, q_b, wide);
+        e.vop(S.v128_or);
+        e.vop(S.v128_and);
+        e.vop(S.v128_or);
+        e.vop(S.v128_and);
+        acc(e, w_rng, h == 0);
+    }
+
+    e.get(w_rng);
+    guard(e, at);
+
+    if (is_scalar) {
+        if (wide) {
+            e.get(q_r0);
+            e.get(lo(dst));
+            e.vop(S.i8x16_shuffle);
+            e.ops(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31 });
+        } else {
+            e.get(lo(dst));
+            e.get(q_r0);
+            e.vop(S.i8x16_shuffle);
+            e.ops(&.{ 16, 17, 18, 19, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+        }
+        e.set(lo(dst));
+        cm.k128(e, 0, 0);
+        e.set(hi(dst));
+    } else {
+        writeResult(e, dst, true, is_256);
+    }
 }
