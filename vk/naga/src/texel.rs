@@ -263,7 +263,11 @@ pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, T
 		}
 		var_index.insert(v, tv.len());
 		// SPIR-V ImageFormats of texels under 4 bytes: R16f, Rg8, R16, R8, Rg8Snorm, R16Snorm, R8Snorm, Rg8i, R16i, R8i, Rg8ui, R16ui, R8ui
-		let narrow = matches!(tb_fmt[&img], 0 | 9 | 13 | 14 | 15 | 18 | 19 | 20 | 27 | 28 | 29 | 37 | 38 | 39);
+		// DXC (generator 14) declares every RWBuffer<uint>, <int> and <float>
+		// R32ui, R32i or R32f, whatever the app's view is: UE 5.0 binds its
+		// light grid's as R16_UINT, which drivers honour
+		let dxc = words[2] >> 16 == 14;
+		let narrow = matches!(tb_fmt[&img], 0 | 9 | 13 | 14 | 15 | 18 | 19 | 20 | 27 | 28 | 29 | 37 | 38 | 39) || dxc && matches!(tb_fmt[&img], 3 | 24 | 33);
 		tv.push(Var { set, binding, kind, ck: st, written: false, narrow, atomic: None, data: 0, params: 0, fetch: 0, store: 0, size: 0, need: [false; 3] });
 	}
 

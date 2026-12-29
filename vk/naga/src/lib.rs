@@ -238,7 +238,7 @@ fn read_write_storage_images(module: &naga::Module, features: &[String]) -> Resu
 // 64-bit types, early_depth_test...).
 pub fn webgpu_capabilities() -> naga::valid::Capabilities {
 	use naga::valid::Capabilities as C;
-	C::MULTISAMPLED_SHADING | C::CUBE_ARRAY_TEXTURES | C::SHADER_FLOAT16_IN_FLOAT32 | C::SHADER_FLOAT16 | C::SUBGROUP | C::CLIP_DISTANCES | C::DUAL_SOURCE_BLENDING | C::PRIMITIVE_INDEX
+	C::MULTISAMPLED_SHADING | C::STORAGE_TEXTURE_16BIT_NORM_FORMATS | C::CUBE_ARRAY_TEXTURES | C::SHADER_FLOAT16_IN_FLOAT32 | C::SHADER_FLOAT16 | C::SUBGROUP | C::CLIP_DISTANCES | C::DUAL_SOURCE_BLENDING | C::PRIMITIVE_INDEX
 }
 
 // Set when a module passed only without naga's struct layout checks: a
@@ -1027,14 +1027,22 @@ fn inline_compute_main(module: &mut naga::Module) -> bool {
 	let mut done = false;
 	for ep in module.entry_points.iter_mut() {
 		let body: Vec<&Statement> = ep.function.body.iter().collect();
-		let mut stores: Vec<(naga::Handle<naga::GlobalVariable>, u32)> = Vec::new();
+		// (global, argument, the cast between them: spv-in copies a builtin the
+		// module declares signed, as DXC does SV_GroupIndex, through i32())
+		let mut stores: Vec<(naga::Handle<naga::GlobalVariable>, u32, Option<(naga::ScalarKind, Option<u8>)>)> = Vec::new();
 		let mut callee = None;
 		for st in body {
 			match st {
 				Statement::Store { pointer, value } => {
-					match (&ep.function.expressions[*pointer], &ep.function.expressions[*value]) {
-						(Expression::GlobalVariable(g), Expression::FunctionArgument(i)) => stores.push((*g, *i)),
-						_ => {}
+					let ex = &ep.function.expressions;
+					let (value, cast) = match ex[*value] {
+						Expression::As { expr, kind, convert } => (expr, Some((kind, convert))),
+						_ => (*value, None),
+					};
+					match (&ex[*pointer], &ex[value]) {
+						(Expression::GlobalVariable(g), Expression::FunctionArgument(i)) => stores.push((*g, *i, cast)),
+						// a store this rewrite would lose: the wrapper stays
+						_ => return done,
 					}
 				}
 				Statement::Call { function, arguments, result: None } if arguments.is_empty() && callee.is_none() => callee = Some(*function),
@@ -1048,7 +1056,7 @@ fn inline_compute_main(module: &mut naga::Module) -> bool {
 		new.arguments = ep.function.arguments.clone();
 		new.result = None;
 		let mut pre = Vec::new();
-		for (g, i) in stores {
+		for (g, i, cast) in stores {
 			let ty = module.global_variables[g].ty;
 			let l = new.local_variables.append(naga::LocalVariable { name: module.global_variables[g].name.clone(), ty, init: None }, naga::Span::UNDEFINED);
 			for (_, e) in new.expressions.iter_mut() {
@@ -1056,7 +1064,11 @@ fn inline_compute_main(module: &mut naga::Module) -> bool {
 					*e = Expression::LocalVariable(l);
 				}
 			}
-			let arg = new.expressions.append(Expression::FunctionArgument(i), naga::Span::UNDEFINED);
+			let mut arg = new.expressions.append(Expression::FunctionArgument(i), naga::Span::UNDEFINED);
+			if let Some((kind, convert)) = cast {
+				arg = new.expressions.append(Expression::As { expr: arg, kind, convert }, naga::Span::UNDEFINED);
+				pre.push(Statement::Emit(naga::Range::new_from_bounds(arg, arg)));
+			}
 			let lp = new.expressions.append(Expression::LocalVariable(l), naga::Span::UNDEFINED);
 			let gp = new.expressions.append(Expression::GlobalVariable(g), naga::Span::UNDEFINED);
 			pre.push(Statement::Store { pointer: lp, value: arg });
