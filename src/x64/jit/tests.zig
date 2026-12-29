@@ -8591,3 +8591,204 @@ test "x64 jit: SIB coalesced TLB checks keep faults, page crossings and index up
         }
     };
 }
+
+test "x64 jit mem: self-loop page windows across pages, straddles, faults, flags and SMC" {
+    // 1. Forward copy across 3 pages (aligned, straddling page boundary, and unmapped fault)
+    {
+        const code = [_]u8{
+            0x8b, 0x06, // mov eax, [rsi]
+            0x89, 0x07, // mov [rdi], eax
+            0x48, 0x83, 0xc6, 0x04, // add rsi, 4
+            0x48, 0x83, 0xc7, 0x04, // add rdi, 4
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xef, // jne -17
+            0xcc, // int3
+        };
+        const cases = [_]struct { src: u64, dst: u64, count: u64, ev: u32 }{
+            .{ .src = 0x20000, .dst = 0x30000, .count = 2500, .ev = kw.KW_EV_BREAKPOINT },
+            .{ .src = 0x20ffa, .dst = 0x30ffe, .count = 1200, .ev = kw.KW_EV_BREAKPOINT },
+            .{ .src = 0x22f80, .dst = 0x30000, .count = 64, .ev = kw.KW_EV_FAULT },
+            .{ .src = 0x20000, .dst = 0x32f80, .count = 64, .ev = kw.KW_EV_FAULT },
+        };
+        for (cases) |c| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(0x10000, &code);
+                for (0..3) |p| {
+                    const sp = m.mapPage(0x20000 + p * 4096, PTE_R);
+                    for (sp, 0..) |*b, idx| b.* = @truncate(idx *% 37 +% p *% 13 +% 1);
+                    _ = m.mapPage(0x30000 + p * 4096, PTE_R | PTE_W);
+                }
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RSI] = c.src;
+                m.regs.gpr[state.RDI] = c.dst;
+                m.regs.gpr[state.RCX] = c.count;
+            }
+            const a = ms[0].run(40000);
+            const b = ms[1].runRef(40000);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+            try t.expectEqual(c.ev, a);
+            try t.expectEqualSlices(u8, ms[1].mem, ms[0].mem);
+        }
+    }
+    // 2. Backward copy across 3 pages (aligned and straddling)
+    {
+        const code = [_]u8{
+            0x48, 0x83, 0xee, 0x04, // sub rsi, 4
+            0x48, 0x83, 0xef, 0x04, // sub rdi, 4
+            0x8b, 0x06, // mov eax, [rsi]
+            0x89, 0x07, // mov [rdi], eax
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xef, // jne -17
+            0xcc,
+        };
+        for ([_]u64{ 0x22ff0, 0x22ffe }) |start| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(0x10000, &code);
+                for (0..3) |p| {
+                    const sp = m.mapPage(0x20000 + p * 4096, PTE_R);
+                    for (sp, 0..) |*b, idx| b.* = @truncate(idx *% 19 +% p *% 7 +% 3);
+                    _ = m.mapPage(0x30000 + p * 4096, PTE_R | PTE_W);
+                }
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RSI] = start;
+                m.regs.gpr[state.RDI] = start + 0x10000;
+                m.regs.gpr[state.RCX] = 2200;
+            }
+            const a = ms[0].run(40000);
+            const b = ms[1].runRef(40000);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+            try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+            try t.expectEqualSlices(u8, ms[1].mem, ms[0].mem);
+        }
+    }
+    // 3. Indexed read+write sharing in 64-bit and 32-bit compat mode (plus RO fault)
+    {
+        const code64 = [_]u8{
+            0x8b, 0x04, 0x8b, // mov eax, [rbx + rcx*4]
+            0x83, 0xc0, 0x07, // add eax, 7
+            0x89, 0x04, 0x8b, // mov [rbx + rcx*4], eax
+            0x48, 0xff, 0xc1, // inc rcx
+            0x48, 0x39, 0xd1, // cmp rcx, rdx
+            0x72, 0xef, // jb -17
+            0xcc,
+        };
+        const code32 = [_]u8{
+            0x8b, 0x04, 0x8b, // mov eax, [ebx + ecx*4]
+            0x83, 0xc0, 0x07, // add eax, 7
+            0x89, 0x04, 0x8b, // mov [ebx + ecx*4], eax
+            0x41, // inc ecx
+            0x39, 0xd1, // cmp ecx, edx
+            0x72, 0xf2, // jb -14
+            0xcc,
+        };
+        for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |ro_last| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(0x10000, if (compat) &code32 else &code64);
+                for (0..3) |p| {
+                    const flags: u64 = if (ro_last and p == 2) PTE_R else (PTE_R | PTE_W);
+                    const sp = m.mapPage(0x20000 + p * 4096, flags);
+                    for (sp, 0..) |*b, idx| b.* = @truncate(idx +% p);
+                }
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RBX] = 0x20000;
+                m.regs.gpr[state.RCX] = 0;
+                m.regs.gpr[state.RDX] = 2500;
+            }
+            const a = ms[0].run(40000);
+            const b = ms[1].runRef(40000);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+            try t.expectEqual(@as(u32, if (ro_last) kw.KW_EV_FAULT else kw.KW_EV_BREAKPOINT), a);
+            try t.expectEqualSlices(u8, ms[1].mem, ms[0].mem);
+        };
+    }
+    // 4. Unrolled 4x merged offsets (aligned and straddling) + lazy CF across page crossings
+    {
+        const unroll = [_]u8{
+            0x03, 0x06, // add eax, [rsi]
+            0x03, 0x46, 0x04, // add eax, [rsi+4]
+            0x03, 0x46, 0x08, // add eax, [rsi+8]
+            0x03, 0x46, 0x0c, // add eax, [rsi+12]
+            0x48, 0x8d, 0x76, 0x10, // lea rsi, [rsi+16]
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xec, // jne -20
+            0xcc,
+        };
+        const carry = [_]u8{
+            0x13, 0x06, // adc eax, [rsi]
+            0x48, 0x8d, 0x76, 0x04, // lea rsi, [rsi+4]
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf5, // jne -11
+            0xcc,
+        };
+        for ([_]u64{ 0x20000, 0x20ff8 }) |start| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(0x10000, &unroll);
+                for (0..3) |p| {
+                    const sp = m.mapPage(0x20000 + p * 4096, PTE_R);
+                    for (sp, 0..) |*b, idx| b.* = @truncate(idx *% 53 +% p *% 11);
+                }
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RSI] = start;
+                m.regs.gpr[state.RCX] = 500;
+            }
+            const a = ms[0].run(40000);
+            const b = ms[1].runRef(40000);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+            try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        }
+        {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(0x10000, &carry);
+                for (0..3) |p| {
+                    const sp = m.mapPage(0x20000 + p * 4096, PTE_R);
+                    for (sp, 0..) |*b, idx| b.* = @truncate(0x80 +% idx *% 29 +% p *% 17);
+                }
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RAX] = 0x7fff_fff0;
+                m.regs.gpr[state.RSI] = 0x20000;
+                m.regs.gpr[state.RCX] = 2500;
+                m.regs.rflags = 0x203; // CF = 1
+            }
+            const a = ms[0].run(40000);
+            const b = ms[1].runRef(40000);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+            try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        }
+    }
+    // 5. Strided store crossing from writable data page into code page (SMC safety)
+    {
+        const code = [_]u8{
+            0x89, 0x07, // mov [rdi], eax
+            0x48, 0x83, 0xc7, 0x04, // add rdi, 4
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf5, // jne -11
+            0xcc,
+        };
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            _ = m.mapPage(0x0f000, PTE_R | PTE_W);
+            const cp = m.mapPage(0x10000, PTE_R | PTE_W | PTE_X);
+            @memcpy(cp[0x800 .. 0x800 + code.len], &code);
+            m.regs.rip = 0x10800;
+            m.regs.gpr[state.RAX] = 0x9090_9090;
+            m.regs.gpr[state.RDI] = 0x0ff80;
+            m.regs.gpr[state.RCX] = 48;
+        }
+        const a = ms[0].run(10000);
+        const b = ms[1].runRef(10000);
+        try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        try t.expectEqualSlices(u8, ms[1].mem, ms[0].mem);
+    }
+}
