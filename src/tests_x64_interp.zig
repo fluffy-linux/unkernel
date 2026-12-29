@@ -1346,6 +1346,18 @@ const inject = struct {
         return false;
     }
 
+    /// PUSHA and POPA (0x60, 0x61; #UD in 64-bit mode) are eight accesses: a
+    /// fault leaves the pushes before it in memory, or the registers popped
+    /// before it, as on hardware (jit/tests.zig, "PUSHA and POPA fault as
+    /// eight accesses", checks which).
+    fn opcodeIs(bytes: []const u8, opcode: u8) bool {
+        for (bytes) |b| switch (b) {
+            0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3 => {},
+            else => return b == opcode,
+        };
+        return false;
+    }
+
     fn diffRegs(a: *const c.Regs, b: *const c.Regs) void {
         inline for (std.meta.fields(c.Regs)) |f| {
             if (!std.mem.eql(u8, std.mem.asBytes(&@field(a, f.name)), std.mem.asBytes(&@field(b, f.name))))
@@ -1401,7 +1413,7 @@ const inject = struct {
                     if (!std.mem.eql(u8, page, snap)) same_mem = false;
                     @memcpy(page, snap);
                 }
-                if (!same_mem or (!same_regs and !gather(&fuzz.bytes))) {
+                if ((!same_mem and !opcodeIs(&fuzz.bytes, 0x60)) or (!same_regs and !gather(&fuzz.bytes) and !opcodeIs(&fuzz.bytes, 0x61))) {
                     failures += 1;
                     if (failures <= max_shown) {
                         std.debug.print("x64 fault injection: imprecise fault at {x} ({s}, {s} bit), registers {s}, memory {s}; iteration={d} compat={} tier={} bytes={x}\n", .{ m.cpu.ev.addr, if (writing) "write" else "read", if (bit == PTE_A) "A" else "D", if (same_regs) "same" else "changed", if (same_mem) "same" else "changed", it, fuzz.compat, fuzz.tier, fuzz.bytes });
