@@ -1911,8 +1911,9 @@ pub const Cpu = extern struct {
     /// a store to a page that holds decoded code (its stores stay the
     /// interpreter's, which tracks them) or an access that crosses a page
     /// end; such a straddle of readable pages counts against the windows
-    /// when a vector load is among the accesses (`req & 0x200`), whose own
-    /// check would run on through `jitLoadSplit` (`jc.ivHandBack`). Called
+    /// (`jc.ivHandBack`) with `req & 0x200`: a vector load is among the
+    /// accesses, whose own check would run on through `jitLoadSplit`, or (x86)
+    /// no access of a costly group crosses the end itself. Called
     /// through env.table (type 0); `x` is unused.
     pub fn jitWindowFill(x: u64, cpu: u64, va: u64, req: u64) callconv(.c) u64 {
         _ = x;

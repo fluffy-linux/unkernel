@@ -592,3 +592,41 @@ test "x64 jit fpmem: large binary64 products stay compiled" {
         try t.expect(jc.simd_ok == false or ms[0].cpu.priv.jit.handbacks <= 2);
     }
 }
+
+test "x64 jit fpmem: a loop of long strides drops windows that keep crossing page ends" {
+    // loop: add rax, [rsi+disp]... ; add rsi, stride; dec ecx; jnz loop; int3
+    if (!jc.enabled) return;
+    const S = struct { stride: u32, disps: []const u8, keep: bool };
+    for ([_]S{
+        .{ .stride = 312, .disps = &.{ 0, 56, 112, 120 }, .keep = false },
+        .{ .stride = 24, .disps = &.{ 0, 8, 16 }, .keep = true },
+    }) |l| {
+        var c: Code = .{};
+        for (l.disps) |disp| c.put(&.{ 0x48, 0x03, 0x46, disp });
+        c.put(&.{ 0x48, 0x81, 0xc6 });
+        c.put(std.mem.asBytes(&l.stride));
+        c.put(&.{ 0xff, 0xc9 });
+        c.back(5, 0);
+        c.put(&.{0xcc});
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        const pages = 100;
+        for (&ms) |*m| {
+            m.code(0x10000, c.b[0..c.n]);
+            for (0..pages) |i| for (m.mapPage(area + i * 4096, PTE_R), 0..) |*x, k| {
+                x.* = @truncate(k *% 7 +% i *% 31);
+            };
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RSI] = area;
+            m.regs.gpr[state.RCX] = (pages - 1) * 4096 / l.stride;
+        }
+        const a = run(&ms[0], 200000);
+        const b = runRef(&ms[1], 200000);
+        try expectSame(&ms, a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        const st = &ms[0].cpu.priv.jit;
+        try t.expectEqual(!l.keep, jc.ivFields(st, 0x10000) & jc.iv_no != 0);
+        // (then each page takes a hand-back for its TLB miss)
+        if (!l.keep) try t.expect(st.handbacks <= pages + jc.iv_miss_limit + 2);
+    }
+}

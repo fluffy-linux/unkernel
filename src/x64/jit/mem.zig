@@ -1479,6 +1479,10 @@ const IvGroup = struct {
     /// A load of it would run on across a page end without the window
     /// (`splitLoad`, Cpu.jitWindowFill).
     vload: bool = false,
+    /// It covers more than one offset, so it may cross a page end where no
+    /// access does / too few accesses in a page make up for that.
+    spread: bool = false,
+    costly: bool = false,
     n: u8 = 0,
     reg: [max_iv_terms]u8 = .{ 0, 0, 0 },
     sh: [max_iv_terms]u8 = .{ 0, 0, 0 },
@@ -2282,6 +2286,15 @@ fn ivTrips(e: *Emit, b: *const kwemu.Block) ?u64 {
     return null;
 }
 
+/// A group of several offsets (`IvGroup.spread`) crosses a page end where its
+/// accesses do not, and the interpreter then runs the pass. That costs as much
+/// as the checks of about this many accesses, so the windows are dropped for
+/// it (`jc.ivHandBack`) when the loop makes fewer in a page. Measured on
+/// 2026-12-29: windows took 0.6 to 0.8 times as long at strides of 24 to 56
+/// (over 290 accesses in a page), 0.9 to 1 times at 88 and 120 (about 190),
+/// and 1.2 to 2 times at 200 to 448 (at most 160).
+const iv_spread_min = 180;
+
 fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op, compat: bool, own: bool) void {
     const n = @min(o.len, max_plan_ops);
     if (n == 0 or e.v2) return;
@@ -2348,6 +2361,7 @@ fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op, compat: bool, own: boo
             if (diff != 0 and (own or stride == 0 or new_span > @abs(stride))) continue;
             g.c = g.c +% @as(u64, @bitCast(lo_rel));
             g.span = @intCast(new_span);
+            g.spread = g.spread or diff != 0;
             g.is_write = g.is_write or mi.write;
             g.vload = g.vload or (!mi.write and splitLoad(compat, mi.size));
             gi = i;
@@ -2363,6 +2377,11 @@ fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op, compat: bool, own: boo
         site_c[k] = a.c;
     }
     if (ng == 0) return;
+    var sites: u64 = 0;
+    for (site_group[0..n]) |g| sites += @intFromBool(g != 0xff);
+    for (groups[0..ng]) |*g| {
+        g.costly = g.spread and sites * (4096 / @max(1, @abs(g.stride))) < iv_spread_min;
+    }
     const f = jc.ivFields(jst, b.pc);
     if (f & jc.iv_force == 0) if (trips) |tr| if (tr < jc.iv_trip_min) {
         if (e.rg == null) for (0..n) |k| {
@@ -2458,7 +2477,7 @@ pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
             e.set(jc.l_jl);
             e.get(cm.l_va);
             e.set(cm.l_fill_va);
-            e.k64(@as(u64, g.span & 0xff) | (@as(u64, @intFromBool(g.is_write)) << 8) | (@as(u64, @intFromBool(g.vload and !g.is_write)) << 9) | (@as(u64, b.ninsn) << 16));
+            e.k64(@as(u64, g.span & 0xff) | (@as(u64, @intFromBool(g.is_write)) << 8) | (@as(u64, @intFromBool(g.vload and !g.is_write or g.costly)) << 9) | (@as(u64, b.ninsn) << 16));
             e.set(cm.l_fill);
             e.exit(b.pc, jc.code_retry);
             e.brExit();
