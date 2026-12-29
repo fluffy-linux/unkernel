@@ -278,8 +278,8 @@ fn same(s: *const Sides, ev: [2]u32, strings: bool) @FieldType(Outcome, "what") 
     return .none;
 }
 
-/// Differences of the reference from the decoded tier, which the JIT shares
-/// with that; the program ends there.
+/// Differences between the reference and the tiers that are not the JIT's
+/// fault; the program ends there.
 fn known(s: *const Sides, ev: [2]u32, smc: bool) bool {
     if (smc and ev[0] == ev[1]) {
         // The reference keeps bits 255:128 of the first source of a scalar
@@ -304,8 +304,20 @@ fn known(s: *const Sides, ev: [2]u32, smc: bool) bool {
     // A locked access that is misaligned under EFLAGS.AC, or beyond a segment
     // limit, on a read-only page: #AC or #GP, or the page fault.
     if (lock) return (ev[0] == kw.KW_EV_GPF and ev[1] == kw.KW_EV_FAULT) or (ev[0] == kw.KW_EV_FAULT and ev[1] == kw.KW_EV_GPF);
+    if (i + 4 > 4096) return false;
+    // VPSLLW/D/Q, VPSRLW/D/Q and VPSRAW/D ymm, ymm, m128: the interpreters read
+    // 32 bytes, and fault for the upper 16; compiled code reads the 16 it uses.
+    const vex, const op = switch (page[i]) {
+        0xc5 => .{ page[i + 1], page[i + 2] },
+        0xc4 => .{ if (page[i + 1] & 0x1f == 1) page[i + 2] else 0, page[i + 3] },
+        else => return false,
+    };
+    if (vex & 7 == 5) switch (op) {
+        0xd1...0xd3, 0xe1, 0xe2, 0xf1...0xf3 => return ev[1] == kw.KW_EV_FAULT or ev[1] == kw.KW_EV_GPF,
+        else => {},
+    };
     // VCVTPS2PH m: MXCSR's flags after a store that faults.
-    if (i + 4 > 4096 or page[i] != 0xc4 or page[i + 1] & 0x1f != 3 or page[i + 3] != 0x1d) return false;
+    if (page[i] != 0xc4 or page[i + 1] & 0x1f != 3 or page[i + 3] != 0x1d) return false;
     if (ev[0] != ev[1] or (ev[0] != kw.KW_EV_FAULT and ev[0] != kw.KW_EV_GPF)) return false;
     var r = s[0].m.regs;
     r.mxcsr = s[1].m.regs.mxcsr;
