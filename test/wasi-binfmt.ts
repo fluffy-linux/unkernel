@@ -67,8 +67,9 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "linux", "linux-io", "linux-alone", "extra"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "linux", "linux-io", "linux-alone", "extra", "names"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
+for (const [f, mod] of [["constructor", "constructor"], ["proto", "__proto__"], ["host", "test_host"]] as const) cc("wasm32-wasi", path.join(root, "test/wasi/names.c"), `names-${f}.wasm`, [`-DMODULE="${mod}"`]);
 // Two modules of the same size that print different things.
 for (const v of ["A", "B"]) cc("wasm32-wasi", path.join(root, "test/wasi/ver.c"), `ver${v}.wasm`, [`-DVARIANT="${v}"`]);
 assert.equal(statSync(path.join(dir, "verA.wasm")).size, statSync(path.join(dir, "verB.wasm")).size);
@@ -180,6 +181,7 @@ try {
 	await moduleChecks();
 	await clockChecks();
 	await check("preview 0 (wasi_unstable): fd_seek's whence, filestat, poll_oneoff", "cd / && /root/work/p0.wasm", { stdout: "p0 ok\n", code: 0 });
+	await check("WASI functions no host has, named as Object.prototype's: ENOSYS", "/root/work/names.wasm", { stdout: "52 52 52 52\n", code: 0 });
 	await socketChecks();
 	await threadChecks();
 	await posixChecks();
@@ -752,6 +754,8 @@ async function linuxChecks() {
 async function importChecks() {
 	await check("an import module nobody provides: exit 126", "/root/work/extra.wasm",
 		{ stdout: "", stderr: /^kwwasi: \/root\/work\/extra\.wasm: imports test_host\.\w+; only .* are provided\n$/, code: 126 });
+	for (const [f, mod] of [["constructor", "constructor"], ["proto", "__proto__"]] as const) await check(`... named ${mod}`, `/root/work/names-${f}.wasm`,
+		{ stdout: "", stderr: new RegExp(`names-${f}\\.wasm: imports ${mod}\\.toString; only .* are provided\\n$`), code: 126 });
 	const url = (f: string) => new URL(`file://${path.join(dir, f)}`);
 	const reserve = async (imports?: Record<string, URL>) => {
 		wasi.close();
@@ -761,6 +765,9 @@ async function importChecks() {
 	await reserve({ test_host: url("host.mjs") });
 	await check("... with the embedder's module (imports)", "/root/work/extra.wasm && /root/work/extra.wasm",
 		{ stdout: "add 42, name /root/work/extra.wasm tid 0\n".repeat(2), code: 0 });
+	await check("... Object.prototype's functions are not its own", "/root/work/names-host.wasm", { stdout: "", stderr: /imports test_host\.toString, which the host's import module does not have/, code: 126 });
+	await reserve({ ["__proto__"]: url("host.mjs") });
+	await check("... nor when it is named __proto__", "/root/work/names-proto.wasm", { stdout: "", stderr: /imports __proto__\.toString, which the host's import module does not have/, code: 126 });
 	await reserve({ test_host: url("partial.mjs") });
 	await check("... one without a function that the program imports", "/root/work/extra.wasm", { stdout: "", stderr: /imports test_host\.name, which the host's import module does not have/, code: 126 });
 	await reserve({ test_host: url("missing.mjs") });
