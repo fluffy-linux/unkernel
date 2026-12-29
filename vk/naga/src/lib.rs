@@ -26,7 +26,8 @@
 // workgroup memory read right after a barrier read uniformly (flow.rs).
 // Compute modules with subgroup builtins but no subgroup operation get the
 // builtins as arithmetic on the local index for opts subgroupSize
-// (subgroup.rs, a SPIR-V pass).
+// (subgroup.rs, a SPIR-V pass). OpGroupNonUniformElect becomes WGSL's
+// subgroupElect (elect.rs, a SPIR-V pass and a patch of the WGSL text).
 // Layered rendering (layer.rs): a fragment stage's gl_Layer and a vertex
 // stage's opts layerOut read the override kwvk_layer, the layer drawn.
 // On the WGSL text: struct padding for Vulkan offsets, and fragment shaders
@@ -34,6 +35,7 @@
 
 mod builtins;
 mod depth;
+mod elect;
 mod flow;
 mod imgatom;
 mod layer;
@@ -302,6 +304,8 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	// gl_Layer in a fragment stage: the host's per-layer constant (layer.rs)
 	let words = if o.stage == naga::ShaderStage::Fragment { layer::fragment_layer_input(words).0 } else { words };
 	let words = spirv::localize_subgroup_operands(words);
+	// OpGroupNonUniformElect, which naga lacks (elect.rs; the WGSL is patched below)
+	let (words, elects) = elect::lower_elect(words);
 	// Texel buffers: storage buffers of words and a uniform per binding (texel.rs).
 	let (words, texel) = texel::lower_texel_buffers(words, o.stage == naga::ShaderStage::Vertex)?;
 	// Image atomics on R32 storage images of a compute stage: a storage
@@ -407,6 +411,14 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 			module = saved;
 		}
 	}
+	// A barrier inside the elected invocations' branch (elect.rs), kept only
+	// when the result still validates.
+	if elects {
+		let saved = module.clone();
+		if elect::barriers_after_elect(&mut module) && validate(&module).is_err() {
+			module = saved;
+		}
+	}
 	// Barriers after a loop's non-uniform continue (flow.rs): exact
 	// rewrites, kept only when the result still validates.
 	let saved = module.clone();
@@ -482,6 +494,9 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 		.map_err(|e| format!("WGSL: {}", err_chain(&e)))?;
 	apply_paddings(&mut wgsl, &pads);
 	texel::patch_wgsl(&mut wgsl, &texel)?;
+	if elects {
+		elect::patch_wgsl(&mut wgsl)?;
+	}
 	if !wgsl.contains("binding_array<") {
 		// Left over from flattened descriptor arrays' unused array types.
 		wgsl = wgsl.replace("enable wgpu_binding_array;\n", "");

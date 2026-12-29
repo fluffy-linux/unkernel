@@ -1,0 +1,42 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// subgroupElect (elect.rs), as UE 5.0's depth-of-field gather uses it: one
+// invocation per subgroup writes the subgroup's minimum and maximum to
+// workgroup memory, with the workgroup barrier inside the elected branch.
+// Every invocation also stores whether it was elected and
+// whether it has the lowest id of the active ones, for all invocations and
+// for a part of them behind a branch on the invocation.
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer B { uvec4 v[]; } b;
+shared uint lo;
+shared uint hi;
+shared uint elected;
+shared uint subgroups;
+void main() {
+	uint i = gl_LocalInvocationIndex;
+	if (i == 0u) { lo = 0xffffffffu; hi = 0u; elected = 0u; subgroups = 0u; }
+	barrier();
+	uint x = (i * 37u + 11u) & 63u; // each of 0..63 once
+	uint mn = subgroupMin(x), mx = subgroupMax(x);
+	uint first = subgroupMin(gl_SubgroupInvocationID);
+	uint e = 0u;
+	if (gl_SubgroupInvocationID == 0u) atomicAdd(subgroups, 1u);
+	if (subgroupElect()) {
+		e = 1u;
+		atomicMin(lo, mn);
+		atomicMax(hi, mx);
+		atomicAdd(elected, 1u);
+		barrier();
+	}
+	uvec2 s = uvec2(lo | (hi << 16), elected | (subgroups << 16));
+	uint r = e | (first == gl_SubgroupInvocationID ? 2u : 0u);
+	uint part = 0u;
+	if (i % 3u == 1u) {
+		uint f = subgroupMin(gl_SubgroupInvocationID);
+		part = 4u | (subgroupElect() ? 1u : 0u) | (f == gl_SubgroupInvocationID ? 2u : 0u);
+	}
+	b.v[i] = uvec4(r, part, s);
+}

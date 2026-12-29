@@ -575,6 +575,18 @@ for (const f of ["wgflat.v13.comp.spv", "wgflat.v13.comp.opt.spv"]) {
 		check(`${f} translates`, false, (e as Error).message);
 	}
 }
+// subgroupElect (elect.rs), a workgroup barrier ending the elected branch
+// moved after it. Dispatched where the device has subgroups (electRun).
+const electRun: Record<string, VkShaderResult> = {};
+for (const f of ["elect.v13.comp.spv", "elect.v13.comp.opt.spv"]) {
+	try {
+		const r = t.translate(readFileSync(new URL(f, here)), { stage: "compute", entryPoint: "main" });
+		electRun[f] = r;
+		check(`${f}: WGSL's subgroupElect, the subgroups feature required`, (r.wgsl.match(/subgroupElect\(\)/g) ?? []).length === 2 && !/subgroupBroadcastFirst/.test(r.wgsl) && r.requires?.join() === "subgroups", r.wgsl);
+	} catch (e) {
+		check(`${f} translates`, false, (e as Error).message);
+	}
+}
 for (const f of ["subgroupneg.v13.comp.spv", "subgroupneg.v13.comp.opt.spv"]) {
 	try {
 		const r = t.translate(readFileSync(new URL(f, here)), { stage: "compute", entryPoint: "main", pushGroup: 1, subgroupSize: 32 });
@@ -736,7 +748,7 @@ const texelRun = (() => {
 })();
 
 // Every shader again as spirv-opt -O output: translates and (below) compiles.
-for (const f of readdirSync(here).filter((f) => f.endsWith(".opt.spv") && !f.startsWith("barrierneg") && !f.startsWith("wgloadneg") && !f.startsWith("imgatomicneg") && !f.startsWith("builtinneg") && !f.startsWith("subgroup") && !f.startsWith("wgflat") && !f.startsWith("texelw") && !f.startsWith("storagerw") && !f.startsWith("entryids"))) {
+for (const f of readdirSync(here).filter((f) => f.endsWith(".opt.spv") && !f.startsWith("barrierneg") && !f.startsWith("wgloadneg") && !f.startsWith("imgatomicneg") && !f.startsWith("builtinneg") && !f.startsWith("subgroup") && !f.startsWith("wgflat") && !f.startsWith("elect") && !f.startsWith("texelw") && !f.startsWith("storagerw") && !f.startsWith("entryids"))) {
 	const stage = f.includes(".vert.") ? "vertex" : f.includes(".frag.") ? "fragment" : "compute";
 	const spec: Record<number, number> = f.startsWith("specwg") ? { 0: 64, 1: 8 } : f.startsWith("fastdiv") ? { 0: 128 } : {};
 	const arrays = f.startsWith("gtkish") ? { "0.0": { base: 0, count: 3 } } : arraysAll;
@@ -838,6 +850,7 @@ const virtRun = ${JSON.stringify(virtRun)};
 const builtinRun = ${JSON.stringify(builtinRun)};
 const subgroupRun = ${JSON.stringify(subgroupRun)};
 const wgflatRun = ${JSON.stringify(wgflatRun)};
+const electRun = ${JSON.stringify(electRun)};
 const neg = ${JSON.stringify(neg)};
 const texelRun = ${JSON.stringify(texelRun)};
 const res = [];
@@ -1200,7 +1213,50 @@ try {
 			}
 			res.push({ name: "WebGPU run " + name + ": local and global ids of the flattened workgroup, subgroup vote", ok: !detail && !err && !bad.length, detail: detail + (err ? err.message : "") + bad.join(", ") });
 		}
-	} else res.push({ name: "WebGPU run wgflat: skipped (no subgroups on this adapter)", ok: true, detail: "" });
+		// subgroupElect (elect.rs): the elected invocation is the active one of
+		// the lowest id, one per subgroup, and what the elected ones wrote to
+		// workgroup memory is there after the barrier of their branch.
+		for (const [name, r] of Object.entries(electRun)) {
+			const U = GPUBufferUsage;
+			const buf = sd.createBuffer({ size: 64 * 16, usage: U.STORAGE | U.COPY_SRC });
+			const rb = sd.createBuffer({ size: 64 * 16, usage: U.MAP_READ | U.COPY_DST });
+			sd.pushErrorScope("validation");
+			let detail = "";
+			try {
+				const m = sd.createShaderModule({ code: r.wgsl });
+				const info = await m.getCompilationInfo();
+				detail = info.messages.filter((x) => x.type === "error").map((x) => x.lineNum + ":" + x.message).join("; ");
+				const pl = await sd.createComputePipelineAsync({ layout: "auto", compute: { module: m, entryPoint: r.entryPoint } });
+				const enc = sd.createCommandEncoder();
+				const pass = enc.beginComputePass();
+				pass.setPipeline(pl);
+				pass.setBindGroup(0, sd.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: [{ binding: r.bindings[0].wgslBinding, resource: { buffer: buf } }] }));
+				pass.dispatchWorkgroups(1);
+				pass.end();
+				enc.copyBufferToBuffer(buf, 0, rb, 0, buf.size);
+				sd.queue.submit([enc.finish()]);
+				await rb.mapAsync(GPUMapMode.READ);
+			} catch (e) {
+				detail += " " + (e.message ?? e);
+			}
+			const err = await sd.popErrorScope();
+			const bad = [];
+			if (!detail && !err) {
+				const o = new Uint32Array(rb.getMappedRange());
+				let all = 0, part = 0;
+				for (let i = 0; i < 64; i++) {
+					const [e, p, range, n] = o.subarray(i * 4, i * 4 + 4);
+					if (e === 3) all++; else if (e !== 0) bad.push("elected[" + i + "] " + e);
+					if (p === 7) part++; else if (p !== (i % 3 === 1 ? 4 : 0)) bad.push("elected in the branch[" + i + "] " + p);
+					if (range !== 63 << 16) bad.push("range[" + i + "] " + (range & 65535) + ".." + (range >>> 16));
+					if ((n & 65535) !== n >>> 16) bad.push("elected " + (n & 65535) + " of " + (n >>> 16) + " subgroups");
+				}
+				if (!all || all !== (o[3] & 65535)) bad.push(all + " elected, " + (o[3] & 65535) + " counted");
+				if (!part || part > all) bad.push(part + " elected in the branch, " + all + " outside");
+			}
+			res.push({ name: "WebGPU run " + name + ": one invocation elected per subgroup, workgroup memory after its barrier", ok: !detail && !err && !bad.length, detail: detail + (err ? err.message : "") + bad.slice(0, 6).join(", ") });
+		}
+	} else res.push({ name: "WebGPU run wgflat and elect: skipped (no subgroups on this adapter)", ok: true, detail: "" });
 	// Texel buffers: every element of every case's view format decoded, at
 	// its first byte, zeros past the count, and the sizes.
 	for (const name of ["texel.comp.spv", "texel.comp.opt.spv"]) {
