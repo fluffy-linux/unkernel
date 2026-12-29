@@ -9027,3 +9027,100 @@ test "x64 jit: a page-window loop keeps only the carry between its accesses, exa
         try t.expect(!e.x.alu.cf_only_ops.isSet(4) and !e.x.alu.dead_ops.isSet(4));
     };
 }
+
+test "x64 jit: a carry kept alone reaches every kind of consumer and exit" {
+    // producer; op that keeps CF or all flags; checked load; consumer; end
+    // The load is the second of a pair, so nothing can leave between the
+    // producer and a consumer that needs only CF. The others (and the ends)
+    // need every flag the producer left, or the consumer's own.
+    if (!jc.enabled) return;
+    const Case = struct { b: []const u8, compat: ?bool = null };
+    const producers = [_]Case{
+        .{ .b = &.{ 0x01, 0xd8 } }, // add eax, ebx
+        .{ .b = &.{ 0x28, 0xdc } }, // sub ah, bl
+        .{ .b = &.{ 0x39, 0xd8 } }, // cmp eax, ebx
+        .{ .b = &.{ 0x66, 0x11, 0xd8 } }, // adc ax, bx
+        .{ .b = &.{ 0x19, 0xd8 } }, // sbb eax, ebx
+        .{ .b = &.{ 0xf7, 0xd8 } }, // neg eax
+        .{ .b = &.{ 0x21, 0xd8 } }, // and eax, ebx
+        .{ .b = &.{ 0xc1, 0xe0, 0x03 } }, // shl eax, 3
+        .{ .b = &.{ 0x03, 0x46, 0x04 } }, // add eax, [rsi + 4]
+        .{ .b = &.{ 0x48, 0x01, 0xd8 }, .compat = false }, // add rax, rbx
+    };
+    const between = [_]Case{
+        .{ .b = &.{0x90} }, // nop
+        .{ .b = &.{ 0xff, 0xc0 } }, // inc eax
+        .{ .b = &.{ 0xfe, 0xcc } }, // dec ah
+        .{ .b = &.{ 0xc4, 0xe2, 0x43, 0xf6, 0xd8 } }, // mulx ebx, edi, eax
+        .{ .b = &.{ 0xd3, 0xe0 } }, // shl eax, cl (cl 0: every flag stays)
+        .{ .b = &.{ 0x0f, 0xbc, 0xd8 } }, // bsf ebx, eax (only ZF)
+    };
+    const consumers = [_]Case{
+        .{ .b = &.{ 0x11, 0xd2 } }, // adc edx, edx
+        .{ .b = &.{ 0x1a, 0xf2 } }, // sbb dh, dl
+        .{ .b = &.{ 0x13, 0x56, 0x08 } }, // adc edx, [rsi + 8]
+        .{ .b = &.{ 0x0f, 0x92, 0xc2 } }, // setb dl
+        .{ .b = &.{ 0x0f, 0x43, 0xd3 } }, // cmovae edx, ebx
+        .{ .b = &.{ 0x0f, 0x96, 0xc2 } }, // setbe dl
+        .{ .b = &.{ 0x0f, 0x9a, 0xc2 } }, // setp dl
+        .{ .b = &.{ 0xd1, 0xd2 } }, // rcl edx, 1
+        .{ .b = &.{ 0xd3, 0xda } }, // rcr edx, cl (cl 0: every flag stays)
+        .{ .b = &.{ 0xf5, 0x11, 0xd2 } }, // cmc; adc edx, edx
+        .{ .b = &.{ 0x9f, 0x88, 0xe2 } }, // lahf; mov dl, ah
+        .{ .b = &.{ 0x9c, 0x5a } }, // pushf; pop rdx
+        .{ .b = &.{ 0x72, 0x01, 0x42 }, .compat = true }, // jb +1; inc edx
+        .{ .b = &.{0x27}, .compat = true }, // daa
+        .{ .b = &.{0x37}, .compat = true }, // aaa
+    };
+    const ends = [_][]const u8{
+        &.{0xcc}, // the consumer's flags
+        &.{ 0x31, 0xff, 0xcc }, // xor edi, edi
+        &.{ 0x8b, 0x7d, 0x00, 0xcc }, // mov edi, [rbp]: a fault
+        &.{ 0xf3, 0x0f, 0x58, 0x46, 0x0c, 0x31, 0xff, 0xcc }, // addss xmm0, [rsi + 12]; xor edi, edi
+    };
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            const d = m.mapPage(0x20000, PTE_R);
+            for ([_]u32{ 1, 0xffff_fffe, 0x7fff_ffff, 1 }, 0..) |v, i| std.mem.writeInt(u32, d[i * 4 ..][0..4], v, .little);
+            m.setupStack(0x31000);
+        }
+        var at: u64 = 0x10000;
+        for (producers) |p| for (between) |b| for (consumers) |c| for (ends) |end| {
+            if ((p.compat orelse compat) != compat or (c.compat orelse compat) != compat) continue;
+            var code: [40]u8 = undefined;
+            var n: usize = 0;
+            // mov ecx, [rsi] heads the TLB check; and ecx, 1
+            for ([_][]const u8{ &.{ 0x8b, 0x0e, 0x83, 0xe1, 0x01, 0xff, 0xc9 }, p.b, b.b, &.{ 0x8b, 0x7e, 0x04 }, c.b, end }) |s| {
+                @memcpy(code[n..][0..s.len], s);
+                n += s.len;
+            }
+            if ((at & 0xfff) + n > 4096) at = (at | 0xfff) + 1;
+            for (&ms) |*m| m.code(at, code[0..n]);
+            for ([_][2]u64{ .{ 0xffff_fff5, 0x1b }, .{ 0x7fff_7f7f, 0x8000_80ff }, .{ 0, 0 } }) |v| for ([_]u64{ 0x202, 0xad7 }) |fl| {
+                for (&ms) |*m| {
+                    m.regs.rip = at;
+                    m.regs.rflags = fl;
+                    m.regs.mxcsr = 0x1f80;
+                    m.regs.gpr = @splat(0x5a);
+                    m.regs.gpr[state.RAX] = v[0];
+                    m.regs.gpr[state.RBX] = v[1];
+                    m.regs.gpr[state.RSI] = 0x20000;
+                    m.regs.gpr[state.RBP] = 0x40000;
+                    m.regs.gpr[state.RSP] = 0x30f00;
+                    m.regs.ymm[0][0] = 0x3f80_0000;
+                    m.cpu.icount = 0;
+                }
+                const x = ms[0].run(100);
+                const y = ms[1].runRef(100);
+                errdefer std.debug.print("compat={} code={x}\n", .{ compat, code[0..n] });
+                try expectEqMachines(&ms[0].used(), &ms[1].used(), x, y);
+            };
+            at += n;
+            if (at > 0x1c000) at = 0x10000;
+        };
+        try t.expect(jitStats(&ms[0]).compiles != 0);
+        try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
