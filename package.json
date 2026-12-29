@@ -51,7 +51,7 @@
   "scripts": {
     "build": "obuild",
     "typecheck": "tsc -p .",
-    "test": "pnpm typecheck && pnpm test:jit && pnpm test:block && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:cli && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:output && pnpm test:worker-shared && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
+    "test": "pnpm typecheck && pnpm test:jit && pnpm test:block && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:cli && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:output && pnpm test:worker-shared && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host && pnpm test:web-wasi",
     "test:block": "node --test test/block.test.ts test/opfs-disk.test.ts",
     "test:net": "node --test test/net.test.ts test/net-policy.test.ts",
     "test:tty": "node --test test/tty.test.ts test/guest-files.test.ts",
@@ -64,6 +64,7 @@
     "test:worker-shared": "node --test test/worker-shared.test.ts",
     "test:profile": "node --test test/profile.test.ts",
     "test:wasi": "node test/wasi-node.ts",
+    "test:web-wasi": "node --test test/web-wasi.test.ts",
     "test:api": "node --test test/api.test.ts",
     "test:distro": "node --test test/distro.test.ts",
     "test:cli": "node --test test/cli.test.ts",
