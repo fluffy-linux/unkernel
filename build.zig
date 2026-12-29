@@ -91,6 +91,11 @@ pub fn build(b: *std.Build) void {
     // test-x64-fuzz): instructions, 0 for the default (20000), and its seed.
     const x64_fuzz = b.option(u32, "kwemu-x64-fuzz", "kwemu: instructions in the x86 random-instruction fuzz of zig build test-x64-unit (default: 0 = 20000)") orelse 0;
     const x64_fuzz_seed = b.option(u64, "kwemu-x64-fuzz-seed", "kwemu: seed of the x86 fuzz (default: 1)") orelse 1;
+    // The x86 JIT fuzz (src/x64/jit/fuzz.zig) of zig build test-x64-unit and
+    // test-x64-jit-fuzz: programs per run, 0 for the default (400), and the
+    // first seed. Both reach the tests through the environment.
+    const x64_jit_fuzz = b.option(u32, "kwemu-x64-jit-fuzz", "kwemu: programs in each run of the x86 JIT-vs-reference fuzz of zig build test-x64-unit and test-x64-jit-fuzz (default: 0 = 400)") orelse 0;
+    const x64_jit_fuzz_seed = b.option(u64, "kwemu-x64-jit-fuzz-seed", "kwemu: first seed of the x86 JIT fuzz (default: 1)") orelse 1;
     // The x86 front end (src/x64, the kw_x64_* exports): off leaves it out
     // of libkwemu and its objects, for a kernel without CONFIG_WASM_X86.
     // The x86 harnesses need it, so install-x64 and test-x64 then fail.
@@ -368,30 +373,38 @@ pub fn build(b: *std.Build) void {
         unit_x64_wasm.entry = .disabled;
         unit_x64_wasm.rdynamic = true;
         unit_x64_wasm.export_table = true;
-        const unit_x64_wasm_run = b.addSystemCommand(&.{"node"});
-        unit_x64_wasm_run.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
-        unit_x64_wasm_run.addFileArg(unit_x64_wasm.getEmittedBin());
-        unit_x64_wasm_run.addArgs(&.{ "--name", "x64" });
-        unit_x64_wasm_run.has_side_effects = true;
-        const unit_x64_wasm_nosimd = b.addSystemCommand(&.{"node"});
-        unit_x64_wasm_nosimd.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
-        unit_x64_wasm_nosimd.addFileArg(unit_x64_wasm.getEmittedBin());
-        unit_x64_wasm_nosimd.addArgs(&.{ "--name", "x64-nosimd" });
-        unit_x64_wasm_nosimd.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
-        unit_x64_wasm_nosimd.has_side_effects = true;
-        for ([_][]const u8{ "chain", "loop", "v2", "v2-notail" }) |format| {
-            for ([_]bool{ true, false }) |simd| {
-                const run = b.addSystemCommand(&.{"node"});
-                run.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
-                run.addFileArg(unit_x64_wasm.getEmittedBin());
-                run.addArgs(&.{ "--name", b.fmt("x64-{s}{s}", .{ format, if (simd) "" else "-nosimd" }) });
-                run.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
-                const v2 = std.mem.startsWith(u8, format, "v2");
-                if (v2) run.setEnvironmentVariable("KWEMU_JIT_V2", "1");
-                if (std.mem.eql(u8, format, "loop") or std.mem.eql(u8, format, "v2-notail")) run.setEnvironmentVariable("KWEMU_JIT_TAIL", "0");
-                if (!simd) run.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
-                run.has_side_effects = true;
-                test_x64_units.dependOn(&run.step);
+        // The JIT fuzz alone.
+        const fuzz_x64_wasm = b.addTest(.{
+            .name = "x64-jit-fuzz",
+            .root_module = unit_x64_wasm.root_module,
+            .test_runner = .{ .path = b.path("src/test_runner_wasm.zig"), .mode = .simple },
+            .filters = &.{"x64 jit fuzz"},
+        });
+        fuzz_x64_wasm.entry = .disabled;
+        fuzz_x64_wasm.rdynamic = true;
+        fuzz_x64_wasm.export_table = true;
+        const fuzz_x64_step = b.step("test-x64-jit-fuzz", "Run the x86 JIT-vs-reference fuzz in every host variant (-Dkwemu-x64-jit-fuzz=N programs each, -Dkwemu-x64-jit-fuzz-seed=S)");
+        for ([_][]const u8{ "", "chain", "loop", "v2", "v2-notail" }) |format| {
+            for ([_][]const u8{ "", "nosimd", "nofma" }) |without| {
+                for ([_]bool{ false, true }) |fuzz| {
+                    const nofma = std.mem.eql(u8, without, "nofma");
+                    // FMA3 does not depend on the module format.
+                    if (nofma and (format.len != 0 or !fuzz)) continue;
+                    const run = b.addSystemCommand(&.{"node"});
+                    run.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+                    run.addFileArg((if (fuzz) fuzz_x64_wasm else unit_x64_wasm).getEmittedBin());
+                    run.addArgs(&.{ "--name", b.fmt("x64{s}{s}{s}{s}", .{ if (format.len != 0) "-" else "", format, if (without.len != 0) "-" else "", without }) });
+                    if (format.len != 0) run.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
+                    if (std.mem.startsWith(u8, format, "v2")) run.setEnvironmentVariable("KWEMU_JIT_V2", "1");
+                    if (std.mem.eql(u8, format, "loop") or std.mem.eql(u8, format, "v2-notail")) run.setEnvironmentVariable("KWEMU_JIT_TAIL", "0");
+                    if (std.mem.eql(u8, without, "nosimd")) run.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
+                    if (nofma) run.setEnvironmentVariable("KWEMU_JIT_FMA", "0");
+                    run.setEnvironmentVariable("KWEMU_X64_JIT_FUZZ", b.fmt("{d}", .{x64_jit_fuzz}));
+                    run.setEnvironmentVariable("KWEMU_X64_JIT_FUZZ_SEED", b.fmt("{d}", .{x64_jit_fuzz_seed}));
+                    run.has_side_effects = true;
+                    if (fuzz) fuzz_x64_step.dependOn(&run.step);
+                    if (!fuzz or nofma) test_x64_units.dependOn(&run.step);
+                }
             }
         }
         const x64_e2e = b.addSystemCommand(&.{"node"});
@@ -400,12 +413,13 @@ pub fn build(b: *std.Build) void {
         x64_e2e.step.dependOn(b.getInstallStep());
         x64_e2e.step.dependOn(x64_install);
         x64_e2e.has_side_effects = true;
-        test_x64_units.dependOn(&b.addRunArtifact(unit_x64).step);
+        const unit_x64_run = b.addRunArtifact(unit_x64);
+        unit_x64_run.setEnvironmentVariable("KWEMU_X64_JIT_FUZZ", b.fmt("{d}", .{x64_jit_fuzz}));
+        unit_x64_run.setEnvironmentVariable("KWEMU_X64_JIT_FUZZ_SEED", b.fmt("{d}", .{x64_jit_fuzz_seed}));
+        test_x64_units.dependOn(&unit_x64_run.step);
         // The fuzz alone, with safety checks (ReleaseSafe).
         const fuzz_x64 = b.addTest(.{ .name = "x64-fuzz", .root_module = unit_x64.root_module, .filters = &.{"x64 fuzz"} });
         b.step("test-x64-fuzz", "Run the x86 random-instruction fuzz with safety checks (-Dkwemu-x64-fuzz=N, -Dkwemu-x64-fuzz-seed=S)").dependOn(&b.addRunArtifact(fuzz_x64).step);
-        test_x64_units.dependOn(&unit_x64_wasm_run.step);
-        test_x64_units.dependOn(&unit_x64_wasm_nosimd.step);
         test_x64_step.dependOn(&x64_e2e.step);
     }
 }

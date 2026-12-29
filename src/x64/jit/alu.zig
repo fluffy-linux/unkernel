@@ -253,8 +253,6 @@ pub fn usage(o: Op) Use {
                 .mulx => .{
                     .read = cm.xbit(state.RDX) | cm.xbit(o.e & 0xf),
                     .write = cm.xbit(o.d) | cm.xbit(o.e >> 4),
-                    // The product uses the lazy flags' locals.
-                    .flags_read = true,
                 },
                 .andn, .bzhi, .bextr => .{
                     .read = cm.xbit(o.e >> 4) | cm.xbit(o.e & 0xf),
@@ -363,8 +361,13 @@ fn flagEffect(em: ?*const Emit, o: Op, k: usize, use_plan: bool) FlagEffect {
             switch (o.h) {
                 .load_u, .load_s, .store_r, .store_i, .push_r, .pop_r, .mulx_m => return .none,
                 .load_v => if (e.simd) {
+                    // ADDSS and the like (sz bit 6, aux bits 6-7 the operation)
+                    // hand back for inputs they do not compute inline. An
+                    // aligned load (aux bit 7) checks its address itself.
                     const nsc: u64 = o.sz & 0x0f;
-                    if (((nsc == 4 or nsc == 8) and (o.sz & 0x40) == 0) or (o.aux & 0x80) == 0) return .none;
+                    if (nsc == 4 or nsc == 8) {
+                        if ((o.sz & 0x40) == 0) return .none;
+                    } else if ((o.aux & 0x80) == 0) return .none;
                 },
                 .store_v => if (e.simd) {
                     const nsc: u64 = o.sz & 0x3f;
@@ -1680,7 +1683,7 @@ pub fn keptCf(e: *Emit) void {
 }
 
 /// The 128-bit product of lt0 and lt1 (unsigned, or signed): the low half
-/// in l_res, the high half on the stack.
+/// in lo_out, the high half on the stack.
 fn mulWide64(e: *Emit, signed: bool, lo_out: u32) void {
     e.get(lt0);
     e.get(lt1);
@@ -1801,8 +1804,8 @@ pub fn emitBitScan(e: *Emit, d_rev: u8, src: u32, size: u8) void {
     e.close();
 }
 
-/// MULX: hi_reg, lo_reg = RDX * local b_local (hi written last), flags
-/// kept (made exact first: the product uses their locals).
+/// MULX: hi_reg, lo_reg = RDX * local b_local (hi written last). The flags
+/// stay as they are, lazy ones too: the product uses none of their locals.
 pub fn emitMulx(e: *Emit, hi_reg: u8, lo_reg: u8, b_local: u32, size: u8) void {
     const m = widthMask(size);
     e.get(cm.localGpr(state.RDX));

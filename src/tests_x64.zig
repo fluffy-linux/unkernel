@@ -183,6 +183,7 @@ test {
     _ = @import("tests_x64_interp.zig");
     _ = @import("x64/jit/emit.zig");
     _ = @import("x64/jit/tests.zig");
+    _ = @import("x64/jit/fuzz.zig");
     _ = @import("x64/jit/tests_vec.zig");
     _ = @import("x64/jit/tests_mmx.zig");
     _ = @import("x64/jit/tests_fp.zig");
@@ -192,4 +193,5 @@ test {
     _ = @import("x64/jit/tests_vecf.zig");
     _ = @import("x64/jit/tests_vech.zig");
     _ = @import("x64/jit/tests_xstate.zig");
+    _ = @import("x64/jit/tests_fpmem.zig");
 }
