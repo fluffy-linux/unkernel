@@ -21,6 +21,12 @@ const keep_cf: u64 = 1 << 5;
 
 comptime {
     std.debug.assert(@intFromEnum(alu.FlagKind.exact) == 0);
+    std.debug.assert(@intFromEnum(alu.FlagKind.add8) == 1);
+    std.debug.assert(@intFromEnum(alu.FlagKind.add64) == 4);
+    std.debug.assert(@intFromEnum(alu.FlagKind.sub8) == 5);
+    std.debug.assert(@intFromEnum(alu.FlagKind.sub64) == 8);
+    std.debug.assert(@intFromEnum(alu.FlagKind.logic8) == 9);
+    std.debug.assert(@intFromEnum(alu.FlagKind.logic64) == 12);
     std.debug.assert(@intFromEnum(alu.FlagKind.dynamic) <= keep_cf);
 }
 
@@ -38,6 +44,7 @@ pub fn deferState(e: *Emit) void {
     if (kind == .exact) return clear(e);
     const id = @intFromEnum(kind);
     std.debug.assert(id < @intFromEnum(alu.FlagKind.dynamic));
+    std.debug.assert(!alu.isShift(kind) or e.x.alu.lazy.cf_kept);
     e.x.flags.kinds |= @as(u32, 1) << @as(u5, @intCast(id));
     // Only what the helper reads for this kind: each local is one more value
     // to carry through the region's loops.
@@ -57,30 +64,10 @@ pub fn deferState(e: *Emit) void {
 }
 
 pub fn materialise(e: *Emit) void {
-    resolve(e, false);
-}
-
-/// INC/DEC keep CF and ADC/SBB read it; all replace the other arithmetic
-/// flags. If the incoming record already kept CF in l_rflags, the other five
-/// values are dead. Call only after the last faulting check and immediately
-/// before replacing the flags.
-pub fn carryOnly(e: *Emit) void {
-    resolve(e, true);
-}
-
-fn resolve(e: *Emit, comptime carry_only: bool) void {
     std.debug.assert(e.x.flags.enabled);
     e.get(cm.l_flag_kind);
-    if (carry_only) {
-        // Only tags 1..keep_cf-1 need to compute carry. Tag 0 is exact.
-        e.k64(1);
-        e.op(W.i64_sub);
-        e.k64(keep_cf - 1);
-        e.op(W.i64_lt_u);
-    } else {
-        e.k64(0);
-        e.op(W.i64_ne);
-    }
+    e.k64(0);
+    e.op(W.i64_ne);
     e.open(W.@"if", W.void_t);
     e.get(cm.l_rflags);
     e.get(cm.l_flag_lhs);
@@ -89,6 +76,75 @@ fn resolve(e: *Emit, comptime carry_only: bool) void {
     e.get(cm.l_flag_kind);
     e.op(W.call);
     e.uleb(e.x.flags.helper_index);
+    e.set(cm.l_rflags);
+    e.close();
+    clear(e);
+}
+
+/// INC/DEC keep CF and ADC/SBB read it; all replace the other arithmetic
+/// flags. If the incoming record already kept CF in l_rflags, the other five
+/// values are dead. Call only after the last faulting check and immediately
+/// before replacing the flags.
+pub fn carryOnly(e: *Emit) void {
+    std.debug.assert(e.x.flags.enabled);
+    // Tags 1..12 are add8..64 (1..4), sub8..64 (5..8) and logic8..64 (9..12).
+    // Tag 0 is exact and tags >= keep_cf (shift8..64, ADC/SBB, INC/DEC)
+    // already keep the current CF in l_rflags. Compute only CF inline so
+    // hot region paths do not call the full flag helper.
+    const t_k = cm.l_alu;
+    const t_mask = cm.l_alu + 1;
+    const t_a = cm.l_alu + 2;
+    const t_b = cm.l_alu + 3;
+    e.get(cm.l_flag_kind);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.tee(t_k);
+    e.k64(12);
+    e.op(W.i64_lt_u);
+    e.open(W.@"if", W.void_t);
+    e.get(cm.l_rflags);
+    e.k64(~@as(u64, 1));
+    e.op(W.i64_and);
+    e.get(t_k);
+    e.k64(8);
+    e.op(W.i64_lt_u);
+    e.open(W.@"if", W.i64_t);
+    e.k64(std.math.maxInt(u64));
+    e.k64(64);
+    e.k64(8);
+    e.get(t_k);
+    e.k64(3);
+    e.op(W.i64_and);
+    e.op(W.i64_shl);
+    e.op(W.i64_sub);
+    e.op(W.i64_shr_u);
+    e.tee(t_mask);
+    e.get(cm.l_flag_lhs);
+    e.op(W.i64_and);
+    e.set(t_a);
+    e.get(cm.l_flag_rhs);
+    e.get(t_mask);
+    e.op(W.i64_and);
+    e.set(t_b);
+    e.get(t_a);
+    e.get(t_b);
+    e.op(W.i64_add);
+    e.get(t_mask);
+    e.op(W.i64_and);
+    e.get(t_a);
+    e.op(W.i64_lt_u);
+    e.get(t_a);
+    e.get(t_b);
+    e.op(W.i64_lt_u);
+    e.get(t_k);
+    e.k64(4);
+    e.op(W.i64_lt_u);
+    e.op(W.select);
+    e.op(W.i64_ext_u);
+    e.op(W.@"else");
+    e.k64(0);
+    e.close();
+    e.op(W.i64_or);
     e.set(cm.l_rflags);
     e.close();
     clear(e);

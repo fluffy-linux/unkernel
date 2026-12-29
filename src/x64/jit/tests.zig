@@ -8445,3 +8445,149 @@ test "x64 jit: cf_only liveness and MULX carry chains match the reference" {
         }
     }
 }
+
+test "x64 jit: inline carryOnly preserves CF across all deferred flag kinds and widths" {
+    // Producer block -> jmp -> consumer block (inc edx; adc r8d/eax, esi; dec ecx; jnz).
+    // The jump forces deferred flags (l_flag_kind) into carryOnly across every
+    // add/sub/logic/shift width and exact state, with both initial CF=0 and CF=1.
+    const producers = [_]struct { bytes: []const u8, compat_ok: bool }{
+        .{ .bytes = &.{ 0x00, 0xfb }, .compat_ok = true }, // add bl, bh (add8)
+        .{ .bytes = &.{ 0x66, 0x01, 0xf3 }, .compat_ok = true }, // add bx, si (add16)
+        .{ .bytes = &.{ 0x01, 0xf3 }, .compat_ok = true }, // add ebx, esi (add32)
+        .{ .bytes = &.{ 0x48, 0x01, 0xf3 }, .compat_ok = false }, // add rbx, rsi (add64)
+        .{ .bytes = &.{ 0x28, 0xfb }, .compat_ok = true }, // sub bl, bh (sub8)
+        .{ .bytes = &.{ 0x66, 0x29, 0xf3 }, .compat_ok = true }, // sub bx, si (sub16)
+        .{ .bytes = &.{ 0x29, 0xf3 }, .compat_ok = true }, // sub ebx, esi (sub32)
+        .{ .bytes = &.{ 0x48, 0x29, 0xf3 }, .compat_ok = false }, // sub rbx, rsi (sub64)
+        .{ .bytes = &.{ 0x20, 0xfb }, .compat_ok = true }, // and bl, bh (logic8)
+        .{ .bytes = &.{ 0x66, 0x21, 0xf3 }, .compat_ok = true }, // and bx, si (logic16)
+        .{ .bytes = &.{ 0x21, 0xf3 }, .compat_ok = true }, // and ebx, esi (logic32)
+        .{ .bytes = &.{ 0x48, 0x21, 0xf3 }, .compat_ok = false }, // and rbx, rsi (logic64)
+        .{ .bytes = &.{ 0xd1, 0xeb }, .compat_ok = true }, // shr ebx, 1 (shift32, cf_kept)
+        .{ .bytes = &.{0xf9}, .compat_ok = true }, // stc (exact)
+    };
+    const inputs = [_][2]u64{
+        .{ 0x0000_0000_0000_00ff, 0x0000_0000_0000_0101 },
+        .{ 0x0000_0000_ffff_fffe, 0x0000_0000_0000_0005 },
+        .{ 0xffff_ffff_ffff_fff0, 0x0000_0000_0000_0020 },
+        .{ 0x0000_0000_0000_1234, 0x0000_0000_0000_5678 },
+    };
+    for ([_]bool{ false, true }) |compat| {
+        for (producers) |prod| {
+            if (compat and !prod.compat_ok) continue;
+            var code: [32]u8 = undefined;
+            var n: usize = 0;
+            @memcpy(code[n..][0..prod.bytes.len], prod.bytes);
+            n += prod.bytes.len;
+            // jmp +0 (split into two blocks so producer defers flags into l_flag_kind)
+            code[n..][0..2].* = .{ 0xeb, 0x00 };
+            n += 2;
+            // consumer: inc edx (carryOnly via keepCf); adc eax, esi; sbb edi, edx; dec ecx; jnz producer; int3
+            const tail = [_]u8{ 0xff, 0xc2, 0x11, 0xf0, 0x19, 0xd7, 0xff, 0xc9, 0x75 };
+            @memcpy(code[n..][0..tail.len], &tail);
+            n += tail.len;
+            code[n] = @bitCast(@as(i8, @intCast(-@as(isize, @intCast(n + 1)))));
+            code[n + 1] = 0xcc;
+            n += 2;
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| m.code(0x10000, code[0..n]);
+            for (inputs) |inp| for ([_]u64{ 0, 1 }) |cf| {
+                for (&ms) |*m| {
+                    m.regs.rip = 0x10000;
+                    m.regs.rflags = 0x202 | cf;
+                    m.regs.gpr[state.RBX] = inp[0];
+                    m.regs.gpr[state.RSI] = inp[1];
+                    m.regs.gpr[state.RCX] = 8;
+                    m.regs.gpr[state.RDX] = 0x7fff_fffc;
+                    m.regs.gpr[state.RAX] = 10;
+                    m.regs.gpr[state.RDI] = 20;
+                    m.cpu.icount = 0;
+                }
+                const a = ms[0].run(400);
+                try expectEqMachines(&ms[0], &ms[1], a, ms[1].runRef(400));
+                try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+            };
+            if (jc.enabled) {
+                try t.expect(jitStats(&ms[0]).entries != 0);
+                try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            }
+        }
+    }
+}
+
+test "x64 jit: SIB coalesced TLB checks keep faults, page crossings and index updates exact" {
+    // loop: mov eax, [rbx+rcx*8]; add eax, [rbx+rcx*8+8]; mov [rbx+rcx*8], eax;
+    // inc rcx/ecx; add eax, [rbx+rcx*8]; mov edx, [rcx*4+0x22010];
+    // add edx, [rcx*4+0x22014]; add eax, [rbx+rcx*1+4]; add eax, [rcx+rbx*1+8];
+    // dec edi; jnz loop; int3
+    for ([_]bool{ false, true }) |compat| for (0..5) |scenario| {
+        if (scenario == 4 and !compat) continue;
+        var code: [64]u8 = undefined;
+        var n: usize = 0;
+        const p0 = [_]u8{
+            0x8b, 0x04, 0xcb, // mov eax, [rbx+rcx*8]
+            0x03, 0x44, 0xcb, 0x08, // add eax, [rbx+rcx*8+8]
+            0x89, 0x04, 0xcb, // mov [rbx+rcx*8], eax
+        };
+        @memcpy(code[n..][0..p0.len], &p0);
+        n += p0.len;
+        if (!compat) {
+            code[n] = 0x48; // REX.W for inc rcx
+            n += 1;
+        }
+        const p1 = [_]u8{
+            0xff, 0xc1, // inc rcx/ecx
+            0x03, 0x04, 0xcb, // add eax, [rbx+rcx*8]
+            0x8b, 0x14, 0x8d, 0x10, 0x20, 0x02, 0x00, // mov edx, [rcx*4+0x22010]
+            0x03, 0x14, 0x8d, 0x14, 0x20, 0x02, 0x00, // add edx, [rcx*4+0x22014]
+            0x03, 0x44, 0x0b, 0x04, // add eax, [rbx+rcx*1+4]
+            0x03, 0x44, 0x19, 0x08, // add eax, [rcx+rbx*1+8]
+            0xff, 0xcf, 0x75, // dec edi; jnz loop
+        };
+        @memcpy(code[n..][0..p1.len], &p1);
+        n += p1.len;
+        code[n] = @bitCast(@as(i8, @intCast(-@as(isize, @intCast(n + 1)))));
+        code[n + 1] = 0xcc;
+        n += 2;
+
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, code[0..n]);
+            const d0 = m.mapPage(0x20000, PTE_R | PTE_W);
+            for (d0, 0..) |*x, i| x.* = @truncate(i *% 11 +% 5);
+            switch (scenario) {
+                1 => _ = m.mapPage(0x21000, PTE_R | PTE_W), // cross into writable page
+                2 => {}, // cross into absent page -> fault
+                3 => _ = m.mapPage(0x21000, PTE_R), // cross into read-only page -> write fault
+                4 => {
+                    _ = m.mapPage(0xffff_f000, PTE_R | PTE_W);
+                    _ = m.mapPage(0, PTE_R | PTE_W);
+                },
+                else => {},
+            }
+            const d2 = m.mapPage(0x22000, PTE_R | PTE_W);
+            for (d2, 0..) |*x, i| x.* = @truncate(i *% 13 +% 1);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RBX] = switch (scenario) {
+                1, 2, 3 => 0x20fc0,
+                4 => 0xffff_ffd0,
+                else => 0x20000,
+            };
+            m.regs.gpr[state.RCX] = 2;
+            m.regs.gpr[state.RDI] = 16;
+        }
+        const a = ms[0].run(4000);
+        const b = ms[1].runRef(4000);
+        errdefer std.debug.print("SIB coalesced compat={} scenario={} event={}\n", .{ compat, scenario, a });
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (a == kw.KW_EV_FAULT) try t.expectEqual(ms[1].cpu.ev.access, ms[0].cpu.ev.access);
+        if (scenario == 0 or scenario == 1 or scenario == 4) try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        if (scenario == 2 or scenario == 3) try t.expectEqual(@as(u32, kw.KW_EV_FAULT), a);
+        if (jc.enabled) {
+            try t.expect(jitStats(&ms[0]).compiles != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    };
+}
