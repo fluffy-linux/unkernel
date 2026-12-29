@@ -743,6 +743,7 @@ pub fn epilogue(e: *Emit, use: Use) void {
         }
     }
     if (use.flags_write) store(e, W.i64_store, 3, cm.rflags_off, cm.l_rflags);
+    mem.fillExit(e);
 }
 
 pub fn storePc(e: *Emit) void {
@@ -757,6 +758,8 @@ pub fn storePc(e: *Emit) void {
 
 pub const selfLoop = branch.selfLoop;
 pub const loopPreheader = mem.loopPreheader;
+pub const loopHead = mem.loopHead;
+pub const ivSites = mem.ivSites;
 
 pub fn beginModule(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region) void {
     mem.beginModule(e, cpu, b, rg);

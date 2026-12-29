@@ -263,10 +263,10 @@ pub const iv_no: u64 = 1 << 14;
 /// Windows although the loop is short: its checks kept handing back.
 pub const iv_force: u64 = 1 << 15;
 pub inline fn ivKey(pc: u64) u64 {
-    return (pc >> 2) << iv_key_shift | iv_valid;
+    return ((pc ^ (pc >> 46)) << iv_key_shift) | iv_valid;
 }
 pub inline fn ivEntry(st: *State, pc: u64) *u64 {
-    return &st.iv_trips[@intCast((pc >> 2) & (iv_trips_n - 1))];
+    return &st.iv_trips[@intCast((pc ^ (pc >> 2)) & (iv_trips_n - 1))];
 }
 /// The entry's flags and passes if it is pc's, else `iv_passes` (not known).
 pub inline fn ivFields(st: *State, pc: u64) u64 {
