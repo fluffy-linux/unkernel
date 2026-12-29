@@ -91,6 +91,12 @@ pub const Xfer = extern struct {
 };
 /// Module emit buffer.
 pub const buf_size = 32 * 1024;
+/// Tests only: the bytes of the buffer a module may fill, so that small
+/// blocks and regions are cut as large ones are.
+pub var test_buf_limit: usize = buf_size;
+inline fn bufLimit() usize {
+    return if (builtin.is_test) test_buf_limit else buf_size;
+}
 /// Room for the emission state (`Jit(I).Emit`, the ISA's `EmitExt` with its
 /// planner scratch included), which lives in the CPU rather than on the
 /// kernel stack (16 KiB, no guard).
@@ -1846,7 +1852,7 @@ pub fn Jit(comptime I: type) type {
             }
 
             pub fn op(e: *Emit, b: u8) void {
-                if (e.pos < buf_size) {
+                if (e.pos < bufLimit()) {
                     e.buf[e.pos] = b;
                     e.pos += 1;
                 } else e.ok = false;
