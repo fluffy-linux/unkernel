@@ -536,3 +536,37 @@ test "x64 jit fpmem: values that decay into denormals match the reference under 
         }
     };
 }
+
+test "x64 jit fpmem: a loop over 256 bytes a pass keeps its read window on read-only pages" {
+    // loop: vpaddq ymm(i), ymm(i), [rsi+32*i], i = 0..7; add rsi, 256; dec ecx; jnz loop; int3
+    if (!jc.enabled) return;
+    var c: Code = .{};
+    for (0..8) |i| {
+        const disp: i32 = @intCast(32 * i);
+        const v: u8 = @intCast(i);
+        c.put(&.{ 0xc5, 0x85 | (~v & 15) << 3, 0xd4, 0x86 | v << 3 });
+        c.put(std.mem.asBytes(&disp));
+    }
+    c.put(&.{ 0x48, 0x81, 0xc6, 0, 1, 0, 0, 0xff, 0xc9 });
+    c.back(5, 0);
+    c.put(&.{0xcc});
+    var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+    defer for (&ms) |*m| m.deinit();
+    const pages = 32;
+    for (&ms) |*m| {
+        m.code(0x10000, c.b[0..c.n]);
+        for (0..pages) |i| for (m.mapPage(area + i * 4096, PTE_R), 0..) |*x, k| {
+            x.* = @truncate(k *% 7 +% i *% 31);
+        };
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RSI] = area;
+        m.regs.gpr[state.RCX] = pages * 16;
+    }
+    const a = run(&ms[0], 20000);
+    const b = runRef(&ms[1], 20000);
+    try expectSame(&ms, a, b);
+    try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+    // the last pass goes on to INT3 with no hand-back; a page takes a fill
+    try t.expect(ms[0].cpu.priv.jit.handbacks <= 2);
+    try t.expectEqual(@as(u64, 0), jc.ivFields(&ms[0].cpu.priv.jit, 0x10000) & jc.iv_no);
+}

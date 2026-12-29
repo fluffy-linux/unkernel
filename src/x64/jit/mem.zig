@@ -2458,7 +2458,7 @@ pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
             e.set(jc.l_jl);
             e.get(cm.l_va);
             e.set(cm.l_fill_va);
-            e.k64(@as(u64, g.span) | (@as(u64, @intFromBool(g.is_write)) << 8) | (@as(u64, @intFromBool(g.vload and !g.is_write)) << 9) | (@as(u64, b.ninsn) << 16));
+            e.k64(@as(u64, g.span & 0xff) | (@as(u64, @intFromBool(g.is_write)) << 8) | (@as(u64, @intFromBool(g.vload and !g.is_write)) << 9) | (@as(u64, b.ninsn) << 16));
             e.set(cm.l_fill);
             e.exit(b.pc, jc.code_retry);
             e.brExit();

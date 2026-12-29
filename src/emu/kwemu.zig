@@ -1906,7 +1906,7 @@ pub const Cpu = extern struct {
     }
 
     /// A64 page windows (mem.zig `fillExit`): fill the data-TLB entry of an
-    /// access of `req & 0xff` bytes at va (a store if `req & 0x100`) as the
+    /// access of `req & 0xff` bytes (0: 256) at va (a store if `req & 0x100`) as the
     /// interpreter's load or store would; nonzero if it did. 0 for a fault,
     /// a store to a page that holds decoded code (its stores stay the
     /// interpreter's, which tracks them) or an access that crosses a page
@@ -1926,7 +1926,7 @@ pub const Cpu = extern struct {
     }
 
     fn windowFill(self: *Cpu, va: u64, req: u64) bool {
-        if ((va & page_mask) + (req & 0xff) > page_size) {
+        if ((va & page_mask) + ((req -% 1) & 0xff) + 1 > page_size) {
             if (jc.enabled and req & 0x200 != 0) {
                 _ = self.readHost(va) catch return false;
                 _ = self.readHost((va | page_mask) +% 1) catch return false;
