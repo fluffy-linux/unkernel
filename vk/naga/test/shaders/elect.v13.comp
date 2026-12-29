@@ -25,10 +25,9 @@ void main() {
 	uint e = 0u;
 	if (gl_SubgroupInvocationID == 0u) atomicAdd(subgroups, 1u);
 	if (subgroupElect()) {
-		e = 1u;
 		atomicMin(lo, mn);
 		atomicMax(hi, mx);
-		atomicAdd(elected, 1u);
+		e = atomicAdd(elected, 1u) < 64u ? 1u : 5u; // a phi after the branch: spv-in stores it behind the barrier
 		barrier();
 	}
 	uvec2 s = uvec2(lo | (hi << 16), elected | (subgroups << 16));

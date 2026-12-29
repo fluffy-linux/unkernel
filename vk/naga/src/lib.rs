@@ -200,6 +200,11 @@ static NO_VALIDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 const RW_CORE_SPV: &[u32] = &[3, 24, 33];
 const RW_TIER2_SPV: &[u32] = &[15, 39, 29, 4, 32, 23, 38, 28, 9, 31, 22, 2, 30, 21, 1];
 
+fn norm16(f: naga::StorageFormat) -> bool {
+	use naga::StorageFormat as F;
+	matches!(f, F::R16Unorm | F::R16Snorm | F::Rg16Unorm | F::Rg16Snorm | F::Rgba16Unorm | F::Rgba16Snorm)
+}
+
 fn read_write_storage_images(module: &naga::Module, features: &[String]) -> Result<(), String> {
 	const CORE: &[&str] = &["r32float", "r32uint", "r32sint"];
 	const TIER2: &[&str] = &[
@@ -233,8 +238,9 @@ fn read_write_storage_images(module: &naga::Module, features: &[String]) -> Resu
 
 // What WGSL allows on WebGPU, as Firefox's naga grants it: the core
 // language and every optional WebGPU feature the translator may enable
-// (the WGSL's `enable`s become result.requires, which the host checks
-// against the device). Nothing naga-only (push constants, binding arrays,
+// (the WGSL's `enable`s, and texture-formats-tier1 for a 16-bit norm
+// storage texture, become result.requires, which the host checks against
+// the device). Nothing naga-only (push constants, binding arrays,
 // 64-bit types, early_depth_test...).
 pub fn webgpu_capabilities() -> naga::valid::Capabilities {
 	use naga::valid::Capabilities as C;
@@ -307,7 +313,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	// OpGroupNonUniformElect, which naga lacks (elect.rs; the WGSL is patched below)
 	let (words, elects) = elect::lower_elect(words);
 	// Texel buffers: storage buffers of words and a uniform per binding (texel.rs).
-	let (words, texel) = texel::lower_texel_buffers(words, o.stage == naga::ShaderStage::Vertex)?;
+	let (words, texel) = texel::lower_texel_buffers(words, o.stage == naga::ShaderStage::Vertex, &o.storage_formats)?;
 	// Image atomics on R32 storage images of a compute stage: a storage
 	// buffer of the texels' words and a uniform (imgatom.rs); on any other
 	// image refused, named (imgatom.rs, spirv.rs).
@@ -567,6 +573,9 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 		if let Some(&(_, _, k)) = texel.reflect.iter().find(|t| t.0 == rb.group && t.1 == rb.binding) {
 			let _ = write!(s, "\"texel\":\"{}\",", k);
 		}
+		if texel.words32.contains(&(rb.group, rb.binding)) {
+			s.push_str("\"texel32\":true,");
+		}
 		if let Some(&(_, _, k)) = img_words.reflect.iter().find(|t| t.0 == rb.group && t.1 == rb.binding) {
 			let _ = write!(s, "\"imageWords\":\"{}\",", k);
 		}
@@ -667,6 +676,11 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 			let _ = write!(s, "{}\"{}\"", if first { "" } else { "," }, feat);
 			first = false;
 		}
+	}
+	if module.global_variables.iter().any(|(_, gv)| matches!(module.types[gv.ty].inner, TypeInner::Image { class: ImageClass::Storage { format, .. }, .. } if norm16(format))) {
+		// no enable directive in WGSL, but the binding needs the feature
+		let _ = write!(s, "{}\"texture-formats-tier1\"", if first { "" } else { "," });
+		first = false;
 	}
 	if STD_LAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
 		// A WGSL language feature, not a device feature: the host checks

@@ -566,7 +566,7 @@ for (const f of ["subgroup.v13.comp.spv", "subgroup.v13.comp.opt.spv"]) {
 // subgroup uniform control flow (Tint's subgroup_uniformity off).
 // Dispatched 2x2x2 where the device has subgroups (wgflatRun).
 const wgflatRun: Record<string, VkShaderResult> = {};
-for (const f of ["wgflat.v13.comp.spv", "wgflat.v13.comp.opt.spv"]) {
+for (const f of ["wgflat.v13.comp.spv", "wgflat.v13.comp.opt.spv", "wgflatsigned.v13.comp.spv", "wgflatsigned.v13.comp.opt.spv"]) {
 	try {
 		const r = t.translate(readFileSync(new URL(f, here)), { stage: "compute", entryPoint: "main" });
 		wgflatRun[f] = r;
@@ -576,7 +576,8 @@ for (const f of ["wgflat.v13.comp.spv", "wgflat.v13.comp.opt.spv"]) {
 	}
 }
 // subgroupElect (elect.rs), a workgroup barrier ending the elected branch
-// moved after it. Dispatched where the device has subgroups (electRun).
+// moved after it, behind which spv-in stores a phi of the branch (the opt
+// module's). Dispatched where the device has subgroups (electRun).
 const electRun: Record<string, VkShaderResult> = {};
 for (const f of ["elect.v13.comp.spv", "elect.v13.comp.opt.spv"]) {
 	try {
@@ -656,6 +657,44 @@ for (const f of ["texel.vert.spv", "texel.vert.opt.spv", "texel.frag.spv", "texe
 for (const f of ["texelrt.comp.spv", "texelrt.comp.opt.spv"]) {
 	const r = run(f, f, { stage: "compute", entryPoint: "main", pushGroup: 1 });
 	check(`${f}: written texel buffers without a format: atomic words, narrow stores by atomicAnd + atomicOr`, (r?.wgsl.match(/array<atomic<u32>>/g)?.length ?? 0) >= 1 && has(r, /atomicAnd\(&kw_tb_0_3_w\.w\[k\], ~m\); atomicOr\(/) && !has(r, /kw_tb_0_[345]_w\.w\[k\] = /), "");
+}
+// Texel buffers declared R32ui, R32i and R32f and written: by DXC (generator
+// 14) atomic words, as their views may be 16-bit; by others, or where the
+// host names the bound view's format, as that says. texel32 marks the
+// bindings whose stores take whole words.
+const spirvBy = (f: string, generator: number) => {
+	const b = Uint8Array.from(readFileSync(new URL(f, here)));
+	new DataView(b.buffer).setUint32(8, generator << 16, true);
+	return b;
+};
+for (const f of ["texeldxc.comp.spv", "texeldxc.comp.opt.spv"]) {
+	const views = (a: string, b: string, c: string) => ({ "0.0": a, "0.1": b, "0.2": c });
+	for (const [name, gen, storageFormats, atomic] of [
+		["dxc", 14, undefined, [0, 1, 2]],
+		["dxc, 32-bit views", 14, views("r32uint", "r32sint", "r32float"), []],
+		["glslang", 8, undefined, []],
+		["glslang, 16-bit views", 8, views("r16uint", "r32sint", "r16float"), [0, 2]],
+	] as const) {
+		try {
+			const r = (out[`${f} ${name}`] = t.translate(spirvBy(f, gen), { stage: "compute", entryPoint: "main", storageFormats }));
+			const got = [0, 1, 2].filter((b) => r.wgsl.includes(`atomicOr(&kw_tb_0_${b}_w.w[k]`));
+			const whole = r.bindings.filter((b) => b.texel === "data" && !(b as { texel32?: boolean }).texel32).map((b) => b.binding).sort();
+			check(`${f} ${name}: atomic words for bindings [${atomic}], texel32 on the others`, got.join() === atomic.join() && whole.join() === atomic.join(), `atomic ${got.join()}, no texel32 ${whole.join()}`);
+		} catch (e) {
+			check(`${f} ${name} translates`, false, (e as Error).message);
+		}
+	}
+}
+// 16-bit norm storage images: the texture-formats-tier1 feature required.
+for (const f of ["norm16.comp.spv", "norm16.comp.opt.spv"]) {
+	const r = run(f, f, { stage: "compute", entryPoint: "main" });
+	const b = r?.bindings.map((x) => `${x.binding}:${x.format}:${x.access}`).sort().join();
+	check(`${f}: r16unorm, rg16unorm and rgba16snorm write-only, texture-formats-tier1 required`, b === "0:r16unorm:write-only,1:rg16unorm:write-only,2:rgba16snorm:write-only" && r?.requires?.join() === "texture-formats-tier1", `${b} requires ${r?.requires?.join()}`);
+}
+// A builtin declared signed (DXC's int SV_GroupIndex): its value, converted, reaches main and the helper.
+for (const f of ["signedidx.comp.spv", "signedidx.comp.opt.spv"]) {
+	const r = run(f, f, { stage: "compute", entryPoint: "main" });
+	check(`${f}: main reads the signed copy of local_invocation_index`, has(r, /= i32\(gl_LocalInvocationIndex\);/), r?.wgsl);
 }
 for (const f of ["texelw.vert.spv", "texelw.vert.opt.spv"]) {
 	try {
@@ -879,7 +918,7 @@ function layout(device, results, pushGroup) {
 }
 try {
 	const adapter = await navigator.gpu.requestAdapter();
-	const device = await adapter.requestDevice({ requiredFeatures: ["clip-distances", "texture-formats-tier2"].filter((f) => adapter.features.has(f)) });
+	const device = await adapter.requestDevice({ requiredFeatures: ["clip-distances", "texture-formats-tier1", "texture-formats-tier2"].filter((f) => adapter.features.has(f)) });
 	if (!adapter.features.has("clip-distances")) for (const k of Object.keys(out)) if (k.startsWith("clip.vert")) delete out[k];
 	// read_write rgba32float needs the feature (SwiftShader lacks it)
 	if (!adapter.features.has("texture-formats-tier2")) for (const k of Object.keys(out)) if (k.endsWith(".tier2")) delete out[k];
@@ -1416,6 +1455,115 @@ try {
 		}
 		res.push({ name: "WebGPU run " + name + ": storage texel buffers in three formats, without a format (4-, 1- and 2-byte texels), atomics, a store past the end dropped", ok: !bad.length, detail: bad.join(", ") });
 	}
+	// DXC's R32 texel buffers (texeldxc.comp) bound as 16-bit and as 32-bit
+	// views: every texel the shader writes, and the bytes of the others and
+	// around the view, which neighbouring invocations share words with.
+	for (const f of ["texeldxc.comp.spv", "texeldxc.comp.opt.spv"]) {
+		for (const [by, size, fmts] of [["dxc", 2, [74, 75, 76]], ["dxc", 4, [98, 99, 100]], ["dxc, 32-bit views", 4, [98, 99, 100]], ["glslang", 4, [98, 99, 100]]]) {
+			const name = f + " " + by;
+			const r = out[name];
+			if (!r) continue;
+			const U = GPUBufferUsage, base = size === 2 ? 18 : 16, count = 64 * 64, bytes = 16 + base + count * size;
+			const init = new Uint8Array((bytes + 3) & ~3).map((_, j) => (j * 7) & 63); // positive halves and floats, small
+			const texel = (dv, b, i) => [[() => dv.getUint16(base + i * 2, true), () => dv.getInt16(base + i * 2, true), () => dv.getUint16(base + i * 2, true)], [() => dv.getUint32(base + i * 4, true), () => dv.getInt32(base + i * 4, true), () => dv.getFloat32(base + i * 4, true)]][size === 2 ? 0 : 1][b]();
+			// the float buffer: whole numbers, so that the sums are exact
+			const finit = init.slice(), fdv = new DataView(finit.buffer);
+			for (let i = 0; i < count; i++) if (size === 2) fdv.setUint16(base + i * 2, [0x3c00, 0x4000, 0x4200][i % 3], true); else fdv.setFloat32(base + i * 4, 1 + (i % 3), true);
+			const half = (h) => { const e = (h >> 10) & 31, m = h & 1023; return e === 0 ? m * 2 ** -24 : (1 + m / 1024) * 2 ** (e - 15); };
+			const bufs = [init, init, finit].map((x) => { const b = device.createBuffer({ size: x.byteLength, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC }); device.queue.writeBuffer(b, 0, x); return b; });
+			const prms = fmts.map((x) => { const b = device.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST }); device.queue.writeBuffer(b, 0, new Uint32Array([x, base, count, size])); return b; });
+			device.pushErrorScope("validation");
+			const pl = await device.createComputePipelineAsync({ layout: "auto", compute: { module: mods[name], entryPoint: r.entryPoint } });
+			const enc = device.createCommandEncoder();
+			const pass = enc.beginComputePass();
+			pass.setPipeline(pl);
+			pass.setBindGroup(0, device.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: r.bindings.map((b) => ({ binding: b.wgslBinding, resource: { buffer: b.texel === "params" ? prms[b.binding] : bufs[b.binding] } })) }));
+			pass.dispatchWorkgroups(65); // one workgroup past the view: dropped
+			pass.end();
+			const rbs = bufs.map((b) => { const rb = device.createBuffer({ size: b.size, usage: U.MAP_READ | U.COPY_DST }); enc.copyBufferToBuffer(b, 0, rb, 0, b.size); return rb; });
+			device.queue.submit([enc.finish()]);
+			const err = await device.popErrorScope();
+			for (const rb of rbs) await rb.mapAsync(GPUMapMode.READ);
+			const bad = [];
+			for (let b = 0; b < 3; b++) {
+				const got = new Uint8Array(rbs[b].getMappedRange()), dv = new DataView(got.buffer), was = b === 2 ? finit : init, wdv = new DataView(was.buffer);
+				for (let j = 0; j < got.length; j++) if ((j < base || j >= base + count * size) && got[j] !== was[j]) bad.push("binding " + b + " byte " + j + " outside the view");
+				for (let i = 0; i < count; i++) {
+					let g = texel(dv, b, i), w = texel(wdv, b, i);
+					if (b === 2 && size === 2) [g, w] = [half(g), half(w)];
+					if (i % 3 !== 2) w = b === 0 ? w + i : b === 1 ? w - i : w + (i % 1024);
+					if (size === 2 && b === 0) w &= 0xffff;
+					if (size === 2 && b === 1) w = (w << 16) >> 16;
+					if (size === 4 && b === 0) w >>>= 0;
+					if (g !== w) bad.push("binding " + b + " texel " + i + ": " + g + " != " + w);
+				}
+			}
+			res.push({ name: "WebGPU run " + name + ": texels of " + size + " bytes, neighbours kept", ok: !err && !bad.length, detail: (err ? err.message + " " : "") + bad.length + " wrong: " + bad.slice(0, 6).join(", ") });
+		}
+	}
+	// A signed local_invocation_index (signedidx.comp), 3 workgroups.
+	for (const name of ["signedidx.comp.spv", "signedidx.comp.opt.spv"]) {
+		const r = out[name];
+		if (!r) continue;
+		const U = GPUBufferUsage, n = 3 * 64;
+		const buf = device.createBuffer({ size: n * 4, usage: U.STORAGE | U.COPY_SRC });
+		const rb = device.createBuffer({ size: n * 4, usage: U.MAP_READ | U.COPY_DST });
+		device.pushErrorScope("validation");
+		let detail = "";
+		try {
+			const pl = await device.createComputePipelineAsync({ layout: "auto", compute: { module: mods[name], entryPoint: r.entryPoint } });
+			const enc = device.createCommandEncoder();
+			const pass = enc.beginComputePass();
+			pass.setPipeline(pl);
+			pass.setBindGroup(0, device.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: [{ binding: r.bindings[0].wgslBinding, resource: { buffer: buf } }] }));
+			pass.dispatchWorkgroups(3);
+			pass.end();
+			enc.copyBufferToBuffer(buf, 0, rb, 0, buf.size);
+			device.queue.submit([enc.finish()]);
+			await rb.mapAsync(GPUMapMode.READ);
+			const got = new Uint32Array(rb.getMappedRange());
+			const bad = [];
+			for (let w = 0; w < 3; w++) for (let q = 0; q < 64; q++) {
+				const k = w === 0 ? 3 : w; // the last of w, w + 3, ... below 4
+				const want = k * 100 + ((q + 1 - k) & 63);
+				if (got[w * 64 + q] !== want) bad.push("v[" + (w * 64 + q) + "] " + got[w * 64 + q] + " != " + want);
+			}
+			detail = bad.slice(0, 6).join(", ");
+		} catch (e) {
+			detail = String(e.message ?? e);
+		}
+		const err = await device.popErrorScope();
+		res.push({ name: "WebGPU run " + name + ": every invocation's index", ok: !detail && !err, detail: detail + (err ? " " + err.message : "") });
+	}
+	// 16-bit norm storage images (norm16.comp), where the device has them (a real GPU; not SwiftShader).
+	if (device.features.has("texture-formats-tier1")) for (const name of ["norm16.comp.spv", "norm16.comp.opt.spv"]) {
+		const r = out[name];
+		if (!r) continue;
+		const T = GPUTextureUsage;
+		const texs = [["r16unorm", 1], ["rg16unorm", 2], ["rgba16snorm", 4]].map(([format, c]) => [device.createTexture({ size: [4, 4], format, usage: T.STORAGE_BINDING | T.COPY_SRC }), c]);
+		device.pushErrorScope("validation");
+		const l = device.createBindGroupLayout({ entries: r.bindings.map((b) => ({ binding: b.wgslBinding, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: b.access, format: b.format } })) });
+		const pl = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: mods[name], entryPoint: r.entryPoint } });
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		pass.setPipeline(pl);
+		pass.setBindGroup(0, device.createBindGroup({ layout: l, entries: r.bindings.map((b) => ({ binding: b.wgslBinding, resource: texs[b.binding][0].createView() })) }));
+		pass.dispatchWorkgroups(1);
+		pass.end();
+		const rbs = texs.map(([x]) => { const rb = device.createBuffer({ size: 1024, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }); enc.copyTextureToBuffer({ texture: x }, { buffer: rb, bytesPerRow: 256 }, [4, 4]); return rb; });
+		device.queue.submit([enc.finish()]);
+		const err = await device.popErrorScope();
+		const bad = [];
+		for (let k = 0; k < 3; k++) {
+			await rbs[k].mapAsync(GPUMapMode.READ);
+			const got = new (k === 2 ? Int16Array : Uint16Array)(rbs[k].getMappedRange()), c = texs[k][1];
+			for (let n = 0; n < 16; n++) {
+				const want = [[n * 4369], [n * 257, 65535 - n * 4369], [n, -n, 32767, -32767]][k];
+				for (let j = 0; j < c; j++) { const g = got[(n >> 2) * 128 + (n & 3) * c + j]; if (Math.abs(g - want[j]) > 1) bad.push(k + "[" + n + "]." + j + " " + g + " != " + want[j]); }
+			}
+		}
+		res.push({ name: "WebGPU run " + name + ": 16-bit norm texels", ok: !err && !bad.length, detail: (err ? err.message + " " : "") + bad.slice(0, 6).join(", ") });
+	} else res.push({ name: "WebGPU run norm16: skipped (no texture-formats-tier1 on this adapter)", ok: true, detail: "" });
 	// Run the storage images' shader (4x4x4 texels): dst = 2 * src + 4 (imageSize of dst), idx = (p, 7), acc += src.x.
 	for (const name of ["storageimg.comp.spv", "storageimg.comp.opt.spv"]) {
 		const r = out[name];

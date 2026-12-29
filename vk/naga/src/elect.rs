@@ -23,8 +23,10 @@
 // one reaches, so this is defined only where every invocation is elected
 // (subgroups of 1), yet drivers whose barriers wait per subgroup run it
 // as every subgroup reaching the barrier. WGSL refuses it (uniformity).
-// barriers_after_elect() moves a barrier that ends an elected branch right
-// after the `if`, where every invocation that reached the elect waits:
+// barriers_after_elect() moves a barrier that ends an elected branch (but
+// for stores to function variables, as spv-in writes the phis after the
+// branch: no other invocation sees them) right after the `if`, where every
+// invocation that reached the elect waits:
 // the same where the SPIR-V is defined, and what those drivers give
 // elsewhere (each subgroup's ATOMICS before the barrier, everything after
 // the `if` behind it). Only where the `if` tests the elect itself, as DXC
@@ -167,8 +169,12 @@ fn hoist(b: &mut Block, f: &Function, elects: &[Handle<Expression>]) -> bool {
 				changed |= hoist(accept, f, elects);
 				changed |= hoist(reject, f, elects);
 				let elected = matches!(f.expressions[*condition], Expression::Binary { op: BinaryOperator::NotEqual, left, .. } if elects.contains(&left));
-				while let (true, true, Some(&Statement::ControlBarrier(flags))) = (elected, reject.is_empty(), accept.last()) {
-					accept.cull(accept.len() - 1..);
+				while elected && reject.is_empty() {
+					// (a value stored was computed before the barrier: an Emit after it stops this)
+					let local = |s: &Statement| matches!(s, Statement::Store { pointer, .. } if matches!(f.expressions[*pointer], Expression::LocalVariable(_)));
+					let Some(at) = accept.iter().rposition(|s| !local(s)) else { break };
+					let Statement::ControlBarrier(flags) = accept[at] else { break };
+					accept.cull(at..at + 1);
 					after.push(flags);
 				}
 			}

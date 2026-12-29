@@ -1,0 +1,121 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+; wgflat.v13.comp (spirv-opt -O) with LocalInvocationIndex an int and
+; WorkgroupId an int3, as DXC declares HLSL's signed SV_GroupIndex and
+; SV_GroupID: the flattened workgroup's ids are derived from both.
+               OpCapability Shader
+               OpCapability GroupNonUniform
+               OpCapability GroupNonUniformVote
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gl_GlobalInvocationID %gl_SubgroupInvocationID %gl_SubgroupSize %b %gl_LocalInvocationID %gl_WorkGroupID %gl_LocalInvocationIndex
+               OpExecutionMode %main LocalSize 4 2 2
+               OpSource GLSL 450
+               OpSourceExtension "GL_KHR_shader_subgroup_basic"
+               OpSourceExtension "GL_KHR_shader_subgroup_vote"
+               OpName %main "main"
+               OpName %gl_GlobalInvocationID "gl_GlobalInvocationID"
+               OpName %gl_SubgroupInvocationID "gl_SubgroupInvocationID"
+               OpName %gl_SubgroupSize "gl_SubgroupSize"
+               OpName %B "B"
+               OpMemberName %B 0 "v"
+               OpName %b "b"
+               OpName %gl_LocalInvocationID "gl_LocalInvocationID"
+               OpName %gl_WorkGroupID "gl_WorkGroupID"
+               OpName %gl_LocalInvocationIndex "gl_LocalInvocationIndex"
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %gl_SubgroupInvocationID RelaxedPrecision
+               OpDecorate %gl_SubgroupInvocationID BuiltIn SubgroupLocalInvocationId
+               OpDecorate %35 RelaxedPrecision
+               OpDecorate %gl_SubgroupSize RelaxedPrecision
+               OpDecorate %gl_SubgroupSize BuiltIn SubgroupSize
+               OpDecorate %37 RelaxedPrecision
+               OpDecorate %_runtimearr_v4uint ArrayStride 16
+               OpDecorate %B Block
+               OpMemberDecorate %B 0 Offset 0
+               OpDecorate %b Binding 0
+               OpDecorate %b DescriptorSet 0
+               OpDecorate %gl_LocalInvocationID BuiltIn LocalInvocationId
+               OpDecorate %gl_WorkGroupID BuiltIn WorkgroupId
+               OpDecorate %gl_LocalInvocationIndex BuiltIn LocalInvocationIndex
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_8 = OpConstant %uint 8
+     %uint_2 = OpConstant %uint 2
+    %uint_32 = OpConstant %uint 32
+       %bool = OpTypeBool
+%_ptr_Input_uint = OpTypePointer Input %uint
+%gl_SubgroupInvocationID = OpVariable %_ptr_Input_uint Input
+%gl_SubgroupSize = OpVariable %_ptr_Input_uint Input
+     %v4uint = OpTypeVector %uint 4
+%_runtimearr_v4uint = OpTypeRuntimeArray %v4uint
+          %B = OpTypeStruct %_runtimearr_v4uint
+%_ptr_StorageBuffer_B = OpTypePointer StorageBuffer %B
+          %b = OpVariable %_ptr_StorageBuffer_B StorageBuffer
+      %int_0 = OpConstant %int 0
+     %uint_3 = OpConstant %uint 3
+%_ptr_StorageBuffer_uint = OpTypePointer StorageBuffer %uint
+%gl_LocalInvocationID = OpVariable %_ptr_Input_v3uint Input
+      %v3int = OpTypeVector %int 3
+%_ptr_Input_v3int = OpTypePointer Input %v3int
+%gl_WorkGroupID = OpVariable %_ptr_Input_v3int Input
+      %int_8 = OpConstant %int 8
+     %int_16 = OpConstant %int 16
+%_ptr_Input_int = OpTypePointer Input %int
+%gl_LocalInvocationIndex = OpVariable %_ptr_Input_int Input
+%_ptr_StorageBuffer_v4uint = OpTypePointer StorageBuffer %v4uint
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+         %12 = OpLoad %v3uint %gl_GlobalInvocationID
+         %17 = OpCompositeExtract %uint %12 0
+         %20 = OpCompositeExtract %uint %12 1
+         %22 = OpIMul %uint %20 %uint_8
+         %23 = OpIAdd %uint %17 %22
+         %26 = OpCompositeExtract %uint %12 2
+         %28 = OpIMul %uint %26 %uint_32
+         %29 = OpIAdd %uint %23 %28
+         %35 = OpLoad %uint %gl_SubgroupInvocationID
+         %37 = OpLoad %uint %gl_SubgroupSize
+         %38 = OpULessThan %bool %35 %37
+         %49 = OpAccessChain %_ptr_StorageBuffer_uint %b %int_0 %29 %uint_3
+         %50 = OpLoad %uint %49
+         %51 = OpIEqual %bool %50 %uint_0
+               OpSelectionMerge %53 None
+               OpBranchConditional %51 %52 %53
+         %52 = OpLabel
+         %55 = OpGroupNonUniformAll %bool %uint_3 %38
+               OpBranch %53
+         %53 = OpLabel
+        %103 = OpPhi %bool %38 %5 %55 %52
+         %58 = OpLoad %v3uint %gl_LocalInvocationID
+      %wid_s = OpLoad %v3int %gl_WorkGroupID
+         %61 = OpBitcast %v3uint %wid_s
+         %64 = OpCompositeExtract %uint %58 0
+         %66 = OpCompositeExtract %uint %58 1
+         %68 = OpShiftLeftLogical %uint %66 %int_8
+         %69 = OpBitwiseOr %uint %64 %68
+         %71 = OpCompositeExtract %uint %58 2
+         %73 = OpShiftLeftLogical %uint %71 %int_16
+         %74 = OpBitwiseOr %uint %69 %73
+      %idx_s = OpLoad %int %gl_LocalInvocationIndex
+         %76 = OpBitcast %uint %idx_s
+         %78 = OpCompositeExtract %uint %61 0
+         %80 = OpCompositeExtract %uint %61 1
+         %81 = OpShiftLeftLogical %uint %80 %int_8
+         %82 = OpBitwiseOr %uint %78 %81
+         %84 = OpCompositeExtract %uint %61 2
+         %85 = OpShiftLeftLogical %uint %84 %int_16
+         %86 = OpBitwiseOr %uint %82 %85
+         %88 = OpSelect %uint %103 %uint_1 %uint_2
+         %89 = OpCompositeConstruct %v4uint %74 %76 %86 %88
+         %91 = OpAccessChain %_ptr_StorageBuffer_v4uint %b %int_0 %29
+               OpStore %91 %89
+               OpReturn
+               OpFunctionEnd

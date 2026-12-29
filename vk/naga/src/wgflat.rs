@@ -30,6 +30,7 @@ const OP_LOAD: u32 = 61;
 const OP_STORE: u32 = 62;
 const OP_DECORATE: u32 = 71;
 const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+const OP_BITCAST: u32 = 124;
 const OP_IADD: u32 = 128;
 const OP_IMUL: u32 = 132;
 const OP_UDIV: u32 = 134;
@@ -162,8 +163,19 @@ pub fn flatten_workgroup(words: Vec<u32>, entry: &str) -> Vec<u32> {
 		let cx = konst(x, &mut decls, &mut fresh);
 		let cy = konst(y, &mut decls, &mut fresh);
 		let cxy = konst(x * y, &mut decls, &mut fresh);
-		let idx = fresh();
-		prologue.extend(inst(OP_LOAD, &[uint, idx, index_var]));
+		// a builtin the module already has may be declared signed (DXC's int SV_GroupIndex)
+		let load = |v: u32, t: u32, out: &mut Vec<u32>, fresh: &mut dyn FnMut() -> u32| {
+			let own = vars.get(&v).and_then(|p| ptrs.iter().find(|x| x.0 == *p)).map_or(t, |x| x.2);
+			let mut r = fresh();
+			out.extend(inst(OP_LOAD, &[own, r, v]));
+			if own != t {
+				let l = r;
+				r = fresh();
+				out.extend(inst(OP_BITCAST, &[t, r, l]));
+			}
+			r
+		};
+		let idx = load(index_var, uint, &mut prologue, &mut fresh);
 		let (lx, t, ly, lz, l) = (fresh(), fresh(), fresh(), fresh(), fresh());
 		prologue.extend(inst(OP_UMOD, &[uint, lx, idx, cx]));
 		prologue.extend(inst(OP_UDIV, &[uint, t, idx, cx]));
@@ -177,8 +189,8 @@ pub fn flatten_workgroup(words: Vec<u32>, entry: &str) -> Vec<u32> {
 			let cz = konst(z, &mut decls, &mut fresh);
 			let cs = fresh();
 			decls.extend(inst(OP_CONSTANT_COMPOSITE, &[v3, cs, cx, cy, cz]));
-			let (wv, m, gv) = (fresh(), fresh(), fresh());
-			prologue.extend(inst(OP_LOAD, &[v3, wv, w]));
+			let wv = load(w, v3, &mut prologue, &mut fresh);
+			let (m, gv) = (fresh(), fresh());
 			prologue.extend(inst(OP_IMUL, &[v3, m, wv, cs]));
 			prologue.extend(inst(OP_IADD, &[v3, gv, m, l]));
 			prologue.extend(inst(OP_STORE, &[g, gv]));
