@@ -476,7 +476,7 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 
 	test("a spare worker that does not start is replaced", several, async (t) => {
 		const workers = page(t, "unkernel-cpu1", 1), all: string[] = [];
-		assert.deepEqual(await run(["&1 0 /plugins", "0 /plugins"], { ...web, all }), ["its own function (0)", "its own function (0)"]);
+		assert.deepEqual(await run(["&1 0 /plugins", "join"], { ...web, all }), ["its own function (0)", ""]);
 		assert.deepEqual(workers.names, [...names, "unkernel-cpu1"]);
 		assert.ok(!all.some((l) => l.includes("CPU 1")), "the kernel has heard nothing of it");
 	});
