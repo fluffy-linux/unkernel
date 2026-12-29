@@ -8235,3 +8235,122 @@ test "x64 jit: cold hand-backs and budget stops preserve deferred flags through 
         try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
     }
 }
+
+test "x64 jit: FS-segment accesses coalesce and hoist in 64-bit mode" {
+    // 1. Self-loop reading fs:[0x28] and fs:[-8] and writing fs:[0x30].
+    const self_loop = [_]u8{
+        0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, // mov rax, fs:[0x28]
+        0x64, 0x48, 0x03, 0x04, 0x25, 0xf8, 0xff, 0xff, 0xff, // add rax, fs:[-8]
+        0x64, 0x48, 0x89, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, // mov fs:[0x30], rax
+        0xff, 0xcf, // dec edi
+        0x75, 0xe1, // jnz -31
+        0xcc,
+    };
+    for (0..5) |scenario| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        const before = mem_jit.hoist_count.pre;
+        for (&ms) |*m| {
+            m.setupStack(0x40000);
+            m.code(0x10000, &self_loop);
+            const data = m.mapPage(0x20000, if (scenario == 3) PTE_R else PTE_R | PTE_W);
+            for (data, 0..) |*x, i| x.* = @truncate(i *% 5 +% 3);
+            if (scenario == 1) {
+                const next = m.mapPage(0x21000, PTE_R | PTE_W);
+                for (next, 0..) |*x, i| x.* = @truncate(i *% 7 +% 1);
+            }
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 80;
+            m.regs.fs_base = switch (scenario) {
+                1, 2 => 0x20fe0,
+                4 => 0x0001_0000_0000_0000,
+                else => 0x20100,
+            };
+        }
+        const a = ms[0].run(20000);
+        const b = ms[1].runRef(20000);
+        errdefer std.debug.print("fs self-loop scenario={} event={}\n", .{ scenario, a });
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (scenario == 0 or scenario == 1) try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        if (scenario == 2 or scenario == 3) try t.expectEqual(@as(u32, kw.KW_EV_FAULT), a);
+        if (jc.enabled) {
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            if (scenario == 0) try t.expect(mem_jit.hoist_count.pre > before);
+        }
+    }
+
+    // 2. Two-block region loop with WRFSBASE switching fs_base between loops.
+    const rg_loop = [_]u8{
+        0xbf, 0x2c, 0x01, 0x00, 0x00, // mov edi, 300
+        0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, // mov rax, fs:[0x28]
+        0x64, 0x48, 0x01, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, // add fs:[0x30], rax
+        0xeb, 0x01, 0xcc, // jmp +1 (force 2-block loop)
+        0xff, 0xcf, // dec edi
+        0x75, 0xe7, // jnz -25
+        0xeb, 0x01, 0xcc, // jmp +1
+    };
+    const wrfs = [_]u8{
+        0x48, 0x81, 0xc3, 0x00, 0x20, 0x00, 0x00, // add rbx, 0x2000
+        0xf3, 0x48, 0x0f, 0xae, 0xd3, // wrfsbase rbx
+    };
+    var rg_code: [rg_loop.len * 2 + wrfs.len + 1]u8 = undefined;
+    @memcpy(rg_code[0..rg_loop.len], &rg_loop);
+    @memcpy(rg_code[rg_loop.len..][0..wrfs.len], &wrfs);
+    @memcpy(rg_code[rg_loop.len + wrfs.len ..][0..rg_loop.len], &rg_loop);
+    rg_code[rg_code.len - 1] = 0xcc;
+    {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        const before = mem_jit.hoist_count.rg;
+        for (&ms) |*m| {
+            m.setupStack(0x40000);
+            m.code(0x10000, &rg_code);
+            const p0 = m.mapPage(0x20000, PTE_R | PTE_W);
+            const p2 = m.mapPage(0x22000, PTE_R | PTE_W);
+            for (p0, 0..) |*x, i| x.* = @truncate(i *% 3 +% 7);
+            for (p2, 0..) |*x, i| x.* = @truncate(i *% 11 +% 5);
+        }
+        for (0..2) |_| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RBX] = 0x20100;
+                m.regs.fs_base = 0x20100;
+            }
+            const a = ms[0].run(200000);
+            const b = ms[1].runRef(200000);
+            try expectEqMachines(&ms[0], &ms[1], a, b);
+            try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        }
+        if (jc.enabled) {
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            if (jitStats(&ms[0]).caps & jc.cap_v2 == 0) try t.expect(mem_jit.hoist_count.rg > before);
+        }
+    }
+
+    // 3. Straight-line stack-canary + TLS coalesced block.
+    const canary = [_]u8{
+        0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, // mov rax, fs:[0x28]
+        0x48, 0x89, 0x04, 0x24, // mov [rsp], rax
+        0x64, 0x48, 0x83, 0x04, 0x25, 0xf8, 0xff, 0xff, 0xff, 0x01, // add qword fs:[-8], 1
+        0x64, 0x48, 0x3b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, // cmp rax, fs:[0x28]
+        0x75, 0x02, // jne +2
+        0x90, 0xcc, // nop; int3
+        0x0f, 0x0b, // ud2
+    };
+    for ([_]u64{ 0x20100, 0x20fe0, 0x22100 }) |fs_base| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.setupStack(0x40000);
+            m.code(0x10000, &canary);
+            const p0 = m.mapPage(0x20000, PTE_R | PTE_W);
+            for (p0, 0..) |*x, i| x.* = @truncate(i +% 1);
+            _ = m.mapPage(0x22000, PTE_R); // read-only: write to fs:[-8] faults
+            m.regs.rip = 0x10000;
+            m.regs.fs_base = fs_base;
+        }
+        const a = ms[0].run(1000);
+        const b = ms[1].runRef(1000);
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+    }
+}
