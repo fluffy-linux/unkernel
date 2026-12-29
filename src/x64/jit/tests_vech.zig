@@ -445,3 +445,62 @@ test "x64 jit vech: string and CRC loops stay compiled" {
         }
     }
 }
+
+test "x64 jit vech: inline F16C, DPPS, DPPD and MPSADBW loops stay compiled" {
+    // loop: vcvtph2ps ymm1, [rbx]; vcvtps2ph [rbx + 0x20], ymm2, 0;
+    // vcvtps2ph xmm3, ymm2, 3; vdpps ymm4, ymm2, [rbx + 0x40], 0xf1;
+    // vdppd xmm5, xmm6, [rbx + 0x60], 0x31; vmpsadbw ymm7, ymm8, [rbx + 0x80], 0x05;
+    // dec ebp; jnz loop; int3
+    const code = comptime blk: {
+        var c = [_]u8{
+            0xc4, 0xe2, 0x7d, 0x13, 0x0b, // vcvtph2ps ymm1, [rbx]
+            0xc4, 0xe3, 0x7d, 0x1d, 0x53, 0x20, 0x00, // vcvtps2ph [rbx + 0x20], ymm2, 0 (RNE)
+            0xc4, 0xe3, 0x7d, 0x1d, 0xd3, 0x03, // vcvtps2ph xmm3, ymm2, 3 (RTZ)
+            0xc4, 0xe3, 0x6d, 0x40, 0x63, 0x40, 0xf1, // vdpps ymm4, ymm2, [rbx + 0x40], 0xf1
+            0xc4, 0xe3, 0x49, 0x41, 0x6b, 0x60, 0x31, // vdppd xmm5, xmm6, [rbx + 0x60], 0x31
+            0xc4, 0xe3, 0x3d, 0x42, 0xbb, 0x80, 0x00, 0x00, 0x00, 0x05, // vmpsadbw ymm7, ymm8, [rbx + 0x80], 0x05
+            0xff, 0xcd, 0x75, 0x00, // dec ebp; jnz loop
+            0xcc,
+        };
+        c[c.len - 2] = @bitCast(@as(i8, -@as(i8, c.len - 1)));
+        break :blk c;
+    };
+    for ([_]u32{ 0x1fa0, 0x1f80 }) |csr| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &code);
+            const page = m.mapPage(0x20000, PTE_R | PTE_W);
+            // 8 half-floats at [rbx]: +0, -0, subnormal, -subnormal, normal, -normal, +Inf, QNaN
+            const f16s = [8]u16{ 0x0000, 0x8000, 0x0001, 0x83ff, 0x3c00, 0xc200, 0x7c00, 0x7e55 };
+            for (f16s, 0..) |h, i| std.mem.writeInt(u16, page[i * 2 ..][0..2], h, .little);
+            // 8 f32s at [rbx + 0x40]
+            for (0..8) |i| std.mem.writeInt(u32, page[0x40 + i * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(i + 1)) * 0.25), .little);
+            // 2 f64s at [rbx + 0x60]
+            std.mem.writeInt(u64, page[0x60..0x68], @bitCast(@as(f64, 1.5)), .little);
+            std.mem.writeInt(u64, page[0x68..0x70], @bitCast(@as(f64, -2.25)), .little);
+            // 32 bytes at [rbx + 0x80]
+            for (0..32) |i| page[0x80 + i] = @truncate(i * 17 + 3);
+            m.regs.rip = 0x10000;
+            m.regs.mxcsr = csr;
+            m.regs.gpr[state.RBX] = 0x20000;
+            m.regs.gpr[state.RBP] = 500;
+            const p0: u64 = (@as(u64, @as(u32, @bitCast(@as(f32, 1.375)))) << 32) | @as(u32, @bitCast(@as(f32, -0.5)));
+            const p1: u64 = (@as(u64, @as(u32, @bitCast(@as(f32, 3.125)))) << 32) | @as(u32, @bitCast(@as(f32, 0.0)));
+            m.regs.ymm[2] = .{ p0, p1, p1, p0 };
+            m.regs.ymm[6] = .{ @bitCast(@as(f64, 2.5)), @bitCast(@as(f64, 4.0)), 0, 0 };
+            m.regs.ymm[8] = .{ 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00 };
+        }
+        const a = run(&ms[0], 100000);
+        const b = runRef(&ms[1], 100000);
+        try expectSame(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        if (jc.enabled) {
+            try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+            if (ms[0].cpu.priv.jit.handbacks > 4) {
+                std.debug.print("csr={x}: {} hand-backs, {} entries\n", .{ csr, ms[0].cpu.priv.jit.handbacks, ms[0].cpu.priv.jit.entries });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
