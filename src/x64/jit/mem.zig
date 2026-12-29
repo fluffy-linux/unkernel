@@ -2283,7 +2283,6 @@ fn ivTrips(e: *Emit, b: *const kwemu.Block) ?u64 {
 fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op, compat: bool, own: bool) void {
     const n = @min(o.len, max_plan_ops);
     if (n == 0 or e.v2) return;
-    for (o[0..n]) |op| if (barrier(e, op)) return;
     const jst = &e.cpu().priv.jit;
     if (jc.ivFields(jst, b.pc) & jc.iv_no != 0) return;
     const trips = ivTrips(e, b);
