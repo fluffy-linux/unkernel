@@ -3,10 +3,11 @@
 //
 // Random self-loops of float ops under changing MXCSR states and of strided
 // memory accesses over pages that come, go and hold the loop's own code,
-// compared with the reference executor (the hoisted MXCSR checks and
-// known-normal lanes of vec.zig and vecf.zig; the page windows, hoisted and
-// coalesced TLB checks of mem.zig). -Dkwemu-x64-fuzz=N runs N/50 loops of
-// each kind, -Dkwemu-x64-fuzz-seed=S others.
+// and of calls with random stack frames, compared with the reference executor
+// (the hoisted MXCSR checks and known-normal lanes of vec.zig and vecf.zig;
+// the page windows, hoisted and coalesced TLB checks of mem.zig).
+// -Dkwemu-x64-fuzz=N runs N/50 loops of each kind (twice that of the memory
+// ones), -Dkwemu-x64-fuzz-seed=S others.
 const std = @import("std");
 const t = std.testing;
 const kw = @import("kw_h");
@@ -681,4 +682,120 @@ test "x64 jit fpmem: FMA with PE clear, exact cancellations, denormals and NaNs 
         // (a TLB miss, and an FP level that does not hold)
         if (jc.enabled and jc.simd_ok and csr & 0x7f80 == 0x1f80) try t.expect(ms[0].cpu.priv.jit.handbacks <= 2);
     };
+}
+
+test "x64 jit fpmem: random stack frames match the reference across page ends and page changes" {
+    // main: outer loop { inner loop { body; call f; body }; } int3
+    // f: push rbp; mov rbp, rsp; body; leave; ret / ret imm16
+    var prng = std.Random.DefaultPrng.init(kw_options.x64_fuzz_seed +% 0x7374);
+    const r = prng.random();
+    const Body = struct {
+        /// Balanced pushes and pops, and accesses off RSP, RBP and RBX.
+        fn put(c: *Code, rr: std.Random, compat: bool) void {
+            var bytes: [8]u8 = undefined;
+            var depth: usize = 0;
+            for (0..rr.intRangeAtMost(usize, 1, 6)) |_| {
+                const reg = rr.uintLessThan(u8, 2) * 2; // eax, edx
+                const disp: u8 = @bitCast(rr.intRangeAtMost(i8, -8, 7) * 4);
+                switch (rr.uintLessThan(u8, 11)) {
+                    0, 1 => { // push r
+                        const w = rr.uintLessThan(u8, 3) == 0;
+                        if (w) c.put(&.{0x66});
+                        c.put(&.{0x50 | reg});
+                        bytes[depth] = if (w) 2 else 8;
+                        depth += 1;
+                    },
+                    2, 3 => { // push imm8 / imm16 / imm32
+                        const w = rr.uintLessThan(u8, 3) == 0;
+                        if (w) c.put(&.{ 0x66, 0x68, rr.int(u8), rr.int(u8) }) else if (rr.boolean()) c.put(&.{ 0x6a, rr.int(u8) }) else c.put(&.{ 0x68, rr.int(u8), rr.int(u8), rr.int(u8), rr.int(u8) });
+                        bytes[depth] = if (w) 2 else 8;
+                        depth += 1;
+                    },
+                    4, 5 => if (depth != 0) { // pop r
+                        depth -= 1;
+                        if (bytes[depth] == 2) c.put(&.{0x66});
+                        c.put(&.{0x58 | reg});
+                    },
+                    6 => c.put(&.{ 0x8b, 0x44 | reg << 3, 0x24, disp }), // mov r, [rsp+disp]
+                    7 => c.put(&.{ 0x03, 0x45 | reg << 3, disp }), // add r, [rbp+disp]
+                    8 => c.put(&.{ 0x89, 0x43 | reg << 3, disp }), // mov [rbx+disp], r
+                    9 => c.put(&.{ 0xf3, 0x0f, 0x6f, 0x44, 0x24, disp }), // movdqu xmm0, [rsp+disp]
+                    else => if (!compat) c.put(&.{ 0x64, 0x03, 0x04 | reg << 3, 0x25, 0x40, 0, 0, 0 }) else c.put(&.{ 0x01, 0xc2 }), // add r, fs:[0x40]; add edx, eax
+                }
+            }
+            while (depth != 0) {
+                depth -= 1;
+                if (bytes[depth] == 2) c.put(&.{0x66});
+                c.put(&.{0x58});
+            }
+        }
+    };
+    for (0..loops) |li| {
+        const compat = r.boolean();
+        const imm: u8 = if (r.boolean()) 0 else r.intRangeAtMost(u8, 1, 3) * 8;
+        var c: Code = .{};
+        c.put(&.{ 0xbe, 20, 0, 0, 0 }); // mov esi, 20
+        const outer = c.n;
+        c.put(&.{ 0xb9, r.intRangeAtMost(u8, 1, 30), 0, 0, 0 }); // mov ecx, n
+        const inner = c.n;
+        Body.put(&c, r, compat);
+        for (0..imm / 8) |_| if (compat) c.put(&.{ 0x50, 0x50 }) else c.put(&.{0x50});
+        c.put(&.{ 0xe8, 0, 0, 0, 0 });
+        const call = c.n;
+        Body.put(&c, r, compat);
+        c.put(&.{ 0xff, 0xc9 });
+        c.back(5, inner);
+        c.put(&.{ 0xff, 0xce });
+        c.back(5, outer);
+        c.put(&.{0xcc});
+        std.mem.writeInt(i32, c.b[call - 4 ..][0..4], @intCast(c.n - call), .little);
+        c.put(&.{0x55});
+        if (!compat) c.put(&.{0x48});
+        c.put(&.{ 0x89, 0xe5 });
+        Body.put(&c, r, compat);
+        c.put(&.{0xc9});
+        if (imm == 0) c.put(&.{0xc3}) else c.put(&.{ 0xc2, imm, 0 });
+
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            for (0..4) |i| for (m.mapPage(area + i * 4096, PTE_R | PTE_W), 0..) |*x, k| {
+                x.* = @truncate(k *% 7 +% i *% 31);
+            };
+            m.code(0x10000, c.b[0..c.n]);
+        }
+        const init_regs = ms[0].regs;
+        for (0..4) |round| {
+            const sp = area + 0x2000 + r.uintLessThan(u64, 24) * 4 + (if (r.uintLessThan(u8, 4) == 0) r.uintLessThan(u64, 4) else 0);
+            const bx = area + 0x1000 + r.uintLessThan(u64, 16) * 4;
+            for (&ms) |*m| {
+                m.regs = init_regs;
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RSP] = sp;
+                m.regs.gpr[state.RBP] = sp;
+                m.regs.gpr[state.RBX] = bx;
+                if (!compat) m.regs.fs_base = area + 0xfc0;
+            }
+            for (0..60) |_| {
+                if (r.uintLessThan(u8, 3) == 0) {
+                    const va = area + r.uintLessThan(u64, 4) * 4096;
+                    const perms = ([_]u64{ 0, PTE_R, PTE_R | PTE_W })[r.uintLessThan(usize, 3)];
+                    for (&ms) |*m| protect(m, va, perms);
+                }
+                const budget = r.intRangeAtMost(u64, 1, 4000);
+                const a = run(&ms[0], budget);
+                const b = runRef(&ms[1], budget);
+                expectSame(&ms, a, b) catch |err| {
+                    std.debug.print("stack loop {} round {} compat={} code={x} rsp={x}\n", .{ li, round, compat, c.b[0..c.n], sp });
+                    return err;
+                };
+                if (a == kw.KW_EV_FAULT) {
+                    const va = ms[1].cpu.ev.addr & ~@as(u64, 0xfff);
+                    if (va < area or va >= area + 4 * 4096) break;
+                    for (&ms) |*m| protect(m, va, PTE_R | PTE_W);
+                } else if (a != kw.KW_EV_BUDGET) break;
+            }
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+    }
 }
