@@ -10,7 +10,7 @@
 // than being skipped.
 
 import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, linearCopy, type Conn, type LinearTexels } from "./vk-host.ts";
-import { encodeClear, hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
+import { encodeClear, formatCaps, hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
 
 const ALIGN = 256;
 
@@ -1065,6 +1065,10 @@ class Exec {
 		const bytesPerRow = Math.ceil(rowLen / info.bw) * bpb;
 		const rowsPerImage = Math.ceil(imgH / info.bh);
 		const base = r.bufferOffset || 0;
+		if (info.widen) {
+			this.widenCopy(toImage, b.buf, base, bytesPerRow, rowsPerImage, img, sub.mipLevel || 0, [off.x || 0, off.y || 0, z0], w, h, d);
+			return;
+		}
 		const copy = (offset: number, bpr: number | undefined, rows: number | undefined, x: number, y: number, z: number, cw: number, ch: number, cd: number) => {
 			const layout: any = { buffer: b.buf, offset };
 			if (bpr !== undefined) layout.bytesPerRow = bpr;
@@ -1088,6 +1092,48 @@ class Exec {
 	}
 
 	/**
+	 * A copy between a buffer and an image of a widened format (vk-formats.ts
+	 * widen: R8_SRGB and R8G8_SRGB kept as RGBA8, 16-bit UNORM as 32-bit
+	 * floats): the texels go through a scratch buffer of the wider rows, a
+	 * compute pass converting between it and a copy of the app's range (bytes between the rows keep their value).
+	 */
+	widenCopy(toImage: boolean, buf: any, base: number, bytesPerRow: number, rowsPerImage: number, img: any, mip: number, origin: number[], w: number, h: number, d: number): void {
+		const { bpb, widen } = img.info;
+		const wideBpt = widen === "srgb8" ? 4 : bpb * 2;
+		const a0 = alignDown(base, 4);
+		const end = base + ((d - 1) * rowsPerImage + h - 1) * bytesPerRow + w * bpb;
+		if (end > buf.size) throw new Error(`copy of ${end} bytes past the end of its buffer (${buf.size})`);
+		const bytes = alignUp(end, 4) - a0;
+		const pitch = alignUp(w * wideBpt, 256);
+		const app = this.dev.createBuffer({ size: Math.max(16, bytes), usage: BU.STORAGE | BU.COPY_SRC | BU.COPY_DST, label: "kwvk widen: bytes" });
+		const wide = this.dev.createBuffer({ size: pitch * h * d, usage: BU.STORAGE | BU.COPY_SRC | BU.COPY_DST, label: "kwvk widen: texels" });
+		this.scratch.push(app, wide);
+		const layout = { buffer: wide, offset: 0, bytesPerRow: pitch, rowsPerImage: h };
+		const tex = { texture: img.tex, mipLevel: mip, origin };
+		this.enc.copyBufferToBuffer(buf, a0, app, 0, bytes);
+		if (!toImage) this.enc.copyTextureToBuffer(tex, layout, [w, h, d]);
+		const p = widenPipeline(this.c, toImage, widen);
+		const pb = this.params(new Uint32Array([base - a0, bytesPerRow, rowsPerImage, bpb, w, h, d, pitch / 4]), false);
+		const bg = this.dev.createBindGroup({
+			layout: p.bgl,
+			entries: [
+				{ binding: 0, resource: { buffer: app } },
+				{ binding: 1, resource: { buffer: wide } },
+				{ binding: 2, resource: { buffer: pb.buf, offset: pb.offset, size: pb.size } },
+			],
+		});
+		const pass = this.enc.beginComputePass({ label: "kwvk widen" });
+		pass.setPipeline(p.pipeline);
+		pass.setBindGroup(0, bg);
+		// to the image: an invocation per texel; back: one per word of the app's bytes, in rows of 65536
+		if (toImage) pass.dispatchWorkgroups(Math.ceil(w / 64), h, d);
+		else pass.dispatchWorkgroups(Math.min(1024, Math.ceil(bytes / 256)), Math.ceil(bytes / 262144));
+		pass.end();
+		if (toImage) this.enc.copyBufferToTexture(layout, tex, [w, h, d]);
+		else this.enc.copyBufferToBuffer(app, 0, buf, a0, bytes);
+	}
+
+	/**
 	 * One region of vkCmdCopyImage. The extent is in the source's texels and
 	 * covers the same blocks of both images; a compressed side's extent is
 	 * in whole blocks (it may end mid-block at a level's edge in Vulkan, not
@@ -1107,6 +1153,19 @@ class Exec {
 		const src = { texture: s.tex, mipLevel: ss.mipLevel || 0, origin: [r.srcOffset?.x || 0, r.srcOffset?.y || 0, s.is3D ? r.srcOffset?.z || 0 : ss.baseArrayLayer || 0] };
 		const dst = { texture: d.tex, mipLevel: ds.mipLevel || 0, origin: [r.dstOffset?.x || 0, r.dstOffset?.y || 0, d.is3D ? r.dstOffset?.z || 0 : ds.baseArrayLayer || 0] };
 		const sSize = [bx * si.bw, by * si.bh, n];
+		if (si.widen !== di.widen || (si.widen && si.bpb !== di.bpb)) {
+			// a widened image and one of its Vulkan texel size (R8_SRGB and R8_UNORM): through the packed bytes
+			if (si.bpb !== di.bpb || s.samples > 1) throw new Error(`vkCmdCopyImage from VkFormat ${si.vk} to ${di.vk} is unsupported (not size-compatible)`);
+			const bytesPerRow = alignUp(bx * si.bpb, 256);
+			const tmp = this.dev.createBuffer({ size: bytesPerRow * by * n, usage: BU.COPY_SRC | BU.COPY_DST, label: "kwvk image copy" });
+			this.scratch.push(tmp);
+			const layout = { buffer: tmp, offset: 0, bytesPerRow, rowsPerImage: by };
+			if (si.widen) this.widenCopy(false, tmp, 0, bytesPerRow, by, s, src.mipLevel, src.origin, bx, by, n);
+			else this.enc.copyTextureToBuffer(src, layout, sSize);
+			if (di.widen) this.widenCopy(true, tmp, 0, bytesPerRow, by, d, dst.mipLevel, dst.origin, bx, by, n);
+			else this.enc.copyBufferToTexture(layout, dst, [bx * di.bw, by * di.bh, n]);
+			return;
+		}
 		if (s.format === d.format || srgbTwin(s.format) === d.format) {
 			this.enc.copyTextureToTexture(src, dst, sSize);
 			return;
@@ -1214,6 +1273,13 @@ class Exec {
 		const img = this.c.get(imgId, "image");
 		// an image WebGPU cannot render to (a format without RENDER_ATTACHMENT on
 		// this device, a 1D image): the value encoded and copied in
+		if (!ds && img.info.widen) {
+			// what the narrow format would hold (vk-formats.ts widen): the
+			// channels it lacks stay 0, 0, 1, a 16-bit one is clamped and rounded
+			const v = clearColorOf(color, img.format);
+			const q = (x: number) => Math.round(Math.min(1, Math.max(0, x)) * 65535) / 65535;
+			color = { float32: img.info.widen === "srgb8" ? [v.r, img.info.bpb > 1 ? v.g : 0, 0, 1] : [q(v.r), q(v.g), q(v.b), q(v.a)] };
+		}
 		if (!ds && (!(img.tex.usage & TU.RENDER_ATTACHMENT) || img.tex.dimension === "1d")) return this.clearByCopy(img, ranges, color);
 		for (const r of ranges || [{}]) {
 			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
@@ -1291,7 +1357,7 @@ class Exec {
 			const dw = dO[1].x - dO[0].x;
 			const dh = dO[1].y - dO[0].y;
 			const layers = Math.min(ss.layerCount || 1, src.layers, dst.layers);
-			if (sw === dw && sh === dh && sw > 0 && sh > 0 && src.format === dst.format && so[1].z - so[0].z <= 1) {
+			if (sw === dw && sh === dh && sw > 0 && sh > 0 && src.format === dst.format && src.info.widen === dst.info.widen && src.info.bpb === dst.info.bpb && so[1].z - so[0].z <= 1) {
 				this.enc.copyTextureToTexture(
 					{ texture: src.tex, mipLevel: ss.mipLevel || 0, origin: [so[0].x, so[0].y, src.is3D ? so[0].z : ss.baseArrayLayer || 0] },
 					{ texture: dst.tex, mipLevel: dsub.mipLevel || 0, origin: [dO[0].x, dO[0].y, dst.is3D ? dO[0].z : dsub.baseArrayLayer || 0] },
@@ -1302,8 +1368,7 @@ class Exec {
 			if (hasDepth(dst.format) || hasStencil(dst.format) || texFormatInfo(dst.format)?.kind !== "float") {
 				throw new Error(`scaled blit of ${dst.format} is unsupported`);
 			}
-			const sinfo = texFormatInfo(src.format);
-			const linear = k.filter === 1 && !!(sinfo && sinfo.caps & 2);
+			const linear = k.filter === 1 && (formatCaps(src.info, this.dev.features ?? new Set()) & 2) !== 0;
 			const h = blitPipeline(this.c, dst.format, linear);
 			const smw = Math.max(1, src.width >> (ss.mipLevel || 0));
 			const smh = Math.max(1, src.height >> (ss.mipLevel || 0));
@@ -1436,7 +1501,7 @@ class Exec {
 		// a layered render pass: a draw whose pipeline chose the layer (vk-layer.ts)
 		// runs once per layer, others on layer 0 (Vulkan's layer when no stage writes one)
 		if (DRAWS.has(k.c) && this.rp && this.rp.layers > 1 && !this.inLayers) {
-			const n = this.gfx.pipeline?.layerOut ? this.rp.layers : 1;
+			const n = this.gfx.pipeline?.layerOut ? Math.min(this.rp.layers, this.gfx.pipeline.drawLayers) : 1;
 			this.inLayers = true;
 			try {
 				for (let l = 0; l < n; l++) {
@@ -2041,6 +2106,66 @@ fn srcByte(i: u32) -> u32 { let b = p.srcOff + i; return (src[b >> 2u] >> ((b & 
 	const pipeline = dev.createComputePipeline({ layout: dev.createPipelineLayout({ bindGroupLayouts: [bgl] }), compute: { module, entryPoint: "main" } });
 	h = { pipeline, bgl };
 	c.r.helpers.set("bytecopy", h);
+	return h;
+}
+
+/** widenCopy's conversion: packed bytes (app) to the wider texels (wide), or back. */
+function widenPipeline(c: Conn, toImage: boolean, widen: string): any {
+	const key = `widen:${toImage}:${widen}`;
+	let h = c.r.helpers.get(key);
+	if (h) return h;
+	const dev = c.dev;
+	const srgb8 = widen === "srgb8";
+	// the wide texel from the packed one at byte b, and the packed byte k of the texel at word i
+	const store = srgb8 ? `var v = 0xff000000u | byte(b);
+	if (p.n > 1u) { v |= byte(b + 1u) << 8u; }
+	wide[row + id.x] = v;` : `for (var k = 0u; k < p.n / 2u; k++) {
+		let v = byte(b + k * 2u) | (byte(b + k * 2u + 1u) << 8u);
+		wide[row + id.x * (p.n / 2u) + k] = bitcast<u32>(f32(v) / 65535.0);
+	}`;
+	const load = srgb8 ? "wide[row + x] >> (k * 8u)" : "u32(round(clamp(bitcast<f32>(wide[row + x * (p.n / 2u) + k / 2u]), 0.0, 1.0) * 65535.0)) >> ((k & 1u) * 8u)";
+	const module = dev.createShaderModule({
+		code: `
+struct P { off: u32, bpr: u32, rows: u32, n: u32, w: u32, h: u32, d: u32, pitch: u32 }
+@group(0) @binding(0) var<storage, read_write> app: array<u32>;
+@group(0) @binding(1) var<storage, read_write> wide: array<u32>;
+@group(0) @binding(2) var<uniform> p: P;
+${toImage ? `fn byte(b: u32) -> u32 { return (app[b >> 2u] >> ((b & 3u) * 8u)) & 0xffu; }
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+	if (id.x >= p.w) { return; }
+	let b = p.off + (id.z * p.rows + id.y) * p.bpr + id.x * p.n;
+	let row = (id.z * p.h + id.y) * p.pitch;
+	${store}
+}` : `fn narrow(row: u32, x: u32, k: u32) -> u32 { return ${load}; }
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+	let i = id.y * 65536u + id.x;
+	if (i >= arrayLength(&app)) { return; }
+	var v = app[i];
+	for (var k = 0u; k < 4u; k++) {
+		if (i * 4u + k < p.off) { continue; }
+		let b = i * 4u + k - p.off;
+		let row = b / p.bpr;
+		let x = (b % p.bpr) / p.n;
+		let y = row % p.rows;
+		let z = row / p.rows;
+		if (x >= p.w || y >= p.h || z >= p.d) { continue; }
+		let t = narrow((z * p.h + y) * p.pitch, x, (b % p.bpr) % p.n);
+		v = (v & ~(0xffu << (k * 8u))) | ((t & 0xffu) << (k * 8u));
+	}
+	app[i] = v;
+}`}
+`,
+	});
+	const bgl = dev.createBindGroupLayout({
+		entries: [
+			{ binding: 0, visibility: 4, buffer: { type: "storage" } },
+			{ binding: 1, visibility: 4, buffer: { type: "storage" } },
+			{ binding: 2, visibility: 4, buffer: { type: "uniform" } },
+		],
+	});
+	const pipeline = dev.createComputePipeline({ layout: dev.createPipelineLayout({ bindGroupLayouts: [bgl] }), compute: { module, entryPoint: "main" } });
+	h = { pipeline, bgl };
+	c.r.helpers.set(key, h);
 	return h;
 }
 

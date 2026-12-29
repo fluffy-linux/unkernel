@@ -101,6 +101,7 @@ struct kw_physical_device {
 	uint32_t max2d;
 	uint32_t timestamp_bits;
 	int f16;
+	int vertex_layer; /* the hello's vertexLayer: vertex stages may write gl_Layer */
 	uint64_t max_alloc;
 	char adapter[128]; /* the WebGPU adapter, for driverInfo */
 	uint64_t max_buffer; /* WebGPU's maxBufferSize */

@@ -213,7 +213,7 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	if (layer)
 		return VK_ERROR_LAYER_NOT_PRESENT;
 	enum { N = sizeof dev_exts / sizeof *dev_exts };
-	VkExtensionProperties all[N + 4];
+	VkExtensionProperties all[N + 5];
 	uint32_t n = N;
 	memcpy(all, dev_exts, sizeof dev_exts);
 	all[n++] = (VkExtensionProperties){VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME, 1};
@@ -221,6 +221,8 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 		all[n++] = (VkExtensionProperties){VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, 1};
 	all[n++] = (VkExtensionProperties){VK_KHR_16BIT_STORAGE_EXTENSION_NAME, 1};
 	all[n++] = (VkExtensionProperties){VK_KHR_8BIT_STORAGE_EXTENSION_NAME, 1};
+	if (PD(pd)->vertex_layer)
+		all[n++] = (VkExtensionProperties){VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, 1};
 	return fill_props(all, n, count, out);
 }
 
@@ -463,6 +465,11 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	f->multiDrawIndirect = 1; /* GZDoom's ZVulkan takes no device without it */
 	f->occlusionQueryPrecise = 0;
 	pd->f16 = HAS("shader-f16");
+	/* layered rendering from the vertex stage (vk/PROTOCOL.md, Amendments,
+	 * "Layer from the vertex stage") */
+	pd->vertex_layer = js_num(js_get(rep->json, "vertexLayer"), 0) != 0;
+	if (pd->vertex_layer)
+		pd->props.limits.maxFramebufferLayers = pd->props.limits.maxImageArrayLayers;
 	if (HAS("timestamp-query")) {
 		l->timestampComputeAndGraphics = VK_TRUE;
 		pd->timestamp_bits = 64;
@@ -4200,6 +4207,7 @@ static API void CALL kw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhys
 			x->subgroupBroadcastDynamicId = VK_TRUE;
 			x->shaderFloat16 = PD(pd)->f16;
 			x->storageBuffer8BitAccess = VK_TRUE; /* emulated as u32 words too */
+			x->shaderOutputLayer = x->shaderOutputViewportIndex = PD(pd)->vertex_layer;
 			break;
 		}
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {

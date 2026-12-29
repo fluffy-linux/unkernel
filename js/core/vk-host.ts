@@ -18,9 +18,9 @@
 // use fails with the reason. Pipelines are requests with a reply that waits
 // for WGSL compilation and pipeline validation (pipelineCheck).
 
-import { formatTable, formatCaps, CAP_FILTER, CAP_STORAGE, CAP_LINEAR, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
+import { formatTable, formatCaps, attachInfo, CAP_FILTER, CAP_STORAGE, CAP_LINEAR, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
 import { runSubmit, resolveQueries } from "./vk-exec.ts";
-import { passThroughLayer } from "./vk-layer.ts";
+import { layerInputs, passThroughLayer, vertexLayer } from "./vk-layer.ts";
 
 // The translator's interface (js/core/vk-shader.ts), restated so this
 // module does not depend on the wasm loader.
@@ -1423,7 +1423,7 @@ export class Conn implements VkConnection {
 	}
 
 	/** Translate the stages of a pipeline message (keepReadOnly: compute storage buffers as the shader declares them). */
-	stages(msg: any, pushGroupOf: number, setLayouts: number[] = [], keepReadOnly = false): { stage: number; kind: string; module: any; res: VkShaderResult; moduleId: number; opts: VkShaderOpts; check: Promise<string | undefined> }[] {
+	stages(msg: any, pushGroupOf: number, setLayouts: number[] = [], keepReadOnly = false): { stage: number; kind: string; module: any; res: VkShaderResult; moduleId: number; opts: VkShaderOpts; check: Promise<string | undefined>; layers?: number }[] {
 		const out: any[] = [];
 		let arrays: Record<string, { base: number; count: number }> | undefined;
 		setLayouts.forEach((id, s) => {
@@ -1433,12 +1433,14 @@ export class Conn implements VkConnection {
 		// a geometry stage: only a pass-through that selects the layer, made
 		// without it (vk-layer.ts); the vertex stage's output at layerOut is the layer
 		let layerOut: number | undefined;
+		let every: { layers: number; layerOutputs: number[] } | undefined;
 		const gst = (msg.stages || []).find((x: any) => x.stage === 0x8);
 		if (gst) {
 			const gm = this.get(gst.module, "shader");
 			const r = passThroughLayer(gm.code, gst.name || "main");
 			if (typeof r === "string") throw new VkResultError(`geometry stage of shader module ${gst.module}: geometry shaders are unsupported, but for a pass-through that only selects gl_Layer; this one has ${r}`, VK_ERROR_FEATURE_NOT_PRESENT);
-			layerOut = r.layerLocation;
+			if ("layers" in r) every = r;
+			else layerOut = r.layerLocation;
 		}
 		for (const st of msg.stages || []) {
 			if (st === gst) continue;
@@ -1462,7 +1464,26 @@ export class Conn implements VkConnection {
 			// the orientation the app is expected to draw with (Conn.noFlip); the other is a variant made at draw time
 			if (kind === "vertex") opts.flipY = !this.noFlip;
 			if (kind === "vertex" && layerOut !== undefined) opts.layerOut = layerOut;
-			const sm = this.get(st.module, "shader");
+			let sm = this.get(st.module, "shader");
+			if (kind === "vertex") {
+				// a vertex stage that writes gl_Layer: an output at a location, as layerOut (vk-layer.ts)
+				sm.vertexLayer ??= vertexLayer(sm.code) || null;
+				const vl = sm.vertexLayer;
+				if (vl) {
+					if (!gst && vl.layerLocation !== undefined) opts.layerOut = vl.layerLocation;
+					sm = vl.module ||= { ...sm, code: vl.code, cache: new Map() };
+				}
+			}
+			if (kind === "fragment" && every) {
+				// the layer that geometry stage passed on in an output is gl_Layer (vk-layer.ts)
+				const at = every.layerOutputs.join();
+				const d: Map<string, any> = (sm.layerInputs ||= new Map());
+				if (!d.has(at)) {
+					const code = layerInputs(sm.code, every.layerOutputs);
+					d.set(at, code ? { ...sm, code, cache: new Map() } : sm);
+				}
+				sm = d.get(at);
+			}
 			if (st.specializationInfo && !sm.specTypes) sm.specTypes = specTypes(sm.code);
 			const spec = specValues(st.specializationInfo, sm.specTypes);
 			if (spec) opts.spec = spec;
@@ -1478,7 +1499,7 @@ export class Conn implements VkConnection {
 				}
 			}
 			const { module, res, check } = this.translate(sm, opts);
-			out.push({ stage: kind === "vertex" ? SS.VERTEX : kind === "fragment" ? SS.FRAGMENT : SS.COMPUTE, kind, module, res, moduleId: st.module, mod: sm, opts, check });
+			out.push({ stage: kind === "vertex" ? SS.VERTEX : kind === "fragment" ? SS.FRAGMENT : SS.COMPUTE, kind, module, res, moduleId: st.module, mod: sm, opts, check, ...(every ? { layers: every.layers } : {}) });
 		}
 		return out;
 	}
@@ -1820,7 +1841,8 @@ function makeTexture(c: Conn, msg: any, info: VkFormatInfo): any {
 	if (samples > 1) usage |= TU.RENDER_ATTACHMENT;
 	else {
 		usage |= TU.COPY_SRC | TU.COPY_DST;
-		if (renderable) usage |= TU.RENDER_ATTACHMENT;
+		// a widened format is not offered as an attachment, but cleared as one
+		if (renderable || (info.widen && dim !== "1d")) usage |= TU.RENDER_ATTACHMENT;
 		if (msg.usage & 8 && caps & 32) usage |= TU.STORAGE_BINDING;
 	}
 	const desc: any = {
@@ -1877,6 +1899,8 @@ const handlers: Record<string, Handler> = {
 				// texel buffer view formats and limits (vk/PROTOCOL.md, Amendments, "Texel buffers")
 				texelBuffers: texelTable(dev.limits.maxStorageBufferBindingSize),
 				subgroupSize: c.subgroupSize,
+				// vertex stages may write gl_Layer (vk/PROTOCOL.md, Amendments, "Layer from the vertex stage")
+				vertexLayer: 1,
 				...(c.token ? { external: { token: c.token } } : {}),
 			},
 		};
@@ -1996,8 +2020,9 @@ const handlers: Record<string, Handler> = {
 	},
 
 	vkCreateImage(c, msg) {
-		const info = vkFormat(msg.format);
-		if (!info?.tex) throw new Error(`unsupported image format ${msg.format}`);
+		const listed = vkFormat(msg.format);
+		if (!listed?.tex) throw new Error(`unsupported image format ${msg.format}`);
+		const info = attachInfo(listed, msg.usage || 0);
 		const linear = msg.tiling === 1 && msg.linearBuffer !== undefined;
 		if (msg.tiling === 1 && !linear) c.log("kwvk: vkCreateImage: linear tiling without linearBuffer (an older ICD) is treated as optimal");
 		let pitch = 0;
@@ -2043,7 +2068,19 @@ const handlers: Record<string, Handler> = {
 	vkCreateImageView(c, msg) {
 		const image = c.get(msg.image, "image");
 		const info = vkFormat(msg.format);
-		let tex = info?.tex || image.format;
+		let tex = (image.info === info?.attach ? image.format : info?.tex) || image.format;
+		if (image.info.widen) {
+			// kept in a wider format (vk-formats.ts widen): its own format, or an sRGB one's channels without the decode
+			const { bpb, vk, widen } = image.info;
+			if (widen === "srgb8" && msg.format === (bpb === 1 ? 9 : 16)) tex = srgbTwin(image.format)!;
+			else if (msg.format !== vk) {
+				c.log(`kwvk: vkCreateImageView: view format ${msg.format} of an image kept as ${image.format} (VkFormat ${vk}) is unsupported, using the image's`);
+				tex = image.format;
+			}
+		} else if (info?.widen && image.info !== info.attach) {
+			c.log(`kwvk: vkCreateImageView: view format ${msg.format} of a ${image.format} image is unsupported, using the image's`);
+			tex = image.format;
+		}
 		if (tex !== image.format && tex !== srgbTwin(image.format)) {
 			c.log(`kwvk: vkCreateImageView: view format ${tex} of a ${image.format} image is unsupported, using the image's`);
 			tex = image.format;
@@ -2208,7 +2245,7 @@ const handlers: Record<string, Handler> = {
 	},
 
 	vkCreateRenderPass(c, msg) {
-		const atts = (msg.attachments || []).map((a: any) => ({ ...a, tex: vkFormat(a.format)?.tex }));
+		const atts = (msg.attachments || []).map((a: any) => ({ ...a, tex: attachmentTex(a.format) }));
 		const subpasses = (msg.subpasses || []).map((s: any) => ({
 			colors: (s.colorAttachments || []).map((r: any) => r.attachment),
 			resolves: (s.resolveAttachments || []).map((r: any) => r.attachment),
@@ -2504,8 +2541,10 @@ function graphicsPipeline(c: Conn, msg: any): any {
 		variants: new Map<string, any>(),
 		// BaseVertex / BaseInstance / DrawIndex: WGSL has none, the translator reads 0
 		usesBase: stages.some((st: any) => st.mod.baseBuiltins),
-		// a geometry stage chose the layer (vk-layer.ts): a layered render pass draws it once per layer
-		layerOut: stages.some((st: any) => st.opts.layerOut !== undefined),
+		// a geometry or vertex stage chose the layer (vk-layer.ts): a layered render pass draws it once per layer
+		// (drawLayers: every triangle to that many layers)
+		layerOut: stages.some((st: any) => st.opts.layerOut !== undefined || st.layers),
+		drawLayers: stages.find((st: any) => st.layers)?.layers ?? Infinity,
 	};
 	// build the variant of the render pass it was created for, so errors show here
 	const rp = msg.renderPass ? c.objs.get(msg.renderPass) : undefined;
@@ -2513,7 +2552,7 @@ function graphicsPipeline(c: Conn, msg: any): any {
 	if (!msg.renderPass && msg.rendering) {
 		// dynamic rendering: the formats come with the pipeline (same key as vkCmdBeginRendering's)
 		const r = msg.rendering;
-		const colorFormats = (r.colorAttachmentFormats || []).map((f: number) => (f ? vkFormat(f)?.tex || null : null));
+		const colorFormats = (r.colorAttachmentFormats || []).map((f: number) => (f ? attachmentTex(f) || null : null));
 		const df = r.depthAttachmentFormat || r.stencilAttachmentFormat;
 		const depthFormat = df ? vkFormat(df)?.tex || null : null;
 		const samples = msg.multisampleState?.rasterizationSamples || 1;
@@ -2769,10 +2808,15 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	return v;
 }
 
-
 function formatStorable(tex: string, features: { has(name: string): boolean }): boolean {
 	const info = texFormatInfo(tex);
 	return !!info && (formatCaps(info, features) & CAP_STORAGE) !== 0;
+}
+
+/** The GPUTextureFormat of an attachment of a VkFormat. */
+function attachmentTex(vk: number): string | undefined {
+	const info = vkFormat(vk);
+	return info && attachInfo(info, 0x10).tex;
 }
 
 function formatFilterable(tex: string, features: { has(name: string): boolean }): boolean {

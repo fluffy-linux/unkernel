@@ -66,6 +66,7 @@ processes requests strictly in order.
  "features":[ GPUFeatureName of the device ],
  "formats":{ "<VkFormat number>": caps, ... },
  "subgroupSize":S,
+ "vertexLayer":1,   (Amendments, "Layer from the vertex stage")
  "texelBuffers":{"formats":{ "<VkFormat number>": bits, ... },"maxElements":N},   (Amendments, "Texel buffers")
  "external":{"token":T}}   (only where the host offers external present: Amendments, "External present")
 ```
@@ -1128,3 +1129,18 @@ sides can (Amendments, "External present").
     older host sees no bit 128, reports no linear features and keeps the
     old behaviour (an image the host cannot make linear is treated as
     optimal, with the warning).
+- Layer from the vertex stage (2026-12-29, ICD, host): `"vertexLayer":1`
+  in the hello reply says that the host draws pipelines whose vertex
+  stage writes BuiltIn Layer into the layer it chose. The ICD then lists
+  VK_EXT_shader_viewport_index_layer, reports Vulkan 1.2's
+  shaderOutputLayer and shaderOutputViewportIndex (maxViewports stays 1)
+  and maxFramebufferLayers = maxImageArrayLayers. The SPIR-V is sent as it
+  is; no message changes. An older host sends no such field and the ICD
+  offers none of it; an older ICD ignores the field.
+- Formats WebGPU lacks (2026-12-29, host): R8_SRGB (15) and R8G8_SRGB (22)
+  are listed as sampled and filterable, R16_UNORM (70), R16G16_UNORM (77)
+  and R16G16B16A16_UNORM (91) also as attachments and storage images where
+  the device has `float32-filterable` and `texture-formats-tier1`. The
+  host keeps their texels in a wider format; every message, vkCmdCopy* and
+  readback carries the Vulkan format's own bytes. An ICD of any age works
+  with them, as it takes the formats from the hello reply.

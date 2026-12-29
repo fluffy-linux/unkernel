@@ -141,7 +141,10 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   SubgroupLocalInvocationId (UE 5.0) is flattened to one dimension,
   WGSL's rule, its local and global ids derived from the index
   (`src/wgflat.rs`), and subgroup operations outside subgroup uniform
-  control flow are allowed (`diagnostic(off, subgroup_uniformity)`). Uniform blocks WGSL cannot lay out (std430 push
+  control flow are allowed (`diagnostic(off, subgroup_uniformity)`).
+  OpGroupNonUniformElect, which naga lacks, becomes WGSL's `subgroupElect`,
+  and a barrier that ends the elected invocations' branch (UE 5.0's
+  depth-of-field gather) moves after it (`src/elect.rs`). Uniform blocks WGSL cannot lay out (std430 push
   constants with arrays of stride 4, as llama.cpp's rope, which Firefox
   and Safari refused) are repacked into `array<vec4<u32>, N>` words
   (`src/uniform.rs`; vk/PROTOCOL.md, Amendments), and naga validates
@@ -212,7 +215,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   also runs and compares every value of a repacked push block, and
   subgroup.v13.comp every value of lowered subgroup builtins, under
   virtual invocations too, wgflat.v13.comp every id of a flattened
-  4x2x2 workgroup on a device with subgroups, texel.comp every element of 45 texel buffer
+  4x2x2 workgroup on a device with subgroups, elect.v13.comp the elected
+  invocations and workgroup memory after their barrier there, texel.comp every element of 45 texel buffer
   view formats at a nonzero first byte, wgload.comp loops bounded by
   workgroup memory read after a barrier, imgatom.comp every texel of image
   atomics on words laid out as the host's, texelrt.comp every storage format
@@ -330,9 +334,9 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   RX 9070 XT (RADV, adapter "amd" "rdna-4"): `texture-formats-tier2`,
   `shader-f16`, `subgroups`, 1024 invocations per workgroup, 48 sampled
   textures and 16 storage buffers per stage, no ASTC; transferToImageBitmap
-  keeps the device. host/check.mjs passes 211 of 211 there (214 of 214 on
-  SwiftShader: the 256-invocation refusals and the ASTC copies do not
-  apply), vk/naga/test/run.ts 463 of 463 there, 455 of 455 on SwiftShader.
+  keeps the device. host/check.mjs passes 248 of 248 there (233 of 233 on
+  SwiftShader: the 256-invocation refusals and the ASTC copies apply only
+  there, the 16-bit UNORM images only on the GPU), vk/naga/test/run.ts 468 of 468 there, 460 of 460 on SwiftShader.
 
 ## What runs (2026-11-24, SwiftShader WebGPU)
 
@@ -617,15 +621,14 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
 
 ## Unsupported and open (2026-11-24)
 
-- Not offered: geometry and tessellation shaders (a pass-through
-  geometry stage that only selects gl_Layer is emulated: Layered
-  rendering below),
+- Not offered: geometry and tessellation shaders (geometry stages that
+  only select gl_Layer are emulated: Layered rendering below),
   1D-array storage images (WGSL has none), linear-tiling images but for
   2D ones of one level and layer, sampled or copied (vk/PROTOCOL.md,
   Amendments, "Linear-tiling images"),
   robustBufferAccess, logicOp, fillModeNonSolid, wide
   lines, large points, shaderInt16/Int64/Float64, pipeline statistics
-  queries, sparse resources; subgroup clustered reductions, elect and
+  queries, sparse resources; subgroup clustered reductions and
   ballot counts in shaders (naga lacks them).
 - vkQuake 1.34 (2026-11-28, its 51 shaders compiled with glslang 16.2,
   translated and compiled in WebGPU): 42 pass. Image atomics stopped the 4
@@ -678,7 +681,7 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   1.1 wants COMPUTE (it needs subgroupElect, subgroupBarrier,
   subgroupMemoryBarrier* and the subgroup builtins in compute shaders on
   every adapter: the builtins are lowered only in modules without
-  subgroup operations, naga lacks elect, WGSL has no subgroup barrier).
+  subgroup operations, WGSL has no subgroup barrier).
 - Mesa's zink: low priority (guest GL has virgl). Mesa 25.0 (Debian 13)
   never picks zink while virgl works, and with no DRM device EGL (Wayland,
   surfaceless) and GLX (Xvfb) take llvmpipe (2026-11-28). Forced
@@ -744,30 +747,53 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   stored), the pipelines made with that target and write mask 0. Draws of
   another sample count in the same subpass are refused at the draw, named
   (device lost).
-- Layered rendering (2026-12-15): WebGPU renders to one layer per pass
+- Formats kept in a wider one (2026-12-29, `js/core/vk-formats.ts`
+  `widen`): every copy between a buffer and such an image goes through a
+  compute pass (`widenCopy`), other formats copy as before.
+  - R8_SRGB and R8G8_SRGB (UE 5.0's greyscale textures) are rgba8unorm-srgb
+    with the missing channels 0, 0, 1: the hardware then decodes exactly,
+    before filtering, which a decode in the shader or an r8unorm texture
+    would not. Sampled and filtered only, no attachment or storage.
+  - R16, R16G16 and R16G16B16A16_UNORM, offered with `float32-filterable`
+    and `texture-formats-tier1`: WebGPU's r16unorm family does not filter,
+    so an image only sampled or copied is r32float, rg32float or
+    rgba32float. One with COLOR_ATTACHMENT or STORAGE usage is
+    r16unorm's (`attach`), which clamps and rounds what is written, but a
+    linear sampler reads it as nearest, and a multisampled one cannot be
+    resolved. UE 5.0 uploads its pre-integrated BRDF table as UNORM into
+    whatever format it falls back to: read as R16G16_SFLOAT it holds NaN
+    and huge values (bright strips in the SM5 renderer's reflections).
+- Layered rendering (2026-12-29): WebGPU renders to one layer per pass
   and has no geometry stage or gl_Layer. A render pass whose framebuffer
   (or vkCmdBeginRendering's layerCount) has more than one layer, as many
   as every attachment's view has, is drawn one layer at a time: its first
   use clears every layer (layers 1 and up by passes of their own, before
   layer 0's; refused over a partial render area), a draw of a pipeline
-  whose geometry stage chose the layer runs once per layer (a new WebGPU
-  pass each, loading), other draws go to layer 0, vkCmdClearAttachments
-  clears each layer of its rects. The only geometry stage made
-  (`js/core/vk-layer.ts`) is a pass-through that copies every input of
-  vertex i to its output for the i-th of three EmitVertex and an integer
+  whose geometry or vertex stage chose the layer runs once per layer (a new
+  WebGPU pass each, loading; the cost is not measured), other draws go to layer 0, vkCmdClearAttachments
+  clears each layer of its rects. A vertex stage may write gl_Layer
+  (VK_EXT_shader_viewport_index_layer, shaderOutputLayer: UE 5.0 draws
+  point-light shadow cube maps so, and leaves those shadows out without
+  it): `js/core/vk-layer.ts` makes it a plain output at a free location
+  (gl_ViewportIndex too, unused: there is one viewport). Two geometry
+  stages are made, both pass-throughs that copy every input of vertex i to
+  its output for the i-th of three EmitVertex: one that writes an integer
   input of one location to gl_Layer (UE 5.0's WriteToSliceGS, which
-  renders the translucency lighting volumes slice by slice: its vertex
-  stage writes the slice from the instance); the pipeline is made without
-  it, its vertex stage translated with `layerOut` (vertices of other
+  renders the translucency lighting volumes slice by slice), and one that
+  sends each triangle to layers 0 to n-1, a strip each, the layer also in
+  outputs of its own (EmitCubemapShadowGS), which the fragment stage then
+  reads as gl_Layer. The pipeline is made without the geometry stage, its
+  vertex stage translated with `layerOut` (vertices of other
   layers than the WGSL override `kwvk_layer` moved outside the clip
   volume; exact when a triangle's vertices agree on the layer) and a
   variant per layer setting the override; other geometry stages are
   refused with VK_ERROR_FEATURE_NOT_PRESENT, naming what they do. A
-  fragment stage's gl_Layer reads `kwvk_layer` (0 without such a
-  geometry stage: Vulkan's layer then). Not supported in a layered pass:
+  fragment stage's gl_Layer reads `kwvk_layer` (0 where no stage chose the
+  layer: Vulkan's layer then). Not supported in a layered pass:
   occlusion queries across layers and framebuffer fetch (refused at the
-  draw, device lost). The ICD still offers no geometryShader and
-  maxFramebufferLayers 1 (UE uses both regardless).
+  draw, device lost). The ICD offers no geometryShader (UE uses it
+  regardless), and maxFramebufferLayers is maxImageArrayLayers. Test:
+  `test/vk/guest/vk-layer.c`.
 - Input attachments (2026-12-15): one its subpass also writes (framebuffer
   fetch: a colour attachment, or depth/stencil not in a read-only layout)
   is read from a copy of the attachment, taken before each draw that reads

@@ -32,6 +32,25 @@ export interface VkFormatInfo {
 	caps: number;
 	/** GPUFeatureName the texture format needs */
 	feature?: string;
+	/**
+	 * Set for a format whose texels are kept in a wider one (tex), as
+	 * WebGPU has none of its own that filters: every copy between a buffer
+	 * and such an image converts them (vk-exec.ts widenCopy). "srgb8": 1 or
+	 * 2 channels of a byte kept as RGBA8, the missing ones 0, 0, 1;
+	 * "unorm16": 1, 2 or 4 channels of 16 bits kept as 32-bit floats
+	 */
+	widen?: "srgb8" | "unorm16";
+	/**
+	 * What a widened format's images made as an attachment or a storage
+	 * image are instead (attachInfo): WebGPU's own format, which clamps and
+	 * rounds what is written but samples without filtering
+	 */
+	attach?: VkFormatInfo;
+}
+
+/** The entry an image of this format and VkImageUsageFlags is made with. */
+export function attachInfo(info: VkFormatInfo, usage: number): VkFormatInfo {
+	return info.attach && usage & 0x18 ? info.attach : info;
 }
 
 const table = new Map<number, VkFormatInfo>();
@@ -60,11 +79,18 @@ def(16, "rg8unorm", "unorm8x2", 2, SFRB);
 def(17, "rg8snorm", "snorm8x2", 2, SF);
 def(20, "rg8uint", "uint8x2", 2, SR, "uint");
 def(21, "rg8sint", "sint8x2", 2, SR, "sint");
+// WebGPU has no r8unorm-srgb or rg8unorm-srgb (UE 5.0's greyscale sRGB
+// textures): RGBA8's hardware decodes exactly the same, before filtering,
+// which neither a decode in the shader nor r8unorm gives. Sampled only.
+def(15, "rgba8unorm-srgb", undefined, 1, SF);
+def(22, "rgba8unorm-srgb", undefined, 2, SF);
+table.get(15)!.widen = table.get(22)!.widen = "srgb8";
 def(37, "rgba8unorm", "unorm8x4", 4, SFRB | CAP_STORAGE);
 def(38, "rgba8snorm", "snorm8x4", 4, SF | CAP_STORAGE);
 def(41, "rgba8uint", "uint8x4", 4, SR | CAP_STORAGE, "uint");
 def(42, "rgba8sint", "sint8x4", 4, SR | CAP_STORAGE, "sint");
 def(43, "rgba8unorm-srgb", undefined, 4, SFRB);
+byTex.set("rgba8unorm-srgb", table.get(43)!); // not the widened formats above
 def(44, "bgra8unorm", "unorm8x4-bgra", 4, SFRB);
 def(50, "bgra8unorm-srgb", undefined, 4, SFRB);
 // A8B8G8R8_*_PACK32 is R8G8B8A8 in memory on little endian
@@ -77,17 +103,30 @@ def(57, "rgba8unorm-srgb", undefined, 4, SFRB);
 def(64, "rgb10a2unorm", "unorm10-10-10-2", 4, SFRB);
 def(68, "rgb10a2uint", undefined, 4, SR, "uint");
 // 16-bit
-def(70, undefined, "unorm16", 2, 0);
+// 16-bit UNORM: WebGPU's r16unorm family (texture-formats-tier1) does not
+// filter, and an app may fill a fallback with the wrong texels (UE 5.0
+// uploads its UNORM pre-integrated BRDF table into the R16G16_SFLOAT it
+// falls back to). A sampled image is kept as 32-bit floats, which round back
+// to each of the 65536 values; one that is written as an attachment or a
+// storage image is WebGPU's own (attach). Offered where both exist.
+def(70, "r32float", "unorm16", 2, SF, "float", "float32-filterable");
 def(71, undefined, "snorm16", 2, 0);
 def(74, "r16uint", "uint16", 2, SR, "uint");
 def(75, "r16sint", "sint16", 2, SR, "sint");
 def(76, "r16float", "float16", 2, SFRB);
-def(77, undefined, "unorm16x2", 4, 0);
+def(77, "rg32float", "unorm16x2", 4, SF, "float", "float32-filterable");
 def(78, undefined, "snorm16x2", 4, 0);
 def(81, "rg16uint", "uint16x2", 4, SR, "uint");
 def(82, "rg16sint", "sint16x2", 4, SR, "sint");
 def(83, "rg16float", "float16x2", 4, SFRB);
-def(91, undefined, "unorm16x4", 8, 0);
+def(91, "rgba32float", "unorm16x4", 8, SF, "float", "float32-filterable");
+for (const [vk, tex] of [[70, "r16unorm"], [77, "rg16unorm"], [91, "rgba16unorm"]] as const) {
+	const info = table.get(vk)!;
+	const attach: VkFormatInfo = { vk, bpb: info.bpb, bw: 1, bh: 1, kind: "float", caps: SR | CAP_BLEND | CAP_STORAGE, tex, feature: "texture-formats-tier1" };
+	info.widen = "unorm16";
+	info.attach = attach;
+	byTex.set(tex, attach);
+}
 def(92, undefined, "snorm16x4", 8, 0);
 def(95, "rgba16uint", "uint16x4", 8, SR | CAP_STORAGE, "uint");
 def(96, "rgba16sint", "sint16x4", 8, SR | CAP_STORAGE, "sint");
@@ -105,6 +144,7 @@ def(106, undefined, "float32x3", 12, 0);
 def(107, "rgba32uint", "uint32x4", 16, SR | CAP_STORAGE, "uint");
 def(108, "rgba32sint", "sint32x4", 16, SR | CAP_STORAGE, "sint");
 def(109, "rgba32float", "float32x4", 16, SR | CAP_STORAGE);
+for (const vk of [100, 103, 109]) byTex.set(table.get(vk)!.tex!, table.get(vk)!); // not the widened formats above
 // packed floats
 def(122, "rg11b10ufloat", undefined, 4, SF);
 def(123, "rgb9e5ufloat", undefined, 4, SF);
@@ -153,8 +193,8 @@ const TIER1_STORAGE = new Set(["r8unorm", "r8snorm", "r8uint", "r8sint", "rg8uno
 /** The texture caps of a format on a device with these features. */
 export function formatCaps(info: VkFormatInfo, features: { has(name: string): boolean }): number {
 	let caps = 0;
-	if (info.tex && (!info.feature || features.has(info.feature))) {
-		caps = info.caps;
+	if (info.tex && (!info.feature || features.has(info.feature)) && (!info.attach || features.has(info.attach.feature!))) {
+		caps = info.caps | (info.attach?.caps ?? 0);
 		const t = info.tex;
 		if (features.has("float32-filterable") && /^r(g|gba)?32float$/.test(t)) caps |= CAP_FILTER;
 		if (features.has("float32-blendable") && /^r(g|gba)?32float$/.test(t)) caps |= CAP_BLEND;
@@ -174,7 +214,7 @@ export function formatCaps(info: VkFormatInfo, features: { has(name: string): bo
  * table; depth and stencil formats are not copied as their Vulkan bytes).
  */
 export function linearFormat(info: VkFormatInfo): boolean {
-	return !!info.tex && info.bw === 1 && info.bh === 1 && (info.kind === "float" || info.kind === "uint" || info.kind === "sint");
+	return !!info.tex && !info.widen && info.bw === 1 && info.bh === 1 && (info.kind === "float" || info.kind === "uint" || info.kind === "sint");
 }
 
 /** The hello reply's "formats" object. */

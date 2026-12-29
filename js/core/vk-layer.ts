@@ -11,16 +11,25 @@
 // is made without its geometry stage: the vertex stage's output at the
 // layer's location culls the vertices of other layers than the override
 // kwvk_layer (vk-shader.ts opts.layerOut), and the render pass draws once
-// per layer (vk-exec.ts). Any other geometry shader is refused, named.
+// per layer (vk-exec.ts). So is one that sends every triangle to layers 0
+// to n - 1 (a cube map's faces: Unreal Engine's EmitCubemapShadowGS), with
+// no vertex culled. Any other geometry shader is refused, named.
+//
+// A vertex stage that writes gl_Layer itself (VK_EXT_shader_viewport_index_layer,
+// which Unreal Engine's one-pass point-light shadows use) goes the same way:
+// vertexLayer makes gl_Layer an output at a free location, then layerOut.
 
-/** What passThroughLayer found: the vertex output location that carries the layer. */
-export interface LayerPassThrough {
-	layerLocation: number;
-}
+/**
+ * What passThroughLayer found: the vertex output location that carries the
+ * layer, or for one that sends every triangle to layers 0 to n - 1 (Unreal
+ * Engine's EmitCubemapShadowGS: a cube map's faces) n, and the output
+ * locations that carry the layer to the fragment stage (layerInputs).
+ */
+export type LayerPassThrough = { layerLocation: number } | { layers: number; layerOutputs: number[] };
 
 const OP = {
 	Name: 5, MemberName: 6, String: 7, Line: 8, Extension: 10, ExtInstImport: 11, MemoryModel: 14, EntryPoint: 15, ExecutionMode: 16, Capability: 17,
-	TypeVoid: 19, TypeBool: 20, TypeInt: 21, TypeFloat: 22, TypeVector: 23, TypeArray: 28, TypeStruct: 30, TypePointer: 32, TypeFunction: 33,
+	TypeVoid: 19, TypeBool: 20, TypeInt: 21, TypeFloat: 22, TypeVector: 23, TypeMatrix: 24, TypeArray: 28, TypeStruct: 30, TypePointer: 32, TypeFunction: 33,
 	Constant: 43, ConstantComposite: 44, Function: 54, FunctionEnd: 56, Variable: 59, Load: 61, Store: 62, AccessChain: 65, InBoundsAccessChain: 66,
 	Decorate: 71, MemberDecorate: 72, CopyObject: 83, CompositeExtract: 81, Label: 248, Return: 253, EmitVertex: 218, EndPrimitive: 219,
 	Source: 3, SourceExtension: 4, SourceContinued: 2, NoLine: 317, ModuleProcessed: 330, DecorateString: 5632, MemberDecorateString: 5633,
@@ -43,8 +52,10 @@ const EM_OUTPUT_TRIANGLE_STRIP = 29;
  * every output is the same input of the vertex emitted so far (input
  * vertex i for the i-th emit: the same Location, or Position), with
  * gl_Layer an integer input of a Location of that vertex, the same for
- * all three. Nothing else may happen: no other instruction, resource,
- * builtin or function. Returns the layer's location, or why not.
+ * all three. Or n such strips, the k-th with the constant k as gl_Layer
+ * and in any output that is not an input's. Nothing else may happen: no
+ * other instruction, resource, builtin or function. Returns where the
+ * layer is, or why not.
  */
 export function passThroughLayer(code: Uint8Array, entry: string): LayerPassThrough | string {
 	if (code.length < 20 || code.length & 3) return "bad SPIR-V";
@@ -62,8 +73,10 @@ export function passThroughLayer(code: Uint8Array, entry: string): LayerPassThro
 	let fns = 0;
 	// symbolic values: [variable, path] (a load, access chain or extract of an Input/Output variable)
 	const sym = new Map<number, { v: number; path: number[] }>();
-	const outs = new Map<string, { v: number; path: number[] }>(); // output slot -> input
-	const emits: Map<string, { v: number; path: number[] }>[] = [];
+	type Src = { v: number; path: number[] } | number; // an input, or a constant
+	const outs = new Map<string, Src>(); // output slot -> what it holds
+	const emits: Map<string, Src>[] = [];
+	let open = 0; // vertices since the last EndPrimitive
 	let ended = false;
 	const name = (a: Uint32Array) => {
 		let s = "";
@@ -150,17 +163,19 @@ export function passThroughLayer(code: Uint8Array, entry: string): LayerPassThro
 			}
 			case OP.Store: {
 				const dst = sym.get(a[0]!) ?? (vars.has(a[0]!) ? { v: a[0]!, path: [] } : undefined);
-				const src = sym.get(a[1]!);
+				const src = consts.get(a[1]!) ?? sym.get(a[1]!);
 				if (!dst || vars.get(dst.v)?.cls !== SC_OUTPUT) return "a store to something else than an output";
-				if (!src || vars.get(src.v)?.cls !== SC_INPUT) return "an output that is not an input";
+				if (src === undefined || (typeof src !== "number" && vars.get(src.v)?.cls !== SC_INPUT)) return "an output that is not an input";
 				outs.set(`${dst.v}:${dst.path.join(".")}`, src);
 				continue;
 			}
 			case OP.EmitVertex:
+				if (++open > 3) return "a strip of more than one triangle";
 				emits.push(new Map(outs));
 				continue;
 			case OP.EndPrimitive:
-				if (emits.length !== 3) return "EndPrimitive between vertices";
+				if (open !== 3) return "EndPrimitive between vertices";
+				open = 0;
 				continue;
 			case OP.Return:
 				ended = true;
@@ -174,7 +189,8 @@ export function passThroughLayer(code: Uint8Array, entry: string): LayerPassThro
 	if (ep === undefined) return `no geometry entry point ${entry}`;
 	if (!modes.has(EM_TRIANGLES) || !modes.has(EM_OUTPUT_TRIANGLE_STRIP)) return "not triangles in, a triangle strip out";
 	if ((modes.get(EM_INVOCATIONS) ?? 1) !== 1) return "more than one invocation";
-	if (emits.length !== 3) return `${emits.length} vertices emitted (3 needed)`;
+	if (!emits.length || emits.length % 3) return `${emits.length} vertices emitted (3 per triangle needed)`;
+	const n = emits.length / 3;
 	// what an interface slot is: its Location, or its builtin, with the rest of the path
 	const slot = (v: number, path: number[]): string | undefined => {
 		if (loc.has(v)) return `l${loc.get(v)}${path.length ? `.${path.join(".")}` : ""}`;
@@ -195,10 +211,22 @@ export function passThroughLayer(code: Uint8Array, entry: string): LayerPassThro
 	};
 	let layer: number | undefined;
 	let position = 0;
-	for (let k = 0; k < 3; k++) {
-		for (const [key, src] of emits[k]!) {
+	let constLayers = 0;
+	const layerOutputs = new Map<number, number>(); // location -> the vertices it holds the layer's constant in
+	for (let e = 0; e < emits.length; e++) {
+		const k = e % 3;
+		const prim = (e - k) / 3;
+		for (const [key, src] of emits[e]!) {
 			const [ov, path] = key.split(":");
 			const out = slot(Number(ov), path ? path.split(".").map(Number) : []);
+			if (typeof src === "number") {
+				const l = /^l(\d+)$/.exec(out || "");
+				if (out !== `b${BI_LAYER}` && !l) return `output ${out ?? "?"} is a constant`;
+				if (src !== prim) return `the constant ${src} in triangle ${prim}'s ${l ? `output ${out}` : "gl_Layer"}`;
+				if (l) layerOutputs.set(Number(l[1]), (layerOutputs.get(Number(l[1])) || 0) + 1);
+				else constLayers++;
+				continue;
+			}
 			const [vk, from] = input(src);
 			if (vk !== k) return `vertex ${k} takes input vertex ${vk}`;
 			if (out === `b${BI_LAYER}`) {
@@ -214,7 +242,111 @@ export function passThroughLayer(code: Uint8Array, entry: string): LayerPassThro
 			else if (out.startsWith("b") && !/^b[134](\.|$)/.test(out)) return `builtin output ${out.slice(1)}`;
 		}
 	}
+	if (position !== emits.length) return "the position is not passed through";
+	if (constLayers) {
+		if (constLayers !== emits.length || layer !== undefined) return "gl_Layer a constant for some vertices only";
+		if ([...layerOutputs.values()].some((c) => c !== emits.length)) return "an output a constant for some vertices only";
+		return { layers: n, layerOutputs: [...layerOutputs.keys()] };
+	}
 	if (layer === undefined) return "no gl_Layer written";
-	if (position !== 3) return "the position is not passed through";
+	if (layerOutputs.size) return "a constant output";
+	if (n !== 1) return `${emits.length} vertices emitted (3 needed)`;
 	return { layerLocation: layer };
+}
+
+/**
+ * A fragment stage (SPIR-V) after a geometry stage that wrote the layer to
+ * the outputs at `locations` (LayerPassThrough layerOutputs): the same
+ * module with its inputs there as gl_Layer. Undefined when it reads none.
+ */
+export function layerInputs(code: Uint8Array, locations: number[]): Uint8Array | undefined {
+	if (!locations.length || code.length < 20 || code.length & 3) return undefined;
+	const w = new Uint32Array(code.buffer.slice(code.byteOffset, code.byteOffset + code.length));
+	const inputs = new Set<number>();
+	for (let i = 5; i < w.length; i += w[i]! >>> 16 || 1) if ((w[i]! & 0xffff) === OP.Variable && w[i + 3] === SC_INPUT) inputs.add(w[i + 2]!);
+	let found = false;
+	for (let i = 5; i < w.length; i += w[i]! >>> 16 || 1) {
+		if ((w[i]! & 0xffff) !== OP.Decorate || w[i + 2] !== DEC_LOCATION || !inputs.has(w[i + 1]!) || !locations.includes(w[i + 3]!)) continue;
+		w[i + 2] = DEC_BUILTIN;
+		w[i + 3] = BI_LAYER;
+		found = true;
+	}
+	return found ? new Uint8Array(w.buffer) : undefined;
+}
+
+const DEC_BUILTIN = 11;
+const DEC_LOCATION = 30;
+const BI_VIEWPORT_INDEX = 10;
+// ShaderViewportIndexLayerEXT, and SPIR-V 1.5's ShaderLayer and ShaderViewportIndex
+const LAYER_CAPS = new Set([5254, 69, 70]);
+const LAYER_EXTENSION = "SPV_EXT_shader_viewport_index_layer";
+
+/**
+ * A vertex stage (SPIR-V) that writes gl_Layer: the same module with the
+ * layer (and gl_ViewportIndex, of which there is one: maxViewports 1) as
+ * plain outputs at locations no output of the module has, and without the
+ * capability and extension; `layerLocation` is the layer's, for opts
+ * layerOut. Undefined when the module writes neither.
+ */
+export function vertexLayer(code: Uint8Array): { code: Uint8Array; layerLocation?: number } | undefined {
+	if (code.length < 20 || code.length & 3) return undefined;
+	const w = new Uint32Array(code.buffer.slice(code.byteOffset, code.byteOffset + code.length));
+	if (w[0] !== 0x07230203) return undefined;
+	const special = new Map<number, number>(); // variable -> Layer or ViewportIndex
+	const loc = new Map<number, number>();
+	const consts = new Map<number, number>();
+	const types = new Map<number, number[]>(); // the composite types' element types and counts
+	const outputs: { v: number; type: number }[] = [];
+	const each = (f: (op: number, a: Uint32Array, i: number, n: number) => void) => {
+		for (let i = 5; i < w.length; ) {
+			const n = w[i]! >>> 16 || 1;
+			f(w[i]! & 0xffff, w.subarray(i + 1, i + n), i, n);
+			i += n;
+		}
+	};
+	const ptrs = new Map<number, number>();
+	each((op, a) => {
+		if (op === OP.Decorate && a[1] === DEC_BUILTIN && (a[2] === BI_LAYER || a[2] === BI_VIEWPORT_INDEX)) special.set(a[0]!, a[2]!);
+		else if (op === OP.Decorate && a[1] === DEC_LOCATION) loc.set(a[0]!, a[2]!);
+		else if (op === OP.Constant) consts.set(a[1]!, a[2]!);
+		else if (op === OP.TypeMatrix || op === OP.TypeArray || op === OP.TypeStruct) types.set(a[0]!, [op, ...a.subarray(1)]);
+		else if (op === OP.TypePointer) ptrs.set(a[0]!, a[2]!);
+		else if (op === OP.Variable && a[2] === SC_OUTPUT) outputs.push({ v: a[1]!, type: ptrs.get(a[0]!)! });
+	});
+	const written = outputs.filter((o) => special.has(o.v));
+	if (!written.length) return undefined;
+	// the locations an output takes: one per scalar or vector in it
+	const slots = (t: number): number => {
+		const [op, ...x] = types.get(t) || [];
+		if (op === OP.TypeMatrix) return x[1]!;
+		if (op === OP.TypeArray) return slots(x[0]!) * (consts.get(x[1]!) ?? 1);
+		if (op === OP.TypeStruct) return x.reduce((s, m) => s + slots(m), 0);
+		return 1;
+	};
+	const used = new Set<number>();
+	for (const o of outputs) {
+		const l = loc.get(o.v);
+		if (l !== undefined) for (let k = 0; k < slots(o.type); k++) used.add(l + k);
+	}
+	// a block's members may have locations of their own
+	each((op, a) => {
+		if (op === OP.MemberDecorate && a[2] === DEC_LOCATION) used.add(a[3]!);
+	});
+	const to = new Map<number, number>();
+	let layerLocation: number | undefined;
+	for (const o of written) {
+		let l = 0;
+		while (used.has(l)) l++;
+		used.add(l);
+		to.set(o.v, l);
+		if (special.get(o.v) === BI_LAYER) layerLocation = l;
+	}
+	const out: number[] = [...w.subarray(0, 5)];
+	each((op, a, i, n) => {
+		if (op === OP.Capability && LAYER_CAPS.has(a[0]!)) return;
+		if (op === OP.Extension && new TextDecoder().decode(new Uint8Array(w.buffer, (i + 1) * 4, (n - 1) * 4)).split("\0")[0] === LAYER_EXTENSION) return;
+		if (op === OP.Decorate && a[1] === DEC_BUILTIN && to.has(a[0]!)) out.push(w[i]!, a[0]!, DEC_LOCATION, to.get(a[0]!)!);
+		else for (let k = i; k < i + n; k++) out.push(w[k]!);
+	});
+	return { code: new Uint8Array(Uint32Array.from(out).buffer), layerLocation };
 }

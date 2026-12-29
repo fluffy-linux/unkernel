@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// The first two texels of a texture, and a linear sample halfway between
+#version 450
+layout(local_size_x = 1) in;
+layout(binding = 0) uniform sampler2D t;
+layout(binding = 1) buffer O { vec4 o[3]; };
+void main() {
+	o[0] = texelFetch(t, ivec2(0, 0), 0);
+	o[1] = texelFetch(t, ivec2(1, 0), 0);
+	vec2 size = vec2(textureSize(t, 0));
+	o[2] = textureLod(t, vec2(1.0, 0.5) / size, 0.0);
+}
