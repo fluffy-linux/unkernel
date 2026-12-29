@@ -8184,3 +8184,54 @@ test "x64 jit: coalesced CALL, RET, PUSH imm and LEAVE match the reference inclu
         }
     }
 }
+
+test "x64 jit: cold hand-backs and budget stops preserve deferred flags through the epilogue" {
+    // Region with two members:
+    // A (0x10000): add eax, ebx; mov ecx, [rsi]; jmp B (+0)
+    // B (0x10006): sub edx, ecx; dec ebp; jnz A (-11); int3
+    const code = [_]u8{
+        0x01, 0xd8, // add eax, ebx
+        0x8b, 0x0e, // mov ecx, [rsi]
+        0xeb, 0x00, // jmp +0 (splits block into member B)
+        0x29, 0xca, // sub edx, ecx
+        0xff, 0xcd, // dec ebp
+        0x75, 0xf4, // jnz -12 (0x10000)
+        0xcc, // int3
+    };
+    for ([_]bool{ false, true }) |compat| {
+        // 1) Small-budget stops inside the region (checkedEntry stop path)
+        for ([_]u64{ 7, 13, 29, 500 }) |budget| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(0x10000, &code);
+                std.mem.writeInt(u32, m.mapPage(0x20000, PTE_R)[0..4], 0x1357_2468, .little);
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RAX] = 0x7fff_fff0;
+                m.regs.gpr[state.RBX] = 0x25;
+                m.regs.gpr[state.RDX] = 0x8000_0005;
+                m.regs.gpr[state.RSI] = 0x20000;
+                m.regs.gpr[state.RBP] = 40;
+                m.regs.rflags = 0x203;
+            }
+            const a = ms[0].run(budget);
+            const b = ms[1].runRef(budget);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+        }
+        // 2) Cold TLB hand-back right after ADD (static lazy flags -> deferState -> epilogue)
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &code);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RAX] = 0xffff_fffe;
+            m.regs.gpr[state.RBX] = 5;
+            m.regs.gpr[state.RSI] = 0x30000; // unmapped -> fault after ADD
+            m.regs.gpr[state.RBP] = 5;
+            m.regs.rflags = 0x202;
+        }
+        const a = ms[0].run(50);
+        const b = ms[1].runRef(50);
+        try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+    }
+}
