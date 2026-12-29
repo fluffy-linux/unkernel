@@ -33,7 +33,11 @@ STACK_OVERRIDE(push_reg66_rexw, "", ".byte 0x66,0x48,0x50", "mov (%%rsp), %1")
 STACK_OVERRIDE(pop_reg66_rexw, "push %%rax; ", ".byte 0x66,0x48,0x58", "mov %%rax, %1")
 STACK_OVERRIDE(pushf66_rexw, "pushq $0x202; popfq; ", ".byte 0x66,0x48,0x9c", "mov (%%rsp), %1")
 
-int main(void) {
+// With an argument ("amd", x64-test.mjs on an AMD host), leaves out the near
+// call with a 66 prefix: AMD CPUs honour it in long mode (a 16-bit RIP),
+// Intel CPUs and kwemu ignore it.
+int main(int argc, char **argv) {
+    (void)argv;
     uint32_t xeax, xedx;
     __asm__ volatile("xgetbv" : "=a"(xeax), "=d"(xedx) : "c"(0));
     printf("cpuid_v3=%d xcr0_has_7=%d\n", check_cpuid_v3(), (xeax & 7) == 7 ? 1 : 0);
@@ -63,6 +67,7 @@ int main(void) {
     smc[1] = 0x02;
     uint32_t r2 = fn_smc();
     printf("smc=%u,%u\n", r1, r2);
+    if (argc < 2) {
     uint64_t before_call, in_call, return_pc, expected_pc;
     __asm__ volatile("mov %%rsp, %0; .byte 0x66; call 1f; 2: jmp 3f; "
                      "1: mov %%rsp, %1; mov (%%rsp), %2; ret; "
@@ -70,6 +75,7 @@ int main(void) {
                      : "=&r"(before_call), "=&r"(in_call), "=&r"(return_pc), "=&r"(expected_pc)
                      : : "memory");
     printf("call66_stack=%llu return_pc=%u\n", (unsigned long long)(before_call - in_call), return_pc == expected_pc);
+    }
     push_imm66_rexw(); push_reg66_rexw(); pop_reg66_rexw(); pushf66_rexw();
     return 0;
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Jeremy Su
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("state.zig");
 const d = @import("decode.zig");
 const alu = @import("alu.zig");
@@ -8,6 +9,7 @@ const sse_avx = @import("sse_avx.zig");
 const x87 = @import("x87.zig");
 const segments = @import("segment.zig");
 const core = @import("../cpu/core.zig");
+const Cpu = @import("../emu/kwemu.zig").Cpu;
 
 // Every x86 locked RMW participates, including aligned host atomics. Otherwise
 // an unaligned software RMW can overwrite an overlapping aligned host RMW.
@@ -506,7 +508,8 @@ fn writeStringValue(s: c.St, va: u64, size: u8, value: u64) c.Error!void {
 /// bytes scanned or compared (SCAS, CMPS) or 64 bytes loaded, copied or
 /// filled (LODS, MOVS, STOS) one unit on the host-memory paths. The same
 /// units are charged to the budget (`repCharge`), so a REP instruction
-/// ends a time slice about as soon as other code would.
+/// ends a time slice about as soon as other code would. Compiled MOVS and
+/// STOS (jit/string.zig) charge what a batch here does.
 pub const rep_chunk: u32 = 1024;
 
 const Scan = enum { lods, scas, cmps };
@@ -623,10 +626,131 @@ noinline fn repScanBatch(s: c.St, insn: d.Insn, comptime kind: Scan, cnt: u64, s
     return k;
 }
 
+/// The elements a batch of MOVS or STOS may take from the one at `va` (its
+/// address register `reg`), up or, with DF set, down: those wholly in the
+/// page of `va`, its segment and the address size. 0 when the next element
+/// needs the per-element path, which also raises its faults.
+fn batchRoom(s: c.St, insn: d.Insn, segment: u8, va: u64, reg: u64, step: u64, down: bool, writing: bool) u64 {
+    const off = va & 0xfff;
+    if (off + step > 4096 or !batchAligned(s, va, step)) return 0;
+    const bytes = stringBatchBytes(s, segment, va, writing) catch return 0;
+    if (down) {
+        if (s.r.is_compat != 0) {
+            // Only an expand-up segment has no bound below, and the element
+            // at `va` must itself end within the limit.
+            if ((s.r.seg_attr[segment - 1] & 0xc00) == 0x400 or bytes < step) return 0;
+        }
+        return @min(off, reg) / step + 1;
+    }
+    const addr_mask: u64 = if (insn.addr_size == 32) 0xffff_ffff else 0xffff;
+    const address_bytes = if (insn.addr_size == 64) @as(u64, 4096) else addr_mask - reg + 1;
+    return @min(@as(u64, 4096) - off, @min(bytes, address_bytes)) / step;
+}
+
+fn copyElements(comptime T: type, dst: u64, src: u64, n: u64, down: bool) void {
+    for (0..@intCast(n)) |i| {
+        const at = (if (down) n - 1 - i else i) * @sizeOf(T);
+        Cpu.hostWrite(T, dst + at, Cpu.hostRead(T, src + at));
+    }
+}
+
+/// Copies `n` elements at the host addresses `src` and `dst` (the lowest
+/// ones) as MOVS does, one after the other: memmove, unless an element
+/// reads what an earlier one wrote.
+fn copyBatch(dst: u64, src: u64, n: u64, step: u64, down: bool) void {
+    const total = n * step;
+    // how far the elements written run ahead of those still to be read
+    const ahead = if (down) src -% dst else dst -% src;
+    if (ahead >= total or ahead == 0) {
+        const len: usize = @intCast(total);
+        return @memmove(@as([*]u8, @ptrFromInt(@as(usize, @intCast(dst))))[0..len], @as([*]const u8, @ptrFromInt(@as(usize, @intCast(src))))[0..len]);
+    }
+    switch (step) {
+        1 => copyElements(u8, dst, src, n, down),
+        2 => copyElements(u16, dst, src, n, down),
+        4 => copyElements(u32, dst, src, n, down),
+        else => copyElements(u64, dst, src, n, down),
+    }
+}
+
+/// `value` with its low `size` bits in every element of 64 bits.
+fn repeated(value: u64, size: u8) u64 {
+    return switch (size) {
+        8 => (value & 0xff) * 0x0101_0101_0101_0101,
+        16 => (value & 0xffff) * 0x0001_0001_0001_0001,
+        32 => (value & 0xffff_ffff) * 0x0000_0001_0000_0001,
+        else => value,
+    };
+}
+
+fn fillBatch(dst: u64, value: u64, size: u8, n: u64) void {
+    const total = n * (size >> 3);
+    const v = repeated(value, size);
+    if (v == repeated(v, 8)) {
+        return @memset(@as([*]u8, @ptrFromInt(@as(usize, @intCast(dst))))[0..@intCast(total)], @truncate(v));
+    }
+    var i: u64 = 0;
+    while (i + 8 <= total) : (i += 8) Cpu.hostWrite(u64, dst + i, v);
+    while (i < total) : (i += size >> 3) {
+        if (size == 16) Cpu.hostWrite(u16, dst + i, @truncate(v)) else Cpu.hostWrite(u32, dst + i, @truncate(v));
+    }
+}
+
+/// One batch of MOVS or STOS on host memory: the elements left in the
+/// current page of each operand. Commits RSI and RDI for them and returns
+/// their number; 0 when the next element needs the per-element path (it
+/// crosses a page or a bound, #AC applies, or its page holds decoded code).
+/// A fault comes before anything of the batch is done, at the first
+/// element's address, as the per-element path's would.
+fn moveBatch(s: c.St, insn: d.Insn, comptime store_only: bool, cnt: u64, source_segment: u8, down: bool) c.Error!u64 {
+    const size: u8 = if ((insn.op & 1) == 0) 8 else insn.op_size;
+    const step: u64 = size >> 3;
+    const rdi = c.getAddrReg(s.r, c.RDI, insn.addr_size);
+    const dst_va = c.maskVa(s.r, rdi +% c.segBase(s.r, 1));
+    var n = cnt;
+    var rsi: u64 = 0;
+    var src: u64 = 0;
+    if (!store_only) {
+        rsi = c.getAddrReg(s.r, c.RSI, insn.addr_size);
+        const src_va = c.maskVa(s.r, rsi +% c.segBase(s.r, source_segment));
+        n = @min(n, batchRoom(s, insn, source_segment, src_va, rsi, step, down, false));
+        if (n == 0) return 0;
+        n = @min(n, batchRoom(s, insn, 1, dst_va, rdi, step, down, true));
+        if (n == 0) return 0;
+        src = @intFromPtr(try s.m.readPtr(u8, src_va));
+    } else {
+        n = @min(n, batchRoom(s, insn, 1, dst_va, rdi, step, down, true));
+        if (n == 0) return 0;
+    }
+    const dst = s.m.writeFast(dst_va, 1) orelse blk: {
+        try s.m.probe(dst_va, .write);
+        break :blk s.m.writeFast(dst_va, 1) orelse return 0;
+    };
+    const bytes = n * step;
+    const below = if (down) bytes - step else 0;
+    if (store_only) {
+        fillBatch(dst - below, c.getGpr(s.r, c.RAX, size, false), size, n);
+    } else {
+        copyBatch(dst - below, src - below, n, step, down);
+        c.setAddrReg(s.r, c.RSI, insn.addr_size, if (down) rsi -% bytes else rsi +% bytes);
+    }
+    c.setAddrReg(s.r, c.RDI, insn.addr_size, if (down) rdi -% bytes else rdi +% bytes);
+    return n;
+}
+
+/// Cleared by the native harness's lockstep run: the tiers take a charge at
+/// different instructions (after the block, or after the instruction), so a
+/// slice that ends within one would end at different places.
+var rep_charges: bool = true;
+comptime {
+    if (!builtin.cpu.arch.isWasm()) @export(&rep_charges, .{ .name = "kwemu_x64_rep_charges" });
+}
+
 /// Adds the work of a REP string instruction beyond the one instruction
 /// its loop charges to the budget (`Priv.rep_charge`).
 fn repCharge(s: c.St, units: u64) void {
     if (units <= 1) return;
+    if (comptime !builtin.cpu.arch.isWasm()) if (!rep_charges) return;
     const p = s.priv();
     p.rep_charge = @intCast(@min(@as(u64, p.rep_charge) + (units - 1), std.math.maxInt(u32)));
 }
@@ -660,114 +784,47 @@ pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
 
     switch (insn.op) {
         0xa4, 0xa5 => {
-            if (has_rep and !df_neg and (s.r.is_compat == 0 or (rsi < 0x1_0000_0000 and rdi < 0x1_0000_0000))) {
-                while (cnt > 0) {
-                    const src_va = c.maskVa(s.r, (rsi & addr_mask) +% base_src);
-                    const dst_va = c.maskVa(s.r, (rdi & addr_mask) +% base_dst);
-                    const s_off = src_va & 0xfff;
-                    const d_off = dst_va & 0xfff;
-                    const n_bytes = @min((@as(u64, 4096) - s_off), (@as(u64, 4096) - d_off));
-                    const source_bytes = try stringBatchBytes(s, source_segment, src_va, false);
-                    const dest_bytes = try stringBatchBytes(s, 1, dst_va, true);
-                    const address_bytes = if (insn.addr_size == 64) @as(u64, 4096) else @min(addr_mask - rsi + 1, addr_mask - rdi + 1);
-                    const n_items = @min(n_bytes, @min(address_bytes, @min(source_bytes, dest_bytes))) / step;
-                    if (n_items > 1 and batchAligned(s, src_va, step) and batchAligned(s, dst_va, step)) {
-                        const batch = @min(cnt, n_items);
-                        const sh = s.m.readFast(src_va, 1);
-                        const dh = s.m.writeFast(dst_va, 1);
-                        if (sh != null and dh != null) {
-                            const sp: [*]const u8 = @ptrFromInt(@as(usize, @intCast(sh.?)));
-                            const dp: [*]u8 = @ptrFromInt(@as(usize, @intCast(dh.?)));
-                            const total: usize = @intCast(batch * step);
-                            if ((dh.? +% total <= sh.? or sh.? +% total <= dh.?)) {
-                                for (0..total) |idx| dp[idx] = sp[idx];
-                                rsi = (rsi +% batch * step) & addr_mask;
-                                rdi = (rdi +% batch * step) & addr_mask;
-                                cnt -= batch;
-                                c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
-                                c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
-                                c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                                units += (total + 63) / 64;
-                                if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
-                                continue;
-                            }
-                        }
-                    }
-                    const sv = try readStringValue(s, source_segment, src_va, size);
-                    try writeStringValue(s, dst_va, size, sv);
-                    rsi = (rsi +% step) & addr_mask;
-                    rdi = (rdi +% step) & addr_mask;
-                    cnt -= 1;
-                    c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
-                    c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
-                    c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                    units += 3;
-                    if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
-                }
-                c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
-                c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
-                if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, 0);
-                return .next;
-            }
             while (cnt > 0) {
-                const src_va = c.maskVa(s.r, (rsi & addr_mask) +% base_src);
-                const dst_va = c.maskVa(s.r, (rdi & addr_mask) +% base_dst);
+                const k = try moveBatch(s, insn, false, cnt, source_segment, df_neg);
+                if (k != 0) {
+                    cnt -= k;
+                    if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
+                    units += (k * step + 63) / 64;
+                    if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
+                    continue;
+                }
+                rsi = c.getAddrReg(s.r, c.RSI, insn.addr_size);
+                rdi = c.getAddrReg(s.r, c.RDI, insn.addr_size);
+                const src_va = c.maskVa(s.r, rsi +% base_src);
+                const dst_va = c.maskVa(s.r, rdi +% base_dst);
                 const sv = try readStringValue(s, source_segment, src_va, size);
                 try writeStringValue(s, dst_va, size, sv);
-                rsi = (if (df_neg) rsi -% step else rsi +% step) & addr_mask;
-                rdi = (if (df_neg) rdi -% step else rdi +% step) & addr_mask;
                 cnt -= 1;
-                c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
-                c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
+                c.setAddrReg(s.r, c.RSI, insn.addr_size, if (df_neg) rsi -% step else rsi +% step);
+                c.setAddrReg(s.r, c.RDI, insn.addr_size, if (df_neg) rdi -% step else rdi +% step);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
                 units += 3;
-                if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
+                if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         0xaa, 0xab => {
-            const fill_val = c.getGpr(s.r, c.RAX, size, false);
-            if (has_rep and !df_neg and size == 8) {
-                const fill_byte: u8 = @truncate(fill_val);
-                while (cnt > 0) {
-                    const dst_va = c.maskVa(s.r, (rdi & addr_mask) +% base_dst);
-                    const segment_bytes = try stringBatchBytes(s, 1, dst_va, true);
-                    const address_bytes = if (insn.addr_size == 64) @as(u64, 4096) else addr_mask - rdi + 1;
-                    const n_bytes = @min(@as(u64, 4096) - (dst_va & 0xfff), @min(segment_bytes, address_bytes));
-                    if (n_bytes > 1) {
-                        if (s.m.writeFast(dst_va, 1)) |dh| {
-                            const batch = @min(cnt, n_bytes);
-                            const dp: [*]u8 = @ptrFromInt(@as(usize, @intCast(dh)));
-                            for (0..@intCast(batch)) |idx| dp[idx] = fill_byte;
-                            rdi = (rdi +% batch) & addr_mask;
-                            cnt -= batch;
-                            c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
-                            c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                            units += (batch + 63) / 64;
-                            if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
-                            continue;
-                        }
-                    }
-                    try writeStringValue(s, dst_va, 8, fill_byte);
-                    rdi = (rdi +% 1) & addr_mask;
-                    cnt -= 1;
-                    c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
-                    c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                    units += 2;
-                    if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
-                }
-                c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
-                if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, 0);
-                return .next;
-            }
             while (cnt > 0) {
-                const dst_va = c.maskVa(s.r, (rdi & addr_mask) +% base_dst);
-                try writeStringValue(s, dst_va, size, fill_val);
-                rdi = (if (df_neg) rdi -% step else rdi +% step) & addr_mask;
+                const k = try moveBatch(s, insn, true, cnt, source_segment, df_neg);
+                if (k != 0) {
+                    cnt -= k;
+                    if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
+                    units += (k * step + 63) / 64;
+                    if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
+                    continue;
+                }
+                rdi = c.getAddrReg(s.r, c.RDI, insn.addr_size);
+                const dst_va = c.maskVa(s.r, rdi +% base_dst);
+                try writeStringValue(s, dst_va, size, c.getGpr(s.r, c.RAX, size, false));
                 cnt -= 1;
-                c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
+                c.setAddrReg(s.r, c.RDI, insn.addr_size, if (df_neg) rdi -% step else rdi +% step);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
                 units += 2;
-                if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
+                if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         0xac, 0xad => {
@@ -1025,8 +1082,7 @@ pub fn execGrp9(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         // when the comparison fails.
         try c.checkSegmentAccess(s, va, 8, true);
         const mva = try c.checkAccessRange(s, va, 8);
-        try s.m.probe(mva, .write);
-        try s.m.probe(c.maskVa(s.r, mva +% 7), .write);
+        try c.probeAccess(s, mva, 8, .write);
         const lo = try c.readMem(s, u32, va);
         const hi = try c.readMem(s, u32, va +% 4);
         const eax: u32 = @truncate(s.r.gpr[c.RAX]);
@@ -1382,36 +1438,84 @@ fn abridgedTw(r: *const c.Regs) u8 {
     return ab;
 }
 
-fn saveX87(s: c.St, va: u64, is_64: bool) c.Error!void {
-    try c.writeMem(s, u16, va, s.r.fpu_cw);
-    try c.writeMem(s, u16, va +% 2, s.r.fpu_sw);
-    try c.writeMem(s, u16, va +% 4, abridgedTw(s.r));
-    try c.writeMem(s, u16, va +% 6, s.r.fpu_fop);
+/// An FXSAVE/XSAVE area at linear address `va`, each access checked and
+/// translated as the instruction's.
+const GuestArea = struct {
+    s: c.St,
+    va: u64,
+    const Err = c.Error;
+    inline fn rd(a: GuestArea, comptime T: type, off: u64) Err!T {
+        return c.readMem(a.s, T, a.va +% off);
+    }
+    inline fn wr(a: GuestArea, comptime T: type, off: u64, v: T) Err!void {
+        return c.writeMem(a.s, T, a.va +% off, v);
+    }
+    inline fn rd128(a: GuestArea, off: u64) Err![2]u64 {
+        return c.readMem128(a.s, a.va +% off);
+    }
+    inline fn wr128(a: GuestArea, off: u64, v: [2]u64) Err!void {
+        return c.writeMem128(a.s, a.va +% off, v);
+    }
+};
+
+/// The same area when the TLB maps all of it (`hostArea`): offsets below
+/// `split` at host address `first` + offset, the others at `next` + offset.
+/// The area is 64-byte aligned, so no access crosses the page end.
+const HostArea = struct {
+    first: u64,
+    next: u64,
+    split: u64,
+    const Err = error{};
+    inline fn at(a: HostArea, off: u64) u64 {
+        return (if (off < a.split) a.first else a.next) +% off;
+    }
+    inline fn rd(a: HostArea, comptime T: type, off: u64) Err!T {
+        return Cpu.hostRead(T, a.at(off));
+    }
+    inline fn wr(a: HostArea, comptime T: type, off: u64, v: T) Err!void {
+        Cpu.hostWrite(T, a.at(off), v);
+    }
+    inline fn rd128(a: HostArea, off: u64) Err![2]u64 {
+        const p = a.at(off);
+        return .{ Cpu.hostRead(u64, p), Cpu.hostRead(u64, p +% 8) };
+    }
+    inline fn wr128(a: HostArea, off: u64, v: [2]u64) Err!void {
+        const p = a.at(off);
+        Cpu.hostWrite(u64, p, v[0]);
+        Cpu.hostWrite(u64, p +% 8, v[1]);
+    }
+};
+
+fn saveX87(a: anytype, r: *const c.Regs, is_64: bool) @TypeOf(a).Err!void {
+    try a.wr(u16, 0, r.fpu_cw);
+    try a.wr(u16, 2, r.fpu_sw);
+    try a.wr(u16, 4, abridgedTw(r));
+    try a.wr(u16, 6, r.fpu_fop);
     if (is_64) {
-        try c.writeMem(s, u64, va +% 8, s.r.fpu_rip);
-        try c.writeMem(s, u64, va +% 16, s.r.fpu_rdp);
+        try a.wr(u64, 8, r.fpu_rip);
+        try a.wr(u64, 16, r.fpu_rdp);
     } else {
-        try c.writeMem(s, u32, va +% 8, @truncate(s.r.fpu_rip));
-        try c.writeMem(s, u32, va +% 12, s.r.cs);
-        try c.writeMem(s, u32, va +% 16, @truncate(s.r.fpu_rdp));
-        try c.writeMem(s, u32, va +% 20, s.r.ds);
+        try a.wr(u32, 8, @truncate(r.fpu_rip));
+        try a.wr(u32, 12, r.cs);
+        try a.wr(u32, 16, @truncate(r.fpu_rdp));
+        try a.wr(u32, 20, r.ds);
     }
     for (0..8) |i| {
-        const phys = c.x87Phys(s.r, @intCast(i));
-        const off = va +% 32 +% i * 16;
-        try c.writeMem(s, u64, off, s.r.st[phys].sig);
-        try c.writeMem(s, u16, off +% 8, s.r.st[phys].exp);
+        const phys = c.x87Phys(r, @intCast(i));
+        const off = 32 + i * 16;
+        try a.wr(u64, off, r.st[phys].sig);
+        try a.wr(u16, off + 8, r.st[phys].exp);
     }
 }
 
-fn saveXmm(s: c.St, va: u64) c.Error!void {
-    const nxmm: usize = if (s.r.is_compat == 0) 16 else 8;
-    for (0..nxmm) |i| try c.writeMem128(s, va +% 160 +% i * 16, .{ s.r.ymm[i][0], s.r.ymm[i][1] });
+fn saveXmm(a: anytype, r: *const c.Regs) @TypeOf(a).Err!void {
+    const nxmm: usize = if (r.is_compat == 0) 16 else 8;
+    for (0..nxmm) |i| try a.wr128(160 + i * 16, .{ r.ymm[i][0], r.ymm[i][1] });
 }
 
-fn saveMxcsr(s: c.St, va: u64) c.Error!void {
-    try c.writeMem(s, u32, va +% 24, s.r.mxcsr);
-    try c.writeMem(s, u32, va +% 28, 0xffff);
+fn saveMxcsr(a: anytype, r: *const c.Regs) @TypeOf(a).Err!void {
+    try a.wr(u32, 24, r.mxcsr);
+    try a.wr(u32, 28, 0xffff);
 }
 
 fn fxsave(s: c.St, va: u64, is_64: bool) c.Error!void {
@@ -1419,34 +1523,35 @@ fn fxsave(s: c.St, va: u64, is_64: bool) c.Error!void {
     _ = try c.checkAccessRange(s, va, 512);
     try s.m.probe(va, .write);
     try s.m.probe(va +% 511, .write);
-    try saveX87(s, va, is_64);
-    try saveMxcsr(s, va);
-    try saveXmm(s, va);
+    const a: GuestArea = .{ .s = s, .va = va };
+    try saveX87(a, s.r, is_64);
+    try saveMxcsr(a, s.r);
+    try saveXmm(a, s.r);
 }
 
-fn restoreX87(s: c.St, va: u64, is_64: bool) c.Error!void {
-    s.r.fpu_cw = try c.readMem(s, u16, va);
-    s.r.fpu_sw = try c.readMem(s, u16, va +% 2);
-    const ab = try c.readMem(s, u8, va +% 4);
-    s.r.fpu_fop = try c.readMem(s, u16, va +% 6) & 0x7ff;
-    s.r.fpu_rip = if (is_64) try c.readMem(s, u64, va +% 8) else try c.readMem(s, u32, va +% 8);
-    s.r.fpu_rdp = if (is_64) try c.readMem(s, u64, va +% 16) else try c.readMem(s, u32, va +% 16);
+fn restoreX87(a: anytype, r: *c.Regs, is_64: bool) @TypeOf(a).Err!void {
+    r.fpu_cw = try a.rd(u16, 0);
+    r.fpu_sw = try a.rd(u16, 2);
+    const ab = try a.rd(u8, 4);
+    r.fpu_fop = try a.rd(u16, 6) & 0x7ff;
+    r.fpu_rip = if (is_64) try a.rd(u64, 8) else try a.rd(u32, 8);
+    r.fpu_rdp = if (is_64) try a.rd(u64, 16) else try a.rd(u32, 16);
     for (0..8) |i| {
-        const phys = c.x87Phys(s.r, @intCast(i));
-        const off = va +% 32 +% i * 16;
-        s.r.st[phys].sig = try c.readMem(s, u64, off);
-        s.r.st[phys].exp = try c.readMem(s, u16, off +% 8);
+        const phys = c.x87Phys(r, @intCast(i));
+        const off = 32 + i * 16;
+        r.st[phys].sig = try a.rd(u64, off);
+        r.st[phys].exp = try a.rd(u16, off + 8);
         const present = ((ab >> @intCast(phys)) & 1) != 0;
-        c.x87SetTag(s.r, phys, if (!present) 3 else x87.classifyTag(s.r.st[phys].sig, s.r.st[phys].exp));
+        c.x87SetTag(r, phys, if (!present) 3 else x87.classifyTag(r.st[phys].sig, r.st[phys].exp));
     }
 }
 
-fn restoreXmm(s: c.St, va: u64) c.Error!void {
-    const nxmm: usize = if (s.r.is_compat == 0) 16 else 8;
+fn restoreXmm(a: anytype, r: *c.Regs) @TypeOf(a).Err!void {
+    const nxmm: usize = if (r.is_compat == 0) 16 else 8;
     for (0..nxmm) |i| {
-        const v = try c.readMem128(s, va +% 160 +% i * 16);
-        s.r.ymm[i][0] = v[0];
-        s.r.ymm[i][1] = v[1];
+        const v = try a.rd128(160 + i * 16);
+        r.ymm[i][0] = v[0];
+        r.ymm[i][1] = v[1];
     }
 }
 
@@ -1454,9 +1559,9 @@ fn fxrstor(s: c.St, va: u64, is_64: bool) c.Error!c.Exit {
     const mxcsr = try c.readMem(s, u32, va +% 24);
     if ((mxcsr & 0xffff_0000) != 0) return c.gpf(s);
     var regs = s.r.*;
-    const st: c.St = .{ .r = &regs, .h = s.h, .m = s.m };
-    try restoreX87(st, va, is_64);
-    try restoreXmm(st, va);
+    const a: GuestArea = .{ .s = s, .va = va };
+    try restoreX87(a, &regs, is_64);
+    try restoreXmm(a, &regs);
     regs.mxcsr = mxcsr;
     s.r.* = regs;
     return .next;
@@ -1466,13 +1571,13 @@ fn requestedState(s: c.St) u64 {
     return (((s.r.gpr[c.RDX] & 0xffff_ffff) << 32) | (s.r.gpr[c.RAX] & 0xffff_ffff)) & s.r.xcr0;
 }
 
-fn saveComponents(s: c.St, va: u64, is_64: bool, rfbm: u64, compact: bool) c.Error!void {
-    if ((rfbm & 1) != 0) try saveX87(s, va, is_64);
-    if ((rfbm & 2) != 0) try saveXmm(s, va);
-    if ((rfbm & (if (compact) @as(u64, 2) else 6)) != 0) try saveMxcsr(s, va);
+fn saveComponents(a: anytype, r: *const c.Regs, is_64: bool, rfbm: u64, compact: bool) @TypeOf(a).Err!void {
+    if ((rfbm & 1) != 0) try saveX87(a, r, is_64);
+    if ((rfbm & 2) != 0) try saveXmm(a, r);
+    if ((rfbm & (if (compact) @as(u64, 2) else 6)) != 0) try saveMxcsr(a, r);
     if ((rfbm & 4) != 0) {
-        const ny: usize = if (s.r.is_compat == 0) 16 else 8;
-        for (0..ny) |i| try c.writeMem128(s, va +% 576 +% i * 16, .{ s.r.ymm[i][2], s.r.ymm[i][3] });
+        const ny: usize = if (r.is_compat == 0) 16 else 8;
+        for (0..ny) |i| try a.wr128(576 + i * 16, .{ r.ymm[i][2], r.ymm[i][3] });
     }
 }
 
@@ -1492,7 +1597,7 @@ fn xsave(s: c.St, va: u64, is_opt: bool, is_64: bool) c.Error!void {
     const rfbm = requestedState(s);
     const old_bv = try c.readMem(s, u64, va +% 512);
     try xsaveCheck(s, va, rfbm);
-    try saveComponents(s, va, is_64, rfbm, false);
+    try saveComponents(GuestArea{ .s = s, .va = va }, s.r, is_64, rfbm, false);
     // Conservatively track every requested component as in use. Unrequested
     // XSTATE_BV bits and all other header bytes belong to the caller.
     try c.writeMem(s, u64, va +% 512, old_bv | rfbm);
@@ -1501,49 +1606,118 @@ fn xsave(s: c.St, va: u64, is_opt: bool, is_64: bool) c.Error!void {
 pub fn execXsavec(s: c.St, va: u64, is_64: bool) c.Error!void {
     const rfbm = requestedState(s);
     try xsaveCheck(s, va, rfbm);
-    try saveComponents(s, va, is_64, rfbm, true);
-    try c.writeMem(s, u64, va +% 512, rfbm);
-    try c.writeMem(s, u64, va +% 520, rfbm | (@as(u64, 1) << 63));
-    for (0..6) |i| try c.writeMem(s, u64, va +% 528 +% i * 8, 0);
+    try writeXsavec(GuestArea{ .s = s, .va = va }, s.r, is_64, rfbm);
 }
+
+fn writeXsavec(a: anytype, r: *const c.Regs, is_64: bool, rfbm: u64) @TypeOf(a).Err!void {
+    try saveComponents(a, r, is_64, rfbm, true);
+    try a.wr(u64, 512, rfbm);
+    try a.wr(u64, 520, rfbm | (@as(u64, 1) << 63));
+    for (0..6) |i| try a.wr(u64, 528 + i * 8, 0);
+}
+
+/// What XRSTOR does with the state components of its area.
+const XrstorPlan = struct {
+    rfbm: u64,
+    /// The components it loads; the other requested ones get their initial
+    /// values.
+    active: u64,
+    compact: bool,
+
+    /// From the area's header; null: #GP.
+    fn read(a: anytype, s: c.St, rfbm: u64) @TypeOf(a).Err!?XrstorPlan {
+        const bv = try a.rd(u64, 512);
+        const comp = try a.rd(u64, 520);
+        const compact = (comp >> 63) != 0;
+        if (compact) {
+            const format = comp & ~(@as(u64, 1) << 63);
+            if (!c.has(s, .xsavec) or (format & ~s.r.xcr0) != 0 or (bv & ~format) != 0) return null;
+            for (0..6) |i| if (try a.rd(u64, 528 + i * 8) != 0) return null;
+        } else {
+            if (comp != 0 or (bv & ~s.r.xcr0) != 0 or try a.rd(u64, 528) != 0) return null;
+        }
+        return .{ .rfbm = rfbm, .active = rfbm & bv, .compact = compact };
+    }
+
+    fn loadsMxcsr(p: XrstorPlan) bool {
+        return if (p.compact) (p.active & 2) != 0 else (p.rfbm & 6) != 0;
+    }
+
+    /// False, with `r` partly changed: reserved MXCSR bits (#GP).
+    fn load(p: XrstorPlan, a: anytype, r: *c.Regs, is_64: bool) @TypeOf(a).Err!bool {
+        if ((p.active & 1) != 0) try restoreX87(a, r, is_64) else if ((p.rfbm & 1) != 0) x87.initState(r);
+        if (p.loadsMxcsr()) {
+            const mxcsr = try a.rd(u32, 24);
+            if ((mxcsr & 0xffff_0000) != 0) return false;
+            r.mxcsr = mxcsr;
+        } else if (p.compact and (p.rfbm & 2) != 0) r.mxcsr = 0x1f80;
+        const ny: usize = if (r.is_compat == 0) 16 else 8;
+        if ((p.active & 2) != 0) {
+            try restoreXmm(a, r);
+        } else if ((p.rfbm & 2) != 0) {
+            for (0..ny) |i| {
+                r.ymm[i][0] = 0;
+                r.ymm[i][1] = 0;
+            }
+        }
+        if ((p.rfbm & 4) != 0) {
+            for (0..ny) |i| {
+                const hi = if ((p.active & 4) != 0) try a.rd128(576 + i * 16) else [2]u64{ 0, 0 };
+                r.ymm[i][2] = hi[0];
+                r.ymm[i][3] = hi[1];
+            }
+        }
+        return true;
+    }
+};
 
 fn xrstor(s: c.St, va: u64, is_64: bool) c.Error!c.Exit {
     const rfbm = requestedState(s);
-    const bv = try c.readMem(s, u64, va +% 512);
-    const comp = try c.readMem(s, u64, va +% 520);
-    const compact = (comp >> 63) != 0;
-    if (compact) {
-        const format = comp & ~(@as(u64, 1) << 63);
-        if (!c.has(s, .xsavec) or (format & ~s.r.xcr0) != 0 or (bv & ~format) != 0) return c.gpf(s);
-        for (0..6) |i| if (try c.readMem(s, u64, va +% 528 +% i * 8) != 0) return c.gpf(s);
-    } else {
-        if (comp != 0 or (bv & ~s.r.xcr0) != 0 or try c.readMem(s, u64, va +% 528) != 0) return c.gpf(s);
-    }
+    const a: GuestArea = .{ .s = s, .va = va };
+    const plan = try XrstorPlan.read(a, s, rfbm) orelse return c.gpf(s);
     var regs = s.r.*;
-    const st: c.St = .{ .r = &regs, .h = s.h, .m = s.m };
-    const active = rfbm & bv;
-    if ((active & 1) != 0) try restoreX87(st, va, is_64) else if ((rfbm & 1) != 0) x87.initState(&regs);
-    if ((!compact and (rfbm & 6) != 0) or (compact and (active & 2) != 0)) {
-        const mxcsr = try c.readMem(s, u32, va +% 24);
-        if ((mxcsr & 0xffff_0000) != 0) return c.gpf(s);
-        regs.mxcsr = mxcsr;
-    } else if (compact and (rfbm & 2) != 0) regs.mxcsr = 0x1f80;
-    const ny: usize = if (s.r.is_compat == 0) 16 else 8;
-    if ((active & 2) != 0) {
-        try restoreXmm(st, va);
-    } else if ((rfbm & 2) != 0) {
-        for (0..ny) |i| {
-            regs.ymm[i][0] = 0;
-            regs.ymm[i][1] = 0;
-        }
-    }
-    if ((rfbm & 4) != 0) {
-        for (0..ny) |i| {
-            const hi = if ((active & 4) != 0) try c.readMem128(s, va +% 576 +% i * 16) else [2]u64{ 0, 0 };
-            regs.ymm[i][2] = hi[0];
-            regs.ymm[i][3] = hi[1];
-        }
-    }
+    if (!try plan.load(a, &regs, is_64)) return c.gpf(s);
     s.r.* = regs;
     return .next;
+}
+
+/// The `size` bytes at 64-byte aligned `va` (at most two pages) through the
+/// data TLB (`writing`: the write TLB, which misses on a page that holds
+/// decoded code), or null: a non-canonical address, the end of the 32-bit
+/// address space or a miss.
+fn hostArea(s: c.St, va: u64, size: u64, writing: bool) ?HostArea {
+    const mva = c.checkAccessRange(s, va, size) catch return null;
+    const first = (if (writing) s.m.writeFast(mva, 64) else s.m.readFast(mva, 64)) orelse return null;
+    const split = 4096 - (mva & 0xfff);
+    if (split >= size) return .{ .first = first, .next = first, .split = split };
+    const mva2 = c.maskVa(s.r, mva +% split);
+    if (mva2 < mva) return null;
+    const second = (if (writing) s.m.writeFast(mva2, 64) else s.m.readFast(mva2, 64)) orelse return null;
+    return .{ .first = first, .next = second -% split, .split = split };
+}
+
+/// XSAVEC and XRSTOR from compiled code (jit/xstate.zig): meta bit 0
+/// XSAVEC, bit 1 REX.W; `va` the operand's linear address, its segment
+/// checked. EDX:EAX and the vector registers are in memory. Returns 1 for
+/// what the reference executor must run, with nothing changed: a TLB miss or
+/// any fault; else 0.
+pub fn jitXstate(regs_ptr: u64, cpu_ptr: u64, meta: u64, va_raw: u64) callconv(.c) u64 {
+    const cpu: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu_ptr)));
+    const s: c.St = .{ .r = @ptrFromInt(@as(usize, @intCast(regs_ptr))), .h = &cpu.priv.hart, .m = cpu };
+    const save = meta & 1 != 0;
+    const is_64 = meta & 2 != 0;
+    if (!(if (save) c.has(s, .xsavec) else c.has(s, .xsave))) return 1;
+    const va = c.maskVa(s.r, va_raw);
+    if ((va & 63) != 0) return 1;
+    const rfbm = requestedState(s);
+    const a = hostArea(s, va, if ((rfbm & 4) != 0) 832 else 576, save) orelse return 1;
+    if (save) {
+        writeXsavec(a, s.r, is_64, rfbm) catch unreachable;
+        return 0;
+    }
+    const plan = (XrstorPlan.read(a, s, rfbm) catch unreachable) orelse return 1;
+    if (plan.loadsMxcsr() and ((a.rd(u32, 24) catch unreachable) & 0xffff_0000) != 0) return 1;
+    const ok = plan.load(a, s.r, is_64) catch unreachable;
+    std.debug.assert(ok);
+    return 0;
 }

@@ -53,7 +53,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         cpu.dropX86Blocks(); // A64 blocks do not depend on it
         cpu.priv.x64.avx_disabled = avx_disabled;
     }
+    cpu.beginLowRun();
     const ev = tier.run(cpu, regs);
+    cpu.endLowRun();
     cpu.x64Leave(); // several CPUs: before the kernel acts on the event
     return ev;
 }
@@ -114,8 +116,8 @@ inline fn takeRepCharge(cpu: *Cpu) u64 {
     return charge;
 }
 
-pub fn cpuInit(cpu: *Cpu) void {
-    kwemu.cpuInit(cpu);
+pub fn cpuInit(cpu: *Cpu, size: usize) void {
+    kwemu.cpuInit(cpu, size);
     stateInit(cpu);
 }
 

@@ -29,8 +29,16 @@ const Form = struct {
     /// a GPR r/m operand (MOVD/MOVQ)
     gpr: bool = false,
     kind: ?K,
-    /// only the register form exists (the immediate shifts)
+    /// only the register form exists (the immediate shifts) or is an mmx op
     reg_only: bool = false,
+    /// only the memory form exists
+    mem_only: bool = false,
+    /// a GPR reg operand (PMOVMSKB, PEXTRW)
+    gpr_reg: bool = false,
+    /// 0F 38 or 0F 3A: the escape byte after 0F
+    map: u8 = 0,
+    /// a generic op that compiled code runs itself (mmx.genericForm)
+    compiled: bool = false,
 };
 
 const forms = [_]Form{
@@ -57,7 +65,82 @@ const forms = [_]Form{
     .{ .op = 0xf9, .kind = .psubw },
     .{ .op = 0x62, .kind = .punpckldq },
     .{ .op = 0x6a, .kind = .punpckhdq },
-    .{ .op = 0xe5, .kind = null }, // PMULHW: generic
+    .{ .op = 0x60, .kind = .punpcklbw },
+    .{ .op = 0x61, .kind = .punpcklwd },
+    .{ .op = 0x63, .kind = .packsswb },
+    .{ .op = 0x64, .kind = .pcmpgtb },
+    .{ .op = 0x65, .kind = .pcmpgtw },
+    .{ .op = 0x66, .kind = .pcmpgtd },
+    .{ .op = 0x67, .kind = .packuswb },
+    .{ .op = 0x68, .kind = .punpckhbw },
+    .{ .op = 0x69, .kind = .punpckhwd },
+    .{ .op = 0x6b, .kind = .packssdw },
+    .{ .op = 0x74, .kind = .pcmpeqb },
+    .{ .op = 0x75, .kind = .pcmpeqw },
+    .{ .op = 0x76, .kind = .pcmpeqd },
+    .{ .op = 0xd1, .kind = .psrlw },
+    .{ .op = 0xd2, .kind = .psrld },
+    .{ .op = 0xd5, .kind = .pmullw },
+    .{ .op = 0xd8, .kind = .psubusb },
+    .{ .op = 0xd9, .kind = .psubusw },
+    .{ .op = 0xda, .kind = .pminub },
+    .{ .op = 0xdc, .kind = .paddusb },
+    .{ .op = 0xdd, .kind = .paddusw },
+    .{ .op = 0xde, .kind = .pmaxub },
+    .{ .op = 0xe0, .kind = .pavgb },
+    .{ .op = 0xe1, .kind = .psraw },
+    .{ .op = 0xe2, .kind = .psrad },
+    .{ .op = 0xe3, .kind = .pavgw },
+    .{ .op = 0xe4, .kind = .pmulhuw },
+    .{ .op = 0xe5, .kind = .pmulhw },
+    .{ .op = 0xe8, .kind = .psubsb },
+    .{ .op = 0xe9, .kind = .psubsw },
+    .{ .op = 0xea, .kind = .pminsw },
+    .{ .op = 0xec, .kind = .paddsb },
+    .{ .op = 0xed, .kind = .paddsw },
+    .{ .op = 0xee, .kind = .pmaxsw },
+    .{ .op = 0xf1, .kind = .psllw },
+    .{ .op = 0xf2, .kind = .pslld },
+    .{ .op = 0xf5, .kind = .pmaddwd },
+    .{ .op = 0xf6, .kind = .psadbw },
+    .{ .op = 0x70, .imm = 0x1b, .kind = .pshufw, .reg_only = true },
+    .{ .op = 0x70, .imm = 0xe4, .kind = .pshufw, .reg_only = true },
+    .{ .op = 0x70, .imm = 0x00, .kind = .pshufw, .reg_only = true },
+    .{ .op = 0xd7, .kind = .pmovmskb, .reg_only = true, .gpr_reg = true },
+    .{ .op = 0xd7, .w = true, .kind = .pmovmskb, .reg_only = true, .gpr_reg = true },
+    .{ .op = 0xc5, .imm = 0, .kind = .pextrw, .reg_only = true, .gpr_reg = true },
+    .{ .op = 0xc5, .imm = 7, .kind = .pextrw, .reg_only = true, .gpr_reg = true },
+    .{ .op = 0xc4, .imm = 2, .gpr = true, .kind = .pinsrw, .reg_only = true },
+    .{ .op = 0xc4, .imm = 0xfd, .gpr = true, .kind = .pinsrw, .reg_only = true },
+    .{ .op = 0xe7, .kind = .movntq, .mem_only = true },
+    .{ .map = 0x38, .op = 0x00, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x01, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x02, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x03, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x04, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x05, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x06, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x07, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x08, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x09, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x0a, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x0b, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x1c, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x1d, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x1e, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 0, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 3, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 8, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 9, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 15, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 16, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 255, .kind = null, .compiled = true },
+    .{ .op = 0x70, .imm = 0x1b, .kind = null, .compiled = true, .mem_only = true },
+    .{ .op = 0x70, .imm = 0xc6, .kind = null, .compiled = true, .mem_only = true },
+    .{ .op = 0xc4, .imm = 1, .kind = null, .compiled = true, .mem_only = true },
+    .{ .op = 0xc4, .imm = 6, .kind = null, .compiled = true, .mem_only = true },
+    .{ .op = 0x2a, .kind = null }, // CVTPI2PS: generic
+    .{ .op = 0xf7, .kind = null, .reg_only = true }, // MASKMOVQ: generic
     .{ .op = 0x73, .reg = 6, .imm = 1, .kind = .psllq_i, .reg_only = true },
     .{ .op = 0x73, .reg = 6, .imm = 0, .kind = .psllq_i, .reg_only = true },
     .{ .op = 0x73, .reg = 6, .imm = 63, .kind = .psllq_i, .reg_only = true },
@@ -77,7 +160,12 @@ const forms = [_]Form{
     .{ .op = 0x71, .reg = 2, .imm = 1, .kind = .psrlw_i, .reg_only = true },
     .{ .op = 0x71, .reg = 2, .imm = 9, .kind = .psrlw_i, .reg_only = true },
     .{ .op = 0x71, .reg = 2, .imm = 0x80, .kind = .psrlw_i, .reg_only = true },
-    .{ .op = 0x72, .reg = 4, .imm = 3, .kind = null, .reg_only = true }, // PSRAD: generic
+    .{ .op = 0x72, .reg = 4, .imm = 3, .kind = .psrad_i, .reg_only = true },
+    .{ .op = 0x72, .reg = 4, .imm = 31, .kind = .psrad_i, .reg_only = true },
+    .{ .op = 0x72, .reg = 4, .imm = 32, .kind = .psrad_i, .reg_only = true },
+    .{ .op = 0x71, .reg = 4, .imm = 0, .kind = .psraw_i, .reg_only = true },
+    .{ .op = 0x71, .reg = 4, .imm = 9, .kind = .psraw_i, .reg_only = true },
+    .{ .op = 0x71, .reg = 4, .imm = 0xff, .kind = .psraw_i, .reg_only = true },
 };
 
 /// Encode `f` with r/m `rm` (null: [rbx+8]); r/m GPRs 8-15 take REX.B.
@@ -93,8 +181,13 @@ fn encode(buf: []u8, f: Form, rm: ?u4, compat: bool) usize {
         n += 1;
     }
     buf[n] = 0x0f;
-    buf[n + 1] = f.op;
-    n += 2;
+    n += 1;
+    if (f.map != 0) {
+        buf[n] = f.map;
+        n += 1;
+    }
+    buf[n] = f.op;
+    n += 1;
     if (rm) |r| {
         buf[n] = 0xc0 | (@as(u8, f.reg) << 3) | @as(u8, r & 7);
         n += 1;
@@ -129,23 +222,27 @@ fn decodeBytes(bytes: []const u8, compat: bool) ?xops.Op {
     return xops.decode(insn, 0x10000, 0, 0, std.math.maxInt(u64)).op;
 }
 
-test "x64 jit mmx: MMX forms decode to mmx ops (JIT builds), others stay generic" {
+test "x64 jit mmx: MMX forms decode to mmx ops, others stay generic" {
     for ([_]bool{ false, true }) |compat| for (forms) |f| for ([_]?u4{ null, 1, 9 }) |rm| {
         if (compat and rm != null and rm.? >= 8) continue;
         if (compat and f.w) continue;
         if (f.reg_only and rm == null) continue;
+        if (f.mem_only and rm != null) continue;
         var buf: [16]u8 = undefined;
         const n = encode(&buf, f, rm, compat);
         const o = decodeBytes(buf[0..n], compat) orelse return error.TestUnexpectedResult;
-        const want: ?K = if (jc.enabled) f.kind else null;
+        const want: ?K = f.kind;
         if (want) |k| {
             if (o.h != .mmx or xops.mmxKind(o) != k or xops.mmxIsMem(o) != (rm == null)) {
                 std.debug.print("{x} compat={}: {s}\n", .{ buf[0..n], compat, @tagName(o.h) });
                 return error.TestUnexpectedResult;
             }
-        } else try t.expect(o.h != .mmx);
+        } else {
+            try t.expect(o.h != .mmx);
+            try t.expectEqual(f.compiled, @import("mmx.zig").genericForm(o) != null);
+        }
     };
-    if (jc.enabled) try t.expectEqual(xops.H.mmx, decodeBytes(&.{ 0x0f, 0x77 }, false).?.h);
+    try t.expectEqual(xops.H.mmx, decodeBytes(&.{ 0x0f, 0x77 }, false).?.h);
     // prefixed (SSE) forms, LOCK, 16-bit addressing and memory immediate
     // shifts are no mmx ops
     const not_mmx = [_][]const u8{
@@ -154,6 +251,10 @@ test "x64 jit mmx: MMX forms decode to mmx ops (JIT builds), others stay generic
         &.{ 0xf0, 0x0f, 0xd4, 0x07 }, // lock paddq
         &.{ 0x0f, 0x73, 0x37, 0x04 }, // psllq [rdi], 4 (no such form)
         &.{ 0xc5, 0xf9, 0xd4, 0xc1 }, // vpaddq
+        &.{ 0x0f, 0x38, 0x00, 0xc1 }, // pshufb mm0, mm1 (SSSE3: generic)
+        &.{ 0x0f, 0x70, 0x07, 0x1b }, // pshufw mm0, [rdi], 0x1b (generic)
+        &.{ 0x0f, 0xc4, 0x07, 0x01 }, // pinsrw mm0, [rdi], 1 (generic)
+        &.{ 0x0f, 0xe7, 0xc1 }, // movntq mm1, mm0 (no such form)
     };
     for (not_mmx) |b| if (decodeBytes(b, false)) |o| try t.expect(o.h != .mmx);
     if (decodeBytes(&.{ 0x67, 0x0f, 0xd4, 0x07 }, true)) |o| try t.expect(o.h != .mmx); // 16-bit address
@@ -274,7 +375,7 @@ const mixes = [_]struct { pre: []const u8, post: []const u8 }{
     .{ .pre = &.{}, .post = &.{} },
     .{ .pre = &.{ 0xd9, 0xe8 }, .post = &.{} }, // fld1; op
     .{ .pre = &.{}, .post = &.{ 0x0f, 0x77, 0xd9, 0xe8, 0xd9, 0xc9 } }, // op; emms; fld1; fxch st1
-    .{ .pre = &.{ 0xde, 0xc1 }, .post = &.{ 0x0f, 0xe5, 0xca } }, // faddp; op; pmulhw mm1, mm2 (generic)
+    .{ .pre = &.{ 0xde, 0xc1 }, .post = &.{ 0x0f, 0x2a, 0xca } }, // faddp; op; cvtpi2ps xmm1, mm2 (generic)
     .{ .pre = &.{ 0x0f, 0x77 }, .post = &.{ 0xdd, 0xd8 } }, // emms; op; fstp st0
 };
 
@@ -305,6 +406,7 @@ test "x64 jit mmx: register forms match the reference with x87 state and interle
         if (compat and (rm >= 8 or f.w)) continue;
         // RBX, RSI, RDI and RCX belong to the loop
         if (f.gpr and (rm == 3 or rm == 1)) continue;
+        if (f.mem_only or (f.kind == null and !f.compiled)) continue;
         var g = f;
         if (!f.reg_only) g.reg = reg else if (reg != 2) continue;
         var code: [48]u8 = undefined;
@@ -332,7 +434,7 @@ test "x64 jit mmx: memory forms match the reference at every alignment, page spl
     };
     var seed: u64 = 0x33_0002;
     for ([_]bool{ false, true }) |compat| for (scs, 0..) |sc, si| for (forms, 0..) |f, fi| for (0..mixes.len) |mix| {
-        if (f.reg_only or (compat and f.w)) continue;
+        if (f.reg_only or (compat and f.w) or (f.kind == null and !f.compiled)) continue;
         if (mix == 2 or mix == 4) continue;
         var code: [48]u8 = undefined;
         const n = loopCode(&code, f, null, compat, mix);

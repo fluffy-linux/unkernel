@@ -17,7 +17,7 @@ Return false for any other arch, so that the filters run.
 diff --git a/kernel/seccomp.c b/kernel/seccomp.c
 --- a/kernel/seccomp.c
 +++ b/kernel/seccomp.c
-@@ -371,7 +371,13 @@ static inline bool seccomp_cache_check_allow(const struct seccomp_filter *sfilte
+@@ -373,7 +373,13 @@ static inline bool seccomp_cache_check_allow(const struct seccomp_filter *sfilte
  	const struct action_cache *cache = &sfilter->cache;
  
  #ifndef SECCOMP_ARCH_COMPAT

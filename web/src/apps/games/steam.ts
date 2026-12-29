@@ -11,11 +11,12 @@
 // SHA-256, makes the ~/.steam links the client asks for, and starts the
 // client again when it exits with 42 (it updated itself) or gives up on its
 // first update. The client downloads the rest of itself on the first start
-// (about 660 MB, into ~/.local/share/Steam). Its games are x86: Steam starts
+// (about 660 MB, into ~/.local/share/Steam). Its games are x86, which the
+// kernel runs itself (kwemu's x86 front end, .agents/x64.md). Steam starts
 // them through its FEX tool, which has no x86 root file system here, so
-// steam.sh puts a script in place of that tool's FEX that leaves them to
-// box64 (FEX_SHIM, below), and adds a compatibility tool that does the same
-// (BOX64_TOOL).
+// steam.sh puts a script in place of that tool's FEX that runs the game's
+// command as it is (FEX_SHIM, below), and adds a compatibility tool that
+// does the same (NATIVE_TOOL).
 import type { TerminalApp } from "../types.ts";
 import { XWL_DOWNLOAD, XWL_PACKAGES, XWL_PREP, XWL_SH } from "../xwl.ts";
 
@@ -34,13 +35,16 @@ It is slow: the UI is a Chromium on an emulated CPU.
   ./xwl.sh ./steam.sh            start it (arguments go to the client)
   rm -rf ~/.local/share/Steam    start over from the download
 
-Games are x86. Steam starts them through its FEX tool, which fails here (no
-x86 root file system), so steam.sh replaces that tool's FEX with a script
-that runs the game as it is, on box64 (untried; 32-bit games are box64's
-weak side). The tool comes with the first game you start: that start fails,
+Games are x86, which the kernel here runs itself. Steam starts them through
+its FEX tool, which fails here (no x86 root file system), so steam.sh
+replaces that tool's FEX with a script that runs the game as it is
+(untried). The tool comes with the first game you start: that start fails,
 and the replacement is made the next time Steam is started here. The
-commands it ran are in /tmp/kw-fex-shim.log. Steam also lists "box64
-(binfmt)" under a game's Properties, Compatibility, if it takes custom tools.
+commands it ran are in /tmp/kw-fex-shim.log. Steam also lists "x86, as is"
+under a game's Properties, Compatibility, if it takes custom tools.
+A game's x86 libraries come from Debian's packages of its architecture
+(sudo apt-get install NAME:amd64, NAME:i386 for 32-bit games); the base
+ones (libc6, libgcc-s1, libstdc++6) are installed by its first start.
 
 For feedback, what to look at and send:
   steam.log                                 the client's output of the last run
@@ -87,18 +91,21 @@ ln -sfn "$R/ubuntu12_32" "$HOME/.steam/bin32"
 ln -sfn "$R/ubuntu12_64" "$HOME/.steam/bin64"
 ln -sfn "$R/linux32" "$HOME/.steam/sdk32"
 ln -sfn "$R/linux64" "$HOME/.steam/sdk64"
-# The box64 compatibility tool (README), where the client looks for such tools.
-mkdir -p "$R/compatibilitytools.d/box64"
-cp -p "$here"/box64/* "$R/compatibilitytools.d/box64/"
-# Games on box64: Steam's FEX tool (it comes with the first game) starts
-# usr/bin/FEX COMMAND...; put ./fex-shim there, which runs the command itself.
+# The compatibility tool that runs a game as it is (README), where the
+# client looks for such tools; the one an earlier steam.sh put there goes.
+rm -rf "$R/compatibilitytools.d/box64"
+mkdir -p "$R/compatibilitytools.d/kw-native"
+cp -p "$here"/kw-native/* "$R/compatibilitytools.d/kw-native/"
+# Games run as they are: Steam's FEX tool (it comes with the first game)
+# starts usr/bin/FEX COMMAND...; put ./fex-shim there, which runs the command
+# itself.
 # Done again after Steam updated the tool.
 fex=$R/steamapps/common/FEX-Emu/usr/bin/FEX
 if [ -f "$fex" ] && [ "$(head -c 4 "$fex" | tail -c 3)" = ELF ]; then
 	mv "$fex" "$fex.real"
 	cp "$here/fex-shim" "$fex"
 	chmod 755 "$fex"
-	echo "Steam's FEX now hands games to box64 ($fex; the original is FEX.real)"
+	echo "Steam's FEX now runs games as they are ($fex; the original is FEX.real)"
 fi
 # The client cannot read a CPU frequency here and says so on every start.
 export CPU_MHZ=\${CPU_MHZ:-2000}
@@ -131,17 +138,17 @@ exit "$st"
 `;
 
 // A Steam Play compatibility tool (compatibilitytools.d) that runs a game's
-// command as it is, so that binfmt_misc hands its x86 binary to box64
-// (.agents/x64.md) instead of the FEX tool Steam installs, which wants the
-// Steam Frame's x86 root file system (/usr/share/guestos/fex-mesa).
-const BOX64_TOOL = `"compatibilitytools"
+// command as it is, so that the kernel runs its x86 binary (.agents/x64.md)
+// instead of the FEX tool Steam installs, which wants the Steam Frame's x86
+// root file system (/usr/share/guestos/fex-mesa).
+const NATIVE_TOOL = `"compatibilitytools"
 {
 	"compat_tools"
 	{
-		"kw-box64"
+		"kw-native"
 		{
 			"install_path" "."
-			"display_name" "box64 (binfmt)"
+			"display_name" "x86, as is"
 			"from_oslist" "linux"
 			"to_oslist" "linux"
 		}
@@ -149,16 +156,16 @@ const BOX64_TOOL = `"compatibilitytools"
 }
 `;
 
-const BOX64_MANIFEST = `"manifest"
+const NATIVE_MANIFEST = `"manifest"
 {
 	"version" "2"
 	"commandline" "/run %verb%"
 }
 `;
 
-const BOX64_RUN = `#!/bin/sh
+const NATIVE_RUN = `#!/bin/sh
 # run VERB COMMAND...: Steam's verb (run, waitforexitandrun), then the game's
-# command, which runs as it is: the kernel starts box64 for an x86 binary.
+# command, which runs as it is: the kernel runs an x86 binary itself.
 shift
 exec "$@"
 `;
@@ -169,7 +176,7 @@ exec "$@"
 // game has, and its FEX has no x86 root file system here.
 const FEX_SHIM = `#!/bin/sh
 # FEX COMMAND...: in place of Steam's FEX (FEX.real, beside this), run the
-# command as it is: the kernel starts box64 for an x86 binary (binfmt_misc).
+# command as it is: the kernel runs an x86 binary itself.
 echo "$(date +%T) $*" >>/tmp/kw-fex-shim.log
 exec "$@"
 `;
@@ -211,9 +218,9 @@ export default {
 		"steam.sh": { content: STEAM_SH, mode: 0o755 },
 		"bin/taskset": { content: TASKSET, mode: 0o755 },
 		"fex-shim": { content: FEX_SHIM, mode: 0o755 },
-		"box64/compatibilitytool.vdf": BOX64_TOOL,
-		"box64/toolmanifest.vdf": BOX64_MANIFEST,
-		"box64/run": { content: BOX64_RUN, mode: 0o755 },
+		"kw-native/compatibilitytool.vdf": NATIVE_TOOL,
+		"kw-native/toolmanifest.vdf": NATIVE_MANIFEST,
+		"kw-native/run": { content: NATIVE_RUN, mode: 0o755 },
 	},
 	commands: [
 		"cat README",

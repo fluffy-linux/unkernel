@@ -607,11 +607,9 @@ export function start(): void {
 	};
 
 	// --- terminal -------------------------------------------------------------
-	// wterm renders #term, which is also the scroll container, so scrolling
-	// (touch momentum, the scrollbar) is the browser's own. Live output is
-	// painted on a WebGL2 canvas (TERM_OPTIONS); the DOM text stays for
-	// selection, search and screen readers, and catches up when output goes
-	// quiet. It sizes the grid to the element (autoResize, also when the font
+	// wterm renders the rows as DOM text in #term, which is also the scroll
+	// container, so scrolling (touch momentum, the scrollbar) is the browser's
+	// own. It sizes the grid to the element (autoResize, also when the font
 	// size changes) and onResize passes the size on to the guest tty.
 	const termEl = document.getElementById("term")!;
 	// wterm takes the row height from --term-row-height (it does not follow the font):

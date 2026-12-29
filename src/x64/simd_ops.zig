@@ -591,7 +591,84 @@ pub fn sha256Msg2(dst: [2]u64, src: [2]u64) [2]u64 {
     };
 }
 
-pub fn pcmpStr(r: *c.Regs, dst: [2]u64, src: [2]u64, imm: u8, explicit_len: bool, ret_mask: bool, insn: d.Insn) void {
+// 8-, 16- and 32-bit lanes of a vector as four qwords.
+inline fn lane32(v: [4]u64, i: usize) u32 {
+    return @truncate(v[i >> 1] >> @intCast((i & 1) * 32));
+}
+
+inline fn setLane32(v: *[4]u64, i: usize, val: u32) void {
+    const sh: u6 = @intCast((i & 1) * 32);
+    v[i >> 1] = (v[i >> 1] & ~(@as(u64, 0xffff_ffff) << sh)) | (@as(u64, val) << sh);
+}
+
+inline fn lane16(v: [4]u64, i: usize) u16 {
+    return @truncate(v[i >> 2] >> @intCast((i & 3) * 16));
+}
+
+inline fn setLane16(v: *[4]u64, i: usize, val: u16) void {
+    const sh: u6 = @intCast((i & 3) * 16);
+    v[i >> 2] = (v[i >> 2] & ~(@as(u64, 0xffff) << sh)) | (@as(u64, val) << sh);
+}
+
+inline fn lane8(v: [4]u64, i: usize) u8 {
+    return @truncate(v[i >> 3] >> @intCast((i & 7) * 8));
+}
+
+/// DPPS of 128-bit lane `lane` of a and b into `out`.
+pub fn dpps(r: *c.Regs, a: [4]u64, b: [4]u64, imm: u8, lane: usize, out: *[4]u64) void {
+    var prod: [4]u32 = @splat(0);
+    for (0..4) |i| {
+        if ((imm & (@as(u8, 0x10) << @intCast(i))) != 0) prod[i] = f32Op(r, lane32(a, lane * 4 + i), lane32(b, lane * 4 + i), .mul);
+    }
+    const sum = f32Op(r, f32Op(r, prod[0], prod[1], .add), f32Op(r, prod[2], prod[3], .add), .add);
+    for (0..4) |i| setLane32(out, lane * 4 + i, if ((imm & (@as(u8, 1) << @intCast(i))) != 0) sum else 0);
+}
+
+/// DPPD into the low 128 bits of `out`.
+pub fn dppd(r: *c.Regs, a: [4]u64, b: [4]u64, imm: u8, out: *[4]u64) void {
+    const p0 = if ((imm & 0x10) != 0) f64Op(r, a[0], b[0], .mul) else @as(u64, 0);
+    const p1 = if ((imm & 0x20) != 0) f64Op(r, a[1], b[1], .mul) else @as(u64, 0);
+    const sum = f64Op(r, p0, p1, .add);
+    out[0] = if ((imm & 1) != 0) sum else 0;
+    out[1] = if ((imm & 2) != 0) sum else 0;
+}
+
+/// MPSADBW of the first `nlanes` 128-bit lanes.
+pub fn mpsadbw(a: [4]u64, b: [4]u64, imm: u8, nlanes: usize) [4]u64 {
+    var out: [4]u64 = @splat(0);
+    for (0..nlanes) |lane| {
+        const ctrl = imm >> @as(u3, @intCast(lane * 3));
+        const ao = lane * 16 + ((ctrl >> 2) & 1) * 4;
+        const bo = lane * 16 + (ctrl & 3) * 4;
+        for (0..8) |i| {
+            var sum: u16 = 0;
+            for (0..4) |j| {
+                const x = lane8(a, ao + i + j);
+                const y = lane8(b, bo + j);
+                sum += @max(x, y) - @min(x, y);
+            }
+            setLane16(&out, lane * 8 + i, sum);
+        }
+    }
+    return out;
+}
+
+/// PHMINPOSUW.
+pub fn phminpos(b: [4]u64) [4]u64 {
+    var min: u16 = 0xffff;
+    var pos: u64 = 0;
+    for (0..8) |i| {
+        const val = lane16(b, i);
+        if (val < min) {
+            min = val;
+            pos = i;
+        }
+    }
+    return .{ @as(u64, min) | (pos << 16), 0, 0, 0 };
+}
+
+/// `w`: REX.W/VEX.W (64-bit lengths and index; never in i386).
+pub fn pcmpStr(r: *c.Regs, dst: [2]u64, src: [2]u64, imm: u8, explicit_len: bool, ret_mask: bool, w: bool) void {
     const is_16 = (imm & 1) != 0;
     const is_signed = (imm & 2) != 0;
     const agg = (imm >> 2) & 3;
@@ -616,8 +693,8 @@ pub fn pcmpStr(r: *c.Regs, dst: [2]u64, src: [2]u64, imm: u8, explicit_len: bool
     var len_a: usize = n_lanes;
     var len_b: usize = n_lanes;
     if (explicit_len) {
-        const ra: i64 = if (insn.rexW()) @bitCast(r.gpr[c.RAX]) else @as(i32, @bitCast(@as(u32, @truncate(r.gpr[c.RAX]))));
-        const rd: i64 = if (insn.rexW()) @bitCast(r.gpr[c.RDX]) else @as(i32, @bitCast(@as(u32, @truncate(r.gpr[c.RDX]))));
+        const ra: i64 = if (w) @bitCast(r.gpr[c.RAX]) else @as(i32, @bitCast(@as(u32, @truncate(r.gpr[c.RAX]))));
+        const rd: i64 = if (w) @bitCast(r.gpr[c.RDX]) else @as(i32, @bitCast(@as(u32, @truncate(r.gpr[c.RDX]))));
         const abs_a: u64 = if (ra < 0) 0 -% @as(u64, @bitCast(ra)) else @bitCast(ra);
         const abs_b: u64 = if (rd < 0) 0 -% @as(u64, @bitCast(rd)) else @bitCast(rd);
         len_a = @min(n_lanes, abs_a);
@@ -730,7 +807,7 @@ pub fn pcmpStr(r: *c.Regs, dst: [2]u64, src: [2]u64, imm: u8, explicit_len: bool
         }
     } else {
         const idx: u64 = if (int_res2 == 0) n_lanes else if (out_sel) (15 - @as(u64, @clz(int_res2))) else @as(u64, @ctz(int_res2));
-        c.setGpr(r, c.RCX, if (insn.rexW()) 64 else 32, true, idx);
+        c.setGpr(r, c.RCX, if (w) 64 else 32, true, idx);
     }
 
     var f = r.rflags & ~(c.CF | c.ZF | c.SF | c.OF | c.AF | c.PF);
@@ -739,4 +816,20 @@ pub fn pcmpStr(r: *c.Regs, dst: [2]u64, src: [2]u64, imm: u8, explicit_len: bool
     if (len_a < n_lanes) f |= c.SF;
     if ((int_res2 & 1) != 0) f |= c.OF;
     r.rflags = f;
+}
+
+/// RCPPS/RSQRTPS on one lane (`rcp`: RCP): the exactly rounded reciprocal
+/// (square root), with denormal inputs as signed zero and tiny results
+/// flushed, independently of DAZ/FTZ. They never update the MXCSR flags.
+pub fn approx(v: u32, rcp: bool) u32 {
+    const sign = v & 0x8000_0000;
+    const mag = v & 0x7fff_ffff;
+    if (mag > 0x7f80_0000) return v | 0x0040_0000;
+    if (mag < 0x0080_0000) return sign | 0x7f80_0000;
+    if (!rcp and sign != 0) return 0xffc0_0000;
+    if (mag == 0x7f80_0000) return sign;
+    const fv: f32 = @bitCast(v);
+    const res: f32 = if (rcp) 1.0 / fv else 1.0 / @sqrt(fv);
+    const bits: u32 = @bitCast(res);
+    return if ((bits & 0x7fff_ffff) < 0x0080_0000) sign else bits;
 }

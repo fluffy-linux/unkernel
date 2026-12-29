@@ -66,6 +66,10 @@ const caseFlags = {
   "rng-audit": ["rdrand", "rdseed"],
 };
 
+// Guests that leave out, given the argument "amd", what an AMD CPU does
+// otherwise than Intel's, which kwemu follows.
+const amdGuests = new Set(["edgetest", "control-audit", "x87-fp-audit"]);
+
 /** Why this host cannot be the reference at all, or null. */
 function hostUnsupported() {
   if (process.platform !== "linux" || process.arch !== "x64")
@@ -79,6 +83,14 @@ function hostFlags() {
     return line ? new Set(line.slice(line.indexOf(":") + 1).trim().split(/\s+/)) : null;
   } catch {
     return null;
+  }
+}
+
+function hostIsAmd() {
+  try {
+    return /^vendor_id\s*:\s*(AuthenticAMD|HygonGenuine)$/m.test(readFileSync("/proc/cpuinfo", "utf8"));
+  } catch {
+    return false;
   }
 }
 
@@ -138,6 +150,7 @@ if (!isMainThread) {
       case "wasm64+jit/thr": return runWasm(elf, args, jitModule, createJitHost({ strict: true }), false);
       case "wasm32+jit": return runWasm(elf, args, jit32Module, createJitHost({ eager: true, mem32: true, strict: true }), true);
       case "wasm64+jit/nosimd": return runWasm(elf, args, jitModule, createJitHost({ eager: true, strict: true, simd: false }), true);
+      case "wasm64+jit/notable": return runWasm(elf, args, jitModule, createJitHost({ eager: true, strict: true, table: false }), true);
       case "lockstep": return runLockstep(prefix, elf, args);
       default: throw new Error(`unknown mode: ${modeName}`);
     }
@@ -178,10 +191,14 @@ if (!isMainThread) {
     { dir: "x64", guest: "x87-audit", args: [], status: 0 },
     { dir: "x64", guest: "x87-fp-audit", args: [], status: 0 },
     { dir: "x64", guest: "fpscalar", args: ["60"], status: 0 },
+    { dir: "x64", guest: "intmem", args: ["40"], status: 0 },
+    { dir: "x64", guest: "xstate-audit", args: [], status: 0 },
+    { dir: "x64", guest: "string-audit", args: [], status: 0 },
     { dir: "i386", guest: "hello32", args: ["a", "b c"], status: 7 },
     { dir: "i386", guest: "ia32test", args: [], status: 0 },
     { dir: "i386", guest: "isa-audit", args: [], status: 0 },
     { dir: "i386", guest: "integer-audit", args: [], status: 0 },
+    { dir: "i386", guest: "string-audit", args: [], status: 0 },
     { dir: "i386", guest: "fp-audit", args: [], status: 0 },
     { dir: "i386", guest: "fpscalar", args: ["60"], status: 0 },
     { dir: "i386", guest: "ed25519test", args: [], status: 0 },
@@ -190,6 +207,7 @@ if (!isMainThread) {
     { dir: "i386", guest: "control-audit", args: [], status: 0 },
     { dir: "i386", guest: "x87-audit", args: [], status: 0 },
     { dir: "i386", guest: "x87-fp-audit", args: [], status: 0 },
+    { dir: "i386", guest: "xstate-audit", args: [], status: 0 },
   ].filter((c) => !process.env.KWEMU_X64_TEST_FILTER || c.guest.includes(process.env.KWEMU_X64_TEST_FILTER));
   if (!cases.length) throw new Error("KWEMU_X64_TEST_FILTER selected no guests");
 
@@ -197,7 +215,9 @@ if (!isMainThread) {
   // Skip what this host cannot run as the reference.
   const unsupported = hostUnsupported();
   const flags = unsupported ? null : hostFlags();
+  const amd = hostIsAmd();
   for (const c of cases) {
+    if (amd && amdGuests.has(c.guest)) c.args = ["amd"];
     if (unsupported) c.skip = unsupported;
     else if (flags) {
       const missing = [...v3Flags, ...(caseFlags[c.guest] ?? [])].filter((f) => !flags.has(f));
@@ -253,7 +273,7 @@ if (!isMainThread) {
     return (m ? `${(Number(m[1]) / 1e6).toFixed(2)}M insns, ${m[2]} MIPS` : "") + (r.jit ? `; jit: ${r.jit}` : "");
   }
 
-  const modeNames = ["native", "wasm64", "wasm64+jit", "wasm64+jit/thr", "wasm64+jit/nosimd", "lockstep"];
+  const modeNames = ["native", "wasm64", "wasm64+jit", "wasm64+jit/thr", "wasm64+jit/nosimd", "wasm64+jit/notable", "lockstep"];
   if (jit32Module) modeNames.splice(4, 0, "wasm32+jit");
   else skipped += cases.length;
   for (const c of cases) {

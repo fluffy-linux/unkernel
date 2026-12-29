@@ -15,7 +15,7 @@ defines it, picks the list for another ABI without CONFIG_COMPAT
 diff --git a/kernel/seccomp.c b/kernel/seccomp.c
 --- a/kernel/seccomp.c
 +++ b/kernel/seccomp.c
-@@ -1070,6 +1070,10 @@ static void __secure_computing_strict(int this_syscall)
+@@ -1074,6 +1074,10 @@ static void __secure_computing_strict(int this_syscall)
  #ifdef CONFIG_COMPAT
  	if (in_compat_syscall())
  		allowed_syscalls = get_compat_mode1_syscalls();

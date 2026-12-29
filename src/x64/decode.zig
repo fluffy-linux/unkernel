@@ -364,6 +364,9 @@ pub fn decode(reader: anytype, is_compat: bool) DecodeError!Insn {
             insn.imm2 = try readN(reader, &insn, u16);
         },
     }
+    // VBLENDVPS, VBLENDVPD and VPBLENDVB name a register in imm[7:4]; its top
+    // bit is ignored outside long mode.
+    if (insn.is_compat and insn.is_vex and insn.map == .of3a and insn.op >= 0x4a and insn.op <= 0x4c) insn.imm &= 0x7f;
     return insn;
 }
 

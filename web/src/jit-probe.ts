@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// /jit-probe.html: chaining between kwemu's compiled modules (tail calls,
-// js/core/jit.ts jitTail()) off against on in this browser. One boot per
+// /jit-probe.html: chaining between kwemu's compiled modules (tail calls or
+// the v1 loop) off against on in this browser. One boot per
 // page load, so a boot never shares the engine's heap or compiled code
 // with the one before it: the plan and the results so far are in
 // localStorage, and the page loads itself again for the next boot. The
@@ -18,11 +18,13 @@
 //   ?size=N          the rows' size (default 1)
 //   ?mem=MiB         guest memory (default 512)
 //   ?rows=a,b        rows (default all: k1..k6, ps, sh)
+//   ?tail=1          "on" uses tail calls also where this browser's default avoids
+//                    them (they can crash the tab: iPadOS 27.2.1)
 //   ?label=NAME      a name for the report
 //   ?post=URL        also POST the JSON report there when done
 import workPl from "../../test/guest/work/work.pl?raw";
 import { DEFAULT_DISTRO, DISTROS_OFFERED } from "./config.ts";
-import { MemoryFs, createKernel, jitFma, jitSimd, jitTail, kernelUrl, loadKernelModule, type KernelHandle } from "./sdk.ts";
+import { MemoryFs, createKernel, jitFma, jitSimd, jitTransfer, kernelUrl, loadKernelModule, type KernelHandle } from "./sdk.ts";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const q = new URLSearchParams(location.search);
@@ -30,12 +32,21 @@ const KEY = "kw-jit-probe";
 const ALL_ROWS = ["k1", "k2", "k3", "k4", "k5", "k6", "ps", "sh"];
 const ROW_NAME: Record<string, string> = { k1: "perl 1 sieve", k2: "perl 2 hashes", k3: "perl 3 sort", k4: "perl 4 regex", k5: "perl 5 calls", k6: "perl 6 float", ps: "perl start-up", sh: "shell procs" };
 type Variant = "off" | "on";
+type Transfer = ReturnType<typeof jitTransfer>;
 
 interface Run { row: string; ms: number; hostMs: number; rc: number; compiled: number; bytes: number; compileMs: number }
-interface Boot { variant: Variant; round: number; bootMs: number; tail: boolean; runs: Run[]; jit: Record<string, number>; hidden: boolean }
-interface Env { ua: string; label: string; origin: string; secure: boolean; isolated: boolean; threads: number; tailDefault: boolean; simd: boolean; fma: boolean; jspi: boolean }
+interface Boot {
+	variant: Variant; round: number; bootMs: number; runs: Run[]; jit: Record<string, number>; hidden: boolean;
+	transfer?: Transfer;
+	tail?: boolean; // Older reports only recorded whether tail calls were requested.
+}
+interface Env {
+	ua: string; label: string; origin: string; secure: boolean; isolated: boolean; threads: number;
+	transferDefault: Transfer; simd: boolean; fma: boolean; jspi: boolean;
+}
 interface State {
 	started: string; rounds: number; runs: number; size: number; mem: number; rows: string[]; post: string;
+	tail?: boolean; // ?tail=1: "on" forces tail calls.
 	steps: { variant: Variant; round: number }[]; next: number; tries: number; boots: Boot[]; env: Env; done: boolean; error?: string;
 }
 
@@ -43,13 +54,13 @@ const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) || lo
 const env: Env = {
 	ua: navigator.userAgent, label: q.get("label") ?? "", origin: location.protocol === "https:" ? "https" : local ? "http, localhost" : "plain http, not localhost",
 	secure: isSecureContext, isolated: crossOriginIsolated, threads: navigator.hardwareConcurrency || 1,
-	tailDefault: jitTail(), simd: jitSimd(), fma: jitFma(),
+	transferDefault: jitTransfer(), simd: jitSimd(), fma: jitFma(),
 	jspi: typeof (WebAssembly as { Suspending?: unknown }).Suspending === "function",
 };
 $("env").textContent = [
 	env.ua,
 	`origin: ${env.origin}, secure context: ${env.secure}, cross-origin isolated: ${env.isolated}, threads: ${env.threads}`,
-	`this browser's defaults: chaining ${env.tailDefault ? "on" : "off"}, SIMD ${env.simd}, fused multiply-add ${env.fma}, JSPI ${env.jspi}`,
+	`this browser's defaults: chaining ${env.transferDefault}, SIMD ${env.simd}, fused multiply-add ${env.fma}, JSPI ${env.jspi}`,
 ].join("\n");
 if (!env.secure) $("warn").textContent = "Not a secure context: Safari runs such a page without its JIT, so the numbers would say nothing. Open the page over https.";
 
@@ -61,7 +72,20 @@ function log(m: string) {
 }
 const status = (m: string) => { $("status").textContent = m; };
 
-const load = (): State | null => { try { return JSON.parse(localStorage.getItem(KEY) ?? "null") as State | null; } catch { return null; } };
+function load(): State | null {
+	try {
+		const s = JSON.parse(localStorage.getItem(KEY) ?? "null") as State | null;
+		if (s && !s.env.transferDefault) {
+			// Reports saved before transferDefault used separate flags.
+			const old = s.env as Env & { tailDefault: boolean; loopDefault?: boolean };
+			s.env.transferDefault = old.loopDefault ? "loop" : old.tailDefault ? "tail" : "off";
+		}
+		return s;
+	} catch {
+		return null;
+	}
+}
+
 const save = (s: State) => localStorage.setItem(KEY, JSON.stringify(s));
 
 for (const k of ["rounds", "runs", "size", "mem"]) if (q.has(k)) $<HTMLInputElement>(k).value = q.get(k)!;
@@ -85,7 +109,7 @@ function reportText(s: State): string {
 	const L = [
 		`unkernel JIT probe${s.env.label ? ` (${s.env.label})` : ""}, ${s.started}`,
 		s.env.ua,
-		`origin ${s.env.origin}, isolated ${s.env.isolated}, threads ${s.env.threads}, default chaining ${s.env.tailDefault ? "on" : "off"}, fma ${s.env.fma}, simd ${s.env.simd}`,
+		`origin ${s.env.origin}, isolated ${s.env.isolated}, threads ${s.env.threads}, default chaining ${s.env.transferDefault}, fma ${s.env.fma}, simd ${s.env.simd}`,
 		`${s.boots.length} of ${s.steps.length} boots, ${s.runs} runs per row, size ${s.size}, ${s.mem} MiB, kernel on the page's thread, 1 CPU`,
 		"",
 		"guest ms, medians; later = every run but a boot's first; on against off (negative: chaining is faster)",
@@ -94,10 +118,15 @@ function reportText(s: State): string {
 	const f = (x: number) => Number.isFinite(x) ? String(Math.round(x)) : "-";
 	for (const t of table(s)) L.push(`${(ROW_NAME[t.row] ?? t.row).padEnd(14)}${pad(f(t.offFirst), 10)}${pad(f(t.onFirst), 10)}${pad(pct(t.offFirst, t.onFirst), 8)}${pad(f(t.off), 11)}${pad(f(t.on), 10)}${pad(pct(t.off, t.on), 8)}   ${t.offRange} | ${t.onRange}`);
 	L.push("", "boots:");
+	if (s.tail) L.push("  Tail calls forced (?tail=1).");
+	if (s.boots.some((b) => b.transfer === "loop")) {
+		L.push("  The mode is the host request. Kernels without loop support leave chaining off.");
+	}
 	for (const b of s.boots) {
 		const c = b.runs.reduce((a, r) => ({ n: a.n + r.compiled, kb: a.kb + r.bytes / 1024, ms: a.ms + r.compileMs }), { n: 0, kb: 0, ms: 0 });
 		const bad = b.runs.filter((r) => r.rc !== 0).length;
-		L.push(`  round ${b.round} ${b.variant.padEnd(3)} (tail calls ${b.tail}): shell after ${Math.round(b.bootMs)} ms; rows compiled ${c.n} modules, ${Math.round(c.kb)} KiB, ${Math.round(c.ms)} ms; failed ${b.jit.failed ?? 0}, refused ${b.jit.refused ?? 0}${bad ? `; ${bad} runs FAILED` : ""}${b.hidden ? "; TAB WAS HIDDEN" : ""}`);
+		const mode = b.transfer ? `requested ${b.transfer}` : `tail calls ${b.tail}`;
+		L.push(`  round ${b.round} ${b.variant.padEnd(3)} (${mode}): shell after ${Math.round(b.bootMs)} ms; rows compiled ${c.n} modules, ${Math.round(c.kb)} KiB, ${Math.round(c.ms)} ms; failed ${b.jit.failed ?? 0}, refused ${b.jit.refused ?? 0}${bad ? `; ${bad} runs FAILED` : ""}${b.hidden ? "; TAB WAS HIDDEN" : ""}`);
 	}
 	if (s.error) L.push("", `ERROR: ${s.error}`);
 	return L.join("\n");
@@ -130,11 +159,15 @@ const CMD: Record<string, (n: number) => string> = {
 for (const k of [1, 2, 3, 4, 5, 6]) CMD[`k${k}`] = (n) => `perl /t/work.pl ${n} a ${k}`;
 
 async function boot(s: State, step: { variant: Variant; round: number }): Promise<Boot> {
-	(globalThis as { KW_JIT_TAIL?: string }).KW_JIT_TAIL = step.variant === "on" ? "1" : "0";
+	// Cross-instance tail calls where the host avoids them only when asked (?tail=1).
+	const on = s.tail || env.transferDefault === "tail" ? "1" : "loop";
+	(globalThis as { KW_JIT_TAIL?: string }).KW_JIT_TAIL = step.variant === "on" ? on : "0";
+	const transfer = jitTransfer();
+
 	let hidden = document.hidden;
 	const onHide = () => { if (document.hidden) { hidden = true; log("the tab was hidden: this boot's timings may be off"); } };
 	document.addEventListener("visibilitychange", onHide);
-	const what = `boot ${s.next + 1}/${s.steps.length} (chaining ${step.variant})`;
+	const what = `boot ${s.next + 1}/${s.steps.length} (requested ${transfer})`;
 	status(`${what}: loading the kernel`);
 	let vm: KernelHandle | undefined;
 	try {
@@ -168,7 +201,7 @@ async function boot(s: State, step: { variant: Variant; round: number }): Promis
 				runs.push(run);
 			}
 		}
-		return { variant: step.variant, round: step.round, bootMs, tail: jitTail(), runs, jit: jit(), hidden };
+		return { variant: step.variant, round: step.round, bootMs, transfer, runs, jit: jit(), hidden };
 	} finally {
 		document.removeEventListener("visibilitychange", onHide);
 		await vm?.stop().catch(() => {});
@@ -225,7 +258,7 @@ function start() {
 	for (let r = 1; r <= rounds; r++) for (const v of (r % 2 ? ["off", "on"] : ["on", "off"]) as Variant[]) steps.push({ variant: v, round: r });
 	const s: State = {
 		started: new Date().toISOString(), rounds, runs: num("runs", 2, 8), size: num("size", 1, 8), mem: num("mem", 128, 4096),
-		rows: rows.length ? rows : ALL_ROWS, post: q.get("post") ?? "", steps, next: 0, tries: 0, boots: [], env, done: false,
+		rows: rows.length ? rows : ALL_ROWS, post: q.get("post") ?? "", tail: q.get("tail") === "1", steps, next: 0, tries: 0, boots: [], env, done: false,
 	};
 	logEl.textContent = "";
 	void step(s);

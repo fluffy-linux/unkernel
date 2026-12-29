@@ -8,24 +8,11 @@ set -euo pipefail
 debroot="$(realpath "${1:?an extracted aarch64 Debian root is required}")"
 out="$(realpath -m "${2:-$build/x86-perf}")"
 need_zig
-command -v dpkg-deb >/dev/null
 mkdir -p "$out/assets/bench" "$out/assets/lib/aarch64-linux-gnu" "$out/assets/usr/bin" "$vendor/downloads"
 cp -a "$debroot/usr/lib/aarch64-linux-gnu/." "$out/assets/lib/aarch64-linux-gnu/"
 cp -L "$debroot/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" "$out/assets/lib/ld-linux-aarch64.so.1"
 cp -L "$debroot/usr/bin/lscpu" "$out/assets/usr/bin/lscpu"
 cp -L "$debroot/usr/bin/dash" "$out/assets/usr/bin/kw-arm-sh"
-for version in 034 043; do
-	if [ "$version" = 034 ]; then
-		package=box64_0.3.4+dfsg-1_arm64.deb
-		sum=1ab649e3642e8bb1e3041b3fd29627f303ffc9375d71bfd5c05444c103ece1f1
-	else
-		package=box64_0.4.3-3+dfsg-1_arm64.deb
-		sum=136cf47a54345d180cdcdb61ac320717d50047d6c0d13ca5e3f6335cd7e1bdbf
-	fi
-	fetch_verified "https://deb.debian.org/debian/pool/main/b/box64/$package" "$vendor/downloads/$package" "$sum"
-	dpkg-deb -x "$vendor/downloads/$package" "$out/box$version"
-	cp "$out/box$version/usr/bin/box64" "$out/assets/bench/box64-$version"
-done
 
 # CoreMark remains an independent guest, not linked into kwemu or Linux.
 revision=1f483d5b8316753a742cbf5590caf5bd0a4e4777

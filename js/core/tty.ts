@@ -466,7 +466,7 @@ export function encodeTtyFrame(type: number, payload: Uint8Array = EMPTY, flags 
 	f[1] = flags;
 	f[2] = n & 0xff;
 	f[3] = n >> 8;
-	f.set(payload, TTY_HEADER_SIZE);
+	if (n) f.set(payload, TTY_HEADER_SIZE);
 	return f;
 }
 
@@ -593,10 +593,12 @@ function joinParts(parts: Uint8Array[]): Uint8Array {
  */
 export class TtyFrameParser {
 	#chunks: Uint8Array[] = [];
-	/** Offset into #chunks[0]. */
+	#chunkHead = 0;
+	/** Offset into #chunks[#chunkHead]. */
 	#head = 0;
 	#len = 0;
 	#frames: TtyFrame[] = [];
+	#frameHead = 0;
 
 	/** Bytes held that do not make a whole frame yet. */
 	get buffered(): number {
@@ -604,40 +606,116 @@ export class TtyFrameParser {
 	}
 
 	push(chunk: Uint8Array): void {
-		if (!chunk.length) return;
+		const clen = chunk.length;
+		if (!clen) return;
+		if (!this.#len) {
+			let off = 0;
+			while (clen - off >= TTY_HEADER_SIZE) {
+				const n = chunk[off + 2]! | (chunk[off + 3]! << 8);
+				if (clen - off < TTY_HEADER_SIZE + n) break;
+				this.#frames.push({
+					type: chunk[off]!,
+					flags: chunk[off + 1]!,
+					payload: n ? chunk.subarray(off + TTY_HEADER_SIZE, off + TTY_HEADER_SIZE + n) : EMPTY,
+				});
+				off += TTY_HEADER_SIZE + n;
+			}
+			if (off < clen) {
+				this.#chunks.push(chunk);
+				this.#head = off;
+				this.#len = clen - off;
+			}
+			return;
+		}
 		this.#chunks.push(chunk);
-		this.#len += chunk.length;
+		this.#len += clen;
 		while (this.#len >= TTY_HEADER_SIZE) {
-			const h = this.#read(TTY_HEADER_SIZE, false);
-			const n = h[2]! | (h[3]! << 8);
-			if (this.#len < TTY_HEADER_SIZE + n) break;
-			this.#read(TTY_HEADER_SIZE, true);
-			this.#frames.push({ type: h[0]!, flags: h[1]!, payload: this.#read(n, true) });
+			const first = this.#chunks[this.#chunkHead]!;
+			const avail = first.length - this.#head;
+			let type: number, flags: number, n: number;
+			if (avail >= TTY_HEADER_SIZE) {
+				const h = this.#head;
+				type = first[h]!;
+				flags = first[h + 1]!;
+				n = first[h + 2]! | (first[h + 3]! << 8);
+				if (this.#len < TTY_HEADER_SIZE + n) break;
+				if (avail >= TTY_HEADER_SIZE + n) {
+					const payload = n ? first.subarray(h + TTY_HEADER_SIZE, h + TTY_HEADER_SIZE + n) : EMPTY;
+					this.#head = h + TTY_HEADER_SIZE + n;
+					this.#len -= TTY_HEADER_SIZE + n;
+					if (this.#head === first.length) this.#dropFirst();
+					this.#frames.push({ type, flags, payload });
+					continue;
+				}
+				this.#head = h + TTY_HEADER_SIZE;
+				this.#len -= TTY_HEADER_SIZE;
+				if (this.#head === first.length) this.#dropFirst();
+			} else {
+				let b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+				let ci = this.#chunkHead, off = this.#head;
+				for (let k = 0; k < TTY_HEADER_SIZE; k++) {
+					const c = this.#chunks[ci]!;
+					const v = c[off++]!;
+					if (k === 0) b0 = v;
+					else if (k === 1) b1 = v;
+					else if (k === 2) b2 = v;
+					else b3 = v;
+					if (off === c.length) {
+						ci++;
+						off = 0;
+					}
+				}
+				type = b0;
+				flags = b1;
+				n = b2 | (b3 << 8);
+				if (this.#len < TTY_HEADER_SIZE + n) break;
+				while (this.#chunkHead < ci) this.#chunks[this.#chunkHead++] = undefined!;
+				this.#head = off;
+				this.#len -= TTY_HEADER_SIZE;
+				this.#compactChunks();
+			}
+			this.#frames.push({ type, flags, payload: this.#takePayload(n) });
 		}
 	}
 
 	/** The next whole frame, without taking it. */
 	peek(): TtyFrame | undefined {
-		return this.#frames[0];
+		return this.#frames[this.#frameHead];
 	}
 
 	/** Take the next whole frame. */
 	next(): TtyFrame | undefined {
-		return this.#frames.shift();
+		if (this.#frameHead >= this.#frames.length) return undefined;
+		const f = this.#frames[this.#frameHead]!;
+		this.#frames[this.#frameHead++] = undefined!;
+		if (this.#frameHead >= this.#frames.length) {
+			this.#frames.length = 0;
+			this.#frameHead = 0;
+		} else if (this.#frameHead >= 64 && this.#frameHead * 2 >= this.#frames.length) {
+			this.#frames.splice(0, this.#frameHead);
+			this.#frameHead = 0;
+		}
+		return f;
 	}
 
 	/** Take every byte held, frames not taken yet included, as they arrived (for a switch to raw bytes). */
 	rest(): Uint8Array {
 		const parts: Uint8Array[] = [];
-		for (const f of this.#frames) parts.push(encodeTtyFrame(f.type, f.payload, f.flags));
-		if (this.#len) parts.push(this.#read(this.#len, true));
-		this.#frames = [];
-		this.#chunks = [];
+		for (let i = this.#frameHead; i < this.#frames.length; i++) {
+			const f = this.#frames[i]!;
+			parts.push(encodeTtyFrame(f.type, f.payload, f.flags));
+		}
+		if (this.#len) parts.push(this.#takePayload(this.#len));
+		this.#frames.length = 0;
+		this.#frameHead = 0;
+		this.#chunks.length = 0;
+		this.#chunkHead = 0;
 		this.#head = 0;
 		this.#len = 0;
+		if (!parts.length) return new Uint8Array(0);
+		if (parts.length === 1) return parts[0]!.slice();
 		let n = 0;
 		for (const p of parts) n += p.length;
-		if (parts.length === 1) return parts[0]!.slice();
 		const out = new Uint8Array(n);
 		n = 0;
 		for (const p of parts) {
@@ -647,39 +725,49 @@ export class TtyFrameParser {
 		return out;
 	}
 
-	#read(n: number, consume: boolean): Uint8Array {
+	#dropFirst(): void {
+		this.#chunks[this.#chunkHead++] = undefined!;
+		this.#head = 0;
+		this.#compactChunks();
+	}
+
+	#compactChunks(): void {
+		if (this.#chunkHead >= this.#chunks.length) {
+			this.#chunks.length = 0;
+			this.#chunkHead = 0;
+		} else if (this.#chunkHead >= 64 && this.#chunkHead * 2 >= this.#chunks.length) {
+			this.#chunks.splice(0, this.#chunkHead);
+			this.#chunkHead = 0;
+		}
+	}
+
+	#takePayload(n: number): Uint8Array {
 		if (!n) return EMPTY;
-		const first = this.#chunks[0]!;
-		let out: Uint8Array;
+		const first = this.#chunks[this.#chunkHead]!;
 		if (first.length - this.#head >= n) {
-			out = first.subarray(this.#head, this.#head + n);
-			if (consume) {
-				this.#head += n;
-				if (this.#head === first.length) {
-					this.#chunks.shift();
-					this.#head = 0;
-				}
-			}
-		} else {
-			out = new Uint8Array(n);
-			let at = 0, i = 0, off = this.#head;
-			while (at < n) {
-				const c = this.#chunks[i]!;
-				const k = Math.min(n - at, c.length - off);
-				out.set(c.subarray(off, off + k), at);
-				at += k;
-				off += k;
-				if (off === c.length) {
-					i++;
-					off = 0;
-				}
-			}
-			if (consume) {
-				this.#chunks.splice(0, i);
-				this.#head = off;
+			const out = first.subarray(this.#head, this.#head + n);
+			this.#head += n;
+			this.#len -= n;
+			if (this.#head === first.length) this.#dropFirst();
+			return out;
+		}
+		const out = new Uint8Array(n);
+		let at = 0, ci = this.#chunkHead, off = this.#head;
+		while (at < n) {
+			const c = this.#chunks[ci]!;
+			const k = Math.min(n - at, c.length - off);
+			out.set(off === 0 && k === c.length ? c : c.subarray(off, off + k), at);
+			at += k;
+			off += k;
+			if (off === c.length) {
+				this.#chunks[ci++] = undefined!;
+				off = 0;
 			}
 		}
-		if (consume) this.#len -= n;
+		this.#chunkHead = ci;
+		this.#head = off;
+		this.#len -= n;
+		this.#compactChunks();
 		return out;
 	}
 }

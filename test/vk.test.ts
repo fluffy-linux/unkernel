@@ -13,7 +13,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readTexture, type Conn } from "../js/core/vk-host.ts";
+import { Conn, frame, readTexture, type VkRenderer } from "../js/core/vk-host.ts";
 import { loadVkShader } from "../js/core/vk-shader.ts";
 import { prepareVk, startVk, VK_PORT, type VkGpuDevice, type VkModules } from "../js/core/vk.ts";
 import type { Vsock, VsockConnection } from "../js/core/vsock.ts";
@@ -259,4 +259,34 @@ test("readTexture: the staging buffer is destroyed when mapAsync fails, and rows
 	fail = false;
 	assert.deepEqual(await readTexture(c, img, 0, 0, 1, 2), Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8));
 	assert.deepEqual(events, ["submit", "map", "unmap", "destroy"]);
+});
+
+test("Conn.feed: frames in any chunking give the same messages, with pointer prefixes stripped", async () => {
+	const big = new Uint8Array((1 << 20) + 5).map((_, i) => i * 7);
+	const cases: { json: unknown; want?: unknown; bin?: Uint8Array }[] = [
+		{ json: { op: "sync", r: 1 } },
+		{ json: { op: "a", pStages: [{ pName: "main", stage: 1 }, null, { x: { ppData: [1, 2] } }], p: 1, pp: 2, pipeline: 3 },
+			want: { op: "a", stages: [{ name: "main", stage: 1 }, null, { x: { data: [1, 2] } }], p: 1, pp: 2, pipeline: 3 } },
+		{ json: { op: "b", text: '"pName' }, bin: new Uint8Array([1, 2, 3]) },
+		{ json: { op: "writeBuffer", offset: 0 }, bin: big },
+		{ json: { op: "c", [`p${"L".repeat(100)}`]: 1 }, want: { op: "c", [`l${"L".repeat(99)}`]: 1 } },
+	];
+	// a key written with an escape, which only the parsed JSON shows
+	const escaped = frame({ op: "d", QQQQQQName: 1 });
+	escaped.set(new TextEncoder().encode("\\u0070Name"), new TextDecoder().decode(escaped).indexOf("QQQQQQName"));
+	const stream = Buffer.concat([...cases.map((c) => frame(c.json, c.bin)), escaped, frame({ op: "end" })]);
+	const want = [...cases.map((c) => [c.want ?? c.json, c.bin ?? new Uint8Array(0)]), [{ op: "d", name: 1 }, new Uint8Array(0)], [{ op: "end" }, new Uint8Array(0)]];
+	for (const size of [stream.length, 65536, 4099, 7]) {
+		const got: unknown[] = [];
+		const c = new Conn({ device: {}, log: (l: string) => assert.fail(l) } as unknown as VkRenderer, () => {}, 1);
+		c.run = async (msg, bin) => void got.push([msg, bin]);
+		for (let i = 0; i < stream.length; i += size) {
+			// the caller may reuse its chunk, a Node Buffer too
+			const chunk = Buffer.from(stream.subarray(i, i + size));
+			c.feed(chunk);
+			chunk.fill(0xff);
+		}
+		await c.chain;
+		assert.deepEqual(got, want, `chunks of ${size} bytes`);
+	}
 });

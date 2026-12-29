@@ -68,20 +68,10 @@ pub inline fn stripKey(pc: u64) u64 {
     return pc;
 }
 
+/// The computed target in `local` is canonical. In compatibility mode every
+/// target is valid: CS's limit is 4 GiB (state.Priv.easy_seg).
 fn checkTarget(e: *Emit, at: At, local: u32) void {
-    if (e.x.is_compat) {
-        e.get(local);
-        e.k64(0xffff_ffff);
-        e.op(W.i64_and);
-        e.get(jc.l_x);
-        e.addr();
-        e.mem(W.i64_load32_u, 2, @offsetOf(state.Regs, "seg_limit") + 4);
-        e.op(W.i64_gt_u);
-        e.open(W.@"if", W.void_t);
-        e.handBack(at.k, at.pc);
-        e.close();
-        return;
-    }
+    if (e.x.is_compat) return;
     e.get(local);
     e.k64(16);
     e.op(W.i64_shl);
@@ -94,15 +84,9 @@ fn checkTarget(e: *Emit, at: At, local: u32) void {
     e.close();
 }
 
-/// A direct target: canonical in 64-bit mode; in compatibility mode within
-/// the CS limit (state.validBranchTarget), which far transfers can change
-/// between runs of the same code: mem.csGuard, on the main path.
+/// checkTarget of a direct target.
 fn checkFixedTarget(e: *Emit, at: At, target: u64) void {
-    if (!e.x.is_compat) {
-        if (!state.canonical(target)) e.handBack(at.k, at.pc);
-        return;
-    }
-    mem.csGuard(e, at);
+    if (!e.x.is_compat and !state.canonical(target)) e.handBack(at.k, at.pc);
 }
 
 fn directExit(e: *Emit, pc: u64) void {
@@ -116,10 +100,9 @@ fn directExit(e: *Emit, pc: u64) void {
 pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .jcc_side => {
-            mem.csGuard(e, at);
             alu.cond(e, @truncate(o.d));
             e.open(W.@"if", W.void_t);
-            if (!e.x.is_compat) checkFixedTarget(e, at, o.imm);
+            checkFixedTarget(e, at, o.imm);
             const tgt_key = keyOf(at.b, o.imm);
             if (e.rg) |rg| {
                 e.regionSide(rg, tgt_key, at.k, at.b);
@@ -130,9 +113,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.close();
         },
         .jcc_exit => {
-            if (e.x.is_compat) {
-                mem.csGuard(e, at);
-            } else if (!state.canonical(o.imm)) {
+            if (!e.x.is_compat and !state.canonical(o.imm)) {
                 alu.cond(e, @truncate(o.d));
                 e.open(W.@"if", W.void_t);
                 checkFixedTarget(e, at, o.imm);
@@ -172,8 +153,6 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const step: u64 = o.sz >> 3;
             const ret_va = stripKey(at.b.end_pc);
             mem.emitStackVa(e, -@as(i64, @intCast(step)));
-            mem.segmentCheck(e, at, 3, step, true);
-            mem.alignmentCheck(e, at, step);
             e.tlbCheck(at.k, at.pc, jc.tlb_w_off, step);
             e.k64(ret_va);
             if (o.sz == 32) e.mem(W.i64_store32, 0, 0) else e.mem(W.i64_store, 0, 0);
@@ -191,8 +170,6 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const step: u64 = o.sz >> 3;
             if (e.rg == null) jit.syncExact(e);
             mem.emitStackVa(e, 0);
-            mem.segmentCheck(e, at, 3, step, false);
-            mem.alignmentCheck(e, at, step);
             e.tlbCheck(at.k, at.pc, jc.tlb_r_off, step);
             if (o.sz == 32) e.mem(W.i64_load32_u, 0, 0) else e.mem(W.i64_load, 0, 0);
             if (isCompatBlock(at.b)) {
@@ -201,7 +178,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             }
             e.set(cm.l_npc);
             checkTarget(e, at, cm.l_npc);
-            mem.advanceStack(e, @intCast(step));
+            mem.advanceStack(e, @intCast(step + o.imm));
             e.k64(jc.code_done);
             e.set(cm.l_code);
         },
@@ -233,8 +210,6 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             checkTarget(e, at, cm.l_t);
 
             mem.emitStackVa(e, -@as(i64, @intCast(step)));
-            mem.segmentCheck(e, at, 3, step, true);
-            mem.alignmentCheck(e, at, step);
             e.tlbCheck(at.k, at.pc, jc.tlb_w_off, step);
             e.k64(ret_va);
             if (o.sz == 32) e.mem(W.i64_store32, 0, 0) else e.mem(W.i64_store, 0, 0);

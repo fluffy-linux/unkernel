@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Jeremy Su
-"""Prepare deterministic application inputs and a same-kernel Box64 comparison.
+"""Prepare deterministic application inputs and a same-kernel specification
+for the native x86 front end.
 
 Requires x86-perf-prepare.sh and three roots from x86-perf-image.py. Arguments:
 OUTPUT PYTHON_AMD64 NODE_AMD64 KERNEL [AFTER_KERNEL]

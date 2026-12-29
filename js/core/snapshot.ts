@@ -194,6 +194,17 @@ export const HOLD_CLOCK_LAG_MS = 1000;
 export const SNAPSHOT_COMMIT_TIMEOUT_MS = 30000;
 
 /**
+ * A snapshot point refused for a host queue that is not empty (block
+ * requests, network frames, vsock packets or a mount's request, shm
+ * requests, virtio commands) is asked for again up to this many times,
+ * each SNAPSHOT_BUSY_RETRY_MS after the kernel next suspends, before
+ * snapshot() rejects: the kernel resumes every task in between, and takes
+ * what waits for it.
+ */
+export const SNAPSHOT_BUSY_RETRIES = 10;
+export const SNAPSHOT_BUSY_RETRY_MS = 10;
+
+/**
  * snapshot({ commit }) gave the snapshot up after the copy (the commit
  * rejected or timed out, or a disk did not become durable): the kernel runs
  * on, unless it ended meanwhile for another reason.

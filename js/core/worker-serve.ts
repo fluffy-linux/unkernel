@@ -459,6 +459,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				zswap: spec.zswap,
 				jit: spec.jit,
 				aslr: spec.aslr,
+				codeCacheMiB: spec.codeCacheMiB,
 				cpus: spec.cpus,
 				consoleRing: spec.console,
 				flushOutput: flush,
@@ -500,16 +501,20 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		// aborted while the kernel instantiated still loads the snapshot (Kernel.boot()).
 		if (restore) restore.memory = new Uint8Array(0);
 		instance = vm;
+		// The owner ends CPU 0's user code when it has written to the shared transport (worker-shared.ts, #ring()).
+		// Only on SMP (more than one CPU): a UP kernel takes no IPI bits, even on a shared memory.
+		const kernelMemory = vm.kernel.memory.buffer;
+		if (shared && vm.kernel.cpus > 1 && vm.kernel.irqAddr !== undefined && kernelMemory instanceof SharedArrayBuffer)
+			post({ t: "irq-share", memory: kernelMemory, irqWord: vm.kernel.irqAddr });
 		const shmDev = vm.kernel.shm;
 		if (spec.shm) {
 			// The API (ShmClient) is the owner's; announcements go there (posted from inside the import).
 			shmDev.onAttach = (info) => post({ t: "shm-attach", info });
 			shmDev.onDetach = (id) => post({ t: "shm-detach", id });
 			// The owner can hold the kernel's memory itself: it then reads in place (shm.ts, at the top).
-			const mem = vm.kernel.memory.buffer;
-			if (shared && shmDev.enabled && typeof SharedArrayBuffer === "function" && mem instanceof SharedArrayBuffer) {
+			if (shared && shmDev.enabled && typeof SharedArrayBuffer === "function" && kernelMemory instanceof SharedArrayBuffer) {
 				shmShare = new ShmShareServer(shmDev, (msg) => post({ t: "log", msg }));
-				post({ t: "shm-share", memory: mem, table: shmShare.table });
+				post({ t: "shm-share", memory: kernelMemory, table: shmShare.table });
 			}
 		}
 		shared?.attach({

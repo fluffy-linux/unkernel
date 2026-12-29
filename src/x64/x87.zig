@@ -82,6 +82,18 @@ inline fn roundInc80(rm: u32, neg: bool, lsb: u64, rem: u64, half: u64) bool {
     };
 }
 
+/// Whether the normalized significand hi:lo (high bit set) rounds up to the
+/// next power of two at `pc` bits. #U is detected after rounding with an
+/// unbounded exponent, so a result one binade below the smallest normal is
+/// tiny unless this holds: rounding it as a denormal, one bit shorter, can
+/// also give the smallest normal, and that result is tiny.
+fn roundsToPowerOfTwo(s: bool, hi: u64, lo: u64, pc: u8, rm: u32) bool {
+    const kept = ~@as(u64, 0) << @intCast(64 - pc);
+    if ((hi & kept) != kept) return false;
+    const rem = if (pc == 64) lo else (hi << @intCast(pc)) | @intFromBool(lo != 0);
+    return roundInc80(rm, s, 1, rem, 0x8000_0000_0000_0000);
+}
+
 fn roundPack80(s: bool, exp_in: i32, sig_hi_in: u64, sig_lo_in: u64, pc: u8, rm: u32, sw: *u16) F80 {
     return roundPack80Controlled(s, exp_in, sig_hi_in, sig_lo_in, pc, rm, sw, 0x3f);
 }
@@ -96,7 +108,8 @@ fn roundPack80Controlled(s: bool, exp_in: i32, sig_hi_in: u64, sig_lo_in: u64, p
         lo <<= 1;
         exp -= 1;
     }
-    if (exp <= 0 and (control & 0x10) == 0) {
+    const tiny = exp < 0 or (exp == 0 and !roundsToPowerOfTwo(s, hi, lo, pc, rm));
+    if (tiny and (control & 0x10) == 0) {
         sw.* |= 0x10;
         exp += 24576;
         if (exp <= 0) {
@@ -197,7 +210,7 @@ fn roundPack80Controlled(s: bool, exp_in: i32, sig_hi_in: u64, sig_lo_in: u64, p
         const finite_sig: u64 = if (pc == 24) 0xffff_ff00_0000_0000 else if (pc == 53) 0xffff_ffff_ffff_f800 else 0xffff_ffff_ffff_ffff;
         return .{ .sig = finite_sig, .exp = mkExp(s, 0x7ffe) };
     }
-    if (exp == 0 and inexact) sw.* |= 0x10;
+    if (tiny and inexact) sw.* |= 0x10;
     if (c1) sw.* |= 0x0200 else sw.* &= ~@as(u16, 0x0200);
     return .{ .sig = hi, .exp = mkExp(s, @intCast(exp)) };
 }
@@ -348,6 +361,25 @@ pub fn div80(a: F80, b: F80, pc: u8, rm: u32, sw: *u16) F80 {
     return div80Controlled(a, b, pc, rm, sw, 0x3f);
 }
 
+// Return one base-2^32 digit of (rem:next) / divisor. Normalization
+// makes the leading half at least 2^31, so its quotient estimate is
+// never low and needs at most two corrections. The true remainder
+// fits in u64. No native 128-bit divide is needed in the Wasm module.
+fn quotientDigit(rem: *u64, next: u32, divisor: u64) u64 {
+    const base = @as(u64, 1) << 32;
+    const high = divisor >> 32;
+    const low = divisor & (base - 1);
+    var digit = rem.* / high;
+    var r = rem.* - digit * high;
+    while (digit >= base or digit * low > (r << 32) | next) {
+        digit -= 1;
+        r += high;
+        if (r >= base) break;
+    }
+    rem.* = ((rem.* << 32) | next) -% digit *% divisor;
+    return digit;
+}
+
 fn div80Controlled(a: F80, b: F80, pc: u8, rm: u32, sw: *u16, control: u16) F80 {
     if (isUnsupported(a) or isUnsupported(b)) {
         sw.* |= 1;
@@ -377,35 +409,15 @@ fn div80Controlled(a: F80, b: F80, pc: u8, rm: u32, sw: *u16, control: u16) F80 
 
     const ua = unpack80(a);
     const ub = unpack80(b);
-    var rem = ua.sig;
-    var exp = ua.e - ub.e + bias80;
-    var q: u64 = 0;
-    var carry = false;
-    if (rem < ub.sig) {
-        exp -= 1;
-        carry = (rem >> 63) != 0;
-        rem <<= 1;
-    }
-    var i: u32 = 0;
-    while (i < 64) : (i += 1) {
-        q <<= 1;
-        if (carry or rem >= ub.sig) {
-            rem -%= ub.sig;
-            q |= 1;
-        }
-        carry = (rem >> 63) != 0;
-        rem <<= 1;
-    }
-    var lo: u64 = 0;
-    if (carry or rem != 0) {
-        const half_bit = carry or (rem >= ub.sig);
-        if (half_bit) {
-            lo |= 0x8000_0000_0000_0000;
-            if (rem != ub.sig or carry) lo |= 1;
-        } else {
-            lo = 1;
-        }
-    }
+    // Normalize the dividend so that the quotient is in [2^63,2^64).
+    const smaller = ua.sig < ub.sig;
+    const exp = ua.e - ub.e + bias80 - @as(i32, @intFromBool(smaller));
+    var rem = if (smaller) ua.sig else ua.sig >> 1;
+    const next: u32 = if (smaller) 0 else @truncate(ua.sig << 31);
+    const high = quotientDigit(&rem, next, ub.sig);
+    const q = (high << 32) | quotientDigit(&rem, 0, ub.sig);
+    const gap = ub.sig - rem;
+    const lo: u64 = if (rem >= gap) 0x8000_0000_0000_0000 | @as(u64, @intFromBool(rem > gap)) else @intFromBool(rem != 0);
     return roundPack80Controlled(s, exp, q, lo, pc, rm, sw, control);
 }
 
@@ -437,20 +449,22 @@ fn sqrt80Controlled(a: F80, pc: u8, rm: u32, sw: *u16, control: u16) F80 {
     // Integer square root of the significand scaled to 128 bits (an even
     // power of two in total), so that the root has its top bit set:
     // q = floor(sqrt(m)), rem = m - q*q <= 2q, which fits in u128.
-    var m: u128 = @as(u128, ua.sig) << (if (odd) 64 else 63);
-    var rem: u128 = 0;
-    var q: u128 = 0;
-    var i: u32 = 0;
-    while (i < 64) : (i += 1) {
-        rem = (rem << 2) | (m >> 126);
-        m <<= 2;
-        q <<= 1;
-        const trial = (q << 1) | 1;
-        if (rem >= trial) {
-            rem -= trial;
-            q |= 1;
-        }
-    }
+    const m: u128 = @as(u128, ua.sig) << (if (odd) 64 else 63);
+    const high: u64 = @truncate(m >> 64);
+    // Use sqrt only as an estimate for the upper 32 bits. At this
+    // magnitude both binary64 roundings together are below one unit.
+    // Check against the exact integer before computing the lower half.
+    var h: u64 = @intFromFloat(@sqrt(@as(f64, @floatFromInt(high))));
+    if (h == 1 << 32 or h * h > high) h -= 1;
+    if (h + 1 < 1 << 32 and (h + 1) * (h + 1) <= high) h += 1;
+
+    // Write the root as h*2^32 + l. Ignoring l*l gives an upper
+    // estimate of l. The error is <1 since 2*h*2^32 >= 2^64.
+    const rest = m - (@as(u128, h * h) << 64);
+    var l = @as(u64, @intCast(rest >> 33)) / h;
+    if (l >= 1 << 32 or (@as(u128, h * l) << 33) + l * l > rest) l -= 1;
+    const q: u64 = (h << 32) | l;
+    const rem = rest - (@as(u128, h * l) << 33) - l * l;
     // (q + 1/2)^2 = q^2 + q + 1/4 is never an integer, so the root is above
     // the halfway point exactly when rem > q, and exact when rem == 0.
     const lo: u64 = if (rem > q) 0x8000_0000_0000_0001 else if (rem != 0) 1 else 0;
@@ -559,11 +573,12 @@ fn toF32(x: F80, rm: u32, sw: *u16, control: u16) u32 {
         const inc = roundInc80(rm, s, m & 1, rem, 0x80_0000_0000);
         if (inc) sw.* |= 0x0200;
         const res_m = m + @intFromBool(inc);
-        if (res_m < 0x800000 and (control & 0x10) == 0) {
+        const tiny = ef < 0 or !roundsToPowerOfTwo(s, ux.sig, 0, 24, rm);
+        if (tiny and (control & 0x10) == 0) {
             sw.* = (sw.* & ~@as(u16, 0x220)) | (old_status & 0x20) | 0x10;
             return 0;
         }
-        if (rem != 0) sw.* |= if (res_m < 0x800000) @as(u16, 0x30) else 0x20;
+        if (rem != 0) sw.* |= if (tiny) @as(u16, 0x30) else 0x20;
         return sb | @as(u32, @truncate(res_m));
     }
     var m: u32 = @truncate((ux.sig >> 40) & 0x7f_ffff);
@@ -631,11 +646,12 @@ fn toF64(x: F80, rm: u32, sw: *u16, control: u16) u64 {
         const inc = roundInc80(rm, s, m & 1, rem, 0x400);
         if (inc) sw.* |= 0x0200;
         const res_m = m + @intFromBool(inc);
-        if (res_m < 0x10_0000_0000_0000 and (control & 0x10) == 0) {
+        const tiny = ef < 0 or !roundsToPowerOfTwo(s, ux.sig, 0, 53, rm);
+        if (tiny and (control & 0x10) == 0) {
             sw.* = (sw.* & ~@as(u16, 0x220)) | (old_status & 0x20) | 0x10;
             return 0;
         }
-        if (rem != 0) sw.* |= if (res_m < 0x10_0000_0000_0000) @as(u16, 0x30) else 0x20;
+        if (rem != 0) sw.* |= if (tiny) @as(u16, 0x30) else 0x20;
         return sb | res_m;
     }
     var m: u64 = (ux.sig >> 11) & 0x000f_ffff_ffff_ffff;
@@ -1533,22 +1549,23 @@ const X87State = struct {
     }
 };
 
+/// Whether register form (op, ModR/M) is a valid x87 instruction (else #UD).
+pub fn validRegister(op: u8, m: u8) bool {
+    return switch (op) {
+        0xd8, 0xdc => true,
+        0xd9 => (m >= 0xc0 and m <= 0xcf) or m == 0xd0 or (m >= 0xd8 and m <= 0xdf) or m == 0xe0 or m == 0xe1 or m == 0xe4 or m == 0xe5 or (m >= 0xe8 and m <= 0xee) or m >= 0xf0,
+        0xda => m <= 0xdf or m == 0xe9,
+        0xdb => m <= 0xe4 or (m >= 0xe8 and m <= 0xf7),
+        0xdd => m <= 0xef,
+        0xde => m <= 0xd7 or m == 0xd9 or m >= 0xe0,
+        0xdf => m <= 0xe0 or (m >= 0xe8 and m <= 0xf7),
+        else => false,
+    };
+}
+
 pub fn exec(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (!encoded.isReg() and (encoded.op == 0xdb or encoded.op == 0xdd or encoded.op == 0xdf) and ((encoded.modrm >> 3) & 7) == 1 and !c.has(s, .sse3)) return c.ill(s, encoded.rawWord());
-    if (encoded.isReg()) {
-        const m = encoded.modrm;
-        const valid = switch (encoded.op) {
-            0xd8, 0xdc => true,
-            0xd9 => (m >= 0xc0 and m <= 0xcf) or m == 0xd0 or (m >= 0xd8 and m <= 0xdf) or m == 0xe0 or m == 0xe1 or m == 0xe4 or m == 0xe5 or (m >= 0xe8 and m <= 0xee) or m >= 0xf0,
-            0xda => m <= 0xdf or m == 0xe9,
-            0xdb => m <= 0xe4 or (m >= 0xe8 and m <= 0xf7),
-            0xdd => m <= 0xef,
-            0xde => m <= 0xd7 or m == 0xd9 or m >= 0xe0,
-            0xdf => m <= 0xe0 or (m >= 0xe8 and m <= 0xf7),
-            else => false,
-        };
-        if (!valid) return c.ill(s, encoded.rawWord());
-    }
+    if (encoded.isReg() and !validRegister(encoded.op, encoded.modrm)) return c.ill(s, encoded.rawWord());
     if (!noWait(encoded) and pending(s.r) != 0) return execWait(s);
     const control = controlInstruction(encoded);
     const precise = (s.r.fpu_cw & 0x3f) != 0x3f and !control;
@@ -1588,6 +1605,169 @@ pub fn exec(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
     return result;
 }
 
+/// The reference executor's data access of a memory operand at `va`, its
+/// checks done (execOperationOf).
+const RefMem = struct {
+    s: c.St,
+    va: u64,
+    pub const Err = c.Error;
+    inline fn read(m: RefMem, comptime T: type, off: u64) c.Error!T {
+        return c.readMemNoAlign(m.s, T, m.va +% off);
+    }
+    inline fn write(m: RefMem, comptime T: type, off: u64, v: T) c.Error!void {
+        return c.writeMemNoAlign(m.s, T, m.va +% off, v);
+    }
+};
+
+/// Compiled code's data access (jit/x87.zig): the operand's host address,
+/// its checks (TLB, segment, alignment) done inline, on one page.
+pub const HostMem = struct {
+    p: [*]u8,
+    pub const Err = error{};
+    inline fn read(m: HostMem, comptime T: type, off: u64) error{}!T {
+        return std.mem.readInt(T, m.p[off..][0..@sizeOf(T)], .little);
+    }
+    inline fn write(m: HostMem, comptime T: type, off: u64, v: T) error{}!void {
+        std.mem.writeInt(T, m.p[off..][0..@sizeOf(T)], v, .little);
+    }
+};
+
+/// Whether memoryData runs memory form `op` /`reg` (else: environment,
+/// control word, status word and BCD forms, which stay in
+/// execOperationOf).
+pub fn isMemoryData(op: u8, reg: u3) bool {
+    return switch (op) {
+        0xd8, 0xda, 0xdc, 0xde => true,
+        0xd9 => reg == 0 or reg == 2 or reg == 3,
+        0xdb => reg <= 3 or reg == 5 or reg == 7,
+        0xdd => reg <= 3,
+        0xdf => reg != 4 and reg != 6,
+        else => false,
+    };
+}
+
+/// The data operations of the memory forms (isMemoryData): loads, stores,
+/// arithmetic and compares with a memory operand, after the operand's
+/// checks and C1's clearing. A store writes only without a pending
+/// unmasked exception (writeData). Returns false for other forms.
+pub fn memData(comptime M: type, m: M, r: *c.Regs, op: u8, reg: u3) M.Err!bool {
+    if (!isMemoryData(op, reg)) return false;
+    const pc = pcBits(r.fpu_cw);
+    const rm = rcToFpu(r.fpu_cw);
+    switch (op) {
+        0xd8, 0xdc => {
+            const mem_v = if (op == 0xd8) fromF32(try m.read(u32, 0)) else fromF64(try m.read(u64, 0));
+            const st0 = getSt(r, 0);
+            const threshold: u16 = if (op == 0xd8) bias80 - 126 else bias80 - 1022;
+            // (a denormal dividend over zero reports only #Z)
+            const denormal_over_zero = reg == 7 and isZero(st0);
+            if (!isNan(st0) and !isUnsupported(st0) and !isNan(mem_v) and !denormal_over_zero and mem_v.sig != 0 and (mem_v.exp & 0x7fff) < threshold) r.fpu_sw |= 2;
+            arithOrCompare(r, reg, st0, mem_v, pc, rm);
+        },
+        0xd9 => switch (reg) {
+            0 => pushSt(r, loadF32(r, try m.read(u32, 0))),
+            2 => {
+                const v = toF32(getSt(r, 0), rm, &r.fpu_sw, r.fpu_cw);
+                if ((pending(r) & 0x1f) == 0) try m.write(u32, 0, v);
+            },
+            3 => {
+                const v = toF32(getSt(r, 0), rm, &r.fpu_sw, r.fpu_cw);
+                if ((pending(r) & 0x1f) == 0) try m.write(u32, 0, v);
+                popSt(r);
+            },
+            else => unreachable,
+        },
+        0xda, 0xde => {
+            const int_v = if (op == 0xda)
+                fromSignedInt(@as(i32, @bitCast(try m.read(u32, 0))))
+            else
+                fromSignedInt(@as(i16, @bitCast(try m.read(u16, 0))));
+            arithOrCompare(r, reg, getSt(r, 0), int_v, pc, rm);
+        },
+        0xdb => switch (reg) {
+            0 => pushSt(r, fromSignedInt(@as(i32, @bitCast(try m.read(u32, 0))))),
+            1 => {
+                const v: u32 = @truncate(toSignedInt(getSt(r, 0), 32, c.fpu.RTZ, &r.fpu_sw));
+                if ((pending(r) & 0x1f) == 0) try m.write(u32, 0, v);
+                popSt(r);
+            },
+            2, 3 => {
+                const v: u32 = @truncate(toSignedInt(getSt(r, 0), 32, rm, &r.fpu_sw));
+                if ((pending(r) & 0x1f) == 0) try m.write(u32, 0, v);
+                if (reg == 3) popSt(r);
+            },
+            5 => {
+                const sig = try m.read(u64, 0);
+                const exp = try m.read(u16, 8);
+                pushSt(r, .{ .sig = sig, .exp = exp });
+            },
+            7 => {
+                const st0 = getSt(r, 0);
+                if ((pending(r) & 0x1f) == 0) {
+                    try m.write(u64, 0, st0.sig);
+                    try m.write(u16, 8, st0.exp);
+                }
+                popSt(r);
+            },
+            else => unreachable,
+        },
+        0xdd => switch (reg) {
+            0 => pushSt(r, loadF64(r, try m.read(u64, 0))),
+            1 => {
+                const v = toSignedInt(getSt(r, 0), 64, c.fpu.RTZ, &r.fpu_sw);
+                if ((pending(r) & 0x1f) == 0) try m.write(u64, 0, v);
+                popSt(r);
+            },
+            2, 3 => {
+                const v = toF64(getSt(r, 0), rm, &r.fpu_sw, r.fpu_cw);
+                if ((pending(r) & 0x1f) == 0) try m.write(u64, 0, v);
+                if (reg == 3) popSt(r);
+            },
+            else => unreachable,
+        },
+        0xdf => switch (reg) {
+            0 => pushSt(r, fromSignedInt(@as(i16, @bitCast(try m.read(u16, 0))))),
+            1 => {
+                const v: u16 = @truncate(toSignedInt(getSt(r, 0), 16, c.fpu.RTZ, &r.fpu_sw));
+                if ((pending(r) & 0x1f) == 0) try m.write(u16, 0, v);
+                popSt(r);
+            },
+            2, 3 => {
+                const v: u16 = @truncate(toSignedInt(getSt(r, 0), 16, rm, &r.fpu_sw));
+                if ((pending(r) & 0x1f) == 0) try m.write(u16, 0, v);
+                if (reg == 3) popSt(r);
+            },
+            5 => pushSt(r, fromSignedInt(@as(i64, @bitCast(try m.read(u64, 0))))),
+            7 => {
+                const v = toSignedInt(getSt(r, 0), 64, rm, &r.fpu_sw);
+                if ((pending(r) & 0x1f) == 0) try m.write(u64, 0, v);
+                popSt(r);
+            },
+            else => unreachable,
+        },
+        else => unreachable,
+    }
+    return true;
+}
+
+/// ST0 op= `b` (/0 FADD, /1 FMUL, /4 FSUB, /5 FSUBR, /6 FDIV, /7 FDIVR) or
+/// a compare of ST0 with `b` (/2 FCOM, /3 FCOMP).
+fn arithOrCompare(r: *c.Regs, reg: u3, st0: F80, b: F80, pc: u8, rm: u32) void {
+    switch (reg) {
+        0 => setSt(r, 0, add80Controlled(st0, b, false, pc, rm, &r.fpu_sw, r.fpu_cw)),
+        1 => setSt(r, 0, mul80Controlled(st0, b, pc, rm, &r.fpu_sw, r.fpu_cw)),
+        2, 3 => {
+            const cmp = cmp80(st0, b, true, &r.fpu_sw);
+            setCFlags(r, cmp.c3, cmp.c2, false, cmp.c0);
+            if (reg == 3) popSt(r);
+        },
+        4 => setSt(r, 0, add80Controlled(st0, b, true, pc, rm, &r.fpu_sw, r.fpu_cw)),
+        5 => setSt(r, 0, add80Controlled(b, st0, true, pc, rm, &r.fpu_sw, r.fpu_cw)),
+        6 => setSt(r, 0, div80Controlled(st0, b, pc, rm, &r.fpu_sw, r.fpu_cw)),
+        7 => setSt(r, 0, div80Controlled(b, st0, pc, rm, &r.fpu_sw, r.fpu_cw)),
+    }
+}
+
 fn execOperation(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
     // One copy per opcode and form keeps each frame small: the whole
     // switch in one function needs several KiB of kernel stack.
@@ -1601,29 +1781,14 @@ fn execOperation(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
 
 noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (encoded.op != op or encoded.isReg() == memory) unreachable;
-    var insn = encoded;
-    // Register-only historical aliases retained by current Intel CPUs and
-    // described by the independent XED tables. Share the canonical operation.
-    if (insn.isReg()) {
-        const group = (insn.modrm >> 3) & 7;
-        if (insn.op == 0xdc and (group == 2 or group == 3)) {
-            insn.op = 0xd8;
-        } else if (insn.op == 0xde and group == 2) {
-            insn.op = 0xd8;
-            insn.modrm |= 8;
-        } else if ((insn.op == 0xdd or insn.op == 0xdf) and group == 1) {
-            insn.op = 0xd9;
-        } else if ((insn.op == 0xd9 and group == 3) or (insn.op == 0xdf and (group == 2 or group == 3))) {
-            insn.op = 0xdd;
-            insn.modrm |= 8;
-        }
+    if (!memory) {
+        if (!regOp(s.r, encoded.op, encoded.modrm)) return c.ill(s, encoded.rawWord());
+        return .next;
     }
+    const insn = encoded;
     const r = s.r;
-    const pc = pcBits(r.fpu_cw);
     const rm = rcToFpu(r.fpu_cw);
     const reg: u3 = @truncate((insn.modrm >> 3) & 7);
-    const idx: u3 = @truncate(insn.modrm & 7);
-    if (insn.isReg() and !controlInstruction(encoded)) r.fpu_sw &= ~@as(u16, 0x200);
 
     if (!insn.isReg()) {
         const size: u64 = switch (insn.op) {
@@ -1660,8 +1825,10 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
         const writing = dataStoreInstruction(insn) or ((insn.op == 0xd9 or insn.op == 0xdd) and reg >= 6);
         try c.checkSegmentAccess(s, va, size, writing);
         const access: @import("../cpu/core.zig").Access = if (writing) .write else .read;
-        try s.m.probe(va, access);
-        try s.m.probe(va +% size - 1, access);
+        if (size <= 10) try c.probeAccess(s, va, size, access) else {
+            try s.m.probe(va, access);
+            try s.m.probe(va +% size - 1, access);
+        }
         const alignment: u64 = switch (size) {
             10 => 8,
             14, 94 => 2,
@@ -1670,138 +1837,68 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
         };
         try c.checkAlignment(s, va, alignment, writing);
         if (!controlInstruction(encoded)) r.fpu_sw &= ~@as(u16, 0x200);
+        const ref: RefMem = .{ .s = s, .va = va };
+        if (try memData(RefMem, ref, r, insn.op, reg)) return .next;
         switch (insn.op) {
-            0xd8, 0xdc => {
-                const mem_v = if (insn.op == 0xd8) fromF32(try c.readMemNoAlign(s, u32, va)) else fromF64(try c.readMemNoAlign(s, u64, va));
-                const st0 = getSt(r, 0);
-                const threshold: u16 = if (insn.op == 0xd8) bias80 - 126 else bias80 - 1022;
-                // (a denormal dividend over zero reports only #Z)
-                const denormal_over_zero = reg == 7 and isZero(st0);
-                if (!isNan(st0) and !isUnsupported(st0) and !isNan(mem_v) and !denormal_over_zero and mem_v.sig != 0 and (mem_v.exp & 0x7fff) < threshold) r.fpu_sw |= 2;
-                switch (reg) {
-                    0 => setSt(r, 0, add80Controlled(st0, mem_v, false, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    1 => setSt(r, 0, mul80Controlled(st0, mem_v, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    2 => {
-                        const cmp = cmp80(st0, mem_v, true, &r.fpu_sw);
-                        setCFlags(r, cmp.c3, cmp.c2, false, cmp.c0);
-                    },
-                    3 => {
-                        const cmp = cmp80(st0, mem_v, true, &r.fpu_sw);
-                        setCFlags(r, cmp.c3, cmp.c2, false, cmp.c0);
-                        popSt(r);
-                    },
-                    4 => setSt(r, 0, add80Controlled(st0, mem_v, true, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    5 => setSt(r, 0, add80Controlled(mem_v, st0, true, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    6 => setSt(r, 0, div80Controlled(st0, mem_v, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    7 => setSt(r, 0, div80Controlled(mem_v, st0, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                }
-            },
             0xd9 => switch (reg) {
-                0 => pushSt(r, loadF32(r, try c.readMemNoAlign(s, u32, va))),
-                2 => try writeData(s, u32, va, toF32(getSt(r, 0), rm, &r.fpu_sw, r.fpu_cw)),
-                3 => {
-                    try writeData(s, u32, va, toF32(getSt(r, 0), rm, &r.fpu_sw, r.fpu_cw));
-                    popSt(r);
-                },
                 4 => try fldenv(s, va, insn.p_66),
                 5 => r.fpu_cw = ((try c.readMemNoAlign(s, u16, va)) & 0x1f3f) | 0x40,
                 6 => try fstenv(s, va, insn.p_66),
                 7 => try c.writeMemNoAlign(s, u16, va, r.fpu_cw),
-                1 => return c.ill(s, insn.rawWord()),
-            },
-            0xda, 0xde => {
-                const int_v = if (insn.op == 0xda)
-                    fromSignedInt(@as(i32, @bitCast(try c.readMemNoAlign(s, u32, va))))
-                else
-                    fromSignedInt(@as(i16, @bitCast(try c.readMemNoAlign(s, u16, va))));
-                const st0 = getSt(r, 0);
-                switch (reg) {
-                    0 => setSt(r, 0, add80Controlled(st0, int_v, false, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    1 => setSt(r, 0, mul80Controlled(st0, int_v, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    2 => {
-                        const cmp = cmp80(st0, int_v, true, &r.fpu_sw);
-                        setCFlags(r, cmp.c3, cmp.c2, false, cmp.c0);
-                    },
-                    3 => {
-                        const cmp = cmp80(st0, int_v, true, &r.fpu_sw);
-                        setCFlags(r, cmp.c3, cmp.c2, false, cmp.c0);
-                        popSt(r);
-                    },
-                    4 => setSt(r, 0, add80Controlled(st0, int_v, true, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    5 => setSt(r, 0, add80Controlled(int_v, st0, true, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    6 => setSt(r, 0, div80Controlled(st0, int_v, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                    7 => setSt(r, 0, div80Controlled(int_v, st0, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                }
-            },
-            0xdb => switch (reg) {
-                0 => pushSt(r, fromSignedInt(@as(i32, @bitCast(try c.readMemNoAlign(s, u32, va))))),
-                1 => {
-                    const v: u32 = @truncate(toSignedInt(getSt(r, 0), 32, c.fpu.RTZ, &r.fpu_sw));
-                    try writeData(s, u32, va, v);
-                    popSt(r);
-                },
-                2 => try writeData(s, u32, va, @truncate(toSignedInt(getSt(r, 0), 32, rm, &r.fpu_sw))),
-                3 => {
-                    try writeData(s, u32, va, @truncate(toSignedInt(getSt(r, 0), 32, rm, &r.fpu_sw)));
-                    popSt(r);
-                },
-                5 => {
-                    const sig = try c.readMemNoAlign(s, u64, va);
-                    const exp = try c.readMemNoAlign(s, u16, va +% 8);
-                    pushSt(r, .{ .sig = sig, .exp = exp });
-                },
-                7 => {
-                    const st0 = getSt(r, 0);
-                    try s.m.probe(va, .write);
-                    try s.m.probe(va +% 9, .write);
-                    try writeData(s, u64, va, st0.sig);
-                    try writeData(s, u16, va +% 8, st0.exp);
-                    popSt(r);
-                },
                 else => return c.ill(s, insn.rawWord()),
             },
+            0xdb => return c.ill(s, insn.rawWord()),
             0xdd => switch (reg) {
-                0 => pushSt(r, loadF64(r, try c.readMemNoAlign(s, u64, va))),
-                1 => {
-                    const v = toSignedInt(getSt(r, 0), 64, c.fpu.RTZ, &r.fpu_sw);
-                    try writeData(s, u64, va, v);
-                    popSt(r);
-                },
-                2 => try writeData(s, u64, va, toF64(getSt(r, 0), rm, &r.fpu_sw, r.fpu_cw)),
-                3 => {
-                    try writeData(s, u64, va, toF64(getSt(r, 0), rm, &r.fpu_sw, r.fpu_cw));
-                    popSt(r);
-                },
                 4 => try frstor(s, va, insn.p_66),
                 6 => try fsave(s, va, insn.p_66),
                 7 => try c.writeMemNoAlign(s, u16, va, r.fpu_sw),
-                5 => return c.ill(s, insn.rawWord()),
+                else => return c.ill(s, insn.rawWord()),
             },
             0xdf => switch (reg) {
-                0 => pushSt(r, fromSignedInt(@as(i16, @bitCast(try c.readMemNoAlign(s, u16, va))))),
-                1 => {
-                    const v: u16 = @truncate(toSignedInt(getSt(r, 0), 16, c.fpu.RTZ, &r.fpu_sw));
-                    try writeData(s, u16, va, v);
-                    popSt(r);
-                },
-                2 => try writeData(s, u16, va, @truncate(toSignedInt(getSt(r, 0), 16, rm, &r.fpu_sw))),
-                3 => {
-                    try writeData(s, u16, va, @truncate(toSignedInt(getSt(r, 0), 16, rm, &r.fpu_sw)));
-                    popSt(r);
-                },
                 4 => try fbld(s, va),
-                5 => pushSt(r, fromSignedInt(@as(i64, @bitCast(try c.readMemNoAlign(s, u64, va))))),
                 6 => try fbstp(s, va, rm),
-                7 => {
-                    try writeData(s, u64, va, toSignedInt(getSt(r, 0), 64, rm, &r.fpu_sw));
-                    popSt(r);
-                },
+                else => unreachable,
             },
             else => unreachable,
         }
         return .next;
     }
 
+    unreachable;
+}
+
+/// A register form (op, ModR/M) of the x87 instructions, after the validity
+/// and pending-exception checks of `exec`: false for an invalid encoding
+/// (#UD). Also run by compiled code (jit/x87.zig, through opexec.jitX87).
+pub fn regOp(r: *c.Regs, op: u8, modrm: u8) bool {
+    // One copy per opcode keeps each frame small (execOperation).
+    inline for (0xd8..0xe0) |o| {
+        if (op == o) return regOpOf(o, r, modrm);
+    }
+    unreachable;
+}
+
+noinline fn regOpOf(comptime op: u8, r: *c.Regs, modrm: u8) bool {
+    var insn: struct { op: u8, modrm: u8 } = .{ .op = op, .modrm = modrm };
+    const group = (modrm >> 3) & 7;
+    // Register-only historical aliases retained by current Intel CPUs and
+    // described by the independent XED tables. Share the canonical operation.
+    if (insn.op == 0xdc and (group == 2 or group == 3)) {
+        insn.op = 0xd8;
+    } else if (insn.op == 0xde and group == 2) {
+        insn.op = 0xd8;
+        insn.modrm |= 8;
+    } else if ((insn.op == 0xdd or insn.op == 0xdf) and group == 1) {
+        insn.op = 0xd9;
+    } else if ((insn.op == 0xd9 and group == 3) or (insn.op == 0xdf and (group == 2 or group == 3))) {
+        insn.op = 0xdd;
+        insn.modrm |= 8;
+    }
+    const pc = pcBits(r.fpu_cw);
+    const rm = rcToFpu(r.fpu_cw);
+    const reg: u3 = @truncate((insn.modrm >> 3) & 7);
+    const idx: u3 = @truncate(insn.modrm & 7);
+    if (!controlRegister(op, modrm)) r.fpu_sw &= ~@as(u16, 0x200);
     switch (insn.op) {
         0xd8 => {
             const st0 = getSt(r, 0);
@@ -1902,7 +1999,7 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
             0xfa => setSt(r, 0, sqrt80Controlled(getSt(r, 0), pc, rm, &r.fpu_sw, r.fpu_cw)),
             0xfc => setSt(r, 0, roundInt80(getSt(r, 0), rm, &r.fpu_sw)),
             0xfd => setSt(r, 0, fscale80Controlled(getSt(r, 0), getSt(r, 1), pc, rm, &r.fpu_sw, r.fpu_cw)),
-            else => return c.ill(s, insn.rawWord()),
+            else => return false,
         },
         0xda => {
             if (insn.modrm == 0xe9) {
@@ -1916,7 +2013,7 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
                     1 => (r.rflags & c.ZF) != 0,
                     2 => (r.rflags & (c.CF | c.ZF)) != 0,
                     3 => (r.rflags & c.PF) != 0,
-                    else => return c.ill(s, insn.rawWord()),
+                    else => return false,
                 };
                 if (take) setSt(r, 0, getSt(r, idx));
             }
@@ -1943,7 +2040,7 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
                 };
                 if (take) setSt(r, 0, getSt(r, idx));
             } else {
-                return c.ill(s, insn.rawWord());
+                return false;
             }
         },
         0xdc => {
@@ -1956,7 +2053,7 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
                 5 => setSt(r, idx, add80Controlled(sti, st0, true, pc, rm, &r.fpu_sw, r.fpu_cw)),
                 6 => setSt(r, idx, div80Controlled(st0, sti, pc, rm, &r.fpu_sw, r.fpu_cw)),
                 7 => setSt(r, idx, div80Controlled(sti, st0, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                else => return c.ill(s, insn.rawWord()),
+                else => return false,
             }
         },
         0xdd => switch (reg) {
@@ -1975,7 +2072,7 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
                 setCFlags(r, cmp.c3, cmp.c2, false, cmp.c0);
                 popSt(r);
             },
-            else => return c.ill(s, insn.rawWord()),
+            else => return false,
         },
         0xde => {
             const st0 = getSt(r, 0);
@@ -1984,7 +2081,7 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
                 0 => setSt(r, idx, add80Controlled(sti, st0, false, pc, rm, &r.fpu_sw, r.fpu_cw)),
                 1 => setSt(r, idx, mul80Controlled(sti, st0, pc, rm, &r.fpu_sw, r.fpu_cw)),
                 3 => {
-                    if (idx != 1) return c.ill(s, insn.rawWord());
+                    if (idx != 1) return false;
                     const cmp = cmp80(st0, sti, true, &r.fpu_sw);
                     setCFlags(r, cmp.c3, cmp.c2, false, cmp.c0);
                     popSt(r);
@@ -1993,7 +2090,7 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
                 5 => setSt(r, idx, add80Controlled(sti, st0, true, pc, rm, &r.fpu_sw, r.fpu_cw)),
                 6 => setSt(r, idx, div80Controlled(st0, sti, pc, rm, &r.fpu_sw, r.fpu_cw)),
                 7 => setSt(r, idx, div80Controlled(sti, st0, pc, rm, &r.fpu_sw, r.fpu_cw)),
-                2 => return c.ill(s, insn.rawWord()),
+                2 => return false,
             }
             popSt(r);
         },
@@ -2012,12 +2109,17 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
                 c.x87SetTag(r, c.x87Phys(r, idx), 3);
                 popSt(r);
             } else {
-                return c.ill(s, insn.rawWord());
+                return false;
             }
         },
         else => unreachable,
     }
-    return .next;
+    return true;
+}
+
+/// controlInstruction of a register form.
+pub fn controlRegister(op: u8, modrm: u8) bool {
+    return (op == 0xdb and modrm >= 0xe0 and modrm <= 0xe4) or (op == 0xdf and modrm == 0xe0);
 }
 
 fn fxam(r: *c.Regs) void {
@@ -2088,6 +2190,18 @@ fn fbstp(s: c.St, va: u64, rm: u32) c.Error!void {
     popSt(s.r);
 }
 
+/// The tag word FSTENV and FSAVE store: empty as kept, every other register
+/// classified from its contents (MMX instructions and FLDENV leave tags
+/// that need not match the contents).
+pub fn fullTagWord(r: *const c.Regs) u16 {
+    var tw: u16 = 0;
+    for (0..8) |i| {
+        const t: u16 = if ((r.fpu_tw >> @intCast(i * 2)) & 3 == 3) 3 else classifyTag(r.st[i].sig, r.st[i].exp);
+        tw |= t << @intCast(i * 2);
+    }
+    return tw;
+}
+
 fn fstenv(s: c.St, va: u64, is_16: bool) c.Error!void {
     const step: u64 = if (is_16) 2 else 4;
     try s.m.probe(va, .write);
@@ -2095,7 +2209,7 @@ fn fstenv(s: c.St, va: u64, is_16: bool) c.Error!void {
     if (is_16) {
         try c.writeMemNoAlign(s, u16, va, s.r.fpu_cw);
         try c.writeMemNoAlign(s, u16, va +% 2, s.r.fpu_sw);
-        try c.writeMemNoAlign(s, u16, va +% 4, s.r.fpu_tw);
+        try c.writeMemNoAlign(s, u16, va +% 4, fullTagWord(s.r));
         try c.writeMemNoAlign(s, u16, va +% 6, @truncate(s.r.fpu_rip));
         try c.writeMemNoAlign(s, u16, va +% 8, s.r.cs);
         try c.writeMemNoAlign(s, u16, va +% 10, @truncate(s.r.fpu_rdp));
@@ -2103,7 +2217,7 @@ fn fstenv(s: c.St, va: u64, is_16: bool) c.Error!void {
     } else {
         try c.writeMemNoAlign(s, u32, va, s.r.fpu_cw);
         try c.writeMemNoAlign(s, u32, va +% 4, s.r.fpu_sw);
-        try c.writeMemNoAlign(s, u32, va +% 8, s.r.fpu_tw);
+        try c.writeMemNoAlign(s, u32, va +% 8, fullTagWord(s.r));
         try c.writeMemNoAlign(s, u32, va +% 12, @truncate(s.r.fpu_rip));
         try c.writeMemNoAlign(s, u32, va +% 16, @as(u32, s.r.cs) | (@as(u32, s.r.fpu_fop) << 16));
         try c.writeMemNoAlign(s, u32, va +% 20, @truncate(s.r.fpu_rdp));

@@ -500,6 +500,26 @@ export interface DiskBase {
 	/** Block indices with content, ascending (SparseBase; used by exportParts). */
 	keys?(): number[];
 	read(off: number, len: number): MaybePromise<Uint8Array>;
+	/**
+	 * Optional direct read into caller-provided views (avoids intermediate allocations and copies).
+	 * It must give the same bytes as read(). Not used on a subclass that overrides only read().
+	 */
+	readInto?(off: number, views: Uint8Array[]): MaybePromise<void>;
+}
+
+/**
+ * Read a base into views, with its readInto() unless a read() that overrides
+ * it is nearer on the prototype chain (a subclass that changes only read()).
+ */
+function readBase(base: DiskBase, off: number, len: number, views: Uint8Array[]): MaybePromise<void> {
+	if (base.readInto) {
+		for (let o: object | null = base; o; o = Object.getPrototypeOf(o)) {
+			if (Object.hasOwn(o, "readInto")) return base.readInto(off, views);
+			if (Object.hasOwn(o, "read")) break;
+		}
+	}
+	const r = base.read(off, len);
+	return r instanceof Promise ? r.then((buf) => scatter(views, buf)) : scatter(views, r);
 }
 
 /** What OverlayStore.open() found. */
@@ -551,6 +571,104 @@ export class ZeroBase implements DiskBase {
 	read(_off: number, len: number): Uint8Array {
 		return new Uint8Array(len);
 	}
+
+	readInto(_off: number, views: Uint8Array[]): void {
+		for (const v of views) v.fill(0);
+	}
+}
+
+/** Copy `n` bytes from `src[srcOff..srcOff+n)` into `views` at byte offset `dstOff`; zeros past the end of `src`. */
+function writeViewsAt(views: Uint8Array[], dstOff: number, src: Uint8Array, srcOff: number, n: number, cur: { vi: number; vStart: number }): void {
+	const have = Math.max(0, src.length - srcOff);
+	if (have < n) {
+		if (have) writeViewsAt(views, dstOff, src, srcOff, have, cur);
+		return zeroViewsAt(views, dstOff + have, n - have, cur);
+	}
+	let { vi, vStart } = cur;
+	while (vi < views.length && vStart + views[vi]!.length <= dstOff) {
+		vStart += views[vi]!.length;
+		vi++;
+	}
+	cur.vi = vi;
+	cur.vStart = vStart;
+	let rem = n, so = srcOff, d = dstOff;
+	while (rem > 0) {
+		const v = views[vi]!;
+		const vo = d - vStart;
+		const k = Math.min(rem, v.length - vo);
+		if (vo === 0 && k === v.length && so === 0 && k === src.length) v.set(src);
+		else v.set(src.subarray(so, so + k), vo);
+		so += k;
+		d += k;
+		rem -= k;
+		if (vo + k === v.length) {
+			vStart += v.length;
+			vi++;
+		}
+	}
+	cur.vi = vi;
+	cur.vStart = vStart;
+}
+
+/** Zero `n` bytes of `views` starting at byte offset `dstOff`. */
+function zeroViewsAt(views: Uint8Array[], dstOff: number, n: number, cur: { vi: number; vStart: number }): void {
+	let { vi, vStart } = cur;
+	while (vi < views.length && vStart + views[vi]!.length <= dstOff) {
+		vStart += views[vi]!.length;
+		vi++;
+	}
+	cur.vi = vi;
+	cur.vStart = vStart;
+	let rem = n, d = dstOff;
+	while (rem > 0) {
+		const v = views[vi]!;
+		const vo = d - vStart;
+		const k = Math.min(rem, v.length - vo);
+		if (vo === 0 && k === v.length) v.fill(0);
+		else v.fill(0, vo, vo + k);
+		d += k;
+		rem -= k;
+		if (vo + k === v.length) {
+			vStart += v.length;
+			vi++;
+		}
+	}
+	cur.vi = vi;
+	cur.vStart = vStart;
+}
+
+/** Copy `n` bytes from `views` starting at byte offset `srcOff` into `dst[dstOff..dstOff+n)`. */
+function readViewsAt(views: Uint8Array[], srcOff: number, dst: Uint8Array, dstOff: number, n: number, cur: { vi: number; vStart: number }): void {
+	let { vi, vStart } = cur;
+	while (vi < views.length && vStart + views[vi]!.length <= srcOff) {
+		vStart += views[vi]!.length;
+		vi++;
+	}
+	cur.vi = vi;
+	cur.vStart = vStart;
+	let rem = n, s = srcOff, doff = dstOff;
+	while (rem > 0) {
+		const v = views[vi]!;
+		const vo = s - vStart;
+		const k = Math.min(rem, v.length - vo);
+		if (vo === 0 && k === v.length) dst.set(v, doff);
+		else dst.set(v.subarray(vo, vo + k), doff);
+		s += k;
+		doff += k;
+		rem -= k;
+		if (vo + k === v.length) {
+			vStart += v.length;
+			vi++;
+		}
+	}
+	cur.vi = vi;
+	cur.vStart = vStart;
+}
+
+/** Copy the part [s, e) of disk block b (absolute byte offsets) into views, which start at off. */
+function copyPartToViews(views: Uint8Array[], off: number, blk: Uint8Array, b: number, s: number, e: number, cur: { vi: number; vStart: number }): void {
+	if (blk === ZERO || !blk.length) zeroViewsAt(views, s - off, e - s, cur);
+	else writeViewsAt(views, s - off, blk, s - b * BLOCK, e - s, cur);
 }
 
 /** A base made of a few non-zero 4 KiB blocks (a decoded kwsparse image, or a Map). */
@@ -581,15 +699,23 @@ export class SparseBase implements DiskBase {
 		return out;
 	}
 
+	readInto(off: number, views: Uint8Array[]): void {
+		let len = 0;
+		for (const v of views) len += v.length;
+		if (!len) return;
+		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
+		const cur = { vi: 0, vStart: 0 };
+		for (let b = b0; b <= b1; b++) {
+			const blk = this.blocks.get(b);
+			const s = Math.max(off, b * BLOCK), e = Math.min(off + len, (b + 1) * BLOCK);
+			if (!blk || !blk.length) zeroViewsAt(views, s - off, e - s, cur);
+			else writeViewsAt(views, s - off, blk, s - b * BLOCK, e - s, cur);
+		}
+	}
+
 	keys(): number[] {
 		return [...this.blocks.keys()].sort((a, b) => a - b);
 	}
-}
-
-/** Copy the part [s, e) of disk block b (absolute byte offsets) into out, which starts at off. */
-function copyPart(out: Uint8Array, off: number, blk: Uint8Array, b: number, s: number, e: number): void {
-	if (blk === ZERO || !blk.length) out.fill(0, s - off, e - off);
-	else out.set(blk.subarray(s - b * BLOCK, e - b * BLOCK), s - off);
 }
 
 export interface CowDiskOptions {
@@ -748,43 +874,73 @@ export class CowDisk implements BlockDevice {
 	// --- reads ---------------------------------------------------------------
 
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
-		const len = views.reduce((n, v) => n + v.length, 0);
+		let len = 0;
+		for (const v of views) len += v.length;
+		if (!len) return;
 		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
-		const out = new Uint8Array(len);
+		let allBase = true;
+		if (this.mem.size || this.ahead.size || this.stored.size) {
+			for (let b = b0; b <= b1; b++) {
+				if (this.mem.has(b) || this.ahead.has(b) || this.stored.has(b)) {
+					allBase = false;
+					break;
+				}
+			}
+		}
+		if (allBase) return readBase(this.base, off, len, views);
 		const fromStore: number[] = [], fromBase: number[] = [];
-		// Blocks in memory are copied now: by the time a store or base read
-		// returns, a save may have committed them and dropped them from memory.
+		const baseZero = !!this.base.zero;
+		const sparseBlocks = !baseZero && this.base instanceof SparseBase && Object.getPrototypeOf(this.base) === SparseBase.prototype && this.base.read === SparseBase.prototype.read
+			? this.base.blocks : null;
+		const cur = { vi: 0, vStart: 0 };
+		// Blocks in memory are copied directly into views now: by the time a store
+		// or base read returns, a save may have committed and dropped them.
 		for (let b = b0; b <= b1; b++) {
 			const blk = this.mem.get(b) ?? this.#takeAhead(b);
 			const s = Math.max(off, b * BLOCK), e = Math.min(off + len, (b + 1) * BLOCK);
-			if (blk) copyPart(out, off, blk, b, s, e);
-			else if (this.stored.has(b)) fromStore.push(b);
-			else fromBase.push(b);
+			if (blk) {
+				copyPartToViews(views, off, blk, b, s, e, cur);
+			} else if (this.stored.has(b)) {
+				fromStore.push(b);
+			} else if (baseZero) {
+				zeroViewsAt(views, s - off, e - s, cur);
+			} else if (sparseBlocks) {
+				const sb = sparseBlocks.get(b);
+				if (!sb || !sb.length) zeroViewsAt(views, s - off, e - s, cur);
+				else writeViewsAt(views, s - off, sb, s - b * BLOCK, e - s, cur);
+			} else {
+				fromBase.push(b);
+			}
 		}
-		const waits: Promise<void>[] = [];
-		if (fromStore.length) {
-			waits.push(this.#loadAhead(fromStore).then((m) => {
+		const stored = fromStore.length ? this.#loadAhead(fromStore) : undefined;
+		let based: Promise<Uint8Array> | undefined;
+		// One base read covering the base blocks (contiguous for HttpBase's coalescing).
+		const lo = fromBase.length ? Math.max(off, fromBase[0]! * BLOCK) : 0;
+		const putBase = (buf: Uint8Array) => {
+			const bc = { vi: 0, vStart: 0 };
+			for (const b of fromBase) {
+				const s = Math.max(off, b * BLOCK), e = Math.min(off + len, (b + 1) * BLOCK);
+				writeViewsAt(views, s - off, buf, s - lo, e - s, bc);
+			}
+		};
+		if (fromBase.length) {
+			const r = this.base.read(lo, Math.min(off + len, (fromBase.at(-1)! + 1) * BLOCK) - lo);
+			if (r instanceof Promise) based = r;
+			else putBase(r);
+		}
+		if (!stored && !based) return;
+		// Copy only once both have arrived: if one fails, the request ends, and
+		// the other must not write to the guest's pages after that.
+		return Promise.all([stored, based]).then(([m, buf]) => {
+			if (m) {
+				const sc = { vi: 0, vStart: 0 };
 				for (const b of fromStore) {
 					const s = Math.max(off, b * BLOCK), e = Math.min(off + len, (b + 1) * BLOCK);
-					copyPart(out, off, m.get(b)!, b, s, e);
+					copyPartToViews(views, off, m.get(b)!, b, s, e, sc);
 				}
-			}));
-		}
-		if (fromBase.length) {
-			// One base read covering the base blocks (contiguous for HttpBase's coalescing).
-			const lo = Math.max(off, fromBase[0]! * BLOCK), hi = Math.min(off + len, (fromBase.at(-1)! + 1) * BLOCK);
-			const put = (buf: Uint8Array) => {
-				for (const b of fromBase) {
-					const s = Math.max(off, b * BLOCK), e = Math.min(off + len, (b + 1) * BLOCK);
-					out.set(buf.subarray(s - lo, e - lo), s - off);
-				}
-			};
-			const r = this.base.read(lo, hi - lo);
-			if (r instanceof Promise) waits.push(r.then(put));
-			else put(r);
-		}
-		if (!waits.length) return scatter(views, out);
-		return Promise.all(waits).then(() => scatter(views, out));
+			}
+			if (buf) putBase(buf);
+		});
 	}
 
 	/** Store records of the given blocks: Map block -> Uint8Array(BLOCK) | ZERO_BLOCK. */
@@ -895,9 +1051,69 @@ export class CowDisk implements BlockDevice {
 
 	write(off: number, views: Uint8Array[]): MaybePromise<unknown> {
 		this.#touch();
-		const data = gather(views);
-		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + data.length - 1) / BLOCK);
-		return this.#serial(b0, b1, () => this.#writeNow(off, data));
+		let len = 0;
+		for (const v of views) len += v.length;
+		if (!len) return;
+		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
+		if (this.busy.size) {
+			for (let b = b0; b <= b1; b++) {
+				if (this.busy.has(b)) {
+					const data = gather(views);
+					return this.#serial(b0, b1, () => this.#writeNow(off, data));
+				}
+			}
+		}
+		const r = this.#writeViews(off, len, views, b0, b1);
+		if (r instanceof Promise) {
+			const tail = r.then(() => {}, () => {});
+			for (let b = b0; b <= b1; b++) this.busy.set(b, tail);
+			void tail.then(() => {
+				for (let b = b0; b <= b1; b++) if (this.busy.get(b) === tail) this.busy.delete(b);
+			});
+		}
+		return r;
+	}
+
+	#writeViews(off: number, len: number, views: Uint8Array[], b0: number, b1: number): MaybePromise<unknown> {
+		const partial: Array<[number, number, Uint8Array]> = [];
+		const cur = { vi: 0, vStart: 0 };
+		for (let b = b0; b <= b1; b++) {
+			const s = Math.max(off, b * BLOCK), e = Math.min(off + len, (b + 1) * BLOCK);
+			const n = e - s;
+			const at = s - b * BLOCK;
+			if (n === BLOCK || this.mem.has(b)) {
+				let blk = this.mem.get(b);
+				if (n === BLOCK) {
+					if (!blk || blk === ZERO || this.frozen.has(blk) || SHARED.has(blk)) blk = new Uint8Array(BLOCK);
+				} else if (blk === ZERO) {
+					blk = new Uint8Array(BLOCK);
+				} else if (this.frozen.has(blk!) || SHARED.has(blk!)) {
+					blk = new Uint8Array(blk!);
+				}
+				readViewsAt(views, s - off, blk!, at, n, cur);
+				this.mem.set(b, blk!);
+				this.dirty.add(b);
+				this.loading.delete(b);
+				this.#dropAhead(b);
+			} else {
+				const slice = new Uint8Array(n);
+				readViewsAt(views, s - off, slice, 0, n, cur);
+				partial.push([b, at, slice]);
+			}
+		}
+		if (!partial.length) return;
+		this.stats.rmw += partial.length;
+		const pending: Promise<void>[] = [];
+		for (const [b, at, slice] of partial) {
+			const apply = (curBlk: Uint8Array) => {
+				if (!this.mem.has(b)) this.mem.set(b, curBlk);
+				this.#put(b, slice, at);
+			};
+			const r = this.#current(b);
+			if (r instanceof Promise) pending.push(r.then(apply));
+			else apply(r);
+		}
+		if (pending.length) return Promise.all(pending);
 	}
 
 	#writeNow(off: number, data: Uint8Array): MaybePromise<unknown> {
@@ -1843,6 +2059,59 @@ export class HttpBase implements DiskBase {
 	}
 }
 
+/** A read-only HTTP image split into fixed-size files, with a possibly shorter last file. */
+export class HttpPartsBase implements DiskBase {
+	readonly size: number;
+	readonly identity: string;
+	readonly parts: readonly HttpBase[];
+	readonly partSize: number;
+
+	private constructor(parts: HttpBase[], partSize: number) {
+		this.parts = parts;
+		this.partSize = partSize;
+		this.size = (parts.length - 1) * partSize + parts.at(-1)!.size;
+		this.identity = JSON.stringify(["http-parts", partSize, parts.map((p) => p.identity)]);
+	}
+
+	/** Probe each part once, retaining its first chunk and checking its own validator on later reads. */
+	static async open(urls: readonly string[], partSize: number, opts: HttpBaseOptions = {}): Promise<HttpPartsBase> {
+		if (!urls.length || urls.some((u) => typeof u !== "string" || !u.length))
+			throw new Error("HTTP disk parts must be a non-empty list of URLs");
+		if (!Number.isSafeInteger(partSize) || partSize <= 0 || !Number.isSafeInteger(urls.length * partSize))
+			throw new Error("HTTP disk partSize must be a positive safe integer, with a safe total size");
+		// A distro header describes the whole image, not any one part. Do not
+		// interpret its prefetch/background hints against a part's local size.
+		const opened = await Promise.allSettled(urls.map((url) => HttpBase.open(url, { ...opts, strict: true, prefetch: false, background: false })));
+		const parts = opened.map((r) => { if (r.status === "rejected") throw r.reason; return r.value; });
+		for (let i = 0; i < parts.length; i++) {
+			const size = parts[i]!.size;
+			if (size <= 0 || size > partSize || (i < parts.length - 1 && size !== partSize))
+				throw new Error(`HTTP disk part ${i} has ${size} bytes; expected ${i === parts.length - 1 ? `1..${partSize}` : partSize}`);
+		}
+		return new HttpPartsBase(parts, partSize);
+	}
+
+	get stats(): HttpBaseStats {
+		const sum = (key: "requests" | "bytes" | "lazyRequests" | "aheadRequests" | "aheadBytes") => this.parts.reduce((n, p) => n + p.stats[key], 0);
+		return { requests: sum("requests"), bytes: sum("bytes"), lazyRequests: sum("lazyRequests"),
+			prefetch: 0, prefetchBytes: 0, prefetchState: "none", background: 0, backgroundBytes: 0, backgroundState: "none",
+			aheadRequests: sum("aheadRequests"), aheadBytes: sum("aheadBytes") };
+	}
+
+	async read(off: number, len: number): Promise<Uint8Array> {
+		if (!Number.isSafeInteger(off) || !Number.isSafeInteger(len) || off < 0 || len < 0 || off > this.size - len)
+			throw new Error("HTTP disk parts: read outside the image");
+		const out = new Uint8Array(len);
+		for (let done = 0; done < len;) {
+			const at = off + done, index = Math.floor(at / this.partSize), local = at % this.partSize;
+			const n = Math.min(len - done, this.parts[index]!.size - local);
+			out.set(await this.parts[index]!.read(local, n), done);
+			done += n;
+		}
+		return out;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // A read-only disk straight from a base (no overlay): a distro image.
 
@@ -1868,9 +2137,7 @@ export class BaseDisk implements BlockDevice {
 	}
 
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
-		const len = views.reduce((n, v) => n + v.length, 0);
-		const r = this.base.read(off, len);
-		return r instanceof Promise ? r.then((buf) => scatter(views, buf)) : scatter(views, r);
+		return readBase(this.base, off, views.reduce((n, v) => n + v.length, 0), views);
 	}
 
 	write(): never {

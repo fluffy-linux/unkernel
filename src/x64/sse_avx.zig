@@ -120,8 +120,7 @@ fn maskStoreCheck(s: c.St, va: u64, mask: u32) c.Error!void {
     const len: u64 = 32 - @as(u64, @clz(mask)) - first;
     try c.checkSegmentAccess(s, va +% first, len, true);
     const mva = try c.checkAccessRange(s, va +% first, len);
-    try s.m.probe(mva, .write);
-    try s.m.probe(c.maskVa(s.r, mva +% (len - 1)), .write);
+    try c.probeAccess(s, mva, len, .write);
 }
 
 pub fn execLegacy(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
@@ -368,7 +367,7 @@ test "x64 alignRight concatenates the whole source lane" {
     try std.testing.expectEqual(@as(u64, 0xffffffffffffff80), out[1]);
 }
 
-fn execSsse3(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
+pub fn execSsse3(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
     var out: [4]u64 = @splat(0);
     const lane_bytes: usize = @min(nbytes, 16);
     switch (op) {
@@ -442,7 +441,7 @@ fn execSsse3(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
     return out;
 }
 
-fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
+pub fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
     // One function per opcode row keeps the frame of each small: the
     // whole switch in one function needs several KiB of kernel stack.
     return switch (op >> 4) {
@@ -1170,23 +1169,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 const is_rcp = insn.op == 0x53;
                 const src = try readFpRm(s, insn, next_rip, is_256, pp);
                 var out: [4]u64 = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
-                const approx = struct {
-                    fn f(v: u32, rcp: bool) u32 {
-                        const sign = v & 0x8000_0000;
-                        const mag = v & 0x7fff_ffff;
-                        if (mag > 0x7f80_0000) return v | 0x0040_0000;
-                        // These approximate instructions treat denormal inputs
-                        // as signed zero and flush tiny results, independently
-                        // of DAZ/FTZ. They never update SIMD exception flags.
-                        if (mag < 0x0080_0000) return sign | 0x7f80_0000;
-                        if (!rcp and sign != 0) return 0xffc0_0000;
-                        if (mag == 0x7f80_0000) return sign;
-                        const fv: f32 = @bitCast(v);
-                        const res: f32 = if (rcp) 1.0 / fv else 1.0 / @sqrt(fv);
-                        const bits: u32 = @bitCast(res);
-                        return if ((bits & 0x7fff_ffff) < 0x0080_0000) sign else bits;
-                    }
-                }.f;
+                const approx = so.approx;
                 if (pp == 2) {
                     setLane32(&out, 0, approx(getLane32(src, 0), is_rcp));
                 } else if (pp == 0) {
@@ -1869,16 +1852,7 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
         0x41 => {
             if (pp != 1 or (is_vex and (l != 0 or vvvv != 0)) or (!is_vex and !c.has(s, .sse4_1))) return c.ill(s, insn.rawWord());
             const b = try readVecRm(s, insn, next_rip, false);
-            var min: u16 = 0xffff;
-            var pos: u64 = 0;
-            for (0..8) |i| {
-                const val = getLane16(b, i);
-                if (val < min) {
-                    min = val;
-                    pos = i;
-                }
-            }
-            writeVec(r, dst, is_vex, 0, .{ @as(u64, min) | (pos << 16), 0, 0, 0 });
+            writeVec(r, dst, is_vex, 0, so.phminpos(b));
             return .next;
         },
         0x45, 0x46, 0x47 => {
@@ -2206,20 +2180,7 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             const b = try readVecRm(s, insn, next_rip, is_256);
             var out: [4]u64 = @splat(0);
             for (0..nbytes / 16) |lane| {
-                if (insn.op == 0x40) {
-                    var prod: [4]u32 = @splat(0);
-                    for (0..4) |i| {
-                        if ((imm & (@as(u8, 0x10) << @intCast(i))) != 0) prod[i] = so.f32Op(r, getLane32(a, lane * 4 + i), getLane32(b, lane * 4 + i), .mul);
-                    }
-                    const sum = so.f32Op(r, so.f32Op(r, prod[0], prod[1], .add), so.f32Op(r, prod[2], prod[3], .add), .add);
-                    for (0..4) |i| setLane32(&out, lane * 4 + i, if ((imm & (@as(u8, 1) << @intCast(i))) != 0) sum else 0);
-                } else {
-                    const p0 = if ((imm & 0x10) != 0) so.f64Op(r, a[0], b[0], .mul) else @as(u64, 0);
-                    const p1 = if ((imm & 0x20) != 0) so.f64Op(r, a[1], b[1], .mul) else @as(u64, 0);
-                    const sum = so.f64Op(r, p0, p1, .add);
-                    out[0] = if ((imm & 1) != 0) sum else 0;
-                    out[1] = if ((imm & 2) != 0) sum else 0;
-                }
+                if (insn.op == 0x40) so.dpps(r, a, b, imm, lane, &out) else so.dppd(r, a, b, imm, &out);
             }
             writeVec(r, dst, is_vex, l, out);
             return .next;
@@ -2228,21 +2189,7 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             if (pp != 1 or (!is_vex and !c.has(s, .sse4_1)) or (is_256 and !c.has(s, .avx2))) return c.ill(s, insn.rawWord());
             const a = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
             const b = try readVecRm(s, insn, next_rip, is_256);
-            var out: [4]u64 = @splat(0);
-            for (0..nbytes / 16) |lane| {
-                const ctrl = imm >> @as(u3, @intCast(lane * 3));
-                const ao = lane * 16 + ((ctrl >> 2) & 1) * 4;
-                const bo = lane * 16 + (ctrl & 3) * 4;
-                for (0..8) |i| {
-                    var sum: u16 = 0;
-                    for (0..4) |j| {
-                        const x = getLane8(a, ao + i + j);
-                        const y = getLane8(b, bo + j);
-                        sum += @max(x, y) - @min(x, y);
-                    }
-                    setLane16(&out, lane * 8 + i, sum);
-                }
-            }
+            const out = so.mpsadbw(a, b, imm, nbytes / 16);
             writeVec(r, dst, is_vex, l, out);
             return .next;
         },
@@ -2274,7 +2221,7 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             if (!is_vex and !c.has(s, .sse4_2)) return c.ill(s, insn.rawWord());
             const a = c.getXmm(r, dst);
             const bf = try readVecRm(s, insn, next_rip, false);
-            so.pcmpStr(r, a, .{ bf[0], bf[1] }, imm, insn.op <= 0x61, (insn.op & 1) == 0, insn);
+            so.pcmpStr(r, a, .{ bf[0], bf[1] }, imm, insn.op <= 0x61, (insn.op & 1) == 0, insn.rexW());
             if (is_vex and (insn.op & 1) == 0) c.zeroYmmHi(r, 0);
             return .next;
         },

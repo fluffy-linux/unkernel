@@ -54,6 +54,8 @@ export interface WorkerBootSpec {
 	jit?: boolean;
 	/** CreateKernelOptions.aslr: `kw.aslr=1` on the command line. */
 	aslr?: boolean;
+	/** CreateKernelOptions.codeCacheMiB: `kw.cache=` on the command line. */
+	codeCacheMiB?: number;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
 	consoleSize?: { cols: number; rows: number };
@@ -317,6 +319,8 @@ export type FromWorker =
 	 * place on the owner's thread (shm.ts, ShmInPlace).
 	 */
 	| { t: "shm-share"; memory: SharedArrayBuffer; table: SharedArrayBuffer }
+	/** An SMP kernel on more than one CPU: CPU 0's word of pending interrupts is at `irqWord` in its shared memory (SharedOwner.kickThrough()). */
+	| { t: "irq-share"; memory: SharedArrayBuffer; irqWord: number }
 	/** kwshm announced an export's page list (new, or refreshed). */
 	| { t: "shm-attach"; info: ShmInfo }
 	/** kwshm withdrew an export. */

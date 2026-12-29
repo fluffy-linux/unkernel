@@ -19,24 +19,17 @@ pub const flags = @import("flags.zig");
 pub const mem = @import("mem.zig");
 pub const branch = @import("branch.zig");
 pub const vec = @import("vec.zig");
+pub const x87 = @import("x87.zig");
+pub const intx = @import("intx.zig");
+pub const xstate = @import("xstate.zig");
+pub const string = @import("string.zig");
 
 pub const Op = O.Op;
 pub const C = jc.Jit(@This());
 pub const Emit = C.Emit;
 
-/// The block cache's x86 sets (kwemu.blockSetFor).
+/// The block cache's x86 sets (kwemu.zig `blockSetFor`).
 pub const x86_blocks = true;
-
-/// A shared MMU TLB hit may have been filled by A64 for an address that
-/// x86 cannot use. Require x86 validation above the low canonical half.
-/// The MMU currently maps only the low 48 bits; canonical negative x86
-/// addresses also hand back and retain their normal page-fault behavior.
-pub fn memoryNeedsCheck(e: *Emit) void {
-    e.get(cm.l_va);
-    e.k64(47);
-    e.op(W.i64_shr_u);
-    e.op(W.i32_wrap);
-}
 
 pub const Use = struct {
     read: u16 = 0,
@@ -77,10 +70,6 @@ pub const EmitExt = struct {
     /// that the locals are stale and memory holds the value (reloaded before
     /// the next op of a family or on any exit).
     stale: Stale = .{},
-    /// mem.zig: the flat segments this member has tested (l_seg bits).
-    seg_known: u8 = 0,
-    /// mem.zig: this member has tested EFLAGS.AC clear.
-    ac_known: bool = false,
     is_compat: bool = false,
     raw_off: u16 = 0,
     alu: alu.Ext = .{},
@@ -88,6 +77,7 @@ pub const EmitExt = struct {
     mem: mem.Ext = .{},
     branch: branch.Ext = .{},
     vec: vec.Ext = .{},
+    x87: x87.Ext = .{},
 };
 
 pub const Stale = struct {
@@ -114,7 +104,7 @@ pub const Effects = struct {
     other: bool = true,
 };
 
-pub const Family = enum { alu, mem, branch, vec, none };
+pub const Family = enum { alu, mem, branch, vec, intx, none };
 
 pub fn family(h: H) Family {
     return owner[@intFromEnum(h)];
@@ -123,7 +113,7 @@ pub fn family(h: H) Family {
 const owner: [@typeInfo(H).@"enum".fields.len]Family = blk: {
     var t: [@typeInfo(H).@"enum".fields.len]Family = @splat(.none);
     var seen: [t.len]bool = @splat(false);
-    for (.{ .{ Family.alu, alu.kinds }, .{ Family.mem, mem.kinds }, .{ Family.branch, branch.kinds }, .{ Family.vec, vec.kinds } }) |fk| {
+    for (.{ .{ Family.alu, alu.kinds }, .{ Family.mem, mem.kinds }, .{ Family.branch, branch.kinds }, .{ Family.vec, vec.kinds }, .{ Family.intx, intx.kinds } }) |fk| {
         for (fk[1]) |h| {
             const i = @intFromEnum(h);
             if (seen[i]) @compileError("op kind in two JIT families: " ++ @tagName(h));
@@ -145,6 +135,7 @@ pub fn supported(o: Op) bool {
         .mem => mem.supported(o),
         .branch => branch.supported(o),
         .vec => vec.supported(o),
+        .intx => intx.supported(o),
         .none => (o.h == .generic and jc.table_ok) or o.h == .cross,
     };
 }
@@ -155,7 +146,8 @@ pub fn usage(o: Op) Use {
         .mem => mem.usage(o),
         .branch => branch.usage(o),
         .vec => vec.usage(o),
-        .none => if (o.h == .cross) crossUse(o) else .{},
+        .none => if (o.h == .cross) crossUse(o) else x87.usage(o) orelse vec.mmx.genericUsage(o) orelse xstate.usage(o) orelse string.usage(o) orelse .{},
+        .intx => intx.usage(o),
     };
 }
 
@@ -246,6 +238,7 @@ fn crossOp(e: *Emit, o: Op, at: At, raw_off: u16) void {
         .alu => alu.emit(e, inner, at),
         .mem => if (!e.simd and (inner.h == .load_v or inner.h == .store_v)) e.handBack(at.k, at.pc) else mem.emit(e, inner, at),
         .vec => if (!e.simd) e.handBack(at.k, at.pc) else vec.emit(e, inner, at),
+        .intx => intx.emit(e, inner, at),
         .branch, .none => e.handBack(at.k, at.pc),
     }
 }
@@ -257,9 +250,45 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
 
     if (k == 0) mem.planMember(e, ops(e.cpu(), b), b);
     const at: At = .{ .k = k, .pc = pc, .b = b, .self_loop = self_loop };
-    if (k == 0 and self_loop and e.x.flags.enabled) e.x.alu.kind = .dynamic;
+    if (k == 0 and self_loop and e.x.flags.enabled) e.x.alu.lazy = .{ .kind = .dynamic };
+    // A region's hoisted checks do not outlive a barrier op or a write of
+    // their registers.
+    mem.beforeOp(e, o);
+    alu.beginOp(e, k);
+    defer alu.endOp(e);
     const is_simd_op = o.h == .load_v or o.h == .store_v or vec.isSimd(o.h);
     const fam = family(o.h);
+    if (o.h == .generic and e.table) if (x87.form(o)) |f| {
+        if (e.x.stale.any()) {
+            reload(e);
+            e.x.stale = .{};
+        }
+        const raw: [*]const u8 = @ptrCast(ops(e.cpu(), b).ptr + b.n);
+        return x87.emit(e, o, at, f, raw + cur_raw_off);
+    };
+    if (o.h == .generic and e.table) if (vec.mmx.genericForm(o)) |f| if (vec.mmx.genericSupported(f, e.cpu().priv.x64.isa)) {
+        if (e.x.stale.any()) {
+            reload(e);
+            e.x.stale = .{};
+        }
+        const raw: [*]const u8 = @ptrCast(ops(e.cpu(), b).ptr + b.n);
+        return vec.mmx.emitGeneric(e, o, at, f, raw + cur_raw_off);
+    };
+    if (o.h == .generic and e.table) if (xstate.form(o)) |f| {
+        if (e.x.stale.any()) {
+            reload(e);
+            e.x.stale = .{};
+        }
+        const raw: [*]const u8 = @ptrCast(ops(e.cpu(), b).ptr + b.n);
+        return xstate.emit(e, o, at, f, raw + cur_raw_off);
+    };
+    if (o.h == .generic and e.table) if (string.form(o)) |f| {
+        if (e.x.stale.any()) {
+            reload(e);
+            e.x.stale = .{};
+        }
+        return string.emit(e, o, at, f, cur_raw_off);
+    };
     if ((fam == .none and o.h != .cross) or (is_simd_op and !e.simd)) {
         if (e.table) {
             generic(e, o, at, cur_raw_off);
@@ -278,6 +307,7 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
         .mem => mem.emit(e, o, at),
         .branch => branch.emit(e, o, at),
         .vec => vec.emit(e, o, at),
+        .intx => intx.emit(e, o, at),
         .none => crossOp(e, o, at, cur_raw_off),
     }
 }
@@ -304,6 +334,20 @@ pub fn addressRegs(insn: d.Insn) u16 {
 /// FUCOMI(P) (written) and FCMOVcc (read). Anything else: everything.
 pub fn genericEffects(insn: d.Insn) Effects {
     if (vec.genericEffects(insn)) |eff| return eff;
+    // String instructions (ctrl.execString, REP included): RSI, RDI, RCX
+    // and rAX, and the flags (DF, AC; CMPS and SCAS write them).
+    if (!insn.is_vex and insn.map == .one and ((insn.op >= 0xa4 and insn.op <= 0xa7) or insn.op >= 0xaa and insn.op <= 0xaf)) {
+        const regs = cm.xbit(state.RSI) | cm.xbit(state.RDI) | cm.xbit(state.RCX);
+        return .{
+            .gr = regs | cm.xbit(state.RAX),
+            .gw = regs | (if (insn.op == 0xac or insn.op == 0xad) cm.xbit(state.RAX) else 0),
+            .vr = 0,
+            .vw = 0,
+            .fr = true,
+            .fw = insn.op == 0xa6 or insn.op == 0xa7 or insn.op == 0xae or insn.op == 0xaf,
+            .other = false,
+        };
+    }
     if (insn.is_vex or insn.map != .one or insn.op < 0xd8 or insn.op > 0xdf) return .{};
     const reg = insn.isReg();
     const sub = (insn.modrm >> 3) & 7;
@@ -318,8 +362,34 @@ pub fn genericEffects(insn: d.Insn) Effects {
     };
 }
 
+/// What opexec.jitGeneric may touch for the scalar float ops it runs without
+/// decoding (opexec.jitScalarFp; the reference executor, when it takes
+/// them, touches no more): vector registers, a memory operand's address
+/// registers, CVTSI2SS/SD's GPR source; no flags. Null for other ops.
+pub fn nativeEffects(o: Op) ?Effects {
+    var eff: Effects = .{ .gr = 0, .gw = 0, .vr = 0, .vw = cm.vbit(o.d), .fr = false, .fw = false, .other = false };
+    switch (o.h) {
+        .vec_op => {
+            if ((o.sz & 0x3f) != @intFromEnum(O.VecKind.fp_s)) return null;
+            eff.vr = cm.vbit(o.e >> 4) | cm.vbit(o.e);
+        },
+        .vec_x => {
+            if (!O.isFpX(o)) return null;
+            eff.vr = cm.vbit(o.e >> 4);
+            if ((o.sz & 0x3f) == @intFromEnum(O.VecXKind.fcvtsi)) eff.gr = cm.xbit(o.e) else eff.vr |= cm.vbit(o.e);
+        },
+        .vec_m => {
+            if (!O.vecMemIsFp(o)) return null;
+            eff.vr = cm.vbit(@truncate(o.imm >> 32));
+            eff.gr = mem.memAddrUse(o).read;
+        },
+        else => return null,
+    }
+    return eff;
+}
+
 fn effectsOf(e: *Emit, o: Op, at: At, raw_off: u16) Effects {
-    if (o.h != .generic) return .{};
+    if (o.h != .generic) return nativeEffects(o) orelse .{};
     const first = ops(e.cpu(), at.b).ptr;
     const raw: [*]const u8 = @ptrCast(first + at.b.n);
     const insn = O.unpackGeneric(o, raw + raw_off) orelse return .{};
@@ -330,9 +400,31 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     const u = e.use.?.*;
     const eff = effectsOf(e, o, at, raw_off);
     spill(e, u, eff);
+    callGeneric(e, o, at, raw_off);
+    e.set(cm.l_t);
+    x87.cwChanged(e);
+    e.x.stale.gpr |= eff.gw;
+    e.x.stale.v |= eff.vw;
+    e.x.stale.other = e.x.stale.other or eff.other;
+    if (eff.fw) {
+        // The interpreter wrote the flags in memory: l_rflags is stale.
+        e.x.stale.flags = true;
+        e.x.alu.lazy = .{};
+    }
+
+    genericResult(e, o, at, cm.l_t);
+    if (at.k + 1 == at.b.n) {
+        e.exit(nextPc(o, at.pc), jc.code_done);
+    }
+}
+
+/// The call of opexec.jitGeneric for generic op `o` (its result on the
+/// stack); memory holds the state it uses.
+pub fn callGeneric(e: *Emit, o: Op, at: At, raw_off: u16) void {
     const c_cpu = e.cpu();
-    const b_idx: u64 = (@intFromPtr(at.b) - @intFromPtr(&c_cpu.priv.blocks)) / @sizeOf(Block);
-    const meta: u64 = (b_idx & 0x7fff) | (@as(u64, raw_off) << 15) | (@as(u64, o.len & 0x1f) << 27) | (@as(u64, at.k) << 32);
+    const b_idx: u64 = (@intFromPtr(at.b) - @intFromPtr(c_cpu.blocks().ptr)) / @sizeOf(Block);
+    // opexec.jitGeneric unpacks it.
+    const meta: u64 = (@as(u64, raw_off) << 15) | (@as(u64, o.len & 0x1f) << 27) | (@as(u64, at.k) << 32) | (b_idx << 40);
     const pc_va = branch.stripKey(at.pc);
 
     e.get(jc.l_x);
@@ -340,86 +432,66 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     e.k64(meta);
     e.k64(pc_va);
     e.callTable(@intFromPtr(&opexec.jitGeneric));
-    e.set(cm.l_t);
-    if (eff.other) mem.segmentsChanged(e);
-    if (eff.other or eff.fw) mem.flagsChanged(e);
-    e.x.stale.gpr |= eff.gw;
-    e.x.stale.v |= eff.vw;
-    e.x.stale.other = e.x.stale.other or eff.other;
-    if (eff.fw) {
-        // The interpreter wrote the flags in memory: l_rflags is stale.
-        e.x.stale.flags = true;
-        e.x.alu.kind = .exact;
-        e.x.alu.cf_kept = false;
-    }
+}
 
-    e.get(cm.l_t);
+/// After the call, with its result (opexec.jitGeneric's) in local `ret`: go
+/// on (0), hand back (1), or leave with the rest of the block refunded: stop
+/// at the next instruction (2), go on at rip (3: a jump, which may chain)
+/// or stop there (4). A stop never chains: `run` must see an interrupt
+/// shadow, a debug change or an op that ended compiled code's assumptions
+/// (state.Priv.easy_seg).
+pub fn genericResult(e: *Emit, o: Op, at: At, ret: u32) void {
+    e.get(ret);
     e.op(W.i64_eqz);
     e.op(W.i32_eqz);
     e.open(W.@"if", W.void_t);
 
-    e.get(cm.l_t);
+    e.get(ret);
     e.k64(1);
     e.op(W.i64_eq);
     e.open(W.@"if", W.void_t);
     e.handBack(at.k, at.pc);
     e.close();
 
-    e.get(cm.l_t);
+    const refund = at.b.ninsn - (at.k + 1);
+    if (refund > 0) {
+        e.get(jc.l_jl);
+        e.k64(refund);
+        e.op(W.i64_add);
+        e.set(jc.l_jl);
+    }
+    e.get(ret);
     e.k64(2);
     e.op(W.i64_eq);
     e.open(W.@"if", W.void_t);
-    const nxt_key = nextPc(o, at.pc);
-    if (e.rg != null) {
-        const refund = at.b.ninsn - (at.k + 1);
-        if (refund > 0) {
-            e.get(jc.l_jl);
-            e.k64(refund);
-            e.op(W.i64_add);
-            e.set(jc.l_jl);
-        }
-        e.exit(nxt_key, jc.code_done_side);
-        e.brExit();
-    } else {
-        e.exit(nxt_key, jc.code_side + at.k);
-        e.brExit();
-    }
+    e.exit(nextPc(o, at.pc), jc.code_done_stop);
+    e.brExit();
     e.close();
 
-    if (e.rg != null) {
-        const refund = at.b.ninsn - (at.k + 1);
-        if (refund > 0) {
-            e.get(jc.l_jl);
-            e.k64(refund);
-            e.op(W.i64_add);
-            e.set(jc.l_jl);
-        }
-    }
     e.site = 0;
     sync(e);
-    e.get(jc.l_x);
-    e.addr();
+    cm.xAddr(e);
     e.mem(W.i64_load, 3, cm.rip_off);
     if (branch.isCompatBlock(at.b)) {
         e.k64(@as(u64, 1) << 63);
         e.op(W.i64_or);
     }
     e.set(l_npc);
-    e.k64(if (e.rg != null) jc.code_done_side else jc.code_side + at.k);
+    comptime std.debug.assert(jc.code_done_stop == jc.code_done_side + 1);
+    e.get(ret);
+    e.k64(jc.code_done_side - 3);
+    e.op(W.i64_add);
     e.set(l_code);
     e.brExit();
 
     e.close();
-    if (at.k + 1 == at.b.n) {
-        e.exit(nextPc(o, at.pc), jc.code_done);
-    }
 }
 
 /// Before a generic call: store what the module wrote and the call may read
 /// or write (a partial write keeps the rest), unless memory already holds
 /// it (stale after an earlier call). Flags become exact only for a call that
 /// reads or writes them; otherwise their lazy state stays in locals.
-fn spill(e: *Emit, u: Use, eff: Effects) void {
+pub fn spill(e: *Emit, u: Use, eff: Effects) void {
     e.site = 4;
     const st = e.x.stale;
     if (eff.fr or eff.fw or eff.other) alu.exactNow(e);
@@ -455,6 +527,8 @@ pub const l_npc = cm.l_npc;
 pub const l_code = cm.l_code;
 pub const l_va = cm.l_va;
 pub const l_e = cm.l_e;
+pub const l_e32 = cm.l_e32;
+pub const l_x32 = cm.l_x32;
 pub const l_region = cm.l_region;
 
 pub fn ops(cpu: *Cpu, b: *const Block) []const Op {
@@ -489,7 +563,8 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     mem.beginMember(e, o);
     branch.beginMember(e, o);
     vec.beginMember(e, o);
-    if (e.rg != null and e.x.flags.enabled) e.x.alu.kind = .dynamic;
+    x87.beginMember(e);
+    if (e.rg != null and e.x.flags.enabled) e.x.alu.lazy = .{ .kind = .dynamic };
 }
 
 /// A member's checked entry (jitcore `checkedEntry`) follows the code of
@@ -549,7 +624,7 @@ pub fn syncIndirect(e: *Emit) alu.Ext {
     }
     const saved = e.x.alu;
     flags.deferState(e);
-    e.x.alu.kind = .dynamic;
+    e.x.alu.lazy = .{ .kind = .dynamic };
     return saved;
 }
 
@@ -578,7 +653,9 @@ pub fn warmHelpers(e: *Emit) void {
 
 pub fn locals(e: *Emit, region: bool) void {
     _ = region;
-    e.op(if (e.simd) 0x03 else 0x01);
+    e.op(if (e.simd) 0x04 else 0x02);
+    e.uleb(cm.n_a32);
+    e.op(W.i32_t);
     e.x.locals_at = e.reserve();
     e.op(W.i64_t);
     if (!e.simd) return;
@@ -598,8 +675,8 @@ fn patchCount(e: *Emit, at: usize, n: u32) void {
 
 pub fn finishLocals(e: *Emit) void {
     if (!e.ok) return;
-    const first = jc.l_jl + 1;
-    const end = @max(e.top + 1, jc.l_jl + 2);
+    const first = cm.l_npc;
+    const end = @max(e.top + 1, first + 1);
     if (!e.simd) {
         patchCount(e, e.x.locals_at, end - first);
     } else {
@@ -621,15 +698,13 @@ pub fn emitHelpers(e: *Emit) void {
 }
 
 fn load(e: *Emit, opc: u8, alignment: u8, byte_off: u64, l: u32) void {
-    e.get(jc.l_x);
-    e.addr();
+    cm.xAddr(e);
     e.mem(opc, alignment, byte_off);
     e.set(l);
 }
 
 fn store(e: *Emit, opc: u8, alignment: u8, byte_off: u64, l: u32) void {
-    e.get(jc.l_x);
-    e.addr();
+    cm.xAddr(e);
     e.get(l);
     e.mem(opc, alignment, byte_off);
 }
@@ -650,40 +725,11 @@ fn loadRegs(e: *Emit, use: Use) void {
 }
 
 pub fn prologue(e: *Emit, use: Use) void {
-    // The entered block's first instruction begins in the shadow of an SS
-    // load: note its pc (rip here) for ctrl.ssLoadChained, as
-    // state.beginInstruction does in the interpreter.
-    e.get(jc.l_x);
-    e.addr();
-    e.mem(W.i64_load, 3, @offsetOf(state.Regs, "interrupt_shadow"));
-    e.op(W.i64_eqz);
-    e.op(W.i32_eqz);
-    e.open(W.@"if", W.void_t);
-    e.get(jc.l_cpu);
-    e.addr();
-    e.get(jc.l_x);
-    e.addr();
-    e.mem(W.i64_load, 3, cm.rip_off);
-    e.k64(1);
-    e.op(W.i64_add);
-    e.op(W.i32_wrap);
-    e.mem(W.i32_store, 2, x64_off + @offsetOf(state.Priv, "shadow_pc"));
-    e.close();
-    e.get(jc.l_x);
-    e.addr();
-    e.k64(0);
-    e.mem(W.i64_store, 3, @offsetOf(state.Regs, "interrupt_shadow"));
-    // RF only inhibits the resumed instruction. No specialized op sets RF;
-    // IRET executes through the generic control-transfer path.
-    e.get(jc.l_x);
-    e.addr();
-    e.get(jc.l_x);
-    e.addr();
-    e.mem(W.i64_load, 3, cm.rflags_off);
-    e.k64(~@as(u64, 0x10000));
-    e.op(W.i64_and);
-    e.mem(W.i64_store, 3, cm.rflags_off);
-
+    if (e.mem32) {
+        e.get(jc.l_x);
+        e.op(W.i32_wrap);
+        e.set(cm.l_x32);
+    }
     loadRegs(e, use);
 }
 
@@ -700,8 +746,7 @@ pub fn epilogue(e: *Emit, use: Use) void {
 }
 
 pub fn storePc(e: *Emit) void {
-    e.get(jc.l_x);
-    e.addr();
+    cm.xAddr(e);
     e.get(l_npc);
     if (e.x.is_compat) {
         e.k64(0xffff_ffff);
@@ -711,6 +756,15 @@ pub fn storePc(e: *Emit) void {
 }
 
 pub const selfLoop = branch.selfLoop;
+pub const loopPreheader = mem.loopPreheader;
+
+pub fn beginModule(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region) void {
+    mem.beginModule(e, cpu, b, rg);
+}
+
+pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
+    mem.beginRegion(e, cpu, rg, use);
+}
 pub const targets = branch.targets;
 pub const clusterEdges = branch.clusterEdges;
 pub const memberTail = branch.memberTail;
@@ -718,35 +772,15 @@ pub const indirect = branch.indirect;
 
 const x64_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "x64");
 
-// A generic instruction can leave an interrupt shadow or change debug
-// state. The outer loop must process that boundary before another module
-// clears RF/shadow in its prologue.
-pub fn chainPoll(e: *Emit) void {
-    poll(e);
-    e.get(jc.l_cpu);
-    e.addr();
-    e.mem(W.i64_load8_u, 0, x64_off + @offsetOf(state.Priv, "debug_changed"));
-    e.op(W.i32_wrap);
-    e.op(W.i32_or);
-    e.get(jc.l_x);
-    e.addr();
-    e.mem(W.i64_load, 3, @offsetOf(state.Regs, "interrupt_shadow"));
-    e.op(W.i64_eqz);
-    e.op(W.i32_eqz);
-    e.op(W.i32_or);
-}
-
 pub fn poll(e: *Emit) void {
     e.irqWord();
     if (!tier.multi_cpu) return;
-    e.get(jc.l_cpu);
-    e.addr();
-    e.mem(W.i64_load, 3, x64_off + @offsetOf(state.Priv, "epoch_ptr"));
+    const epoch_ptr_off = e.cpuAddr(x64_off + @offsetOf(state.Priv, "epoch_ptr"));
+    e.mem(W.i64_load, 3, epoch_ptr_off);
     e.addr();
     e.mem(W.i64_load, 3, 0);
-    e.get(jc.l_cpu);
-    e.addr();
-    e.mem(W.i64_load, 3, x64_off + @offsetOf(state.Priv, "seen_epoch"));
+    const seen_epoch_off = e.cpuAddr(x64_off + @offsetOf(state.Priv, "seen_epoch"));
+    e.mem(W.i64_load, 3, seen_epoch_off);
     e.op(W.i64_ne);
     e.op(W.i32_or);
     // Another CPU published a page of x86 code: leave, so that the run loop
@@ -755,9 +789,8 @@ pub fn poll(e: *Emit) void {
     e.k64(@intFromPtr(&kwemu.x64_mark_epoch.v));
     e.addr();
     e.mem(W.i64_load, 3, 0);
-    e.get(jc.l_cpu);
-    e.addr();
-    e.mem(W.i64_load, 3, x64_off + @offsetOf(state.Priv, "seen_mark_epoch"));
+    const seen_mark_epoch_off = e.cpuAddr(x64_off + @offsetOf(state.Priv, "seen_mark_epoch"));
+    e.mem(W.i64_load, 3, seen_mark_epoch_off);
     e.op(W.i64_ne);
     e.op(W.i32_or);
 }

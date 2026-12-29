@@ -240,6 +240,12 @@ In order, each with its reason in the commit message:
     buffer. Without the patch, under the cap: `info` ES 2.0, `ubo12` no
     GLES 3 config; with it the whole suite passes, and `state`'s frames
     equal those of a run without the cap (2026-11-28).
+22. patch 9's swizzle left out of texel fetches (`TXF`) whose branch of
+    `translate_tex` applies it already, as for texture buffers: all but the
+    1D, 1D array and rectangle targets on a GLES host. Applied twice, a red/blue
+    swap cancelled itself out, and an integer texture with a 0 or 1 in its
+    swizzle gave a shader that did not compile (`vec4 * uvec4`), which put
+    the context in error (by Bruno Wieczorek).
 
 ## Single GL context
 

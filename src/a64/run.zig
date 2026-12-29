@@ -41,9 +41,9 @@ comptime {
     // common.zig's register views rely on sp following x30.
     std.debug.assert(@offsetOf(Regs, "sp") == 31 * 8);
     // Optional features: common.Feature matches the KW_ISA_* bits.
-    for (.{ "aes", "pmull", "sha1", "sha2", "crc32", "lse", "sha512", "sha3", "jscvt", "dotprod" }, .{ kw_h.KW_ISA_AES, kw_h.KW_ISA_PMULL, kw_h.KW_ISA_SHA1, kw_h.KW_ISA_SHA2, kw_h.KW_ISA_CRC32, kw_h.KW_ISA_LSE, kw_h.KW_ISA_SHA512, kw_h.KW_ISA_SHA3, kw_h.KW_ISA_JSCVT, kw_h.KW_ISA_DOTPROD }) |name, v|
+    for (.{ "aes", "pmull", "sha1", "sha2", "crc32", "lse", "sha512", "sha3", "jscvt", "dotprod", "lrcpc", "fp16" }, .{ kw_h.KW_ISA_AES, kw_h.KW_ISA_PMULL, kw_h.KW_ISA_SHA1, kw_h.KW_ISA_SHA2, kw_h.KW_ISA_CRC32, kw_h.KW_ISA_LSE, kw_h.KW_ISA_SHA512, kw_h.KW_ISA_SHA3, kw_h.KW_ISA_JSCVT, kw_h.KW_ISA_DOTPROD, kw_h.KW_ISA_LRCPC, kw_h.KW_ISA_FP16 }) |name, v|
         std.debug.assert(c.featureBit(@field(c.Feature, name)) == v);
-    std.debug.assert(@typeInfo(c.Feature).@"enum".fields.len == 10);
+    std.debug.assert(@typeInfo(c.Feature).@"enum".fields.len == 12);
 }
 
 fn event(cpu: *Cpu, kind: core.Kind, access: u32, addr: u64, insn: u64) u32 {
@@ -102,6 +102,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
                 },
                 .breakpoint => event(cpu, .breakpoint, 0, regs.pc, h.trap_val),
                 .misaligned => event(cpu, .misaligned, 0, h.trap_val, 0),
+                .sp_misaligned => event(cpu, .misaligned, 1, h.trap_val, 0),
                 else => event(cpu, .illegal, 0, regs.pc, h.trap_val),
             },
         }
@@ -110,8 +111,8 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
     }
 }
 
-pub fn cpuInit(cpu: *Cpu) void {
-    kwemu.cpuInit(cpu);
+pub fn cpuInit(cpu: *Cpu, size: usize) void {
+    kwemu.cpuInit(cpu, size);
     cpu.priv.a64.isa = c.implemented;
     tier.epochInit(cpu);
     // The same struct kw_cpu runs x86 tasks too (src/x64).
@@ -170,8 +171,8 @@ fn kw_debug_stats(cpu: *Cpu, out: *kwemu.Stats) callconv(.c) void {
     for (0..n) |i| dst[i] = src[i];
 }
 
-fn kw_cpu_init(cpu: *Cpu) callconv(.c) void {
-    cpuInit(cpu);
+fn kw_cpu_init(cpu: *Cpu, size: u64) callconv(.c) void {
+    cpuInit(cpu, @intCast(size));
 }
 fn kw_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
     return run(cpu, regs);

@@ -18,6 +18,7 @@ const a64_guests = [_][]const u8{
     "fptest",
     "simdfptest",
     "dottest",
+    "fp16test",
     "bench",
 };
 /// A64 builds of portable C guests outside test/guest/a64 (name, source).
@@ -43,6 +44,9 @@ const x64_guests = [_][]const u8{
     "x87-audit",
     "x87-fp-audit",
     "fpscalar",
+    "intmem",
+    "xstate-audit",
+    "string-audit",
 };
 const i386_guests = [_][]const u8{
     "hello32",
@@ -82,6 +86,7 @@ pub fn build(b: *std.Build) void {
     // in `zig build test`, and the first seed.
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
+    const cache_grow_after = b.option(u32, "kwemu-cache-grow-after", "kwemu, for tests: caches that can grow do so after this many compiles, whatever they dropped (default: 0 = never)") orelse 0;
     // The x86 random-instruction fuzz of zig build test-x64-unit (and
     // test-x64-fuzz): instructions, 0 for the default (20000), and its seed.
     const x64_fuzz = b.option(u32, "kwemu-x64-fuzz", "kwemu: instructions in the x86 random-instruction fuzz of zig build test-x64-unit (default: 0 = 20000)") orelse 0;
@@ -90,8 +95,8 @@ pub fn build(b: *std.Build) void {
     // of libkwemu and its objects, for a kernel without CONFIG_WASM_X86.
     // The x86 harnesses need it, so install-x64 and test-x64 then fail.
     const x86 = b.option(bool, "kwemu-x86", "kwemu: include the x86-64/i386 front end (src/x64, kw_x64_*) in libkwemu (default: true)") orelse true;
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed, x64_fuzz, x64_fuzz_seed, x86);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed, x64_fuzz, x64_fuzz_seed, x86);
+    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed, x64_fuzz, x64_fuzz_seed, x86);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed, x64_fuzz, x64_fuzz_seed, x86);
     // Which guest ISA a test harness drives (the library has both front ends).
     const harness_a64 = harnessOptions(b, false);
     const harness_x64 = harnessOptions(b, true);
@@ -200,7 +205,9 @@ pub fn build(b: *std.Build) void {
         addX64Guest(b, x64_install, i386_target, "i386", "fault-audit32", "test/guest/x64/fault-audit32.c");
         addX64Guest(b, x64_install, i386_target, "i386", "control-audit", "test/guest/x64/control-audit.c");
         addX64Guest(b, x64_install, i386_target, "i386", "x87-fp-audit", "test/guest/x64/x87-fp-audit.c");
+        addX64Guest(b, x64_install, i386_target, "i386", "xstate-audit", "test/guest/x64/xstate-audit.c");
         addX64Guest(b, x64_install, i386_target, "i386", "integer-audit", "test/guest/x64/integer-audit.c");
+        addX64Guest(b, x64_install, i386_target, "i386", "string-audit", "test/guest/x64/string-audit.c");
         addEd25519Guest(b, x64_install, i386_target, "i386");
     }
 
@@ -302,6 +309,15 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm_chain.addArgs(&.{ "--name", "a64-chain" });
     unit_a64_wasm_chain.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
     unit_a64_wasm_chain.has_side_effects = true;
+    // WebKit uses the v1 loop instead of tail calls across instances.
+    const unit_a64_wasm_loop = b.addSystemCommand(&.{"node"});
+    unit_a64_wasm_loop.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_loop.addFileArg(unit_a64_wasm.getEmittedBin());
+    unit_a64_wasm_loop.addArgs(&.{ "--name", "a64-loop" });
+    unit_a64_wasm_loop.setEnvironmentVariable("KWEMU_JIT_V2", "0");
+    unit_a64_wasm_loop.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
+    unit_a64_wasm_loop.setEnvironmentVariable("KWEMU_JIT_TAIL", "0");
+    unit_a64_wasm_loop.has_side_effects = true;
     const test_step = b.step("test", "Run the A64 unit tests (native, and wasm64 with the JIT) and the A64 guests (native, wasm64, wasm64 with the JIT) against qemu-aarch64");
     const test_a64_units = b.step("test-a64-unit", "Run the native and Wasm A64 unit tests, with and without host SIMD");
     const unit_a64_run = b.addRunArtifact(unit_a64);
@@ -319,6 +335,8 @@ pub fn build(b: *std.Build) void {
     test_a64_units.dependOn(&unit_a64_wasm_v2.step);
     test_a64_units.dependOn(&unit_a64_wasm_v2nt.step);
     test_a64_units.dependOn(&unit_a64_wasm_chain.step);
+    test_a64_units.dependOn(&unit_a64_wasm_loop.step);
+    test_step.dependOn(&unit_a64_wasm_loop.step);
     test_step.dependOn(&a64_e2e.step);
     // x86-64 and i386: unit tests, and the guests under kwemu against this
     // machine's CPU (an x86 host).
@@ -361,15 +379,16 @@ pub fn build(b: *std.Build) void {
         unit_x64_wasm_nosimd.addArgs(&.{ "--name", "x64-nosimd" });
         unit_x64_wasm_nosimd.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
         unit_x64_wasm_nosimd.has_side_effects = true;
-        for ([_][]const u8{ "chain", "v2", "v2-notail" }) |format| {
+        for ([_][]const u8{ "chain", "loop", "v2", "v2-notail" }) |format| {
             for ([_]bool{ true, false }) |simd| {
                 const run = b.addSystemCommand(&.{"node"});
                 run.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
                 run.addFileArg(unit_x64_wasm.getEmittedBin());
                 run.addArgs(&.{ "--name", b.fmt("x64-{s}{s}", .{ format, if (simd) "" else "-nosimd" }) });
                 run.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
-                if (!std.mem.eql(u8, format, "chain")) run.setEnvironmentVariable("KWEMU_JIT_V2", "1");
-                if (std.mem.eql(u8, format, "v2-notail")) run.setEnvironmentVariable("KWEMU_JIT_TAIL", "0");
+                const v2 = std.mem.startsWith(u8, format, "v2");
+                if (v2) run.setEnvironmentVariable("KWEMU_JIT_V2", "1");
+                if (std.mem.eql(u8, format, "loop") or std.mem.eql(u8, format, "v2-notail")) run.setEnvironmentVariable("KWEMU_JIT_TAIL", "0");
                 if (!simd) run.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
                 run.has_side_effects = true;
                 test_x64_units.dependOn(&run.step);
@@ -391,7 +410,7 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64, x64_fuzz: u32, x64_fuzz_seed: u64, x86: bool) *std.Build.Module {
+fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, cache_grow_after: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64, x64_fuzz: u32, x64_fuzz_seed: u64, x86: bool) *std.Build.Module {
     const o = b.addOptions();
     o.addOption(bool, "x86", x86);
     o.addOption(bool, "a64_ref", a64_ref);
@@ -403,6 +422,7 @@ fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow
     o.addOption(bool, "jit", jit);
     o.addOption(u32, "jit_threshold", jit_threshold);
     o.addOption(u32, "jit_grow", jit_grow);
+    o.addOption(u32, "cache_grow_after", cache_grow_after);
     o.addOption(u32, "jit_chain_grow_shift", jit_chain_grow_shift);
     return o.createModule();
 }

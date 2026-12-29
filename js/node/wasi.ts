@@ -14,9 +14,10 @@ import { Worker } from "node:worker_threads";
 import type { Vsock } from "../core/vsock.ts";
 import { serveWasiProgramsWith, type WasiExecOptions, type WasiExecServer } from "../core/wasi-exec.ts";
 import type { WasiFromProgram, WasiProgramEndpoint } from "../core/wasi-program.ts";
+import { workerExecArgv } from "./exec-argv.ts";
 
 export function spawnNodeWasi(): WasiProgramEndpoint {
-	const w = new Worker(new URL("./wasi-entry.ts", import.meta.url), { name: "unkernel-wasi" });
+	const w = new Worker(new URL("./wasi-entry.ts", import.meta.url), { name: "unkernel-wasi", ...workerExecArgv() });
 	return {
 		post: (msg, transfer) => w.postMessage(msg, transfer),
 		listen(h) {

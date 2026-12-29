@@ -162,7 +162,8 @@
 - A Kubernetes node, in `kw_smp.config` only (k3s does not start without
   the cpuset controller, which needs SMP), so the UP kernel stays as it
   is: the cgroup v2 memory, CPU and cpuset controllers with CPU limits
-  (MEMCG, CGROUP_SCHED, CFS_BANDWIDTH, CPUSETS); BPF_CGDEV_ONLY, a bpf(2)
+  (MEMCG, CGROUP_SCHED, CFS_BANDWIDTH, CPUSETS; MEMCG selects BLK_CGROUP
+  since 7.4, which adds an io controller without limits); BPF_CGDEV_ONLY, a bpf(2)
   for runc's device filter and nothing else (a generic patch: cgroup
   device programs on the interpreter, with a verifier of their own, no
   maps or helpers; BPF_SYSCALL with CGROUP_BPF instead costs 938 KB more,
@@ -227,12 +228,22 @@
   rules and fails; the legacy one fails, and ufw skips IPv6). `ufw limit`
   rules are skipped: they need NETFILTER_XT_MATCH_RECENT (+4,167 gzip),
   which is off (2026-12-03, LLVM 22.1.8 and Binaryen 133).
-- percpu-km's SMP chunks (smp.md), in the SMP kernel only, so the UP
-  kernel stays as it is: MEMORY_ISOLATION, which the km-on-SMP patch
+- CMA (`select CMA` in arch/wasm/Kconfig, `CMA_AREAS=16` in
+  `kw_smp.config`) for the reserve of kwemu's caches (kernel.md, Lending
+  the reserve), and with it `PAGE_BLOCK_MAX_ORDER=6` in `kw_defconfig`
+  too: an area is whole pageblocks, and with 4 MiB ones 8 of the 15 MiB
+  could be lent. The UP `vmlinux32.wasm` grows 16,800 bytes (9,691,636 to
+  9,708,436), +7,291 gzip -n -9; the SMP one 8,492 bytes (10,965,918 to
+  10,974,410), +2,035 gzip; the bundle 2,296 bytes. MemTotal with
+  `kw.cache=9` is 24 kB lower than before on UP at 512 MiB (2026-12-20,
+  LLVM 22.1.8 and Binaryen 133).
+- percpu-km's SMP chunks (smp.md), in the SMP kernel only:
+  MEMORY_ISOLATION, which the km-on-SMP patch
   selects for `NEED_PER_CPU_KM` with SMP, VMALLOC_FLAT and COMPACTION,
   CONTIG_ALLOC, which follows (`alloc_contig_pages()`), and
   `PAGE_BLOCK_MAX_ORDER=6` in `kw_smp.config`: pageblocks of 256 KiB
-  instead of 4 MiB. `kw_smp.config` also lists `CONTIG_ALLOC=y`: without
+  instead of 4 MiB (CMA, above, has since brought MEMORY_ISOLATION and
+  these pageblocks to the UP kernel too). `kw_smp.config` also lists `CONTIG_ALLOC=y`: without
   it the new code builds to empty stubs, so the build stops there if the
   select ever stops turning it on. Range isolation refuses a range when
   an unmovable page lies anywhere in its pageblocks

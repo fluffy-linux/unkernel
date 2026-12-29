@@ -13,7 +13,7 @@
 // The platform starts the worker (Platform.spawnWorker: node/worker.ts,
 // web/worker.ts).
 
-import { isDiskSpec, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
+import { isDiskSpec, isHttpParts, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
 import type { TailscaleClient } from "./tailscale/client.ts";
 import { distroSpecOf, readOnlySpec, type DistroInfo } from "./distro.ts";
 import type { DisplayFrame, DisplayMode, DisplayOption, DisplaySize } from "./display.ts";
@@ -81,10 +81,14 @@ function toWorkerDisks(specs: DiskSpec[], platform: Platform): [DiskSpec[], Arra
 			transfer.push(copy.buffer);
 			return { ...s, template: copy };
 		}
-		if (s.kind === "http" && !hasScheme(s.url)) {
-			const url = platform.absoluteUrl?.(s.url);
-			if (!url) throw new BootError("download", `cannot resolve the relative disk URL ${s.url} for the worker`);
-			return { ...s, url };
+		if (s.kind === "http") {
+			const resolve = (src: string) => {
+				if (hasScheme(src)) return src;
+				const url = platform.absoluteUrl?.(src);
+				if (!url) throw new BootError("download", `cannot resolve the relative disk URL ${src} for the worker`);
+				return url;
+			};
+			return isHttpParts(s) ? { ...s, parts: s.parts.map(resolve) } : { ...s, url: resolve(s.url) };
 		}
 		return { ...s };
 	});
@@ -564,6 +568,9 @@ export class WorkerKernel implements KernelHandle {
 		}
 		case "shm-read":
 			this.#shared?.shmAnswer(m.seq, m.ok ? m.data : null, m.ok ? null : new ShmError(m.code, m.message));
+			break;
+		case "irq-share":
+			this.#shared?.kickThrough(m.memory, m.irqWord);
 			break;
 		case "shm-share":
 			if (this.#shm && !this.#result) {
@@ -1094,12 +1101,12 @@ export class WorkerKernel implements KernelHandle {
 			opts = { ...opts, dropCaches: opts.dropCaches ?? !!stop };
 		}
 		const id = this.#nextSync++;
-		return new Promise((resolve, reject) => {
+		return this.#mounts.snapshotting(new Promise<KernelSnapshot>((resolve, reject) => {
 			this.#snapshots.set(id, { resolve, reject, commit, hold, own });
 			const drop = opts.dropCaches === undefined ? {} : { dropCaches: opts.dropCaches };
 			const fork = opts.forkDisks ? { forkDisks: true } : {};
 			this.#endpoint.post(commit ? { t: "snapshot", id, commit: true, commitTimeoutMs: opts.commitTimeoutMs, ...(hold ? { hold: true } : {}), ...drop, ...fork } : { t: "snapshot", id, stop: opts.stop, ...drop, ...fork });
-		});
+		}));
 	}
 
 	/**
@@ -1323,6 +1330,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			zswap: opts.zswap,
 			jit: opts.jit,
 			aslr: opts.aslr,
+			codeCacheMiB: opts.codeCacheMiB,
 			cpus: opts.cpus,
 			consoleSize: opts.consoleSize,
 			statsIntervalMs: STATS_INTERVAL_MS,

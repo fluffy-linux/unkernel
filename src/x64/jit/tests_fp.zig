@@ -12,6 +12,8 @@ const jc = @import("../../emu/jitcore.zig");
 const state = @import("../state.zig");
 const xrun = @import("../run.zig");
 const base = @import("tests.zig");
+const tier = @import("../tier.zig");
+const xops = @import("../ops.zig");
 const Machine = base.Machine;
 
 const PTE_R: u64 = 1 << 1;
@@ -97,7 +99,7 @@ test "x64 jit fp: scalar SQRT, MIN, MAX, CMP and CVTSI2SS/SD match the reference
         var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
         defer for (&ms) |*m| m.deinit();
         const initial = ms[0].regs;
-        for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |vex| for ([_]u8{ 0x51, 0x5d, 0x5f, 0x2a, 0xc2 }) |opcode| for ([_]bool{ false, true }) |w| for ([_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 0x0d, 0x4a }) |imm| {
+        for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |vex| for ([_]u8{ 0x51, 0x5d, 0x5f, 0x2a, 0xc2 }) |opcode| for ([_]bool{ false, true }) |w| for ([_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 0x0d, 0x4a, 0x08, 0x09, 0x0b, 0x0f, 0x13, 0x1c }) |imm| {
             if (w and opcode != 0x2a) continue;
             if (imm != 0 and opcode != 0xc2) continue;
             var code: [8]u8 = undefined;
@@ -230,4 +232,62 @@ test "x64 jit fp: scalar loops stay compiled under FTZ and DAZ" {
             }
         }
     }
+}
+
+test "x64 jit fp: the decoded tier and no-SIMD calls run scalar float and MMX ops without decoding them again" {
+    // Each instruction's copy in the block's raw bytes is changed after the
+    // decode (the guest's code is not): a tier that decoded it again would
+    // run the other instruction. The decoded tier (no compiles) runs the op
+    // itself; compiled code runs it inline, or (without wasm SIMD) calls
+    // opexec.jitGeneric, which runs it as the decoded tier does.
+    const Case = struct { code: []const u8, at: usize, to: u8 };
+    const cases = [_]Case{
+        .{ .code = &.{ 0xf2, 0x0f, 0x51, 0xc2 }, .at = 2, .to = 0x58 }, // sqrtsd xmm0, xmm2 -> addsd
+        .{ .code = &.{ 0xc5, 0xf3, 0x51, 0x03 }, .at = 2, .to = 0x58 }, // vsqrtsd xmm0, xmm1, [rbx] -> vaddsd
+        .{ .code = &.{ 0xf2, 0x0f, 0x5d, 0x03 }, .at = 2, .to = 0x5f }, // minsd xmm0, [rbx] -> maxsd
+        .{ .code = &.{ 0xf2, 0x48, 0x0f, 0x2a, 0xc2 }, .at = 3, .to = 0x51 }, // cvtsi2sd xmm0, rdx -> sqrtsd xmm0, xmm2
+        .{ .code = &.{ 0xf2, 0x0f, 0xc2, 0xc2, 0x01 }, .at = 4, .to = 0x02 }, // cmpltsd -> cmplesd
+        .{ .code = &.{ 0xc5, 0xf3, 0x58, 0x03 }, .at = 2, .to = 0x5c }, // vaddsd xmm0, xmm1, [rbx] -> vsubsd
+        .{ .code = &.{ 0xf2, 0x0f, 0x58, 0xc2 }, .at = 2, .to = 0x5c }, // addsd xmm0, xmm2 -> subsd
+        .{ .code = &.{ 0x0f, 0xd4, 0xc1 }, .at = 1, .to = 0xfb }, // paddq mm0, mm1 -> psubq
+        .{ .code = &.{ 0x0f, 0xd4, 0x03 }, .at = 1, .to = 0xfb }, // paddq mm0, [rbx] -> psubq
+        .{ .code = &.{ 0x0f, 0x73, 0xd1, 0x04 }, .at = 3, .to = 0x08 }, // psrlq mm1, 4 -> 8
+        .{ .code = &.{ 0x0f, 0x7e, 0x03 }, .at = 2, .to = 0x0b }, // movd [rbx], mm0 -> [rbx], mm1
+    };
+    const tiers: []const bool = if (jc.enabled) &.{ false, true } else &.{false};
+    for (cases) |tc| for (tiers) |compiled| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        if (jc.enabled and !compiled) ms[0].cpu.priv.jit.threshold = jc.never;
+        for (&ms) |*m| {
+            var code: [8]u8 = undefined;
+            @memcpy(code[0..tc.code.len], tc.code);
+            code[tc.code.len] = 0xcc;
+            m.code(0x10000, code[0 .. tc.code.len + 1]);
+            const page = m.mapPage(0x20000, PTE_R | PTE_W);
+            std.mem.writeInt(u64, page[0..8], @bitCast(@as(f64, 16.0)), .little);
+            m.regs.rip = 0x10000;
+            m.regs.rflags = 0x202;
+            m.regs.ymm[0][0] = @bitCast(@as(f64, 1.0));
+            m.regs.ymm[1][0] = @bitCast(@as(f64, 2.0));
+            m.regs.ymm[2][0] = @bitCast(@as(f64, 16.0));
+            m.regs.gpr[state.RBX] = 0x20000;
+            m.regs.gpr[state.RDX] = 9;
+            m.regs.st[0].sig = 5;
+            m.regs.st[1].sig = 0x30;
+        }
+        const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000);
+        const raw: [*]u8 = @ptrCast(ms[0].cpu.opArena(xops.Op) + ms[0].cpu.opIndex(block.op) + block.n);
+        try t.expectEqual(tc.code[tc.at], raw[tc.at]);
+        raw[tc.at] = tc.to;
+        const a = run(&ms[0], 100);
+        const b = runRef(&ms[1], 100);
+        expectSame(&ms[0], &ms[1], a, b) catch |err| {
+            std.debug.print("raw copy {x} changed at {} to {x}, compiled={}\n", .{ tc.code, tc.at, tc.to, compiled });
+            return err;
+        };
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        // 16 at [rbx] stays unless the store ran
+        if (tc.code[1] == 0x7e) try t.expectEqual(@as(u64, 5), std.mem.readInt(u64, ms[0].mapPage(0x20000, PTE_R | PTE_W)[0..8], .little) & 0xffff_ffff);
+    };
 }

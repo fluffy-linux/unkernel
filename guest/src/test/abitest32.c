@@ -42,6 +42,11 @@
 #define NR_seccomp 354
 #define NR_arch_prctl 384
 #define NR_openat2 437
+#define NR_mknod 14
+#define NR_rmdir 40
+#define NR_umount2 52
+#define NR_ioctl 54
+#define NR_ptrace 26
 
 #define ELOOP 40
 #define ENOTDIR 20
@@ -72,6 +77,7 @@
 #define SIGFPE 8
 #define SIGUSR1 10
 #define SIGALRM 14
+#define SIGSTOP 19
 
 #define SA_RESTART 0x10000000U
 #define SA_SIGINFO 0x00000004U
@@ -189,6 +195,13 @@ static int32_t sc80_4(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3, uint32
 {
 	int32_t ret;
 	__asm__ volatile("int $0x80" : "=a"(ret) : "a"(nr), "b"(a1), "c"(a2), "d"(a3), "S"(a4) : "memory");
+	return ret;
+}
+
+static int32_t sc80_5(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+{
+	int32_t ret;
+	__asm__ volatile("int $0x80" : "=a"(ret) : "a"(nr), "b"(a1), "c"(a2), "d"(a3), "S"(a4), "D"(a5) : "memory");
 	return ret;
 }
 
@@ -316,6 +329,195 @@ static int read_file_buf(const char *path, char *buf, size_t cap)
 	return (int)off;
 }
 
+/*
+ * Compat ioctls whose i386 layout differs from x86-64's only by the
+ * four-byte alignment of u64 (COMPAT_FOR_U64_ALIGNMENT): without the
+ * kernel's i386 handler the call is ENOTTY, or reads its fields at the
+ * 64-bit offsets. The device ones run when the device exists (the CLI's
+ * --gpu, --sound, --camera), through a node made from its sysfs dev file.
+ */
+#define X86_O_RDWR 02
+#define X86_O_CREAT 0100
+#define X86_O_TRUNC 01000
+#define X86_O_NONBLOCK 04000
+#define ENOENT 2
+#define ENOTTY 25
+#define EOPNOTSUPP 95
+
+#define IOC32(dir, type, nr, size) (((uint32_t)(dir) << 30) | ((uint32_t)(size) << 16) | ((uint32_t)(type) << 8) | (uint32_t)(nr))
+
+struct space_resv32 {
+	int16_t l_type;
+	int16_t l_whence;
+	int64_t l_start;
+	int64_t l_len;
+	int32_t l_sysid;
+	uint32_t l_pid;
+	int32_t l_pad[4];
+} __attribute__((packed));
+
+struct drm_mode_create_dumb32 {
+	uint32_t height, width, bpp, flags, handle, pitch;
+	uint64_t size;
+} __attribute__((packed, aligned(4)));
+
+struct drm_mode_fb_cmd2_32 {
+	uint32_t fb_id, width, height, pixel_format, flags;
+	uint32_t handles[4], pitches[4], offsets[4];
+	uint64_t modifier[4];
+} __attribute__((packed, aligned(4)));
+
+/* struct snd_ctl_elem_value: the id, indirect, a 512-byte union, reserved */
+struct snd_ctl_elem_value32 {
+	uint32_t numid;
+	int32_t iface;
+	uint32_t device, subdevice;
+	uint8_t name[44];
+	uint32_t index;
+	uint32_t indirect;
+	uint8_t value[512];
+	uint8_t reserved[128];
+} __attribute__((packed, aligned(4)));
+
+/* struct v4l2_event with a 64-bit time_t (128 bytes; 120 with a 32-bit one) */
+struct v4l2_event32 {
+	uint32_t type;
+	uint8_t u[64];
+	uint32_t pending, sequence;
+	int64_t tv_sec, tv_nsec;
+	uint32_t id;
+	uint32_t reserved[8];
+} __attribute__((packed, aligned(4)));
+
+_Static_assert(sizeof(struct space_resv32) == 44, "space_resv i386 size");
+_Static_assert(sizeof(struct drm_mode_create_dumb32) == 32, "drm_mode_create_dumb size");
+_Static_assert(sizeof(struct drm_mode_fb_cmd2_32) == 100, "drm_mode_fb_cmd2 i386 size");
+_Static_assert(sizeof(struct snd_ctl_elem_value32) == 708, "snd_ctl_elem_value i386 size");
+_Static_assert(sizeof(struct v4l2_event32) == 128, "v4l2_event i386 size");
+
+static const char sys_dir[] = "/abitest32-sys";
+static const char dev_node[] = "/abitest32-dev";
+
+/* Open the char device whose sysfs dev file is /sys/class/<cls> (sysfs at
+ * sys_dir), through dev_node; -1 when there is none. */
+static int32_t open_class_dev(const char *cls, uint32_t flags)
+{
+	char path[96], buf[32];
+	size_t n = 0;
+	for (const char *p = sys_dir; *p; p++)
+		path[n++] = *p;
+	for (const char *p = "/class/"; *p; p++)
+		path[n++] = *p;
+	for (const char *p = cls; *p && n + 5 < sizeof(path); p++)
+		path[n++] = *p;
+	for (const char *p = "/dev"; *p; p++)
+		path[n++] = *p;
+	path[n] = 0;
+	if (read_file_buf(path, buf, sizeof(buf)) <= 0)
+		return -1;
+	uint32_t major = 0, minor = 0, *v = &major;
+	for (const char *p = buf; *p && *p != '\n'; p++) {
+		if (*p == ':')
+			v = &minor;
+		else
+			*v = *v * 10 + (uint32_t)(*p - '0');
+	}
+	sc80_1(NR_unlink, (uint32_t)(uintptr_t)dev_node);
+	/* old_encode_dev() suffices for these majors and minors */
+	if (major > 255 || minor > 255 ||
+	    sc80_3(NR_mknod, (uint32_t)(uintptr_t)dev_node, 0020600, (major << 8) | minor) != 0)
+		return -1;
+	int32_t fd = sc80_4(NR_openat, (uint32_t)AT_FDCWD, (uint32_t)(uintptr_t)dev_node, flags, 0);
+	sc80_1(NR_unlink, (uint32_t)(uintptr_t)dev_node);
+	return fd < 0 ? -1 : fd;
+}
+
+static void compat_u64_alignment_checks(void)
+{
+	/* FS_IOC_RESVSP_32 (fs/ioctl.c compat_ioctl_preallocate) */
+	const char *fpath = "/abitest32-resvsp";
+	int32_t fd = sc80_3(NR_open, (uint32_t)(uintptr_t)fpath, X86_O_RDWR | X86_O_CREAT | X86_O_TRUNC, 0600);
+	struct space_resv32 sr = { .l_type = 0, .l_whence = 0, .l_start = 4096, .l_len = 4096 };
+	int32_t rv = fd < 0 ? fd : sc80_3(NR_ioctl, (uint32_t)fd, IOC32(1, 'X', 40, sizeof(sr)), (uint32_t)(uintptr_t)&sr);
+	check(rv == 0 || rv == -EOPNOTSUPP, "32-bit FS_IOC_RESVSP (44-byte space_resv) is translated, not ENOTTY");
+	if (fd >= 0)
+		sc80_1(NR_close, (uint32_t)fd);
+	sc80_1(NR_unlink, (uint32_t)(uintptr_t)fpath);
+
+	sc80_2(NR_mkdir, (uint32_t)(uintptr_t)sys_dir, 0755);
+	if (sc80_5(NR_mount, (uint32_t)(uintptr_t)"sysfs", (uint32_t)(uintptr_t)sys_dir, (uint32_t)(uintptr_t)"sysfs", 0, 0) != 0) {
+		writes("SKIP: 32-bit DRM, ALSA and V4L2 layouts: no sysfs\n");
+		sc80_1(NR_rmdir, (uint32_t)(uintptr_t)sys_dir);
+		return;
+	}
+
+	/*
+	 * DRM_IOCTL_MODE_ADDFB2 (drm_ioc32.c): modifier[] at offset 68, not
+	 * 72. modifier[0] = 1 in its low half without DRM_MODE_FB_MODIFIERS
+	 * is EINVAL ("bad fb modifier") on any driver; read at the 64-bit
+	 * offset it is 0 and the framebuffer would be made.
+	 */
+	fd = open_class_dev("drm/card0", X86_O_RDWR);
+	if (fd < 0) {
+		writes("SKIP: 32-bit DRM ADDFB2 layout: no /sys/class/drm/card0\n");
+	} else {
+		struct drm_mode_create_dumb32 cd = { .height = 64, .width = 64, .bpp = 32 };
+		int32_t r1 = sc80_3(NR_ioctl, (uint32_t)fd, IOC32(3, 'd', 0xb2, sizeof(cd)), (uint32_t)(uintptr_t)&cd);
+		struct drm_mode_fb_cmd2_32 fb = {
+			.width = 64, .height = 64, .pixel_format = 0x34325258 /* XR24 */,
+			.handles = { cd.handle }, .pitches = { cd.pitch },
+		};
+		int32_t r2 = r1 ? r1 : sc80_3(NR_ioctl, (uint32_t)fd, IOC32(3, 'd', 0xb8, sizeof(fb)), (uint32_t)(uintptr_t)&fb);
+		uint32_t fb_id = fb.fb_id;
+		if (r2 == 0)
+			sc80_3(NR_ioctl, (uint32_t)fd, IOC32(3, 'd', 0xaf, 4), (uint32_t)(uintptr_t)&fb_id);
+		check(r1 == 0 && r2 == 0 && fb_id != 0, "32-bit DRM ADDFB2 of a dumb buffer");
+		fb.fb_id = 0;
+		fb.modifier[0] = 1;
+		int32_t r3 = r1 ? r1 : sc80_3(NR_ioctl, (uint32_t)fd, IOC32(3, 'd', 0xb8, sizeof(fb)), (uint32_t)(uintptr_t)&fb);
+		if (r3 == 0) {
+			fb_id = fb.fb_id;
+			sc80_3(NR_ioctl, (uint32_t)fd, IOC32(3, 'd', 0xaf, 4), (uint32_t)(uintptr_t)&fb_id);
+		}
+		check(r1 == 0 && r3 == -EINVAL, "32-bit DRM ADDFB2 reads modifier[] at i386's offset 68");
+		if (r1 == 0)
+			sc80_3(NR_ioctl, (uint32_t)fd, IOC32(3, 'd', 0xb4, 4), (uint32_t)(uintptr_t)&cd.handle);
+		sc80_1(NR_close, (uint32_t)fd);
+	}
+
+	/* SNDRV_CTL_IOCTL_ELEM_READ (control_compat.c): 708 bytes on i386 */
+	fd = open_class_dev("sound/controlC0", X86_O_RDWR);
+	if (fd < 0) {
+		writes("SKIP: 32-bit ALSA ELEM_READ layout: no /sys/class/sound/controlC0\n");
+	} else {
+		static struct snd_ctl_elem_value32 ev;
+		ev.numid = 1;
+		rv = sc80_3(NR_ioctl, (uint32_t)fd, IOC32(3, 'U', 0x12, sizeof(ev)), (uint32_t)(uintptr_t)&ev);
+		check(rv == 0 || rv == -ENOENT, "32-bit ALSA ELEM_READ (708-byte elem_value) is translated, not ENOTTY");
+		sc80_1(NR_close, (uint32_t)fd);
+	}
+
+	/* VIDIOC_DQEVENT (v4l2-compat-ioctl32.c), 64-bit time: 128 bytes on i386 */
+	fd = open_class_dev("video4linux/video0", X86_O_RDWR | X86_O_NONBLOCK);
+	if (fd < 0) {
+		writes("SKIP: 32-bit V4L2 DQEVENT layout: no /sys/class/video4linux/video0\n");
+	} else {
+		/* the 32-bit time_t form (120 bytes) has its own handler: the reference */
+		static struct v4l2_event32 evt;
+		int32_t r32 = sc80_3(NR_ioctl, (uint32_t)fd, IOC32(2, 'V', 89, 120), (uint32_t)(uintptr_t)&evt);
+		if (r32 == -ENOTTY) {
+			writes("SKIP: 32-bit V4L2 DQEVENT layout: the device has no events\n");
+		} else {
+			rv = sc80_3(NR_ioctl, (uint32_t)fd, IOC32(2, 'V', 89, sizeof(evt)), (uint32_t)(uintptr_t)&evt);
+			check(rv == r32, "32-bit V4L2 DQEVENT with a 64-bit time_t (128-byte event) is handled as the 32-bit one");
+		}
+		sc80_1(NR_close, (uint32_t)fd);
+	}
+
+	sc80_2(NR_umount2, (uint32_t)(uintptr_t)sys_dir, 0);
+	sc80_1(NR_rmdir, (uint32_t)(uintptr_t)sys_dir);
+}
+
 static volatile int legacy_sig_fired = 0;
 static void legacy_handler(int sig)
 {
@@ -358,6 +560,88 @@ static void trap32_handler(int sig, struct siginfo32 *info, void *uctx)
 	trap32_sig = sig;
 	if (trap32_resume_eip)
 		mctx[14] = trap32_resume_eip;
+}
+
+/*
+ * Full x87 tag words (FSAVE's, the legacy signal frame's and PTRACE_GETFPREGS')
+ * are classified from the registers' contents: after FLDENV with tags that do
+ * not match them, and after an MMX instruction (which marks every register
+ * valid), they still read 0 valid, 1 zero, 2 special, 3 empty. The stack
+ * holds +inf (physical register 0, special), 0.0 and 1.0 alternately below it.
+ * Mode 0 loads tags 0x0030 (register 2 empty, the rest "valid") with FLDENV,
+ * mode 1 runs MOVD from MM2. Then it makes syscall nr(a1, a2) and resets the
+ * FPU.
+ */
+static const uint64_t x87_inf_bits = 0x7ff0000000000000ULL;
+#define X87_TAGS_FLDENV 0x4476
+#define X87_TAGS_MMX 0x4446
+
+static void x87_mixed_tags_then(uint32_t mode, uint32_t nr, uint32_t a1, uint32_t a2)
+{
+	uint32_t env[7];
+	__asm__ volatile(
+		"fninit\n\t"
+		"fldz\n\tfld1\n\tfldz\n\tfld1\n\tfldz\n\tfld1\n\tfldz\n\t"
+		"fldl (%%esi)\n\t"
+		"testl %%edx, %%edx\n\t"
+		"jnz 1f\n\t"
+		"fnstenv (%%edi)\n\t"
+		"movw $0x0030, 8(%%edi)\n\t"
+		"fldenv (%%edi)\n\t"
+		"jmp 2f\n"
+		"1:\tmovd %%mm2, %%edx\n"
+		"2:\tint $0x80\n\t"
+		"emms\n\t"
+		"fninit\n\t"
+		: "+a"(nr), "+d"(mode)
+		: "b"(a1), "c"(a2), "S"(&x87_inf_bits), "D"(env)
+		: "memory");
+}
+
+static volatile uint32_t x87_sig_tag = 0;
+static void x87_tag_handler(int sig, struct siginfo32 *info, void *uctx)
+{
+	(void)sig;
+	(void)info;
+	uint32_t *mctx = (uint32_t *)((char *)uctx + 20);
+	uint32_t *fp = (uint32_t *)(uintptr_t)mctx[19];
+	x87_sig_tag = fp ? fp[2] & 0xffff : 0xdead;
+}
+
+static void x87_tag_word_checks(void)
+{
+	int32_t self = sc80_0(NR_getpid);
+	struct k_sigaction32 sa = { (uint32_t)(uintptr_t)x87_tag_handler, SA_SIGINFO, 0, 0 };
+	sc80_4(NR_rt_sigaction, SIGUSR1, (uint32_t)(uintptr_t)&sa, 0, 8);
+	x87_sig_tag = 0;
+	x87_mixed_tags_then(0, NR_kill, (uint32_t)self, SIGUSR1);
+	check(x87_sig_tag == X87_TAGS_FLDENV, "32-bit signal frame's x87 tag word after FLDENV is classified");
+	x87_sig_tag = 0;
+	x87_mixed_tags_then(1, NR_kill, (uint32_t)self, SIGUSR1);
+	check(x87_sig_tag == X87_TAGS_MMX, "32-bit signal frame's x87 tag word after MMX is classified");
+
+	for (uint32_t mode = 0; mode < 2; mode++) {
+		int32_t pid = sc80_0(NR_fork);
+		if (pid == 0) {
+			if (sc80_4(NR_ptrace, 0, 0, 0, 0))	/* PTRACE_TRACEME */
+				sc80_1(NR_exit_group, 2);
+			x87_mixed_tags_then(mode, NR_kill, (uint32_t)sc80_0(NR_getpid), SIGSTOP);
+			sc80_1(NR_exit_group, 0);
+		}
+		uint32_t fp[27];
+		int st = -1, ok = 0;
+		fp[2] = 0;
+		if (pid > 0 && sc80_4(NR_wait4, (uint32_t)pid, (uint32_t)(uintptr_t)&st, 0, 0) == pid &&
+		    (st & 0xffff) == ((SIGSTOP << 8) | 0x7f)) {
+			ok = sc80_4(NR_ptrace, 14, (uint32_t)pid, 0, (uint32_t)(uintptr_t)fp) == 0;	/* GETFPREGS */
+			sc80_4(NR_ptrace, 7, (uint32_t)pid, 0, 0);	/* PTRACE_CONT */
+		}
+		if (pid > 0)
+			sc80_4(NR_wait4, (uint32_t)pid, (uint32_t)(uintptr_t)&st, 0, 0);
+		check(ok && (fp[2] & 0xffff) == (mode ? X87_TAGS_MMX : X87_TAGS_FLDENV),
+		      mode ? "PTRACE_GETFPREGS x87 tag word after MMX is classified" :
+			     "PTRACE_GETFPREGS x87 tag word after FLDENV is classified");
+	}
 }
 
 static volatile uint32_t th32_ctid = 1;
@@ -664,6 +948,8 @@ __attribute__((used)) void abitest32_main(uint32_t *sp, uint32_t init_flags, uin
 	if (o2 >= 0)
 		sc80_1(NR_close, (uint32_t)o2);
 
+	compat_u64_alignment_checks();
+
 	/*
 	 * SYSCALL from the 64-bit code segment is an x86-64 syscall: a filter
 	 * that allows only i386 kills it (exit 77 would mean it passed).
@@ -697,6 +983,8 @@ __attribute__((used)) void abitest32_main(uint32_t *sp, uint32_t init_flags, uin
 	int fjst = -1;
 	sc80_4(NR_wait4, (uint32_t)fj, (uint32_t)(uintptr_t)&fjst, 0, 0);
 	check(fj > 0 && (fjst & 0x7f) == SIGSYS, "32-bit task's SYSCALL in 64-bit code is seccomp's x86-64");
+
+	x87_tag_word_checks();
 
 	long p64 = sc80_0(NR_fork);
 	int rc64 = -1;

@@ -279,11 +279,13 @@ const url = `http://127.0.0.1:${server.address().port}/test/${drm ? "drm" : "unk
 console.log(`== ${url}\n   output in ${out}`);
 
 const t0 = Date.now();
-// The WebGL2 here: ANGLE on SwiftShader; --gl-flags replaces these (e.g. "--use-angle=vulkan" or "" on a host with a GPU).
+// The WebGL2 here: ANGLE on SwiftShader; --gl-flags replaces these (on a host with a GPU,
+// "--use-angle=vulkan --enable-features=Vulkan --ignore-gpu-blocklist": "" alone keeps
+// SwiftShader where the blocklist holds the GPU back).
 const glFlags = opt("--gl-flags", "--use-angle=swiftshader --enable-unsafe-swiftshader").split(" ").filter(Boolean);
 const chrome = spawn(browser, [
 	"--no-sandbox", "--headless", ...glFlags,
-	"--no-first-run", "--disable-gpu-sandbox", `--user-data-dir=${join(out, "chromium-profile")}`,
+	"--no-first-run", "--disable-gpu-sandbox", "--disable-dev-shm-usage", `--user-data-dir=${join(out, "chromium-profile")}`,
 	url,
 ], { stdio: ["ignore", "ignore", "pipe"] });
 let chromeErr = "";

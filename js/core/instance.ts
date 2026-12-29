@@ -54,7 +54,8 @@ export type BootProgress =
 export interface CreateKernelOptions {
 	/**
 	 * Resume a snapshot (KernelInstance.snapshot()) instead of booting: the
-	 * same kernel build; initrd, cmdline and memoryMiB are ignored. In
+	 * same kernel build; initrd, cmdline, memoryMiB and codeCacheMiB are
+	 * ignored. In
 	 * worker mode the memory is copied to the worker (see
 	 * WorkerOption.transferRestore). `disks` must be the snapshot's disks,
 	 * unchanged since it was taken, or CowDisks over the same base images if
@@ -149,7 +150,8 @@ export interface CreateKernelOptions {
 	 * path or file: URL (Node), an http(s) URL served with Range support,
 	 * read lazily and never cached across sessions (browsers: relative to
 	 * the page), a disk spec (made read-only: { kind: "file", path } on
-	 * Node, { kind: "http", url }), or a BlockDevice (inline only; wrapped
+	 * Node, { kind: "http", url }, or { kind: "http", parts, partSize } for
+	 * an image split into files), or a BlockDevice (inline only; wrapped
 	 * read-only). The guest never writes it. In a snapshot it is the first
 	 * disk, identified by its content (DistroDisk). Needs an initramfs: the
 	 * bundled one by default, or `initrd`, unless `cmdline` is given. On
@@ -161,7 +163,8 @@ export interface CreateKernelOptions {
 	/**
 	 * Network: a NetBackend (wrapped in a NetStack), a NetStack, any
 	 * NetDevice, or a spec ({ kind: "net", backend: { kind: "direct" } } on
-	 * Node, or { kind: "wisp", servers }). Default: none (the guest has no
+	 * Node, or { kind: "wisp", servers }, or { kind: "offline" }: a device that
+	 * reaches nothing, e.g. to restore a snapshot taken with a network). Default: none (the guest has no
 	 * eth0). The instance closes it (and its backend) when the kernel exits.
 	 * Worker mode takes a spec only. A spec's `tailscale` joins a tailnet
 	 * (Tailscale's code loads only then; its events go to onTailscale).
@@ -193,6 +196,18 @@ export interface CreateKernelOptions {
 	 * bundled initramfs keeps Linux's default (on).
 	 */
 	aslr?: boolean;
+	/**
+	 * The most kwemu's caches of decoded and compiled guest code may
+	 * grow to, in MiB per guest CPU: a whole number from 9 to 24, which
+	 * appends `kw.cache=` to the command line. Default: the kernel's, 24
+	 * unless the guest's memory is small for its CPUs. They start at 9,
+	 * and a CPU whose program keeps compiling code they have just dropped
+	 * (a compiler) takes the rest; 9 keeps them as they start. The memory
+	 * is part of the guest's (`memoryMiB`), which uses it for files and
+	 * programs until a CPU grows; a CPU that grew also keeps more compiled
+	 * code in the host (docs/1.sdk/16.options.md, Code cache).
+	 */
+	codeCacheMiB?: number;
 	/**
 	 * CPUs to give an SMP kernel (a kernel built with CONFIG_SMP; kernel.md,
 	 * SMP): each runs in its own thread on a shared memory, so it needs a
@@ -358,7 +373,7 @@ export interface CreateKernelOptions {
 	/**
 	 * Guest Vulkan (vk.ts, vk/PROTOCOL.md): the guest's ICD
 	 * (/usr/lib/kw/libvulkan_kw.so, found by the Vulkan loader through
-	 * /usr/share/vulkan/icd.d/kw_icd.json) sends Vulkan over vsock port 1021
+	 * /usr/share/vulkan/icd.d/kw_icd.json) sends Vulkan over vsock port 1018
 	 * to a renderer on this thread's WebGPU device; SPIR-V is translated to
 	 * WGSL by kwvk-naga.wasm (next to the web entry). The device, the
 	 * renderer and the translator load only on the guest's first Vulkan
@@ -661,7 +676,8 @@ export interface KernelHandle {
 	 * 9p and run kw9p in the guest. Resolves with the Mount (unmount(),
 	 * stats) once the guest has it mounted; rejects with a MountError
 	 * (ENODEV without vsock or without 9p in the kernel, ENOENT without kw9p
-	 * in the image, EBUSY, ETIMEDOUT, ...).
+	 * in the image, EBUSY, ETIMEDOUT, ...). Asked for during a snapshot, it
+	 * starts once that has settled, so the snapshot is without it.
 	 */
 	mount(path: string, fs: FsSource, opts?: MountOptions): Promise<Mount>;
 	/** The mounts the guest has now, by guest path. */
@@ -742,6 +758,23 @@ function swapArgs(opts: Pick<CreateKernelOptions, "zram" | "zswap">): string {
 	const zram = size(opts.zram, "50%"), zswap = size(opts.zswap, "100%");
 	if (zram && zswap) throw new BootError("boot", "zram and zswap: choose one (zswap would compress what zram compresses again)");
 	return zram ? ` kw.zram=${zram}` : zswap ? ` zswap.enabled=1 kw.swapfile=${zswap}` : "";
+}
+
+/** The sizes `kw.cache=` takes (the kernel's KW_CPU_SIZE and KW_CPU_SIZE_MAX, in MiB). */
+const CODE_CACHE_MIB = { min: 9, max: 24 };
+
+/** The command line's argument for CreateKernelOptions.codeCacheMiB, or "" for the kernel's default. */
+function codeCacheArg(mib: number | undefined): string {
+	if (mib === undefined) return "";
+	if (!Number.isInteger(mib) || mib < CODE_CACHE_MIB.min || mib > CODE_CACHE_MIB.max)
+		throw new BootError("boot", `codeCacheMiB: ${mib} is not a whole number from ${CODE_CACHE_MIB.min} to ${CODE_CACHE_MIB.max}`);
+	return ` kw.cache=${mib}`;
+}
+
+/** `cmdline` with `arg` (led by a space) as its last kernel argument: what follows a ` -- ` is init's, and the kernel does not parse it. */
+function kernelArg(cmdline: string, arg: string): string {
+	const init = arg ? /(?:^|\s)--(?:\s|$)/.exec(cmdline) : null;
+	return init ? `${cmdline.slice(0, init.index)}${arg} ${cmdline.slice(init.index).trimStart()}` : cmdline + arg;
 }
 
 /** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). */
@@ -1084,16 +1117,17 @@ export class KernelInstance implements KernelHandle {
 	 * sessions survive in the guest and are listed in `ttys` for attach(). Host file systems are:
 	 * each mount's 9p session and the guest's open files on it (not the
 	 * files themselves; restore with the same `mounts`). Rejects while a
-	 * mount or unmount runs, or when a 9p request is in flight at the
-	 * snapshot point. `commit` stores the snapshot while the kernel waits
-	 * at that point, and the kernel stops only once it succeeded (with
-	 * `hold`, or waits on there until told to stop or go on); if it fails
-	 * the guest goes on (SnapshotOptions, SnapshotCommitError).
+	 * mount or unmount runs, or when a 9p request is still in flight at the
+	 * snapshot point after a few tries (Kernel.snapshot()). `commit` stores
+	 * the snapshot while the kernel waits at that point, and the kernel
+	 * stops only once it succeeded (with `hold`, or waits on there until
+	 * told to stop or go on); if it fails the guest goes on
+	 * (SnapshotOptions, SnapshotCommitError).
 	 */
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		const why = this.#mounts.snapshotBlocker();
 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
-		return this.kernel.snapshot(opts);
+		return this.#mounts.snapshotting(this.kernel.snapshot(opts));
 	}
 
 	/**
@@ -1236,6 +1270,7 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
 	swapArgs(opts); // zram and zswap together reject before anything is built
+	codeCacheArg(opts.codeCacheMiB); // and so does a size the kernel does not take
 	const restoring = opts.restore;
 	// transferRestore hands a snapshot's memory to one restore: detached, or left empty when shared.
 	if (restoring && !restoring.memory.byteLength && !restoring.memory.buffer.byteLength)
@@ -1311,9 +1346,10 @@ export async function bootLocalKernel(
 		await Promise.all(owned.map(closeDisk));
 		throw new BootError("boot", `disks: ${disks.length} disks${distro ? " (the distro image included)" : ""}, and the kernel takes at most ${MAX_DEVS}`);
 	}
-	const cmdline = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
+	const initArgs = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts)
 		+ (opts.aslr ? " kw.aslr=1" : "");
+	const cmdline = kernelArg(initArgs, codeCacheArg(opts.codeCacheMiB));
 
 	let tailscale: TailscaleClient | undefined;
 	let net: NetDevice | undefined;

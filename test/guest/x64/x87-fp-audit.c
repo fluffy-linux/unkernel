@@ -41,7 +41,11 @@ static void load_snan_reg(unsigned a,unsigned b){(void)a;(void)b;__asm__ volatil
 
 static void memory_denorm32(unsigned a,unsigned b){(void)b;__asm__ volatile("fninit; fldcw %3; fldt %1; fadds %2; fxsave %0; fninit" : "=m"(fx) : "m"(values[a]),"m"(denorm32),"m"(cw) : "st","memory");}
 
-int main(void){
+// AMD CPUs save FOP, FIP and FDP as 0 while no unmasked exception is pending,
+// Intel CPUs and kwemu as they are. With an argument ("amd", x64-test.mjs on
+// an AMD host) they are left out.
+int main(int argc,char **argv){
+ (void)argv;
  const struct{const char*name;void(*fn)(unsigned,unsigned);unsigned a,b,mask;}cases[]={
  {"invalid",divide,0,0,1},{"divzero",divide,0,1,4},{"overflow",multiply,3,3,8},
  {"underflow",multiply,4,4,16},{"precision",divide,2,1,32},{"store",store,0,6,32},{"overflow-mem",multiply_mem,3,0,8},{"underflow-mem",underflow_mem,4,0,16},
@@ -75,9 +79,11 @@ int main(void){
  printf("x87-control: 65536 words digest=%016llx\n",(unsigned long long)hash);
  uint32_t env[7]={0x37f,0x2a00,0xfff0,0x12345678,0x04560023,0x34567890,0x2b};
  __asm__ volatile("fninit; fldenv %1; fxsave %0; fninit" : "=m"(fx) : "m"(env) : "memory");
+ if(argc>1)memset(fx+6,0,18);
  printf("env32 cw=%04x sw=%04x tag=%02x fop=%04x ip=%08x dp=%08x\n",*(uint16_t*)fx,*(uint16_t*)(fx+2),fx[4],*(uint16_t*)(fx+6),*(uint32_t*)(fx+8),*(uint32_t*)(fx+16));
  uint16_t e16[7]={0x37f,0x2a00,0xfff0,0x5678,0x23,0x7890,0x2b};
  __asm__ volatile("fninit; .byte 0x66; fldenv %1; fxsave %0; fninit" : "=m"(fx) : "m"(e16) : "memory");
+ if(argc>1)memset(fx+6,0,18);
  printf("env16 cw=%04x sw=%04x tag=%02x fop=%04x ip=%08x dp=%08x\n",*(uint16_t*)fx,*(uint16_t*)(fx+2),fx[4],*(uint16_t*)(fx+6),*(uint32_t*)(fx+8),*(uint32_t*)(fx+16));
  uint16_t mask=0x37e,sw,word;
  __asm__ volatile("fninit; fldz; fldz; fdiv %%st(1),%%st; fldcw %2; fnstsw %0; fnstcw %1; fninit" : "=m"(sw),"=m"(word) : "m"(mask) : "st","st(1)","memory");

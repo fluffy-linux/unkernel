@@ -266,12 +266,12 @@ test "x64 jit vec: SSE/AVX integer and logic memory forms decode to vec_m" {
     // register-only and reserved forms stay what they were
     const not_mem = [_][]const u8{
         &.{ 0x66, 0x0f, 0x74, 0xc1 }, // pcmpeqb xmm0, xmm1 (register form)
-        &.{ 0x0f, 0x74, 0x07 }, // pcmpeqb mm0, [rdi] (MMX)
+        &.{ 0x0f, 0x74, 0x07 }, // pcmpeqb mm0, [rdi] (MMX: an mmx op)
         &.{ 0xf0, 0x66, 0x0f, 0xef, 0x07 }, // lock pxor
         &.{ 0x67, 0x66, 0x0f, 0xef, 0x07 }, // 32-bit address: still vec_m
     };
     try t.expectEqual(xops.H.vec_op, decodeBytes(not_mem[0], false).?.h);
-    try t.expectEqual(xops.H.generic, decodeBytes(not_mem[1], false).?.h);
+    try t.expectEqual(xops.H.mmx, decodeBytes(not_mem[1], false).?.h);
     if (decodeBytes(not_mem[2], false)) |o| try t.expect(o.h != .vec_m);
     try t.expectEqual(xops.H.vec_m, decodeBytes(not_mem[3], false).?.h);
 }
@@ -581,12 +581,12 @@ test "x64 jit vec: further integer kinds with a memory operand at every alignmen
 
 test "x64 jit vec: generic vector calls between compiled ops keep every register" {
     defer freePool();
-    // Compiled PADDD/VPADDD around generic DPPS, BLENDVPS (xmm0),
-    // VPERMILPS, PHMINPOSUW, a PTEST (flags, all state) and a MOVMSKPS
-    // (GPR write, all state) on the same registers.
+    // Compiled PADDD/VPADDD around a generic VSQRTSS (VEX.L=1), BLENDVPS
+    // (xmm0), VPERMILPS, PHMINPOSUW, a PTEST (flags, all state) and a
+    // MOVMSKPS (GPR write, all state) on the same registers.
     const seq = [_][]const u8{
         &.{ 0x66, 0x0f, 0xfe, 0xca }, // paddd xmm1, xmm2
-        &.{ 0x66, 0x0f, 0x3a, 0x40, 0xca, 0xf1 }, // dpps xmm1, xmm2, 0xf1
+        &.{ 0xc5, 0xf6, 0x51, 0xca }, // vsqrtss xmm1, xmm1, xmm2 (VEX.L=1)
         &.{ 0x66, 0x0f, 0xfe, 0xd1 }, // paddd xmm2, xmm1
         &.{ 0x66, 0x0f, 0x38, 0x14, 0xd9 }, // blendvps xmm3, xmm1, xmm0
         &.{ 0xc5, 0xe5, 0xfe, 0xc3 }, // vpaddd ymm0, ymm3, ymm3

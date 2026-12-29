@@ -62,6 +62,29 @@ per-module choice. The rest was measured on the riscv64 guest
   1.3-2.4 µs). Without the 200 µs spin the shared path took 68-74 µs
   inline (Atomics.wait's wakeup); spins of 50-200 µs did equally well
   inline, worker mode needed 200.
+- The process and Linux modules' calls beside WASI's (`test/wasi-bench.ts`; aarch64
+  guest, x86-64 host of 32 threads with other work on it, load 11-22,
+  2026-12-25; us a call, medians of 14 boots, 1 CPU shared / 1 CPU messages
+  / 2 CPUs shared / 2 CPUs messages; 15% less with 1 CPU at a load of 8):
+  getpid 13/23/21/28 and fstat 15/26/24/31, against fd_fdstat_get
+  14/25/23/30 and fd_filestat_get 14/25/23/30; a sendto and a recvfrom of 16
+  bytes 32/54/48/65, of 64 KiB 86/115/138/141, against fd_write and fd_read
+  on the same socket pair 33/55/48/60 and 102/114/157/136; a 16-byte TCP
+  round trip in one program (four calls) 77/122/113/149, against
+  84/147/119/158; spawn and wait4 of busybox's true 465/522/662/555; from
+  before a kill() of the program itself to its bit 31/53/55/66, two
+  requests. So a call costs what a WASI one does. Of getpid's 14 us (1 CPU,
+  shared; timers in both programs) kwwasi's own work is 0.6, its send()
+  1.5, the program's worker 1.2, the owner's write to the connection 1.5;
+  the rest is the way there and back, the same for WASI's.
+  Tried, with no gain that held (1 CPU, shared; 25-40 boots; each within 3%
+  with 1 in the interval): an index for `rules[]` instead of the search
+  (650-900 guest instructions a call less), no F_GETFL before a sendto or
+  recvfrom that does not wait, clearing out buffers by words (memset() here
+  writes bytes). Waiting for the next request without a poll() once the
+  program catches a signal (the handler sends EV_SIGNAL itself) gave 3% with
+  1 CPU on the shared path and nothing elsewhere, for more code in a signal
+  handler.
 - Throughput (32 MiB in 64 KiB or 1 MiB reads and writes of a tmpfs
   file): shared path inline 470/753 MB/s reading and 454/740 writing,
   worker mode 400/759 and 393/695, 2 CPUs 335/579 and 341/425, message
@@ -89,8 +112,14 @@ per-module choice. The rest was measured on the riscv64 guest
   thread asleep in Atomics.wait takes tens of µs to wake; spinning avoids
   that.
 Open:
-- Browsers: `js/web/wasi.ts` and its entry are written and the build
-  inlines them, but no browser has run them.
+- Browsers: programs run in headless Chromium 159, on the message path (no
+  cross-origin isolation) and the shared one: `test/wasi/`'s hello, cat,
+  calls, loop, trap, clock and linux, from source, by hand (2026-12-25), not
+  posix. No test in the tree does it, and other engines were not tried. A small
+  request takes 15-24 µs there on the shared path, 25-36 µs as messages.
+- The process module and the Linux module (js.md, WASI programs): no real
+  program has been built on them. The Linux one has no sendmmsg, recvmmsg or
+  epoll_pwait2, and a wait for a file lock polls.
 - The shared path's spin keeps the program's thread busy up to 200 µs per
   request it waits on; not measured on a phone or a host with few cores.
 - A busy guest stalls every request (2026-11-18, riscv64 guest): one
@@ -174,8 +203,8 @@ Open:
    materialisation. Not worth revisiting: the compile threshold and heat
    policy, the block-table size, the interpreter's dispatch.
 2. **A64 features**: ARMv8.0-A with AES, PMULL, SHA1, SHA2, CRC32, LSE,
-   SHA512, SHA3 and DOTPROD is in (a64/isa.md, What is implemented). Not
-   implemented: SVE/SME, SM3 and SM4, FP16 arithmetic, RNDR,
+   SHA512, SHA3, DOTPROD, LRCPC2 and FP16 is in (a64/isa.md, What is
+   implemented). Not implemented: SVE/SME, SM3 and SM4, RNDR,
    later-architecture encodings (the coverage tool lists what corpora
    use). The interpreter's AES is bitsliced; compiled AES reads
    data-indexed tables, so it is not constant-time on the host.
@@ -194,8 +223,6 @@ Open:
    - A `display` function is re-asked only on resize(),
      `updateDisplaySize()` and the page's resize and rotate toggle, not
      when a program opens /dev/fb0.
-   - The CLI's `--worker` compiles the kernel before it creates the
-     worker, so it pays the worker's startup in series (about 34 ms).
    - The page's fallback for an engine that cannot post a compiled module
      to a worker (boot.ts, `inWorker`) has never run: no such engine was
      found.
@@ -420,8 +447,8 @@ Open:
   off it a call that stores only the V registers read), LD1/ST1, LDP/STP
   of V registers, AES, PMULL, SHA1, SHA256 and SHA512 (vec.zig); the
   other generic ops (among them the scalar AdvSIMD FP forms, pairwise and
-  across-lanes FP, FMULX, FABD, FACGE/FACGT, the reciprocal estimates and
-  steps, vector FRINT*, the other vector FCVT* and, without fused multiply-adds, the 2D
+  across-lanes FP, FABD, FACGE/FACGT, the reciprocal estimates and
+  steps without fused multiply-adds, vector FRINT*, the other vector FCVT* and, without fused multiply-adds, the 2D
   FMLA/FMLS, and conversions)
   are calls of the reference interpreter through the kernel's function
   table, with the module's registers spilled around them (2026-11-24).

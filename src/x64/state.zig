@@ -67,7 +67,10 @@ pub const Priv = extern struct {
     mem_segment: u8 = 0,
     debug_changed: bool = false,
     avx_disabled: bool = false,
-    _mem_pad: [1]u8 = @splat(0),
+    /// Memory operands of a segment (`mem_segment`) below this need no check
+    /// but the TLB's in the decoded tier, and compiled code runs only while
+    /// it is not 0 (`noteEasy`).
+    easy_seg: u8 = 0,
     stop_tier: u32 = 0,
     /// Low 32 bits of (start pc + 1) of the last instruction that began in
     /// an interrupt shadow (`beginInstruction`); a MOV SS or POP SS there
@@ -381,13 +384,41 @@ pub inline fn checkAccessRange(s: St, va: u64, size: u64) Error!u64 {
     return mva;
 }
 
+/// Fault now, before anything is written, unless every byte of one access
+/// of `size` (at most 4096) bytes at the masked address `mva` allows
+/// `access`. As on hardware, the fault address (CR2) is the first byte of the
+/// access in the page that faults: mva, or the start of the second page.
+/// (FXSAVE, FNSAVE, FNSTENV and XSAVE are several accesses.)
+pub fn probeAccess(s: St, mva: u64, size: u64, access: core.Access) core.Error!void {
+    try s.m.probe(mva, access);
+    const last = maskVa(s.r, mva +% (size - 1));
+    if (last >> 12 != mva >> 12) try s.m.probe(last & ~@as(u64, 0xfff), access);
+}
+
 pub fn checkAlignment(s: St, va: u64, size: u64, writing: bool) Error!void {
     if (size <= 1 or (s.r.rflags & 0x40000) == 0 or (va & (size - 1)) == 0) return;
     // Paging has priority over #AC. Probe without changing data or registers.
     const access: core.Access = if (writing) .write else .read;
-    try s.m.probe(va, access);
-    try s.m.probe(maskVa(s.r, va +% (size - 1)), access);
+    try probeAccess(s, va, size, access);
     return error.AlignmentCheck;
+}
+
+/// Set `easy_seg` from the registers: when a run starts, and after the
+/// reference executor ran an instruction (nothing else changes EFLAGS.AC, the
+/// mode or a segment's cache). With AC clear, 64-bit mode checks nothing a
+/// TLB hit does not imply (`Cpu.beginLowRun`), and compatibility mode
+/// nothing while DS and SS are flat and CS's limit is 4 GiB; an access past
+/// 4 GiB crosses a page.
+pub fn noteEasy(s: St) void {
+    const r = s.r;
+    var flat: u8 = 7;
+    if (r.is_compat != 0) {
+        flat = if (r.seg_limit[1] == 0xffff_ffff) 5 else 0;
+        for ([_]u8{ 2, 3 }) |i| {
+            if ((r.seg_attr[i] & 0x8e00) != 0x8200 or r.seg_base[i] != 0 or r.seg_limit[i] != 0xffff_ffff) flat = 0;
+        }
+    }
+    s.priv().easy_seg = if (r.rflags & 0x40000 != 0) 0 else flat;
 }
 
 pub inline fn readMem(s: St, comptime T: type, va: u64) Error!T {
@@ -436,10 +467,9 @@ pub inline fn writeMem128(s: St, va: u64, v: [2]u64) Error!void {
     try checkSegmentAccess(s, va, 16, true);
     const mva = try checkAccessRange(s, va, 16);
     const mva2 = maskVa(s.r, mva +% 8);
-    // Both pages before either store (the last byte's: the halves need not
-    // be aligned, so the first can cross too).
-    try s.m.probe(mva, .write);
-    try s.m.probe(maskVa(s.r, mva +% 15), .write);
+    // Both pages before either store (the halves need not be aligned, so
+    // the first can cross too).
+    try probeAccess(s, mva, 16, .write);
     try s.m.store(u64, mva, v[0]);
     try s.m.store(u64, mva2, v[1]);
 }
@@ -525,8 +555,7 @@ pub inline fn writeMem256(s: St, va: u64, v: [4]u64) Error!void {
     try checkSegmentAccess(s, va, 32, true);
     const mva = try checkAccessRange(s, va, 32);
     // Both pages (32 bytes span at most two) before any store.
-    try s.m.probe(mva, .write);
-    try s.m.probe(maskVa(s.r, mva +% 31), .write);
+    try probeAccess(s, mva, 32, .write);
     try s.m.store(u64, mva, v[0]);
     try s.m.store(u64, maskVa(s.r, mva +% 8), v[1]);
     try s.m.store(u64, maskVa(s.r, mva +% 16), v[2]);

@@ -9,15 +9,11 @@
     { "name": "after", "file": "vendor/build/kernel/vmlinux32.wasm" }
   ],
   "engines": [
-    { "name": "native" },
-    { "name": "box034", "prefix": ["/bench/box64-034"] },
-    { "name": "box043", "prefix": ["/bench/box64-043"] },
-    { "name": "box034-callret", "prefix": ["/bench/box64-034"], "env": { "BOX64_DYNAREC_CALLRET": "1" } },
-    { "name": "box043-callret", "prefix": ["/bench/box64-043"], "env": { "BOX64_DYNAREC_CALLRET": "1" } }
+    { "name": "native" }
   ],
   "mounts": { "/mnt/assets": "vendor/build/x86-perf/assets" },
   "setup": [["sh", "-c", "cp -a /mnt/assets/lib/. /lib/ && cp -a /mnt/assets/usr/bin/. /usr/bin/ && cp -a /mnt/assets/bench /bench"]],
-  "env": { "BOX64_NOBANNER": "1", "BOX64_LOG": "0" },
+  "env": {},
   "workloads": [
     { "name": "mem", "argv": ["/bench/kbench-x64", "mem", "2"], "host": { "file": "vendor/build/x86-perf/assets/bench/kbench-x64", "args": ["mem", "2"] } },
     { "name": "fib", "argv": ["/bench/kbench-x64", "fib", "27"], "host": { "file": "vendor/build/x86-perf/assets/bench/kbench-x64", "args": ["fib", "27"] } },

@@ -28,7 +28,11 @@
 //!    emitted: a self-loop's back edge) emits nothing when the block needs
 //!    no flags at its start (`Ext.head_dead`): l_nzcv may then be stale
 //!    there, because nothing reads it and nothing can leave before the
-//!    block's first flag write.
+//!    block's first flag write. A page-window probe's exit at the loop head
+//!    (mem.zig `loopHead`) leaves before it with the stale value, which is
+//!    safe: the pass restarts at op 0 (`run` enters the block again or
+//!    hands it back there), and that first flag write comes before any read
+//!    or leave.
 //!
 //! Lazy flags. A flag-setting op does not compute NZCV: it leaves its
 //! operands and result in l_alu locals (A in l_fa, B in l_fb or the
@@ -152,8 +156,10 @@ fn vecPure(e: *Emit, raw: u32) bool {
     const v = vec.decode(raw) orelse return false;
     if (!vec.enabled(e, v)) return false;
     return switch (v.k) {
-        .ld1, .st1, .ldn, .stn, .ld1s, .st1s, .ld1r, .ldpv, .stpv => false,
-        .fp_bin, .fp_addp, .fp_minmax, .fp_mla, .fp_sqrt, .fp_cmp, .fp_cmp0, .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => e.table,
+        .ld1, .st1, .ldn, .stn, .ldlane, .stlane, .ldrep, .ldpv, .stpv => false,
+        // A form behind the member's FP entry check hands back on a failed test.
+        .fp_bin, .fp_mla => e.table and (e.x.fp_level == 0 or !vec.fpCheckable(v)),
+        .fp_addp, .fp_minmax, .fp_sqrt, .fp_cmp, .fp_cmp0, .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => e.table,
         else => true,
     };
 }
@@ -820,8 +826,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .add_i => {
             cm.get(e, o.b);
-            e.k64(o.imm);
-            e.op(W.i64_add);
+            if (o.imm != 0) {
+                e.k64(o.imm);
+                e.op(W.i64_add);
+            }
             if (o.d != 0) {
                 e.k64(ones >> @intCast(o.d));
                 e.op(W.i64_and);

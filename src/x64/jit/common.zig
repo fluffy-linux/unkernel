@@ -9,15 +9,22 @@ const Use = jit.Use;
 const Emit = jit.Emit;
 const W = jc.W;
 
-pub const l_npc: u32 = 4;
-pub const l_code: u32 = 5;
-pub const l_va: u32 = 6;
-pub const l_e: u32 = 7;
-pub const l_region: u32 = 8;
-pub const l_rflags: u32 = 12;
-pub const l_t: u32 = 13;
+/// i32 locals, before the i64 ones: on a memory32 kernel the low half of
+/// `x` (set by the prologue) and the core's entry offset (jitcore.zig).
+pub const l_a32: u32 = 4;
+pub const n_a32 = 2;
+pub const l_x32: u32 = l_a32;
+pub const l_e32: u32 = l_a32 + 1;
+
+pub const l_npc: u32 = l_a32 + n_a32;
+pub const l_code: u32 = l_npc + 1;
+pub const l_va: u32 = l_npc + 2;
+pub const l_e: u32 = l_npc + 3;
+pub const l_region: u32 = l_npc + 4;
+pub const l_rflags: u32 = l_region + jc.n_region_locals;
+pub const l_t: u32 = l_rflags + 1;
 pub const n_t = 8;
-pub const l_alu: u32 = 21;
+pub const l_alu: u32 = l_t + n_t;
 pub const n_alu = 5;
 pub const l_flag_kind: u32 = l_alu + n_alu;
 pub const l_flag_lhs: u32 = l_flag_kind + 1;
@@ -29,12 +36,14 @@ pub const l_xbase: u32 = l_mem + n_mem;
 pub const l_fsbase: u32 = l_xbase + 16;
 pub const l_u: u32 = l_fsbase + 1;
 pub const n_u = 8;
-/// Compatibility mode: which of DS and SS are flat (mem.zig, flatGuard).
-pub const l_seg: u32 = l_u + n_u;
 /// Host addresses of coalesced TLB checks (mem.zig, planMember).
-pub const l_tlb: u32 = l_seg + 1;
+pub const l_tlb: u32 = l_u + n_u;
 pub const n_tlb = 5;
-pub const l_vlo_base: u32 = l_tlb + n_tlb;
+/// Host addresses of loop-invariant TLB checks (mem.zig, beginRegion and
+/// loopPreheader).
+pub const l_hoist: u32 = l_tlb + n_tlb;
+pub const n_hoist = 6;
+pub const l_vlo_base: u32 = l_hoist + n_hoist;
 pub const l_vhi_base: u32 = l_vlo_base + 16;
 pub const n_locals: u32 = l_vlo_base;
 pub const l_q: u32 = l_vhi_base + 16;
@@ -45,7 +54,7 @@ pub const l_mxcsr: u32 = l_w + n_w;
 pub const n_locals_simd: u32 = l_mxcsr + 1;
 
 comptime {
-    std.debug.assert(l_region + jc.n_region_locals == l_rflags);
+    std.debug.assert(l_a32 == jc.l_jl + 1);
     std.debug.assert(l_t + n_t == l_alu and l_alu + n_alu == l_flag_kind and l_flag_res + 1 == l_mem and l_mem + n_mem == l_xbase);
     std.debug.assert(l_xbase + 16 == l_fsbase and l_fsbase + 1 == l_u);
 }
@@ -117,8 +126,8 @@ pub fn setGprSized(e: *Emit, r: u8, size: u8) void {
         return;
     }
     if (size == 32) {
-        e.k64(0xffff_ffff);
-        e.op(W.i64_and);
+        e.op(W.i32_wrap);
+        e.op(W.i64_ext_u);
     }
     e.set(localGpr(r));
 }
@@ -154,16 +163,24 @@ pub fn k128(e: *Emit, lo: u64, hi: u64) void {
     for (0..8) |i| e.op(@truncate(hi >> @intCast(i * 8)));
 }
 
+/// The memory operand `x` (struct kw_x64_regs).
+pub fn xAddr(e: *Emit) void {
+    if (e.mem32) {
+        e.get(l_x32);
+    } else {
+        e.get(jc.l_x);
+        e.addr();
+    }
+}
+
 pub fn loadV(e: *Emit, n: u8) void {
-    e.get(jc.l_x);
-    e.addr();
+    xAddr(e);
     e.vop(S.v128_load);
     e.uleb(4);
     e.uleb(vloOff(n));
     e.set(vloLoc(n));
 
-    e.get(jc.l_x);
-    e.addr();
+    xAddr(e);
     e.vop(S.v128_load);
     e.uleb(4);
     e.uleb(vhiOff(n));
@@ -171,15 +188,13 @@ pub fn loadV(e: *Emit, n: u8) void {
 }
 
 pub fn storeV(e: *Emit, n: u8) void {
-    e.get(jc.l_x);
-    e.addr();
+    xAddr(e);
     e.get(vloLoc(n));
     e.vop(S.v128_store);
     e.uleb(4);
     e.uleb(vloOff(n));
 
-    e.get(jc.l_x);
-    e.addr();
+    xAddr(e);
     e.get(vhiLoc(n));
     e.vop(S.v128_store);
     e.uleb(4);

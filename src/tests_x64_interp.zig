@@ -33,7 +33,7 @@ pub const Machine = struct {
         @memset(mem, 0);
         const cpu_mem = try t.allocator.alignedAlloc(u8, .fromByteUnits(8), kwemu.cpu_size);
         const cpu: *Cpu = @ptrCast(cpu_mem.ptr);
-        xrun.cpuInit(cpu);
+        xrun.cpuInit(cpu, kwemu.cpu_size);
         var m: Machine = .{ .mem = mem, .cpu = cpu };
         if (is_compat) {
             m.regs.is_compat = 1;
@@ -233,7 +233,7 @@ const F80 = struct { sig: u64, exp: u16 };
 const X87Out = struct { res: F80, sw: u16, mem: u64 };
 
 /// fninit; fld b; fld a (st0 = a, st1 = b); `op`; fnstsw [rbx+48];
-/// fstp tbyte [rbx+32]; int3. `cw` replaces the control word when nonzero;
+/// fnclex; fstp tbyte [rbx+32]; int3. `cw` replaces the control word when nonzero;
 /// `op` may store to [rbx+56] (`mem`).
 fn x87Run(a: F80, b: F80, op: []const u8, cw: u16) !X87Out {
     for ([_]bool{ true, false }) |reference| {
@@ -246,7 +246,7 @@ fn x87Run(a: F80, b: F80, op: []const u8, cw: u16) !X87Out {
         n += head.len;
         @memcpy(prog[n..][0..op.len], op);
         n += op.len;
-        const tail = [_]u8{ 0xdd, 0x7b, 0x30, 0xdb, 0x7b, 0x20, 0xcc };
+        const tail = [_]u8{ 0xdd, 0x7b, 0x30, 0xdb, 0xe2, 0xdb, 0x7b, 0x20, 0xcc };
         @memcpy(prog[n..][0..tail.len], &tail);
         n += tail.len;
         m.code(0x10000, prog[0..n]);
@@ -328,6 +328,39 @@ test "x64 x87: FPATAN terminates over the whole argument range" {
         const got = std.math.ldexp(@as(f64, @floatFromInt(r.res.sig)), @as(i32, r.res.exp) - 0x3fff - 63);
         try t.expect(@abs(got - std.math.atan(z)) <= 1e-15 * @abs(got));
     }
+}
+
+test "x64 x87: FDIV and FSQRT rounding at the top of the significand range" {
+    const next: F80 = .{ .sig = 0x8000_0000_0000_0001, .exp = 0x3fff };
+    const below_four: F80 = .{ .sig = 0xffff_ffff_ffff_ffff, .exp = 0x4000 };
+    const two: F80 = .{ .sig = 1 << 63, .exp = 0x4000 };
+    for ([_]u16{ 0x037f, 0x077f, 0x0b7f, 0x0f7f }) |cw| {
+        const up = cw == 0x0b7f;
+        // 1/(1+2^-63) is just above 1-2^-63. The first quotient digit
+        // needs correction even though the divisor's high half is exact.
+        const q = try x87Run(one, next, &.{ 0xd8, 0xf1 }, cw);
+        try t.expectEqual(F80{ .sig = @as(u64, 0xffff_ffff_ffff_fffe) + @intFromBool(up), .exp = 0x3ffe }, q.res);
+        try t.expectEqual(@as(u16, if (up) 0x220 else 0x20), q.sw & 0x23f);
+        // sqrt(4-2^-62) is just below the midpoint between 2 and its predecessor.
+        const r = try x87Run(below_four, one, &.{ 0xd9, 0xfa }, cw);
+        try t.expectEqual(if (up) two else F80{ .sig = 0xffff_ffff_ffff_ffff, .exp = 0x3fff }, r.res);
+        try t.expectEqual(@as(u16, if (up) 0x220 else 0x20), r.sw & 0x23f);
+    }
+    const exact = try x87Run(next, next, &.{ 0xd8, 0xf1 }, 0);
+    try t.expectEqual(one, exact.res);
+    try t.expectEqual(@as(u16, 0), exact.sw & 0x23f);
+    // A quotient digit estimated two too high.
+    const twice = try x87Run(.{ .sig = 0x874d_b0ef_e031_575b, .exp = 0x3fff }, .{ .sig = 0x874d_b0ef_e031_575f, .exp = 0x3fff }, &.{ 0xd8, 0xf1 }, 0);
+    try t.expectEqual(F80{ .sig = 0xffff_ffff_ffff_fff8, .exp = 0x3ffe }, twice.res);
+    try t.expectEqual(@as(u16, 0x20), twice.sw & 0x23f);
+    // A remainder that is nonzero only below the half-way bit.
+    const sticky = try x87Run(.{ .sig = 0xfb58_9853_e2c8_2b0a, .exp = 0x3fff }, .{ .sig = 0xfb58_9853_e2c8_2b05, .exp = 0x3fff }, &.{ 0xd8, 0xf1 }, 0);
+    try t.expectEqual(F80{ .sig = 0x8000_0000_0000_0003, .exp = 0x3fff }, sticky.res);
+    try t.expectEqual(@as(u16, 0x220), sticky.sw & 0x23f);
+    // A root whose high half is estimated one too high.
+    const high = try x87Run(.{ .sig = 0xe5de_5b6c_af0f_25b0, .exp = 0x3fff }, one, &.{ 0xd9, 0xfa }, 0);
+    try t.expectEqual(F80{ .sig = 0xab88_27e4_ffff_ffff, .exp = 0x3fff }, high.res);
+    try t.expectEqual(@as(u16, 0x20), high.sw & 0x23f);
 }
 
 test "x64 x87: FSQRT, FPREM and FCOM edge results" {
@@ -422,18 +455,16 @@ test "x64 REP string: huge counts yield per chunk and resume" {
             if (m.regs.rip != insn_pc) break;
             const done = before - m.regs.gpr[c.RCX];
             errdefer std.debug.print("done={}\n", .{done});
-            // (3 units an element on the per-element path)
-            try t.expect(done > 0 and done * case.size <= 64 * 1024 and (!case.df or done <= ctrl.rep_chunk / 3 + 1));
+            // (64 bytes a unit; the last batch may pass the limit)
+            try t.expect(done > 0 and done * case.size <= 64 * ctrl.rep_chunk + 4096);
         }
         try t.expectEqual(@as(u32, 1), faults);
-        // (a forward copy is a bulk one: 64 bytes a unit)
-        try t.expect(calls >= (if (case.df) 3 * count / ctrl.rep_chunk else len / (64 * ctrl.rep_chunk)));
+        try t.expect(calls >= len / (64 * ctrl.rep_chunk));
         try t.expectEqual(@as(u64, 0), m.regs.gpr[c.RCX]);
         for (0..n_pages) |p| {
             try t.expectEqualSlices(u8, m.mapPage(src + p * 4096, PTE_R), m.mapPage(dst + p * 4096, PTE_R | PTE_W));
         }
-        // The work is charged to the budget, 3 units an element (one per 64
-        // bytes of a bulk copy), through Priv.rep_charge, which the loops
+        // The work is charged to the budget, a unit per 64 bytes, through Priv.rep_charge, which the loops
         // take (it stays there when no loop takes it).
         m.regs.gpr[c.RCX] = count;
         m.regs.gpr[c.RSI] = if (case.df) src + len - case.size else src;
@@ -442,7 +473,7 @@ test "x64 REP string: huge counts yield per chunk and resume" {
         const before = m.cpu.icount + m.cpu.priv.x64.rep_charge;
         try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), m.run(reference, 1 << 40));
         const charged = m.cpu.icount + m.cpu.priv.x64.rep_charge - before;
-        try t.expect(charged >= (if (case.df) 3 * count else len / 64));
+        try t.expect(charged >= len / 64);
     };
 }
 
@@ -1120,6 +1151,76 @@ test "x64 fuzz: random instructions under safety checks" {
 
 fn bitsF80(bits: u80) F80 {
     return .{ .sig = @truncate(bits), .exp = @intCast(bits >> 64) };
+}
+
+test "x64 x87: underflow is detected after rounding with an unbounded exponent" {
+    const Out = struct { sw: u16, res: u80 };
+    const Case = struct { op: []const u8, a: u80, b: u80 = 0x3fff_8000_0000_0000_0000, cw: u16, masked: Out, unmasked: Out };
+    const fsub = &[_]u8{ 0xd8, 0xe1 };
+    const fmul = &[_]u8{ 0xd8, 0xc9 };
+    const fdiv = &[_]u8{ 0xd8, 0xf1 };
+    const fscale = &[_]u8{ 0xd9, 0xfd };
+    const fst32 = &[_]u8{ 0xd9, 0x53, 0x38 }; // `res`: the stored value
+    const fst64 = &[_]u8{ 0xdd, 0x53, 0x38 };
+    // From an x86 CPU, with #U masked (`cw`) and unmasked. A result that only
+    // the denormal's shorter significand rounds up to the smallest normal is
+    // tiny (#U); one that rounds up to it at full precision is not. Masked,
+    // #U also needs an inexact result; unmasked, it rescales the result (a
+    // store writes nothing).
+    const cases = [_]Case{
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_ffff, .b = 0x4000_8000_0000_0000_0000, .cw = 0x037f, .masked = .{ .sw = 0x232, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_ffff } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_ffff, .b = 0x4000_8000_0000_0000_0000, .cw = 0x077f, .masked = .{ .sw = 0x032, .res = 0x0000_7fff_ffff_ffff_ffff }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_ffff } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_ffff, .b = 0x4000_8000_0000_0000_0000, .cw = 0x0b7f, .masked = .{ .sw = 0x232, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_ffff } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_ffff, .b = 0x4000_8000_0000_0000_0000, .cw = 0x0f7f, .masked = .{ .sw = 0x032, .res = 0x0000_7fff_ffff_ffff_ffff }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_ffff } },
+        .{ .op = fdiv, .a = 0x8000_ffff_ffff_ffff_ffff, .b = 0x4000_8000_0000_0000_0000, .cw = 0x077f, .masked = .{ .sw = 0x232, .res = 0x8001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0xe000_ffff_ffff_ffff_ffff } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_fffd, .b = 0x4000_8000_0000_0000_0000, .cw = 0x037f, .masked = .{ .sw = 0x032, .res = 0x0000_7fff_ffff_ffff_fffe }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_fffd } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_fffe, .b = 0x4000_8000_0000_0000_0000, .cw = 0x037f, .masked = .{ .sw = 0x002, .res = 0x0000_7fff_ffff_ffff_ffff }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_fffe } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_f800, .b = 0x4000_8000_0000_0000_0000, .cw = 0x027f, .masked = .{ .sw = 0x232, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_f800 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_f800, .b = 0x4000_8000_0000_0000_0000, .cw = 0x067f, .masked = .{ .sw = 0x032, .res = 0x0000_7fff_ffff_ffff_f800 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_f800 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_f800, .b = 0x4000_8000_0000_0000_0000, .cw = 0x0a7f, .masked = .{ .sw = 0x232, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_f800 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_f800, .b = 0x4000_8000_0000_0000_0000, .cw = 0x0e7f, .masked = .{ .sw = 0x032, .res = 0x0000_7fff_ffff_ffff_f800 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_f800 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_fc00, .b = 0x4000_8000_0000_0000_0000, .cw = 0x027f, .masked = .{ .sw = 0x222, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x222, .res = 0x0001_8000_0000_0000_0000 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ffff_ffff_fc00, .b = 0x4000_8000_0000_0000_0000, .cw = 0x0e7f, .masked = .{ .sw = 0x032, .res = 0x0000_7fff_ffff_ffff_f800 }, .unmasked = .{ .sw = 0x032, .res = 0x6000_ffff_ffff_ffff_f800 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ff00_0000_0000, .b = 0x4000_8000_0000_0000_0000, .cw = 0x007f, .masked = .{ .sw = 0x232, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ff00_0000_0000 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ff00_0000_0000, .b = 0x4000_8000_0000_0000_0000, .cw = 0x047f, .masked = .{ .sw = 0x032, .res = 0x0000_7fff_ff00_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ff00_0000_0000 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ff00_0000_0000, .b = 0x4000_8000_0000_0000_0000, .cw = 0x087f, .masked = .{ .sw = 0x232, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ff00_0000_0000 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ff00_0000_0000, .b = 0x4000_8000_0000_0000_0000, .cw = 0x0c7f, .masked = .{ .sw = 0x032, .res = 0x0000_7fff_ff00_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ff00_0000_0000 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ff80_0000_0000, .b = 0x4000_8000_0000_0000_0000, .cw = 0x007f, .masked = .{ .sw = 0x222, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x222, .res = 0x0001_8000_0000_0000_0000 } },
+        .{ .op = fdiv, .a = 0x0000_ffff_ff80_0000_0000, .b = 0x4000_8000_0000_0000_0000, .cw = 0x0c7f, .masked = .{ .sw = 0x032, .res = 0x0000_7fff_ff00_0000_0000 }, .unmasked = .{ .sw = 0x032, .res = 0x6000_ffff_ff00_0000_0000 } },
+        .{ .op = fmul, .a = 0x0001_8000_0000_0000_0001, .b = 0x3ffe_ffff_ffff_ffff_fffe, .cw = 0x037f, .masked = .{ .sw = 0x220, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x220, .res = 0x0001_8000_0000_0000_0000 } },
+        .{ .op = fmul, .a = 0x0001_8000_0000_0000_0001, .b = 0x3ffe_ffff_ffff_ffff_fffe, .cw = 0x077f, .masked = .{ .sw = 0x030, .res = 0x0000_7fff_ffff_ffff_ffff }, .unmasked = .{ .sw = 0x030, .res = 0x6000_ffff_ffff_ffff_ffff } },
+        .{ .op = fmul, .a = 0x0001_8000_0000_0000_0001, .b = 0x3ffe_ffff_ffff_ffff_fffe, .cw = 0x0b7f, .masked = .{ .sw = 0x220, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x220, .res = 0x0001_8000_0000_0000_0000 } },
+        .{ .op = fmul, .a = 0x0001_8000_0000_0000_0001, .b = 0x3ffe_ffff_ffff_ffff_fffe, .cw = 0x0f7f, .masked = .{ .sw = 0x030, .res = 0x0000_7fff_ffff_ffff_ffff }, .unmasked = .{ .sw = 0x030, .res = 0x6000_ffff_ffff_ffff_ffff } },
+        .{ .op = fsub, .a = 0x0001_8000_0000_0000_0000, .b = 0x0000_0000_0000_0000_0400, .cw = 0x027f, .masked = .{ .sw = 0x232, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x012, .res = 0x6000_ffff_ffff_ffff_f800 } },
+        .{ .op = fsub, .a = 0x0001_8000_0000_0000_0000, .b = 0x0000_0000_0000_0000_0400, .cw = 0x007f, .masked = .{ .sw = 0x222, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x222, .res = 0x0001_8000_0000_0000_0000 } },
+        .{ .op = fscale, .a = 0x0001_ffff_ffff_ffff_ffff, .b = 0xbfff_8000_0000_0000_0000, .cw = 0x037f, .masked = .{ .sw = 0x230, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x010, .res = 0x6000_ffff_ffff_ffff_ffff } },
+        .{ .op = fscale, .a = 0x0001_ffff_ffff_ffff_ffff, .b = 0xbfff_8000_0000_0000_0000, .cw = 0x0b7f, .masked = .{ .sw = 0x230, .res = 0x0001_8000_0000_0000_0000 }, .unmasked = .{ .sw = 0x010, .res = 0x6000_ffff_ffff_ffff_ffff } },
+        .{ .op = fst32, .a = 0x3f80_ffff_ff00_0000_0000, .cw = 0x037f, .masked = .{ .sw = 0x230, .res = 0x800000 }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst32, .a = 0x3f80_ffff_ff00_0000_0000, .cw = 0x077f, .masked = .{ .sw = 0x030, .res = 0x7fffff }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst32, .a = 0x3f80_ffff_ff00_0000_0000, .cw = 0x0b7f, .masked = .{ .sw = 0x230, .res = 0x800000 }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst32, .a = 0x3f80_ffff_ff00_0000_0000, .cw = 0x0f7f, .masked = .{ .sw = 0x030, .res = 0x7fffff }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst32, .a = 0x3f80_ffff_ff7f_ffff_ffff, .cw = 0x037f, .masked = .{ .sw = 0x230, .res = 0x800000 }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst32, .a = 0x3f80_ffff_ff7f_ffff_ffff, .cw = 0x0b7f, .masked = .{ .sw = 0x220, .res = 0x800000 }, .unmasked = .{ .sw = 0x220, .res = 0x800000 } },
+        .{ .op = fst32, .a = 0x3f80_ffff_ff80_0000_0000, .cw = 0x037f, .masked = .{ .sw = 0x220, .res = 0x800000 }, .unmasked = .{ .sw = 0x220, .res = 0x800000 } },
+        .{ .op = fst32, .a = 0x3f80_ffff_ff80_0000_0000, .cw = 0x0f7f, .masked = .{ .sw = 0x030, .res = 0x7fffff }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst64, .a = 0x3c00_ffff_ffff_ffff_f800, .cw = 0x037f, .masked = .{ .sw = 0x230, .res = 0x10000000000000 }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst64, .a = 0x3c00_ffff_ffff_ffff_f800, .cw = 0x077f, .masked = .{ .sw = 0x030, .res = 0xfffffffffffff }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst64, .a = 0x3c00_ffff_ffff_ffff_f800, .cw = 0x0b7f, .masked = .{ .sw = 0x230, .res = 0x10000000000000 }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst64, .a = 0x3c00_ffff_ffff_ffff_f800, .cw = 0x0f7f, .masked = .{ .sw = 0x030, .res = 0xfffffffffffff }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst64, .a = 0x3c00_ffff_ffff_ffff_fbff, .cw = 0x037f, .masked = .{ .sw = 0x230, .res = 0x10000000000000 }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+        .{ .op = fst64, .a = 0x3c00_ffff_ffff_ffff_fbff, .cw = 0x0b7f, .masked = .{ .sw = 0x220, .res = 0x10000000000000 }, .unmasked = .{ .sw = 0x220, .res = 0x10000000000000 } },
+        .{ .op = fst64, .a = 0x3c00_ffff_ffff_ffff_fc00, .cw = 0x037f, .masked = .{ .sw = 0x220, .res = 0x10000000000000 }, .unmasked = .{ .sw = 0x220, .res = 0x10000000000000 } },
+        .{ .op = fst64, .a = 0x3c00_ffff_ffff_ffff_fc00, .cw = 0x0f7f, .masked = .{ .sw = 0x030, .res = 0xfffffffffffff }, .unmasked = .{ .sw = 0x010, .res = 0x0 } },
+    };
+    for (cases) |k| {
+        const store = k.op.len == 3;
+        for ([_]Out{ k.masked, k.unmasked }, [_]u16{ k.cw, k.cw & ~@as(u16, 0x10) }) |want, cw| {
+            errdefer std.debug.print("op={x} a={x} b={x} cw={x}\n", .{ k.op, k.a, k.b, cw });
+            const r = try x87Run(bitsF80(k.a), bitsF80(k.b), k.op, cw);
+            try t.expectEqual(want.sw, r.sw & 0x023f);
+            if (store) try t.expectEqual(@as(u64, @intCast(want.res)), r.mem) else try t.expectEqual(bitsF80(want.res), r.res);
+        }
+    }
 }
 
 test "x64 x87: transcendental results round once, in the guest's mode" {

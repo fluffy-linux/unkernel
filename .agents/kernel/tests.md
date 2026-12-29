@@ -10,7 +10,7 @@ base-test`), not in release bundles (guest.md). Run as `rdinit=/usr/bin/kwtest` 
 SMP), with and without `--no-jit`; it powers off on success (`kwtest: 0
 failure(s)`) and halts (exit 1) on failure. `kwtest isa` runs only the ISA
 checks; `kwtest smp` (as `rdinit=/usr/bin/kwtest -- smp`) runs only
-`cpus:`, `uaccess:`, `kwfb:`, `smp:`, `cpuset fork:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
+`cpus:`, `uaccess:`, `kwfb:`, `smp:`, `clock smp:`, `cpuset fork:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
 `cpus:` (more than one CPU present, no `nosmp` or `maxcpus=`) sleeps until
 every present CPU is in the affinity mask: the kernel brings the other CPUs
 up only once CPU 0 idles or a second after init starts (smp.md), so as
@@ -26,17 +26,19 @@ when it is mounted, else they are made in `/tmp` (as `/init` it makes
 What it covers beyond syscalls:
 
 - **Features and the arm64 ABI**, reading `kw.isa=` from `/proc/cmdline`:
-  the cpuinfo `Features` line (names, HWCAP order, what must be listed)
-  against AT_HWCAP (no bit outside the table), AT_HWCAP2/3 0, AT_PLATFORM,
+  the cpuinfo `Features` line (names, HWCAP order, what must be listed:
+  `fphp` and `asimdhp` only with `kw.isa=+fp16`) against AT_HWCAP (no bit outside the table), AT_HWCAP2/3 0, AT_PLATFORM,
   no vDSO, AT_MINSIGSTKSZ 4720, the cpuinfo MIDR fields, the EL0 system
   registers (CTR_EL0, DCZID_EL0, TPIDRRO_EL0, MIDR_EL1, TPIDR_EL0), DC ZVA,
   misaligned LDR/STR of X, W, D and LDP/STP within and across pages, UDF
   (SIGILL, ILL_ILLOPC) and BRK (SIGTRAP, TRAP_BRKPT), one probe instruction
   per feature (`a64_feats`) that must raise SIGILL exactly when the
-  feature is not listed, the signal frame (fpsimd record and terminator,
+  feature is not listed, ID_AA64PFR0_EL1 and FPCR.FZ16 against `fphp`,
+  the signal frame (fpsimd record and terminator,
   V8 and FPCR as at the SVC, sigreturn loading V9 and FPCR), the return to
   `sa_restorer` and to `[sigpage]`, and `clock_gettime` without a vDSO.
-  Run it with `kw.isa=armv8` too after a feature change.
+  Run it with `kw.isa=armv8` and `kw.isa=+fp16` too after a feature
+  change.
 - **ISA results** (`isa <feature>:`; also pass under `qemu-aarch64 -cpu
   cortex-a53`, except the FPCR/FPSR read-back and the exec check): known
   answers for each optional feature in AT_HWCAP and SIGILL for each one
@@ -44,13 +46,15 @@ What it covers beyond syscalls:
   .1Q and GHASH (GCM test case 2), SHA-1 and SHA-256 (FIPS 180), CRC-32 and
   CRC-32C by B, H, W and X, SHA-512 driven as OpenSSL's ARMv8.2 code does,
   SHA3-256 and SHAKE128 by Keccak-f[1600] on EOR3, RAX1, XAR and BCAX,
-  SDOT and UDOT (vector and by element) against a C model, the
-  ID_AA64ISAR0_EL1 fields against AT_HWCAP, and each LSE op (LD<op>,
+  SDOT and UDOT (vector and by element) against a C model, LDAPUR and
+  STLUR of every size and extension, the ID_AA64ISAR0_EL1 and
+  ID_AA64ISAR1_EL1 fields against AT_HWCAP, and each LSE op (LD<op>,
   STADD, SWP, CAS, CASP) on B, H, W and X.
 - `fp:` each FPCR.RMode for FDIV, FSQRT, FRINTI and SCVTF; each FPSR flag
   and their accumulation; FZ on denormal input and output; DN with NaN
-  payloads; FPCR/FPSR read back 0x07c00000 and 0x0800009f after writing
-  all ones; fork keeps FPCR and FPSR, exec clears them.
+  payloads; FPCR/FPSR read back 0x07c00000 (0x07c80000 with `fphp`: FZ16)
+  and 0x0800009f after writing all ones; fork keeps FPCR and FPSR, exec
+  clears them.
 - `vregs:` V0..V31, FPCR, FPSR, x9..x18 and TPIDR_EL0 kept across a signal
   at an SVC, across 1 ms SIGALRMs in a spin, and in two processes that
   ping-pong over pipes and then spin side by side on one CPU (each must
@@ -82,7 +86,9 @@ What it covers beyond syscalls:
   after the child's exit and after `munmap`. 200 mmaps beside a thread
   (on another CPU when there is one) that changes the mode with
   `FBIOPUT_VSCREENINFO` must each map the current buffer (a tag stored
-  through it reads back with `pread()`) and keep the mode (EBUSY).
+  through it reads back with `pread()`) and keep the mode (EBUSY). A
+  `write()` and a `read()` of the device that sleep in the fault of their
+  user page (userfaultfd) must keep the mode too, and return whole.
 - `uaccess:` `read()` from a pipe into a userfaultfd page whose handler
   signals the reader before it supplies the page must return the data; a
   `FUTEX_WAKE_OP` add beside an LDXR/STXR add on the same word (on another
@@ -95,6 +101,10 @@ What it covers beyond syscalls:
   handler besides evdev and sysrq is registered.
 - `smp:` (more than one CPU): three threads count to 900000 through atomic
   adds, a CAS loop and a pthread mutex, and must have run on two CPUs.
+- `clock smp:` (more than one CPU): one pinned thread per CPU (2 to 4)
+  reads CLOCK_MONOTONIC for 200 ms and publishes each reading in a shared
+  maximum; none may be below the largest one published before it, and the
+  threads must have run on two CPUs.
 - `cpuset fork:` (more than one CPU): in a cgroup2 cpuset it makes
   (`/tmp/kwcg/kwtest`, +cpuset), after a sleep that leaves it held on its
   CPU, a fork child's `sched_getaffinity()` must have every online CPU
@@ -124,8 +134,10 @@ What it covers beyond syscalls:
   arrive once each; pipe and futex round trips between moving threads keep
   their order; a reader on a busy CPU 0 woken from CPU 1 must leave CPU 0
   within 40 wakeups; of 5 children that exec beside the busy thread at
-  least 4 start their new image elsewhere; `/proc/kwmove` shows moves and
-  no lost drops.
+  least 4 start their new image elsewhere; `sched_setaffinity()` on processes
+  about to sleep in `pause()` must return (smp.md); 500 park cycles requested back to
+  back while 4 processes change the affinity of 4 sleeping ones must all end
+  (parking.md, SMP, Stoppers); `/proc/kwmove` shows moves and no lost drops.
 - `jit:` (more than one CPU; kwemu.md, JIT on several CPUs): `hot()` and
   `fphot()` on every CPU at once while signal handlers change FPCR and FPSR
   (sigreturn must undo both); four threads increment their own byte and
@@ -145,7 +157,9 @@ before a libc does and is the only test that sees the registers exec leaves
 init and for a process that execs itself with all of them set). It also
 checks the auxv, `personality(PER_LINUX32)`, an unaligned `mmap` offset,
 the signal frame and sigreturn (x19 from the frame, the {x29, x30} record),
-`sa_restorer` and `[sigpage]`, EINTR and SA_RESTART restarts (a child
+`sa_restorer` and `[sigpage]` (also after `mremap()` moved it), the heap
+and the stack not executable (unless `personality(READ_IMPLIES_EXEC)`,
+which exec clears), EINTR and SA_RESTART restarts (a child
 writes after 100 ms, past the parent's 20 ms alarm, whatever the CPU's
 speed), and raw `clone()` (fork's x0, CLONE_SETTLS). Its header has the
 build command. Boot it like kwtest with `rdinit=/usr/bin/abitest`

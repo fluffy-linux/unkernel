@@ -3,9 +3,8 @@
 # Copyright (C) 2026 Jeremy Su
 """Check a complete one-kernel report of x86-kernel-bench.mjs and print its medians.
 
-The engines pick the table. "native" with the Box64 releases ("box034...",
-"box043..."; from x86-perf-workloads.py): the native x86 front end against
-the fastest Box64, per phase. "x86-64" and "aarch64" (from
+The engines pick the table. "native" alone (from x86-perf-workloads.py):
+the native x86 front end's medians, per phase. "x86-64" and "aarch64" (from
 isa-perf-workloads.py): first/later medians of both ISAs and their ratio,
 x86-64 time / AArch64 time (above one favors AArch64).
 """
@@ -45,9 +44,7 @@ def main():
             "distinct workload and engine names required")
     isa = set(engines) == {"x86-64", "aarch64"}
     if not isa:
-        require({"native", "box034", "box043"}.issubset(engines)
-                and all(e == "native" or e.startswith(("box034", "box043")) for e in engines),
-                "engines must be x86-64 and aarch64, or native and both Box64 releases")
+        require(engines == ["native"], "engines must be x86-64 and aarch64, or native alone")
         require(a.json is None, "--json is for ISA reports")
     references = {r["name"]: r for r in report.get("references", [])}
     if isa:
@@ -82,10 +79,8 @@ def main():
                 and all(s["status"] == 0 for s in setups), "incomplete or unsuccessful setup")
         isa_table(a, workloads, samples, rounds)
     else:
-        valid = Counter(s["engine"] for s in samples.values() if s["valid"])
-        per_engine = len(workloads) * len(PHASES) * rounds
-        require(valid["native"] == per_engine, "native execution failed its output or exit checks")
-        box64_table(workloads, engines, samples, rounds, valid, per_engine)
+        require(all(s["valid"] for s in samples.values()), "native execution failed its output or exit checks")
+        native_table(workloads, samples, rounds)
 
 
 def isa_table(a, workloads, samples, rounds):
@@ -109,27 +104,12 @@ def isa_table(a, workloads, samples, rounds):
         a.json.write_text(json.dumps(summary, indent=2) + "\n")
 
 
-def box64_table(workloads, engines, samples, rounds, valid, per_engine):
-    print("Valid samples per engine")
-    print(", ".join(f"{engine} {valid[engine]}/{per_engine}" for engine in engines))
-    print()
-    print("| Workload | Phase | Native median (ms) | Best Box64 median (ms) | "
-          "Fastest valid Box64 sample (ms) | Fastest Box64 / native median |")
-    print("| --- | --- | --- | --- | --- | --- |")
+def native_table(workloads, samples, rounds):
+    print("| Workload | Phase | Median (ms) | Minimum (ms) | Maximum (ms) |")
+    print("| --- | --- | ---: | ---: | ---: |")
     for workload, phase in itertools.product(workloads, PHASES):
-        times = {e: [s["ms"] for s in (samples[workload, e, phase, r] for r in range(rounds)) if s["valid"]] for e in engines}
-        native = median(times.pop("native"))
-        complete = [(median(t), e) for e, t in times.items() if len(t) == rounds]
-        candidates = [(ms, e) for e, t in times.items() for ms in t]
-        best, fastest, ratio = "—", "—", "—"
-        if complete:
-            ms, e = min(complete)
-            best = f"{ms:.2f} ({e})"
-        if candidates:
-            ms, e = min(candidates)
-            fastest = f"{ms:.2f} ({e})"
-            ratio = f"{ms / native:.3f}×"
-        print(f"| {workload} | {phase} | {native:.2f} | {best} | {fastest} | {ratio} |")
+        times = [samples[workload, "native", phase, r]["ms"] for r in range(rounds)]
+        print(f"| {workload} | {phase} | {median(times):.2f} | {min(times):.2f} | {max(times):.2f} |")
 
 
 if __name__ == "__main__":

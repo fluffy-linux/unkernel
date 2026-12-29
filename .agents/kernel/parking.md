@@ -20,7 +20,7 @@ kernel (SMP, below).
   restore the MADV_WIPEONFORK ranges it wiped, below).
 - **Phases**: user tasks first (`kw_park_users`), while kernel threads still
   run, so a user task in a D-state wait for a journal commit or writeback
-  finishes it; on SMP, until busy workqueue workers are idle (Settling,
+  finishes it; then until busy workers are idle (Settling,
   below); then kernel threads (`kw_park_kthreads`); then kwparkd parks
   itself and sets `kw_park_final`. A task that has not parked after 2 s
   (stopped or traced, in a D-state sleep, a kernel thread without a park
@@ -32,8 +32,10 @@ kernel (SMP, below).
   `pt_regs` plus task_struct (restart block, signal state). Syscalls
   restart (-ERESTARTSYS, -ERESTARTNOHAND, the restart block for nanosleep,
   poll and futex timeouts); the few that do not restart after SIGSTOP and
-  SIGCONT either (epoll_wait, sigtimedwait, sockets with a timeout) return
-  EINTR once per cycle. Parked tasks sleep in `TASK_IDLE`, so signals (even
+  SIGCONT either (epoll_wait, sigtimedwait, sockets with a timeout, which
+  vsock's connect() has by default) return EINTR once per cycle; the guest
+  tools connect to the host again then (guest/src/kwconnect.h). Parked
+  tasks sleep in `TASK_IDLE`, so signals (even
   SIGKILL) and tty wakeups wait for the resume. A task the cgroup v2
   freezer holds sleeps in its trap inside `get_signal()` and never reaches
   that point: while `kw_park_users_pending()` (linux/kw_park.h) it leaves
@@ -73,6 +75,22 @@ kernel (SMP, below).
   skips its work. **A new kernel thread (a driver, a config option) needs
   a park point too**, or every cycle fails with EBUSY naming it; `cat
   /proc/kwpark` after a cycle shows which.
+- **Settling** (`kw_park_settle_work()`): between the user and the
+  kernel-thread phases kwparkd waits, at most HZ/2, until every workqueue
+  worker is idle (sleeping in `TASK_IDLE`) and every kthread_worker sleeps
+  with no item under way or queued (kwvsock's, the expedited grace-period
+  workers). A worker in the middle of an
+  item may wait for other kernel threads, and once they have parked it
+  never reaches its park point: a netns teardown's `cleanup_net()` waits
+  for grace periods, the expedited grace-period worker and other work
+  items. Without it, a cycle started right after an `unshare -n` exit
+  ended -EBUSY naming that `kworker/u*` 13 times in 15 on 2 CPUs, and 22 of
+  30 beside a loop of netns teardowns; with it none did, and the wait took
+  60-220 ms when a teardown was under way, nothing otherwise (2026-11-28,
+  base shell). On the UP kernel a cycle right after a read of a host file
+  system (worker mode) ended the same way, 12 times in 300 when the host
+  had answered the read 2.3 s late, across a cycle that failed, and 2 in
+  900 after plain reads; with it none did (2026-12-21).
 - **Consistent point**: `arch_cpu_idle()` sees `kw_park_final` and, inside
   `irqentry_enter()` with interrupts off and nothing runnable, checks that
   every task is `KW_PARK_PARKED` (and not on a runqueue), a zombie, or
@@ -87,7 +105,8 @@ kernel (SMP, below).
   goes to `kthread_exit()`), or for a user task
   `irqentry_exit_to_user_mode()` (delivers signals that arrived while
   parked; no syscall-exit work, so no duplicate ptrace stop) and
-  `user_mode_loop()`.
+  `user_mode_loop()`. A task still `KW_PARK_RESUMING` when the next cycle
+  starts has not parked: the phases wait for it.
 
 ## Snapshots
 
@@ -120,12 +139,19 @@ kernel (SMP, below).
 - **Caches**: a snapshot the host asks for with IRQ 11 (drop caches) set
   together with IRQ 8 (`SnapshotOptions.dropCaches`: by default one the
   machine stops at, `stop` or `commit`; js.md) does not save the file
-  cache. kwparkd first calls `ksys_sync()` while everything still runs
-  (dirty pages cannot be dropped; with the user tasks parked a FUSE daemon
-  would never answer), and once the user tasks are parked, with the kernel
-  threads still running, `drop_caches(3)` (fs/drop_caches.c: clean page
-  cache, unused dentries and inodes), whose pages are free at the snapshot
-  point. Neither counts against the cycle's 2 s. A kernel without the IRQ
+  cache. While everything still runs, kwparkd calls `ksys_sync()` (dirty
+  pages cannot be dropped) and has a work item call `drop_caches(3)`
+  (fs/drop_caches.c: clean page cache, unused dentries and inodes): with
+  the user tasks parked a FUSE daemon or a 9p server in the guest would
+  never answer, and dropping a 9p dentry waits for the server to answer
+  the clunk of its fid. Once the user tasks are parked, with the kernel
+  threads still running, `drop_caches(1)` drops the pages read meanwhile,
+  before the settling, since it starts work items. All of it is free at
+  the snapshot point, and none of it counts against the cycle's 2 s.
+  kwparkd waits at most 30 s for the work item. One stuck at a 9p server
+  that does not answer then makes this cycle and later ones, also those
+  that drop nothing, end -EBUSY naming its kworker, until the server
+  answers or the connection ends. A kernel without the IRQ
   ignores the bit. It gains nothing with the initramfs root, whose files
   are tmpfs (28.6 MiB with `drop_caches` against 28.4 MiB without,
   2026-11-15). Debian with an overlay root on a data disk, 2048 MiB, Node,
@@ -229,6 +255,12 @@ CPUs).
   point continues (a user task runs `irqentry_exit_to_user_mode()` first).
   A task that parks just as a phase ends with -EBUSY sees the flag cleared
   (a barrier on both sides) and calls its park off itself.
+- **Stoppers** (`migration/N`) park after every user task and resume before
+  anything else. A resumed user task that may not stay on its CPU has the
+  stopper move it (`sched_stay_release()`), with one work item per CPU, free
+  again only because the stopper runs first: queued twice while the stopper
+  is parked, the item stays on its list and the stopper runs it for ever, so
+  that CPU does nothing else (kwtest's `move:` park check).
 - **Rendezvous** (park.c): kwparkd, parked last, sets a round number and
   `kw_park_final` and kicks every CPU. Each other CPU that reaches
   `arch_cpu_idle()` with nothing pending stores the round in its slot,
@@ -265,17 +297,6 @@ CPUs).
   kernel-thread phase is then most of a cycle's time (below). The rcu
   expedited workers and `pool_workqueue_release` are kthread workers;
   migration, cpuhp and ksoftirqd are smpboot threads.
-- **Settling** (`kw_park_settle_work()`): between the user and the
-  kernel-thread phases kwparkd waits, at most HZ/2, until every workqueue
-  worker is idle (sleeping in `TASK_IDLE`). A worker in the middle of an
-  item may wait for other kernel threads, and once they have parked it
-  never reaches its park point: a netns teardown's `cleanup_net()` waits
-  for grace periods, the expedited grace-period worker and other work
-  items. Without it, a cycle started right after an `unshare -n` exit
-  ended -EBUSY naming that `kworker/u*` 13 times in 15 on 2 CPUs, and 22 of
-  30 beside a loop of netns teardowns; with it none did, and the wait took
-  60-220 ms when a teardown was under way, nothing otherwise (2026-11-28,
-  base shell).
 - **The snapshot point**: every CPU but 0 is held in `arch_cpu_idle()`
   (interrupts off, RCU not watching, tick perhaps stopped) with its idle
   task's stack live in its host. For a snapshot each held CPU drains its

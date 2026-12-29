@@ -1500,7 +1500,7 @@ external buffer), else as wl_shm windows (frames read back).
   unpacked), or takes the zip from `~/Downloads` (dropped on the page) and
   says so when the download fails. `ue.sh` runs the game as the user: an
   x86-64 one with amd64 libraries from multiarch, on the kernel's x86 front
-  end (a kernel from branch x86-exp, x64.md there; the box64 entry of
+  end (x64.md; a box64 entry of
   binfmt_misc off while it runs, the Debian image's x86-64 ICD
   `/usr/lib/kw/x86_64` named with `VK_DRIVER_FILES`) where both are there,
   else on box64 (`KW_X86=auto|native|box64`); SDL on Wayland, or X through

@@ -395,7 +395,7 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
 
 - **Alpine** (`distro/alpine/`): the minirootfs as Alpine builds it
   (stock busybox, zlib, openssl and apk-tools), busybox init with `etc/inittab` (the layer's rc,
-  welcome and net, `/etc/kw-binfmt.sh` for qemu-user, `kwtty login` on hvc0,
+  welcome and net, `/etc/kw-binfmt.sh` for qemu-user (riscv64, arm), `kwtty login` on hvc0,
   `kwtty serve`, the layer's shutdown), and what "In the Alpine image"
   below lists. OpenSSL's engines, `legacy.so` and `*.dist` stay (the image
   is paged in on demand, not RAM-resident). An `apk add` cut off
@@ -470,10 +470,11 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   The user's `~/.bashrc` (from `/etc/skel`, whose two prompt lines the
   build makes no-ops) leaves the prompt to kw-prompt.sh; the build adds
   the group input (gid 101), which udev's package would.
-- **Foreign binaries (Debian)**: x86_64 and i386 run through box64;
-  kw-init registers both ELF types with the interpreter
-  `/usr/local/libexec/kw-binfmt`, which installs box64 and the
-  architecture's libc6, libgcc-s1 and libstdc++6 on first use (x64.md).
+- **x86 binaries (Debian)**: x86_64 and i386 programs run on the kernel's
+  x86 front end; `/lib64/ld-linux-x86-64.so.2` and `/lib/ld-linux.so.2`
+  link to stand-in loaders that install the architecture's libc6,
+  libgcc-s1 and libstdc++6 on a dynamic program's first use
+  (`/usr/lib/kw/x86/install`; x64.md, Libraries on first use).
 - **Docker (Debian)**: `/usr/local/bin/docker` (ahead of `/usr/bin` on
   PATH, run for every call, described at its top) installs docker.io,
   docker-cli (a Recommends in trixie) and crun on first use (apt-get,
@@ -487,12 +488,14 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   root's overlay, on which overlay2 cannot put its upper layers:
   `/data/distros/debian/docker` with a data disk (a `kw-overlay discard`
   keeps it), else a tmpfs on `/var/lib/docker`. The runtime is
-  `/usr/local/libexec/kw-docker-runtime`: crun after two edits of the
+  `/usr/local/libexec/kw-docker-runtime`: crun after three edits of the
   bundle's config.json, one rule allowing every device (the device
   cgroup is a BPF program, the UP kernel has no bpf(2), and crun goes on
-  without it when no rule denies; runc adds rules of its own and fails) and no
+  without it when no rule denies; runc adds rules of its own and fails), no
   empty `blockIO` (crun then wants the io controller; the UP kernel's
-  cgroup2 has only pids). So containers can open any device node they
+  cgroup2 has only pids), and x86_64, x86 and `arch_prctl` in the default
+  seccomp profile, so that amd64 and 386 images run (`--platform`; x64.md).
+  So containers can open any device node they
   make, and Docker drops `--memory` with a warning. The SMP kernel (2 or
   more CPUs) has a bpf(2) for device filters and the cpuset, cpu and memory controllers
   (config.md); Docker has not been run on it. On the default bridge, `-p` publishes
@@ -578,14 +581,18 @@ The files are in `guest/distro/alpine/rootfs/`.
   runs the real curl, installed on first use by `/etc/kw-apk-install
   curl`; after that the shim execs `/usr/bin/curl`. Output is written only
   after a complete transfer, so `curl | sh` does not stream.
-- **Foreign binaries**: x86_64, riscv64, i386 (i486-i686) and arm
-  (armv5-armv7, little-endian; the kernel has no AArch32) run through
-  qemu-user. The inittab runs `/etc/kw-binfmt.sh`, which registers the
-  four ELF types (flag P, `CONFIG_BINFMT_MISC`) with the interpreter
-  `/etc/kw-qemu`. WASI `.wasm` programs go to `/usr/lib/kw/kwwasi`, which
-  runs them on the host's wasm engine (js.md, WASI programs); the kw
-  layer's rc registers it. **Guest only: never run kw-binfmt.sh on the
-  host.**
+- **Foreign binaries**: x86_64 and i386 programs run on the kernel's x86
+  front end; `/lib/ld-musl-x86_64.so.1`, `/lib64/ld-linux-x86-64.so.2`,
+  `/lib/ld-musl-i386.so.1` and `/lib/ld-linux.so.2` link to stand-in
+  loaders that make an x86 root `/usr/lib/kw-ARCH` (musl, libgcc,
+  libstdc++, gcompat) on a dynamic program's first use (x64.md, Libraries
+  on first use). riscv64 and arm (armv5-armv7, little-endian; the kernel
+  has no AArch32) run through qemu-user. The inittab runs
+  `/etc/kw-binfmt.sh`, which registers those two ELF types (flag P,
+  `CONFIG_BINFMT_MISC`) with the interpreter `/etc/kw-qemu`. WASI `.wasm`
+  programs go to `/usr/lib/kw/kwwasi`, which runs them on the host's wasm
+  engine (js.md, WASI programs); the kw layer's rc registers it. **Guest
+  only: never run kw-binfmt.sh on the host.**
   The first time an architecture is needed (as root, through `sudo -n` for
   the user (`kw-qemu --kw-install`), with a network, under
   a lock so parallel execs do not race apk) kw-qemu enables community and
@@ -594,9 +601,9 @@ The files are in `guest/distro/alpine/rootfs/`.
   loader names and sonames on musl), about 4 MB, verified with that
   architecture's keys from `alpine-keys`. More: `apk add --root
   /usr/gnemul/qemu-ARCH --arch APKARCH --keys-dir
-  /usr/share/apk/keys/APKARCH PKG` (APKARCH `x86` for i386, `armv7` for
-  arm). Expect several times slower than native aarch64: qemu's TCG output
-  is new code to kwemu.
+  /usr/share/apk/keys/APKARCH PKG` (APKARCH `armv7` for arm). Expect
+  several times slower than native aarch64: qemu's TCG output is new code
+  to kwemu.
 - **`kw-arch ARCH [command...]`** runs a command (default a shell) with
   `uname` and `arch` reporting x86_64, riscv64, i686 or armv7l, for
   installers that pick their download by `uname -m` (`curl -fsSL

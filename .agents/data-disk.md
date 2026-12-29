@@ -161,8 +161,10 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
   identity, the new space reads as zeros, and a disk never shrinks. The
   base's `/init` grows the file system to the device after mounting
   `/data` (`kwbox growfs`, `EXT4_IOC_RESIZE_FS`; 4 to 16 GiB in 40 ms,
-  2026-11-22), so a CLI `--data` file made larger with `truncate` grows
-  too. An import takes an image of any size.
+  2026-11-22), so a CLI `--data` file made larger grows too: a new one
+  with `--data-size` (GiB, as `?datasize=`; it leaves an existing file
+  as it is), an existing one with `truncate`. An import takes an image of
+  any size.
 - IndexedDB: on first use the template's blocks are copied into the store
   in one transaction, which also marks the store initialized. The disk has
   a volatile write cache. Each guest flush saves every block

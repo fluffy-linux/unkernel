@@ -16,9 +16,10 @@
  * AArch64: A64 instruction set, ARMv8.0-A user mode (EL0),
  * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
  * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
- * extensions, LSE atomics, SHA-512, SHA-3, JSCVT and the dot product are
- * optional features (KW_ISA_*, below), enabled only when this build
- * implements them.
+ * extensions, LSE atomics, SHA-512, SHA-3, JSCVT, the dot product, the
+ * RCpc loads and stores with an immediate offset and half-precision
+ * arithmetic are optional features (KW_ISA_*, below), enabled only when
+ * this build implements them.
  * .agents/a64.md lists which instructions are implemented; every other
  * encoding raises KW_EV_ILLEGAL.
  *
@@ -89,7 +90,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 10
+#define KW_ABI_VERSION 9
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -121,10 +122,12 @@ enum kw_event_kind {
 				  HLT, HVC, SMC, a system register EL0 may not
 				  access; pc at it, ev.insn = the raw word */
 	KW_EV_BREAKPOINT = 4,  /* BRK #imm; pc at it, ev.insn = the raw word */
-	KW_EV_MISALIGNED = 5,  /* pc not 4-byte aligned (ev.addr = pc), or an
+	KW_EV_MISALIGNED = 5,  /* pc not 4-byte aligned (ev.addr = pc), an
 				  exclusive or acquire/release access that is
 				  not naturally aligned (ev.addr = the
-				  address); pc at the instruction */
+				  address), or a load or store with SP as its
+				  base while SP is not 16-byte aligned
+				  (ev.addr = SP); pc at the instruction */
 	KW_EV_INTERRUPT = 6,   /* *cpu->irq_pending became non-zero */
 	KW_EV_FPE = 7,         /* x86 only: #DE, #MF or #XM (KW_FPE_*) */
 	KW_EV_GPF = 8,         /* x86 only: #GP and the other protection
@@ -141,7 +144,8 @@ enum kw_access {
 
 struct kw_event {
 	uint32_t kind;    /* enum kw_event_kind */
-	uint32_t access;  /* enum kw_access, for KW_EV_FAULT */
+	uint32_t access;  /* FAULT: enum kw_access; MISALIGNED: 1 if it is
+			     SP that is misaligned, else 0 */
 	uint64_t addr;    /* faulting guest virtual address (FAULT: any byte of
 			     the faulting page; MISALIGNED: the address;
 			     ILLEGAL/BREAKPOINT: the pc) */
@@ -150,14 +154,19 @@ struct kw_event {
 };
 
 /*
- * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
- * the decoded-block cache and its op arena, JIT bookkeeping.
+ * Bytes the kernel reserves for a struct kw_cpu (8-byte aligned): TLBs, the
+ * decoded-block cache and its op arena, JIT bookkeeping. The kernel chooses
+ * the size, a multiple of 1 MiB from KW_CPU_SIZE (the smallest) to
+ * KW_CPU_SIZE_MAX: what is beyond KW_CPU_SIZE goes to the caches of
+ * decoded and compiled code (the block table, the op arena and the JIT's
+ * slots); the TLBs keep their size.
  */
 #define KW_CPU_SIZE (9 * 1024 * 1024)
+#define KW_CPU_SIZE_MAX (24 * 1024 * 1024)
 
 /*
- * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
- * (TLBs, exclusive monitor, caches) belong to the emulator.
+ * Only the leading fields are public. The rest of the bytes (TLBs,
+ * exclusive monitor, caches) belong to the emulator.
  */
 struct kw_cpu {
 	uint64_t phys_base;            /* linear address of physical address 0 */
@@ -170,10 +179,32 @@ struct kw_cpu {
 	/* see "jit_busy / flush_all" above */
 	uint32_t jit_busy;             /* written by kwemu only */
 	uint32_t flush_all;            /* set by other CPUs, cleared by kwemu */
+	uint64_t cache_size;           /* the size the caches have now:
+					  KW_CPU_SIZE while they can grow,
+					  then kw_cpu_init's */
+	/* see "Lending the reserve" below */
+	uint32_t cache_hold;           /* written by the caller only */
+	uint32_t cache_ask;            /* set by kwemu, cleared by the caller */
 };
 
-/* Zero and initialise the whole KW_CPU_SIZE block. */
-void kw_cpu_init(struct kw_cpu *cpu);
+/*
+ * Initialise the block of `size` bytes (see KW_CPU_SIZE). The caches of
+ * decoded and compiled code start with what KW_CPU_SIZE bytes hold and
+ * take all of it, once, when the guest keeps compiling code they have just
+ * dropped. Until then kwemu writes only the first KW_CPU_SIZE bytes and
+ * the last 64 KiB; it takes all at once if that holds no more compiled
+ * code (see cache_size).
+ *
+ * Lending the reserve: a caller may use the bytes kwemu does not write yet
+ * for something else. It sets cache_hold after kw_cpu_init, while
+ * cache_size is KW_CPU_SIZE; kwemu then sets cache_ask instead of taking
+ * the rest, at every compile that would. The caller frees the bytes (their
+ * content does not matter), clears cache_hold with a release store, from
+ * any CPU (kwemu reads it with acquire, so nothing the caller did with the
+ * bytes comes after kwemu's writes), and the next such compile takes them.
+ * If it cannot, the caches stay as they are.
+ */
+void kw_cpu_init(struct kw_cpu *cpu, uint64_t size);
 
 /*
  * Run guest code from regs until an event. Returns enum kw_event_kind and
@@ -186,7 +217,9 @@ void kw_cpu_init(struct kw_cpu *cpu);
  * taken branch out of a block (a branch the decoder followed
  * inside a page is not a check point). Every event leaves regs (incl. pc)
  * exactly at an instruction boundary. Data accesses may be unaligned
- * (SCTLR_EL1.A = 0); SP alignment is not checked. Entry is an exception
+ * (SCTLR_EL1.A = 0), but SP must be 16-byte aligned where it is the base
+ * of a load or store (SCTLR_EL1.SA0 = 1; PRFM is exempt), or
+ * KW_EV_MISALIGNED is raised and nothing accessed. Entry is an exception
  * return: like BR, BLR and RET it reads the top byte of regs->pc as zero
  * when bit 55 is clear (TCR_EL1.TBI0 = 1, TBI1 = 0), so regs->pc is never
  * tagged while guest code runs. Data addresses keep their top byte.
@@ -209,7 +242,7 @@ uint32_t kw_abi_version(void);
 
 /*
  * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
- * (they map to the AT_HWCAP bits the kernel reports). Bits 10..63 are
+ * (they map to the AT_HWCAP bits the kernel reports). Bits 12..63 are
  * reserved. An instruction of a feature that is not implemented, or not
  * enabled, raises KW_EV_ILLEGAL like any other unknown encoding.
  * kw_isa_supported() says which ones this build implements.
@@ -226,6 +259,10 @@ uint32_t kw_abi_version(void);
 #define KW_ISA_SHA3	(1ULL << 7)	/* EOR3, BCAX, RAX1, XAR (HWCAP_SHA3) */
 #define KW_ISA_JSCVT	(1ULL << 8)	/* FJCVTZS (HWCAP_JSCVT) */
 #define KW_ISA_DOTPROD	(1ULL << 9)	/* SDOT, UDOT, vector and by element (HWCAP_ASIMDDP) */
+#define KW_ISA_LRCPC	(1ULL << 10)	/* LDAPUR*, STLUR* (FEAT_LRCPC2; HWCAP_LRCPC and
+					   HWCAP_ILRCPC). LDAPR (FEAT_LRCPC) runs without it */
+#define KW_ISA_FP16	(1ULL << 11)	/* half-precision FP and AdvSIMD arithmetic, FPCR.FZ16
+					   (HWCAP_FPHP, HWCAP_ASIMDHP) */
 
 /* The KW_ISA_* features this kwemu build implements. */
 uint64_t kw_isa_supported(void);

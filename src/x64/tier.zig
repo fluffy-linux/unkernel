@@ -21,7 +21,7 @@ const key_compat_bit: u64 = 1 << 63;
 const cross_slots: usize = (@sizeOf(d.Insn) + @sizeOf(Op) - 1) / @sizeOf(Op);
 
 pub const Blocks = struct {
-    /// x86 blocks have their own sets in the block cache (kwemu.blockSetFor).
+    /// x86 blocks have their own sets in the block cache (kwemu.zig `blockSetFor`).
     pub const x86 = true;
     pub const max_slots = max_block + 1 + 60;
     pub const LookupError = core.Error;
@@ -47,15 +47,33 @@ pub const Blocks = struct {
             }
             return true;
         }
-        var raw_cursor: usize = 0;
-        for (o) |op| {
-            const off: usize = op.off;
-            // A cross op's bytes on the next page are checked as it runs.
-            const here: usize = if (op.h == .cross) op.sz else op.len;
-            for (0..here) |k| {
-                if (Cpu.hostRead(u8, page + off + k) != raw[raw_cursor + k]) return false;
+        // A block's instructions follow one another in its page, and so do
+        // their recorded bytes. A cross op's bytes on the next page are
+        // checked as it runs.
+        const last = o[b.ninsn - 1];
+        const first: usize = o[0].off;
+        const n = @as(usize, last.off) + (if (last.h == .cross) last.sz else last.len) - first;
+        return sameBytes(page + first, raw, n);
+    }
+
+    /// Guest memory at `host` holds the `n` bytes at `raw`; reads neither
+    /// past them.
+    inline fn sameBytes(host: u64, raw: [*]const u8, n: usize) bool {
+        const eq = struct {
+            inline fn f(comptime T: type, h: u64, r: [*]const u8, at: usize) bool {
+                return Cpu.hostRead(T, h + at) == std.mem.readInt(T, r[at..][0..@sizeOf(T)], .little);
             }
-            raw_cursor += op.len;
+        }.f;
+        if (n >= 8) {
+            var k: usize = 0;
+            while (k + 8 < n) : (k += 8) {
+                if (!eq(u64, host, raw, k)) return false;
+            }
+            return eq(u64, host, raw, n - 8);
+        }
+        if (n >= 4) return eq(u32, host, raw, 0) and eq(u32, host, raw, n - 4);
+        for (0..n) |k| {
+            if (!eq(u8, host, raw, k)) return false;
         }
         return true;
     }
@@ -179,6 +197,7 @@ pub const Blocks = struct {
             .end_pc = cur,
             .op = start,
             .n = @intCast(n),
+            .sp_mask = 0,
             .ninsn = @intCast(ninsn),
             .mask = mask,
         };
@@ -398,10 +417,12 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     cpu.priv.x64.debug_changed = false;
     const irq = cpu.irq_pending;
     if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .entry, 0);
+    if (jc.enabled) jit.C.fpRelevel(cpu);
     const x: [*]u64 = @ptrCast(&regs.gpr);
     const h = &cpu.priv.hart;
     const s: c.St = .{ .r = regs, .h = h, .m = cpu };
-    const arena = cpu.opArena(Op);
+    c.noteEasy(s);
+    var arena = cpu.opArena(Op);
     var xs: u32 = 0;
     var left_region = false;
     var xk: u32 = 0;
@@ -447,6 +468,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
             };
             cpu.finishSmc();
+            c.noteEasy(s);
             switch (e) {
                 .next => left -= 1,
                 .jump => {
@@ -464,14 +486,22 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
 
         kwemu.count(cpu, "blocks", 1);
         kwemu.count(cpu, "block_insns", blk.ninsn);
-        left -= blk.ninsn;
+        const b_insns = blk.ninsn;
+        left -= b_insns;
         var o = first_op;
         var cap = left;
 
-        if (jc.enabled) {
+        // No compiled code while the checks it leaves out are needed
+        // (state.Priv.easy_seg), nor counting towards any.
+        const native = jc.enabled and cpu.priv.x64.easy_seg != 0;
+        if (native) {
             const go = jit.C.ready(cpu, blk);
             if (go == .again) {
-                left += blk.ninsn;
+                // As in src/a64/tier.zig: a flush came during the compile, or
+                // the caches grew instead (the block table and the op arena
+                // moved), so blk may be gone.
+                left += b_insns;
+                arena = cpu.opArena(Op);
                 continue;
             }
             if (go == .compiled) {
@@ -479,16 +509,21 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 // moved the mark epoch too: catch up, or the compiled poll
                 // (jit/emit.zig) leaves at its first back edge.
                 markCheck(cpu);
+                // The first instruction may begin in a shadow or with RF
+                // set; compiled code stops after an op that leaves either.
+                c.beginInstruction(s);
                 const jl = @min(left, jc.max_jl);
-                xs = jc.slotIndex(blk);
                 const ret = jc.enter(cpu, blk, x, jl);
+                // The module that returned (with chaining, maybe not blk's):
+                // noteExit compares it with the target's, as chainOut does.
+                xs = jc.lastSlot(cpu);
                 left = left - jl + (ret >> 8);
                 blk = jc.lastBlock(cpu);
                 first_op = arena + cpu.opIndex(blk.op);
                 const code: u32 = @intCast(ret & 0xff);
                 if (kwemu.stats_on) {
                     const st = &cpu.priv.stats.jit;
-                    const charged = b.ninsn +% (jl -% (ret >> 8));
+                    const charged = b_insns +% (jl -% (ret >> 8));
                     st.insns += if (code >= jc.code_side)
                         charged - (blk.ninsn - (code - jc.code_side + 1))
                     else if (code >= jc.code_done)
@@ -511,10 +546,11 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                     continue;
                 }
                 jc.handedBack(cpu);
+                jc.spanHandBack(cpu, xs, blk, code, cpu.icount +% (start - left), true);
                 o = first_op + code;
                 cap = 0;
             } else if (blk.jx.st != jc.never) {
-                cap = @min(left, blk.jx.st);
+                cap = @min(left, blk.jx.st / jit.C.count_rate);
             }
         }
 
@@ -524,7 +560,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const res = opexec.runOps(o, first_op, raw_base, regs, cpu, blk_va, vpage, blk.ninsn, cap);
         const passes = cap - res.left;
         left -= passes;
-        if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
+        if (native and passes != 0) jc.loopDone(blk, passes * jit.C.count_rate);
 
         if (res.next == .done) {
             if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .decoded, blk_va);

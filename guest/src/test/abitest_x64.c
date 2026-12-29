@@ -374,11 +374,92 @@ static void restart_handler(int sig)
 static volatile uint32_t thread_ctid = 1;
 static volatile uint64_t thread_fs_read = 0;
 
+/* Like WoW64, use int $0x80 from an ELF64 process to register a low
+ * address as the 32-bit FS base. Both threads use the same GDT index. */
+struct tls_desc32 { int entry; uint32_t base, limit, flags; };
+struct test_teb32 {
+	struct tls_desc32 desc;
+	uint32_t padding[2], self;
+};
+_Static_assert(__builtin_offsetof(struct test_teb32, self) == 0x18, "TEB.Self offset");
+static struct test_teb32 parent_teb, child_teb;
+static volatile uint32_t child_teb_read;
+
+static long set_thread_area32(struct tls_desc32 *d)
+{
+	long ret;
+	__asm__ volatile("int $0x80" : "=a"(ret) : "0"(243), "b"(d) : "memory", "cc");
+	return ret;
+}
+
+static long install_teb(struct test_teb32 *teb, int entry)
+{
+	teb->self = (uint32_t)(uintptr_t)teb;
+	teb->desc = (struct tls_desc32){ entry, teb->self, ~0U, 0x41 };
+	return set_thread_area32(&teb->desc);
+}
+
+static uint32_t read_teb32(void *stack_top, int entry, int signal_test)
+{
+	uint32_t result;
+	/* The static test ELF and the supplied MAP_32BIT stack are low.
+	 * Take an optional breakpoint in compat mode, then read TEB.Self. */
+	__asm__ volatile(
+		"mov %%rsp, %%r8\n\t"
+		"mov %[stack], %%rsp\n\t"
+		"mov %w[sel], %%fs\n\t"
+		"lea 2f(%%rip), %%rcx\n\t"
+		"pushq $0x23\n\t"
+		"lea 1f(%%rip), %%rax\n\t"
+		"pushq %%rax\n\t"
+		"lretq\n\t"
+		".code32\n"
+		"1: test %k[trap], %k[trap]\n\t"
+		"jz 3f\n\t"
+		"int3\n"
+		"3: movl %%fs:0x18, %%eax\n\t"
+		"pushl $0x33\n\t"
+		"pushl %%ecx\n\t"
+		"lretl\n\t"
+		".code64\n"
+		"2: mov %%r8, %%rsp"
+		: "=&a"(result)
+		: [stack]"r"(stack_top), [sel]"r"((entry << 3) | 3), [trap]"d"(signal_test)
+		: "rcx", "r8", "cc", "memory");
+	return result;
+}
+
+static void test_tls_slots(void)
+{
+	static struct tls_desc32 d;
+	int slots[3];
+	d = (struct tls_desc32){ -1, 0x400000, 0xfffff, 0x45 }; /* code segment */
+	check(set_thread_area32(&d) == -22, "reject executable TLS descriptor");
+	d.flags = 0x51;
+	for (int i = 0; i < 3; i++) {
+		d.entry = -1;
+		if (set_thread_area32(&d) != 0 || d.entry != 12 + i) {
+			check(0, "allocate three distinct TLS slots");
+			return;
+		}
+		slots[i] = d.entry;
+	}
+	d.entry = -1;
+	check(set_thread_area32(&d) == -3, "report exhausted per-thread TLS slots");
+	for (int i = 0; i < 3; i++) {
+		d = (struct tls_desc32){ .entry = slots[i] };
+		check(set_thread_area32(&d) == 0, "release allocated TLS slot");
+	}
+}
+
+static void *compat_stack;
 __attribute__((used)) static void child_thread_fn(void)
 {
 	uint64_t v = 0;
 	__asm__ volatile("movq %%fs:0, %0" : "=r"(v));
 	thread_fs_read = v;
+	if (compat_stack && install_teb(&child_teb, parent_teb.desc.entry) == 0)
+		child_teb_read = read_teb32(compat_stack, child_teb.desc.entry, 0);
 	sc1(SYS_exit, 0);
 }
 
@@ -607,12 +688,21 @@ __attribute__((used)) void abitest_main(uint64_t *sp, uint64_t init_flags, uint6
 	uint64_t child_tls = 0xabcdef0123456789ULL;
 	thread_ctid = 1;
 	thread_fs_read = 0;
+	long low_stack = sc6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+	test_tls_slots();
+	int tls_ok = low_stack > 0 && install_teb(&parent_teb, -1) == 0;
+	check(tls_ok, "i386 int80 set_thread_area from x86-64");
+	if (tls_ok)
+		compat_stack = (void *)(low_stack + 65536);
 	long tid = do_clone_thread((void *)(stack_map + 65536), &child_tls, (uint32_t *)&thread_ctid);
 	check(tid > 0, "clone(CLONE_SETTLS | CLONE_CHILD_CLEARTID) spawned");
 	for (int i = 0; i < 1000000 && __atomic_load_n(&thread_ctid, __ATOMIC_ACQUIRE) != 0; i++)
 		sc0(SYS_sched_yield);
 	check(__atomic_load_n(&thread_ctid, __ATOMIC_ACQUIRE) == 0, "CLONE_CHILD_CLEARTID cleared on exit");
 	check(thread_fs_read == child_tls, "clone CLONE_SETTLS child %fs:0");
+	if (tls_ok)
+		check(child_teb_read == (uint32_t)(uintptr_t)&child_teb, "child compat fs:0x18 reads its own TEB");
 	if (stack_map > 0)
 		sc2(SYS_munmap, stack_map, 65536);
 
@@ -657,6 +747,16 @@ __attribute__((used)) void abitest_main(uint64_t *sp, uint64_t init_flags, uint6
 	trap_saved_rip_target = 0;
 	__asm__ volatile("int3" ::: "memory");
 	check(trap_seen_sig == SIGTRAP, "#BP int3 delivers SIGTRAP and resumes");
+
+	if (tls_ok) {
+		trap_seen_sig = 0;
+		check(read_teb32(compat_stack, parent_teb.desc.entry, 1) == parent_teb.self
+		      && trap_seen_sig == SIGTRAP, "parent compat TEB survives child update and signal return");
+		parent_teb.desc = (struct tls_desc32){ .entry = parent_teb.desc.entry };
+		check(set_thread_area32(&parent_teb.desc) == 0, "clear active TLS descriptor");
+	}
+	if (low_stack > 0)
+		sc2(SYS_munmap, low_stack, 65536);
 
 	uint32_t a1, b1, c1, d1, a7, b7, c7, d7, ax, bx, cx, dx;
 	cpuid(1, 0, &a1, &b1, &c1, &d1);

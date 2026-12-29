@@ -16,7 +16,7 @@ the [x86-64 psABI feature levels](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blo
 [RFC 8032's known answers](https://www.rfc-editor.org/rfc/rfc8032.html#section-7.1),
 Intel XED revision `0bcb6237345c5066726dcc08b3d87928df3b5b26`.
 
-The x86 contract is part of `include/kw_emu.h` (ABI 10: `struct
+The x86 contract is part of `include/kw_emu.h` (ABI 9: `struct
 kw_x64_regs`, the x86 state in `struct kw_cpu`, segment caches, the
 interrupt shadow and the entropy completion event). The A64 register
 layout and its semantics are the same as without the x86 front end. The
@@ -26,21 +26,23 @@ checks require that kwemu's objects import no functions but the JIT host's.
 ## Coverage
 
 `test/x64-test.mjs` (`zig build test-x64`) runs each guest ELF directly on
-the physical CPU and on seven kwemu paths: native decoded, wasm64
+the physical CPU and on eight kwemu paths: native decoded, wasm64
 interpreted, eager wasm64 JIT, threshold JIT, lowered wasm32 JIT, wasm64
-JIT without host SIMD, and decoded/reference lockstep. Stdout and exit
+JIT without host SIMD or without a function table, and decoded/reference lockstep. Stdout and exit
 status must equal the CPU's, and a JIT run must retire as many
 instructions as the interpreter. Agreement between two kwemu paths alone
 proves nothing.
 
 | Corpus | Coverage |
 | --- | --- |
-| `isa-audit.c` | 3,175 named forms and 76,200 operand cases per guest mode |
+| `isa-audit.c` | 3,182 named forms and 76,368 operand cases per guest mode |
 | `fp-audit.c` | 629 forms and 120,768 operand/state cases per mode: all 32 AVX predicates, four rounding modes, DAZ/FTZ, NaNs, infinities, zeros, denormals, FMA, ROUND, F16C; PCMPxSTRx with all 128 meaningful controls, SSE/VEX, register/memory |
 | `integer-audit.c` | 2,359,296 exhaustive byte ALU cases per mode; 442,368 wider ALU and 225,792 shift cases in x64; 294,912 and 150,528 in i386 |
 | `x87-audit.c` | aliases, tiny log1p inputs, 1,330 binary80 bounds across 12 precision/rounding settings (15,960 cases per mode), remainder/quotient flags, multi-step large-exponent reductions |
 | `x87-fp-audit.c` | all 65,536 control words plus precision, rounding, masks, stack, NaN, denormal, environment, conversion, BCD and range boundaries |
+| `xstate-audit.c` | XSAVEC and XRSTOR round trips in loops: all 64 pairs of component masks, areas at every 64-byte offset across a page end; the restored x87, vector and MXCSR state |
 | `ed25519test.zig` | three RFC 8032 vectors, strict and cofactored verification, rejection of corrupted input, 32 generated key/message cases, a SHA-512 digest |
+| `string-audit.c` | MOVS and STOS in every size, with and without REP, REPNE and a 32-bit address size, both directions, overlaps from 0 to 4099 bytes on either side, page ends, counts from 0 to 700: 41,600 calls in x64, 29,120 in i386 |
 | fault, control, descriptor, RNG audits | signal frames and vectors, permissions and page boundaries, precise state, privilege, mode transitions, descriptors and TLS, entropy properties |
 
 Exact finite results and MXCSR are compared. Where the SDM leaves a result
@@ -64,7 +66,7 @@ Two encoding inventories (test/x64-tools/README.md):
   JIT unit tests, including no state, memory or retirement change on #UD.
 
 Kernel side: `node test/x64-kernel-audit.mjs` boots kwtest-x86_64,
-abitest-x86_64, fault-audit, rng-audit, an SMP atomic audit (`x86-atomic.c`)
+abitest-x86_64, fault-audit, fault-audit32 (i386), rng-audit, an SMP atomic audit (`x86-atomic.c`)
 and mixed arm64/x86-64 exec (`x86-mixed.c`) on UP (memory32 and memory64,
 JIT on and off) and SMP (2 and 4 CPUs) kernels, plus each ISA's kwtest SMP
 subset 5 times on 2 and 4 CPUs (`KWEMU_KERNEL_REPEATS`), comparing the
@@ -121,6 +123,15 @@ the expected output.
   migration-sampling failures whose cause is unresolved (no register, FP,
   TLS, atomic or coherence corruption was seen with them); passing runs do
   not establish that scheduler or placement issues are gone.
+- On an AMD host `edgetest`, `control-audit` and `x87-fp-audit` leave out
+  the few cases where AMD CPUs differ from Intel's, which kwemu follows
+  (a near call with a 66 prefix, m16:64 far pointers, VEX.W1 VPEXTRD in
+  32-bit code, x87 pointers without a pending exception), and so does
+  `fault-audit` in `x64-kernel-audit.mjs` (#AC for misaligned
+  unaligned-form SSE and AVX accesses, SYSEXIT in long mode, UD0 without
+  a ModRM byte) and `fault-audit32` (SYSCALL, SYSRET and SYSEXIT).
+- PUSHA and POPA fault as the measured AMD CPU does: the slots before the
+  faulting one stay pushed or loaded, ESP unchanged. Not checked on Intel's.
 - The checks run on an x86 host: x86's TSO on an arm64 host (with the SMP
   kernel) and all unaligned atomic interactions are not established.
 - Browsers: only `test/i386/browser.mjs` (Chromium, i386 checks); no

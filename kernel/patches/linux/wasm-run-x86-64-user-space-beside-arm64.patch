@@ -71,9 +71,9 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/include/asm/auxvec.h               |  14 +
  arch/wasm/include/asm/cacheflush.h           |  34 +
  arch/wasm/include/asm/compat.h               | 123 ++++
- arch/wasm/include/asm/elf.h                  | 128 +++-
+ arch/wasm/include/asm/elf.h                  | 127 +++-
  arch/wasm/include/asm/hwcap.h                |   8 +
- arch/wasm/include/asm/kw_emu.h               | 160 +++-
+ arch/wasm/include/asm/kw_emu.h               | 158 +++-
  arch/wasm/include/asm/ldt.h                  |  32 +
  arch/wasm/include/asm/mmu.h                  |   4 +
  arch/wasm/include/asm/mmu_context.h          |  18 +
@@ -89,7 +89,7 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/include/asm/uaccess.h              |  14 +-
  arch/wasm/include/asm/unistd.h               |  35 +
  arch/wasm/include/asm/user32.h               |  55 ++
- arch/wasm/include/asm/x86.h                  | 356 +++++++++
+ arch/wasm/include/asm/x86.h                  | 357 +++++++++
  arch/wasm/kernel/Makefile                    |   3 +
  arch/wasm/kernel/cpu.c                       |   5 +
  arch/wasm/kernel/entry.S                     |  29 +
@@ -102,17 +102,17 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/kernel/syscalls/Makefile           |  40 +
  arch/wasm/kernel/syscalls/syscall_32.tbl     | 480 ++++++++++++
  arch/wasm/kernel/syscalls/syscall_x86_64.tbl | 396 ++++++++++
- arch/wasm/kernel/traps.c                     | 387 +++++++++-
+ arch/wasm/kernel/traps.c                     | 395 +++++++++-
  arch/wasm/kernel/x86_cpu.c                   | 302 ++++++++
- arch/wasm/kernel/x86_fpu.c                   | 112 +++
+ arch/wasm/kernel/x86_fpu.c                   | 138 ++++
  arch/wasm/kernel/x86_ptrace.c                | 638 ++++++++++++++++
  arch/wasm/kernel/x86_signal.c                | 734 +++++++++++++++++++
  arch/wasm/kernel/x86_sys.c                   | 665 +++++++++++++++++
  arch/wasm/kernel/x86_syscall_table.c         |  43 ++
- arch/wasm/mm/fault.c                         |  32 +-
+ arch/wasm/mm/fault.c                         |  48 +-
  arch/wasm/mm/sigpage.c                       | 357 ++++++++-
  arch/wasm/mm/tlb.c                           |   8 +
- 47 files changed, 5824 insertions(+), 29 deletions(-)
+ 47 files changed, 5869 insertions(+), 32 deletions(-)
  create mode 100644 arch/wasm/include/asm/auxvec.h
  create mode 100644 arch/wasm/include/asm/compat.h
  create mode 100644 arch/wasm/include/asm/ldt.h
@@ -134,15 +134,15 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -42,6 +42,7 @@ config WASM
- 	select HAVE_PAGE_SIZE_4KB
+@@ -43,6 +43,7 @@ config WASM
  	select VMALLOC_FLAT
+ 	select CMA
  	select HAVE_ARCH_MMAP_RND_BITS
 +	select HAVE_ARCH_MMAP_RND_COMPAT_BITS if COMPAT
  	select LOCK_MM_AND_FIND_VMA
  	select GENERIC_SMP_IDLE_THREAD if SMP
  	select ARCH_USE_QUEUED_RWLOCKS if SMP
-@@ -71,6 +72,29 @@ config SMP
+@@ -72,6 +73,29 @@ config SMP
  	  (KW_PARK) work on SMP too; a snapshot restores only with the
  	  CPU count it was saved with.
  
@@ -172,7 +172,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
  # Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
  # and the snapshots built on it (kernel.md, Parking).
  config KW_PARK
-@@ -112,6 +136,12 @@ config ARCH_MMAP_RND_BITS_MIN
+@@ -113,6 +137,12 @@ config ARCH_MMAP_RND_BITS_MIN
  config ARCH_MMAP_RND_BITS_MAX
  	default 24
  
@@ -533,7 +533,7 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
  /* struct user_pt_regs: x0..x30, sp, pc, pstate (NZCV, EL0t). */
  #define ELF_CORE_COPY_REGS(dest, regs)					\
  do {									\
-@@ -65,7 +140,54 @@ do {									\
+@@ -65,9 +140,55 @@ do {									\
  	__d->pstate = (regs)->user.nzcv;				\
  } while (0);
  
@@ -543,21 +543,22 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 + * decides TASK_SIZE (asm/processor.h), and start_thread() its registers.
 + */
 +void kw_x86_exec_regs(void);
-+#define SET_PERSONALITY(ex)                                            \
-+	do {                                                           \
-+		clear_thread_flag(TIF_IA32);                           \
-+		if ((ex).e_machine == EM_X86_64) {                     \
-+			kw_x86_exec_regs();                            \
-+			set_thread_flag(TIF_X86);                      \
-+		} else                                                 \
-+			clear_thread_flag(TIF_X86);                    \
-+		set_personality(PER_LINUX |                            \
-+				(current->personality & (~PER_MASK))); \
-+	} while (0)
-+#else
- #define SET_PERSONALITY(ex) \
- 	set_personality(PER_LINUX | (current->personality & (~PER_MASK)))
+ #define SET_PERSONALITY(ex)						\
+ ({									\
++	clear_thread_flag(TIF_IA32);					\
++	if ((ex).e_machine == EM_X86_64) {				\
++		kw_x86_exec_regs();					\
++		set_thread_flag(TIF_X86);				\
++	} else								\
++		clear_thread_flag(TIF_X86);				\
+ 	current->personality &= ~READ_IMPLIES_EXEC;			\
+ })
 -
++#else
++#define SET_PERSONALITY(ex)						\
++({									\
++	current->personality &= ~READ_IMPLIES_EXEC;			\
++})
 +#endif
 +
 +#ifdef CONFIG_COMPAT
@@ -624,8 +625,8 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 + * AArch64: A64 instruction set, ARMv8.0-A user mode (EL0),
   * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
   * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
-  * extensions, LSE atomics, SHA-512, SHA-3, JSCVT and the dot product are
-@@ -48,6 +54,8 @@
+  * extensions, LSE atomics, SHA-512, SHA-3, JSCVT, the dot product, the
+@@ -49,6 +55,8 @@
   *    line by any guest on any CPU (+ ISB), as on hardware with
   *    CTR_EL0.DIC = IDC = 0. A kernel that rewrites code in place must
   *    therefore flush the page (it already must when it changes a mapping).
@@ -634,18 +635,9 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
   *  - Several CPUs: IC IVAU on one CPU is seen by every other CPU at its
   *    next decoded-block boundary (at most 64 instructions later) or kw_run
   *    entry, through a code epoch in kwemu's static data; no kernel action
-@@ -81,7 +89,7 @@
- extern "C" {
- #endif
- 
--#define KW_ABI_VERSION 7
-+#define KW_ABI_VERSION 10
- 
- /*
-  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
-@@ -118,6 +126,11 @@ enum kw_event_kind {
- 				  not naturally aligned (ev.addr = the
- 				  address); pc at the instruction */
+@@ -121,6 +129,11 @@ enum kw_event_kind {
+ 				  base while SP is not 16-byte aligned
+ 				  (ev.addr = SP); pc at the instruction */
  	KW_EV_INTERRUPT = 6,   /* *cpu->irq_pending became non-zero */
 +	KW_EV_FPE = 7,         /* x86 only: #DE, #MF or #XM (KW_FPE_*) */
 +	KW_EV_GPF = 8,         /* x86 only: #GP and the other protection
@@ -655,7 +647,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  };
  
  enum kw_access {
-@@ -234,6 +247,149 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+@@ -271,6 +284,149 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
   */
  void kw_host_reset(struct kw_cpu *cpu);
  
@@ -1306,7 +1298,7 @@ diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_
   */
  #define THREAD_SIZE_ORDER	(2)
  #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
-@@ -47,5 +48,9 @@ void arch_setup_new_exec(void);
+@@ -50,5 +51,9 @@ void arch_setup_new_exec(void);
  /* ptrace single-step: kw_run() one instruction at a time (traps.c) */
  #define TIF_SINGLESTEP		18
  #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
@@ -1464,7 +1456,7 @@ diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/x86.h
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,357 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * x86-64 user space beside arm64 (CONFIG_WASM_X86): the x86 user ABI's
@@ -1793,6 +1785,7 @@ new file mode 100644
 +/* x86_fpu.c */
 +void kw_save_fxsave(const struct kw_x64_regs *r, struct user_fpregs_struct *fx);
 +void kw_restore_fxsave(struct kw_x64_regs *r, const struct user_fpregs_struct *fx);
++u16 kw_x87_tag_word(const struct kw_x64_regs *r);
 +struct user32_fxsr_struct;
 +void kw_save_fxsave32(const struct kw_x64_regs *, struct user32_fxsr_struct *);
 +void kw_restore_fxsave32(struct kw_x64_regs *, const struct user32_fxsr_struct *);
@@ -1841,7 +1834,7 @@ diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
 diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 --- a/arch/wasm/kernel/cpu.c
 +++ b/arch/wasm/kernel/cpu.c
-@@ -174,6 +174,11 @@ static int c_show(struct seq_file *m, void *v)
+@@ -191,6 +191,11 @@ static int c_show(struct seq_file *m, void *v)
  {
  	unsigned long cpu_id = (unsigned long)v - 1;
  
@@ -1895,7 +1888,7 @@ diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
 diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
 --- a/arch/wasm/kernel/kwemu_stub.c
 +++ b/arch/wasm/kernel/kwemu_stub.c
-@@ -49,3 +49,35 @@ u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block)
+@@ -50,3 +50,35 @@ u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block)
  	*block = 0;
  	return 0;
  }
@@ -1959,7 +1952,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  #ifdef CONFIG_SMP
  	int cpu = smp_processor_id();
  
-@@ -415,25 +426,78 @@ void flush_thread(void)
+@@ -435,25 +446,78 @@ void flush_thread(void)
  {
  }
  
@@ -2038,7 +2031,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  		p->thread.fn = NULL;
  		p->thread.fn_arg = NULL;
  	}
-@@ -492,6 +556,15 @@ void arch_setup_new_exec(void)
+@@ -512,6 +576,15 @@ void arch_setup_new_exec(void)
   */
  void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
  {
@@ -2054,7 +2047,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	memset(&regs->user, 0, sizeof(regs->user));
  	regs->user.pc = pc;
  	regs->user.sp = sp;
-@@ -503,6 +576,12 @@ void show_regs(struct pt_regs *regs)
+@@ -523,6 +596,12 @@ void show_regs(struct pt_regs *regs)
  	int i;
  
  	show_regs_print_info(KERN_DEFAULT);
@@ -2158,7 +2151,7 @@ diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
  
  struct rt_sigframe {
  	struct siginfo info;
-@@ -271,6 +272,13 @@ void arch_do_signal_or_restart(struct pt_regs *regs)
+@@ -274,6 +275,13 @@ void arch_do_signal_or_restart(struct pt_regs *regs)
  {
  	unsigned long continue_addr = 0, restart_addr = 0;
  	int retval = 0;
@@ -3313,7 +3306,7 @@ new file mode 100644
 diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 --- a/arch/wasm/kernel/traps.c
 +++ b/arch/wasm/kernel/traps.c
-@@ -14,6 +14,7 @@
+@@ -15,6 +15,7 @@
  #include <linux/sched/debug.h>
  #include <linux/signal.h>
  #include <linux/syscalls.h>
@@ -3321,8 +3314,8 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  #include <asm/entry.h>
  #include <asm/irq.h>
  #include <asm/kw_emu.h>
-@@ -23,6 +24,10 @@
- #include <asm/syscall.h>
+@@ -25,6 +26,10 @@
+ #include <asm/time.h>
  #include <asm/tlbflush.h>
  #include <asm/wasm.h>
 +#include <asm/x86.h>
@@ -3332,17 +3325,17 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  
  /*
   * Instructions per slice; timers, host IRQs and the host yield are checked
-@@ -35,6 +40,8 @@
+@@ -37,6 +42,8 @@
   */
  #define KW_SLICE	200000ULL
  #define KW_ENTRY_COST	1000ULL
 +/* x86: a slice after a run of SS loads (x86_user_mode_loop()). */
 +#define KW_SHADOW_SLICE	4096ULL
  
- int show_unhandled_signals = 1;
- 
-@@ -130,7 +137,8 @@ static void do_user_interrupt(struct pt_regs *regs)
- 		kw_yield_now();
+ /*
+  * The CPU's timer is only checked between slices, so a slice is cut to end
+@@ -241,7 +248,8 @@ static u64 do_user_interrupt(struct pt_regs *regs)
+ 	return took ? 0 : now;
  }
  
 -void __noreturn user_mode_loop(struct pt_regs *regs)
@@ -3351,9 +3344,9 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  {
  	struct kw_cpu *cpu = wasm_kw_cpu;
  	unsigned int ev;
-@@ -190,6 +198,16 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
- 		ev = kw_run(cpu, &regs->user);
- 		local_irq_disable();
+@@ -306,6 +314,16 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		if (unlikely(cpu->cache_ask))
+ 			kw_cache_ask(cpu);
  
 +#if defined(CONFIG_SMP) && defined(CONFIG_WASM_X86)
 +		/*
@@ -3368,7 +3361,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  		/*
  		 * A stop only for an instruction sample: user code goes on, as if
  		 * it had not stopped (the exclusive monitor stays).
-@@ -222,6 +240,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -338,6 +356,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		switch (ev) {
  		case KW_EV_SYSCALL:
  			do_syscall(regs);
@@ -3378,7 +3371,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  			break;
  		case KW_EV_FAULT:
  			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
-@@ -246,3 +267,367 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -383,3 +404,375 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		}
  	}
  }
@@ -3575,9 +3568,6 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +		     (addr & ~0xfffUL) == 0xffffffffff600000UL) &&
 +	    x86_emulate_vsyscall(regs, addr))
 +		return;
-+	current->thread.trap_nr = 14;
-+	current->thread.error_code = 4 | (access == KW_ACCESS_WRITE ? 2 : 0) |
-+				     (access == KW_ACCESS_EXEC ? 16 : 0);
 +	regs->x86->rflags |= X86_EFLAGS_RF;
 +	do_user_fault(regs, addr, access);
 +}
@@ -3614,6 +3604,9 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +		if (kw_park_users_pending() && !READ_ONCE(current->vfork_done))
 +			kw_park_user();
 +
++		if (unlikely(__this_cpu_read(kw_slice_recut)))
++			kw_slice_cut(cpu, 0);
++
 +		step = unlikely(test_thread_flag(TIF_SINGLESTEP) ||
 +				(regs->x86->rflags & X86_EFLAGS_TF)) && cpu->budget;
 +		if (unlikely(step)) {
@@ -3633,6 +3626,8 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +#endif
 +		ev = kw_x64_run_stacked(cpu, regs->x86);
 +		local_irq_disable();
++		if (unlikely(cpu->cache_ask))
++			kw_cache_ask(cpu);
 +
 +		if (unlikely(prof) && kw_prof_leave(cpu, regs, ev, prof_rest))
 +			goto resume;
@@ -3693,10 +3688,16 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +			x86_do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
 +			break;
 +		case KW_EV_BUDGET:
-+		case KW_EV_INTERRUPT:
-+			do_user_interrupt(regs);
++		case KW_EV_INTERRUPT: {
++			unsigned long switches = current->nvcsw + current->nivcsw;
++			u64 now = do_user_interrupt(regs);
++
++			/* As in a64_user_mode_loop(). */
++			this_cpu_ptr(&kw_slice)->measuring = false;
 +			cpu->budget = shadow_again ? KW_SHADOW_SLICE : KW_SLICE;
++			kw_slice_cut(cpu, current->nvcsw + current->nivcsw == switches ? now : 0);
 +			break;
++		}
 +		case KW_EV_ILLEGAL:
 +			x86_do_user_trap(regs, SIGILL, ILL_ILLOPN, regs->x86->rip, 6, 0);
 +			break;
@@ -4057,7 +4058,7 @@ diff --git a/arch/wasm/kernel/x86_fpu.c b/arch/wasm/kernel/x86_fpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_fpu.c
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,138 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): the FXSAVE image of struct kw_x64_regs, for
@@ -4070,6 +4071,37 @@ new file mode 100644
 +#include <linux/string.h>
 +#include <asm/x86.h>
 +#include <asm/user32.h>
++
++/* An x87 register's tag from its contents: 0 valid, 1 zero, 2 special
++ * (NaN, infinity, denormal, unnormal or pseudo-denormal). */
++static unsigned int kw_x87_classify(u64 sig, u16 exp)
++{
++	exp &= 0x7fff;
++	if (!exp)
++		return sig ? 2 : 1;
++	return exp == 0x7fff || !(sig >> 63) ? 2 : 0;
++}
++
++/*
++ * The full tag word FSTENV, FSAVE and the legacy i386 views store: empty
++ * (3) where fpu_tw says so, else classified from the register's contents.
++ * fpu_tw itself only tells empty from non-empty reliably: MMX instructions
++ * set it to 0, and FLDENV loads it as given.
++ */
++u16 kw_x87_tag_word(const struct kw_x64_regs *r)
++{
++	u16 tw = 0;
++	int i;
++
++	for (i = 0; i < 8; i++) {
++		unsigned int tag = (r->fpu_tw >> (i * 2)) & 3;
++
++		if (tag != 3)
++			tag = kw_x87_classify(r->st[i].sig, r->st[i].exp);
++		tw |= tag << (i * 2);
++	}
++	return tw;
++}
 +
 +static u16 kw_abridged_tw(const struct kw_x64_regs *r)
 +{
@@ -4121,15 +4153,10 @@ new file mode 100644
 +
 +		memcpy(&r->st[phys].sig, &fx->st_space[i * 4], 8);
 +		memcpy(&r->st[phys].exp, (const u8 *)&fx->st_space[i * 4] + 8, 2);
-+		if (fx->twd & BIT(phys)) {
-+			u16 exp = r->st[phys].exp & 0x7fff;
-+			u64 sig = r->st[phys].sig;
-+			unsigned int tag = !exp && !sig ? 1 :
-+				(!exp || exp == 0x7fff || !(sig >> 63)) ? 2 : 0;
-+
++		if (fx->twd & BIT(phys))
 +			r->fpu_tw = (r->fpu_tw & ~(3U << (phys * 2))) |
-+				    (tag << (phys * 2));
-+		}
++				    (kw_x87_classify(r->st[phys].sig,
++						     r->st[phys].exp) << (phys * 2));
 +	}
 +	for (i = 0; i < 16; i++)
 +		memcpy(&r->ymm[i][0], &fx->xmm_space[i * 4], 16);
@@ -4512,7 +4539,7 @@ new file mode 100644
 +	int i, top = (r->fpu_sw >> 11) & 7;
 +	fp.cwd = r->fpu_cw | 0xffff0000U;
 +	fp.swd = r->fpu_sw | 0xffff0000U;
-+	fp.twd = r->fpu_tw | 0xffff0000U;
++	fp.twd = kw_x87_tag_word(r) | 0xffff0000U;
 +	fp.fip = r->fpu_rip;
 +	fp.fcs = r->cs;
 +	fp.foo = r->fpu_rdp;
@@ -5146,7 +5173,7 @@ new file mode 100644
 +	memset(&x32, 0, sizeof(x32));
 +	x32.fpstate.cw = r->fpu_cw;
 +	x32.fpstate.sw = r->fpu_sw;
-+	x32.fpstate.tag = r->fpu_tw;
++	x32.fpstate.tag = kw_x87_tag_word(r);
 +	x32.fpstate.cssel = r->cs;
 +	x32.fpstate.ipoff = r->fpu_rip;
 +	x32.fpstate.dataoff = r->fpu_rdp;
@@ -6299,8 +6326,30 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 +		kind);
  }
  
- void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
-@@ -201,6 +213,20 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ /*
+@@ -200,9 +212,16 @@ static void kw_show_segv(struct pt_regs *regs, const char *what,
+  * handled must not show in a later signal's frame.
+  */
+ static void kw_fault_signal(struct pt_regs *regs, int signo, int code,
+-			    unsigned long addr)
++			    unsigned long addr, unsigned int error_code)
+ {
+ 	regs->badaddr = addr;
++#ifdef CONFIG_WASM_X86
++	/* The same holds for x86's trapno and err. */
++	if (pt_regs_is_x86(regs)) {
++		current->thread.trap_nr = 14;
++		current->thread.error_code = error_code;
++	}
++#endif
+ 	force_sig_fault(signo, code, (void __user *)addr);
+ }
+ 
+@@ -210,15 +229,30 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 			unsigned int access)
+ {
+ 	struct mm_struct *mm = current->mm;
++	unsigned int error_code = 0;
  	vm_fault_t fault;
  	int code;
  
@@ -6311,7 +6360,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 +		/* Capture P before fault handling changes the hardware-visible
 +		 * mapping. PROT_NONE is not present, even with a resident page.
 +		 */
-+		current->thread.error_code = 4 |
++		error_code = 4 |
 +			(access == KW_ACCESS_WRITE ? 2 : 0) |
 +			(access == KW_ACCESS_EXEC ? 16 : 0) |
 +			(ptep && (pte_val(READ_ONCE(*ptep)) & _PAGE_PRESENT) ? 1 : 0);
@@ -6321,7 +6370,27 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
  	if (addr < TASK_SIZE && kw_fixup_ad(mm, addr, access))
  		return;
  
-@@ -340,6 +366,7 @@ unsigned long raw_copy_to_user(void __user *to, const void *from,
+ 	if (addr >= TASK_SIZE) {
+ 		kw_show_segv(regs, "fault above TASK_SIZE", addr, access);
+-		kw_fault_signal(regs, SIGSEGV, SEGV_MAPERR, addr);
++		kw_fault_signal(regs, SIGSEGV, SEGV_MAPERR, addr, error_code);
+ 		return;
+ 	}
+ 
+@@ -230,10 +264,10 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 		pagefault_out_of_memory();
+ 	else if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
+ 			  VM_FAULT_HWPOISON_LARGE))
+-		kw_fault_signal(regs, SIGBUS, BUS_ADRERR, addr);
++		kw_fault_signal(regs, SIGBUS, BUS_ADRERR, addr, error_code);
+ 	else {
+ 		kw_show_segv(regs, "segfault", addr, access);
+-		kw_fault_signal(regs, SIGSEGV, code, addr);
++		kw_fault_signal(regs, SIGSEGV, code, addr, error_code);
+ 	}
+ }
+ 
+@@ -352,6 +386,7 @@ unsigned long raw_copy_to_user(void __user *to, const void *from,
  		if (!p)
  			break;
  		memcpy(p, from, len);
@@ -6329,7 +6398,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
  		from += len;
  		addr += len;
  		n -= len;
-@@ -359,6 +386,7 @@ unsigned long __clear_user(void __user *to, unsigned long n)
+@@ -371,6 +406,7 @@ unsigned long __clear_user(void __user *to, unsigned long n)
  		if (!p)
  			break;
  		memset(p, 0, len);
@@ -6364,8 +6433,8 @@ diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
  
  static struct page *sigpage;
  
-@@ -19,6 +24,312 @@ static const struct vm_special_mapping sigpage_mapping = {
- 	.pages = &sigpage,
+@@ -27,6 +32,312 @@ static const struct vm_special_mapping sigpage_mapping = {
+ 	.mremap = sigpage_mremap,
  };
  
 +#ifdef CONFIG_WASM_X86
@@ -6677,7 +6746,7 @@ diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
  static int __init sigpage_init(void)
  {
  	u32 *insn;
-@@ -29,6 +340,16 @@ static int __init sigpage_init(void)
+@@ -37,6 +348,16 @@ static int __init sigpage_init(void)
  	insn = page_address(sigpage);
  	insn[0] = 0xd2801168;	/* mov x8, #139 (__NR_rt_sigreturn) */
  	insn[1] = 0xd4000001;	/* svc #0 */
@@ -6694,7 +6763,7 @@ diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
  	return 0;
  }
  arch_initcall(sigpage_init);
-@@ -49,6 +370,36 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
+@@ -57,6 +378,36 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
  		goto out;
  	}
  
@@ -6728,15 +6797,15 @@ diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
 +	}
 +	mm->context.vdso = 0;
 +#endif
- 	vma = _install_special_mapping(mm, addr, PAGE_SIZE,
- 				       VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYEXEC,
- 				       &sigpage_mapping);
+ 	/*
+ 	 * VM_MAYWRITE lets a debugger set a breakpoint here, as in arm64's
+ 	 * vDSO: the mapping is private, so the write goes to a copy.
 diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 --- a/arch/wasm/mm/tlb.c
 +++ b/arch/wasm/mm/tlb.c
-@@ -52,6 +52,10 @@ static int __init kw_cpu_setup(void)
- 		      kw_abi_version(), KW_ABI_VERSION);
- 	kw_cpu_init(cpu);
+@@ -195,6 +195,10 @@ static int __init kw_cpu_setup(void)
+ 		kw_cache_lend();
+ 	cpu->cache_hold = !!kw_cache_cma[0];
  	kw_isa_init(cpu);
 +#ifdef CONFIG_WASM_X86
 +	kw_x86_isa_init(cpu);
@@ -6745,9 +6814,9 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
  	cpu->phys_base = 0;
  	cpu->irq_pending = &wasm_host_irqs;
  	kw_set_pgd(cpu, __pa(swapper_pg_dir));
-@@ -68,6 +72,10 @@ void kw_cpu_start(void)
- 
- 	kw_cpu_init(cpu);
+@@ -212,6 +216,10 @@ void kw_cpu_start(void)
+ 	kw_cpu_init(cpu, kw_cpu_size);
+ 	cpu->cache_hold = !!kw_cache_cma[smp_processor_id()];
  	kw_set_isa(cpu, kw_isa_enabled());
 +#ifdef CONFIG_WASM_X86
 +	kw_x64_set_isa(cpu, kw_x86_isa_enabled());

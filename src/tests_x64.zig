@@ -57,18 +57,26 @@ test "x64 decode: 32-bit LDS vs VEX C5" {
     try std.testing.expectEqual(@as(u8, 0x58), i_vex.op);
 }
 
+/// The set masks of the default block table and of the one a grown cache has.
+const set_masks = [_]u32{ kwemu.Layout.of(kwemu.cpu_size).set_mask, kwemu.Layout.of(kwemu.cpu_size_max).set_mask };
+
 test "x64 blockSet: bit 63 isolates 32-bit and 64-bit keys" {
     const pc: u64 = 0x401000;
-    const s64 = kwemu.blockSetFor(true, pc);
-    const s32 = kwemu.blockSetFor(true, pc | (@as(u64, 1) << 63));
-    try std.testing.expect(s64 != s32);
+    for (set_masks) |mask| {
+        const s64 = kwemu.blockSetOf(mask, true, pc);
+        const s32 = kwemu.blockSetOf(mask, true, pc | (@as(u64, 1) << 63));
+        try std.testing.expect(s64 != s32);
+    }
 }
 
 test "x64 blockSet: an x86 block never shares a set with the A64 block of its pc" {
-    var pc: u64 = 0x400000;
-    while (pc < 0x480000) : (pc += 4) {
-        try std.testing.expect(kwemu.blockSetFor(true, pc) != kwemu.blockSetFor(false, pc));
-        try std.testing.expect(kwemu.blockSetFor(true, pc | (@as(u64, 1) << 63)) != kwemu.blockSetFor(false, pc | (@as(u64, 1) << 63)));
+    for (set_masks) |mask| {
+        var pc: u64 = 0x400000;
+        while (pc < 0x480000) : (pc += 4) {
+            const key = pc | (@as(u64, 1) << 63);
+            try std.testing.expect(kwemu.blockSetOf(mask, true, pc) != kwemu.blockSetOf(mask, false, pc));
+            try std.testing.expect(kwemu.blockSetOf(mask, true, key) != kwemu.blockSetOf(mask, false, key));
+        }
     }
 }
 
@@ -116,7 +124,7 @@ test "x64 cross-page fault precision and single-byte page end" {
     const cpu_buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(8), kwemu.cpu_size);
     defer std.testing.allocator.free(cpu_buf);
     const cpu: *kwemu.Cpu = @ptrCast(cpu_buf.ptr);
-    xrun.cpuInit(cpu);
+    xrun.cpuInit(cpu, kwemu.cpu_size);
     cpu.phys_base = @intFromPtr(mem.ptr) -% pa_base;
     var next_frame: u64 = 4096;
     const root: u64 = pa_base;
@@ -154,7 +162,7 @@ test "x64 cpuid single source of truth vs kw_set_isa" {
     const cpu_buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(8), kwemu.cpu_size);
     defer std.testing.allocator.free(cpu_buf);
     const cpu: *kwemu.Cpu = @ptrCast(cpu_buf.ptr);
-    xrun.cpuInit(cpu);
+    xrun.cpuInit(cpu, kwemu.cpu_size);
     const masked = xrun.setIsa(cpu, c.implemented & ~c.featureBit(.avx));
     try std.testing.expect((masked & c.featureBit(.avx)) == 0);
     try std.testing.expect((masked & c.featureBit(.avx2)) == 0);
@@ -178,4 +186,10 @@ test {
     _ = @import("x64/jit/tests_vec.zig");
     _ = @import("x64/jit/tests_mmx.zig");
     _ = @import("x64/jit/tests_fp.zig");
+    _ = @import("x64/jit/tests_x87.zig");
+    _ = @import("x64/jit/tests_int.zig");
+    _ = @import("x64/jit/tests_string.zig");
+    _ = @import("x64/jit/tests_vecf.zig");
+    _ = @import("x64/jit/tests_vech.zig");
+    _ = @import("x64/jit/tests_xstate.zig");
 }

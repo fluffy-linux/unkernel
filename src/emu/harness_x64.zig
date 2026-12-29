@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Jeremy Su
 const std = @import("std");
+const builtin = @import("builtin");
 const kw = @import("kw_h");
 
 pub const Host = struct {
@@ -88,7 +89,7 @@ pub const Machine = struct {
 
     pub fn init(host: Host, opt: Options, mem: []align(4096) u8, cpu_block: *align(8) [kw.KW_CPU_SIZE]u8) Machine {
         var m: Machine = .{ .host = host, .opt = opt, .mem = mem, .cpu = @ptrCast(cpu_block) };
-        kw.kw_cpu_init(m.cpu);
+        kw.kw_cpu_init(m.cpu, kw.KW_CPU_SIZE);
         m.cpu.phys_base = @intFromPtr(mem.ptr) -% pa_base;
         m.root = m.allocFrame();
         kw.kw_set_pgd(m.cpu, m.root);
@@ -808,7 +809,9 @@ pub const Machine = struct {
                 break :blk neg(ENOSYS);
             },
         };
-        m.regs.gpr[RAX] = ret & 0xffff_ffff;
+        // A long-mode caller of int 0x80 sees the full syscall result,
+        // including the high bits of a negative errno.
+        m.regs.gpr[RAX] = if (m.regs.is_compat != 0) ret & 0xffff_ffff else ret;
     }
 
     fn pageUp(v: u64) u64 {
@@ -865,6 +868,7 @@ pub fn lockstep(t: *Machine, r: *Machine, seed: u64) u8 {
     var rng: u64 = seed *% 2 +% 1;
     var events: u64 = 0;
     r.opt.ref = true;
+    if (comptime !builtin.cpu.arch.isWasm()) @extern(*bool, .{ .name = "kwemu_x64_rep_charges" }).* = false;
     t.opt.fake_time = true;
     r.opt.fake_time = true;
     while (t.exit_code == null) {

@@ -168,7 +168,8 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   per stream, bytes both ways, close and shutdown, a stream the renderer
   ends closed only after its last frame, a lost device and a new one for
   the next program), `prepareVk`'s refusals, distinct host vsock
-  ports (9p, GL, commands, WASI exec, tty, Vulkan, the page's Wayland), and
+  ports (9p, GL, commands, WASI exec, tty, Vulkan, the page's Wayland),
+  the renderer's frame parsing in any chunking (`Conn.feed`), and
   the translator on `test/vk/guest/double.comp` (skipped without
   `kwvk-naga.wasm`).
 - `node test/vk/host/check.mjs`: the host renderer alone in headless Chrome
@@ -289,7 +290,7 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
 - `node test/vk/page-check.mjs`: the page's option (web.md, Guest Vulkan).
 - `node test/vk/x86-game-check.mjs --kernel BUNDLE -- PROGRAM ARGS...`: an
   x86-64 Vulkan program (an Unreal Engine game) on guest Vulkan. BUNDLE
-  must have the x86 front end (branch x86-exp; x64.md); it boots the base
+  must have the x86 front end (x64.md); it boots the base
   shell, mounts `$KW_BUILD/vk/x86-root.ext4` (`--disk`) and runs PROGRAM
   chrooted there as uid 1000 with `KWVK_DEBUG=1` for `--secs` seconds
   (default 600), the SDK from its sources; prints the renderer's stats and
@@ -310,7 +311,9 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   --use-vulkan=swiftshader --use-webgpu-adapter=swiftshader
   --use-angle=swiftshader --enable-unsafe-swiftshader
   --disable-dev-shm-usage` (adapter "google swiftshader", no `shader-f16`,
-  256 invocations per workgroup); dnf's `chromium-headless` has no adapter.
+  256 invocations per workgroup); dnf's `chromium-headless` has none on a
+  host without a GPU (`--gpu-flags` picks another adapter:
+  unkernel-check.mjs).
   The two ANGLE flags give WebGPU canvases a GL backend (without one a
   WebGPU OffscreenCanvas's transferToImageBitmap makes Chrome destroy the
   GPUDevice, which the SDK's probe catches: no external present, a

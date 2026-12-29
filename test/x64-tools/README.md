@@ -18,12 +18,13 @@ host; timed runs alone on the machine (a64/performance.md's rules).
   small specification.
 - `x86-kernel-bench.mjs SPEC.json OUT.json`: programs in a booted kernel
   (RAM files only, no data disk), several kernels and engines (the native
-  front end, Box64 releases under a prefix), first and later runs per boot,
-  checked against the host's output. `x86-kernel-bench.example.json` is
-  the native-against-Box64 specification `x86-perf-prepare.sh` copies.
+  front end, optionally under a prefix command, or the roots of either
+  ISA), first and later runs per boot, checked against the host's output.
+  `x86-kernel-bench.example.json` is the native specification
+  `x86-perf-prepare.sh` copies.
 - Inputs for it: `x86-perf-prepare.sh AARCH64_DEBIAN_ROOT [OUT]` (kbench
-  and CoreMark builds, both Box64 releases, the arm64 libraries Box64
-  needs), `x86-perf-image.py IMAGE OUT [--arch amd64|arm64]` (an official
+  and CoreMark builds; an arm64 dash, `kw-arm-sh`, with its libraries and
+  lscpu, which the workloads' chroots run), `x86-perf-image.py IMAGE OUT [--arch amd64|arm64]` (an official
   Docker Hub image unpacked by digest, no daemon), then
   `x86-perf-workloads.py OUT PYTHON_ROOT NODE_ROOT KERNEL [AFTER_KERNEL]`
   (Python, Node, gzip, sort and sha256sum workloads on the amd64 roots).
@@ -32,8 +33,8 @@ host; timed runs alone on the machine (a64/performance.md's rules).
   aarch64 builds of the same programs.
 - `perf-compare.py REPORT [--json OUT]`: checks that a one-kernel report
   of `x86-kernel-bench.mjs` is complete and valid, and prints its medians:
-  native against the fastest Box64, or x86-64 against aarch64 (by the
-  engines' names).
+  the native front end's, or x86-64 against aarch64 (by the engines'
+  names).
 - Diagnostic preloads, never for timed runs: `kwemu-jit-names.mjs`
   (`KWEMU_PROFILE_MODULES=DIR node --import ./test/x64-tools/kwemu-jit-names.mjs
   ...`: names generated wasm modules so that CPU profiles show guest

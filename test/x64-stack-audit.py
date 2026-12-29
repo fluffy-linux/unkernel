@@ -108,6 +108,14 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     programs = args.program or ['kwtest-x86_64', 'isa-audit', 'fp-audit', 'x87-audit', 'x87-fp-audit']
     references, extra = {}, []
+    # As test/x64-test.mjs: these guests leave out, given "amd", what an
+    # AMD CPU does differently from the emulated one.
+    try:
+        amd = re.search(r'^vendor_id\s*:\s*(AuthenticAMD|HygonGenuine)$',
+                        Path('/proc/cpuinfo').read_text(), re.M) is not None
+    except OSError:
+        amd = False
+    guest_args = {program: ['amd'] for program in ('edgetest', 'control-audit', 'x87-fp-audit')} if amd else {}
 
     def newc(name, data, mode, ino):
         name = (name + '\0').encode()
@@ -119,7 +127,7 @@ def main():
         if program == 'kwtest-x86_64':
             continue
         elf = root / 'zig-out/guest/x64' / (program + '.elf')
-        native = subprocess.run([str(elf)], capture_output=True, text=True, timeout=120, check=True)
+        native = subprocess.run([str(elf)] + guest_args.get(program, []), capture_output=True, text=True, timeout=120, check=True)
         if not native.stdout:
             raise RuntimeError(f'Empty native reference for {program}')
         references[program] = native.stdout.rstrip()
@@ -159,9 +167,10 @@ WebAssembly.instantiate = async function(module, imports) {
     checked.unlink()
     lowered.unlink()
     for program in programs:
+        init_args = ''.join(' ' + arg for arg in guest_args.get(program, []))
         command = ['node', '--import', str(preload), 'js/cli.ts', '--kernel', str(wasm),
                    '--initrd', str(initrd), '--distro', 'none', '--cpus', str(args.cpus),
-                   '--timeout', '180', '--append', f'console=hvc0 rdinit=/usr/bin/{program}']
+                   '--timeout', '180', '--append', f'console=hvc0 rdinit=/usr/bin/{program}' + (' --' + init_args if init_args else '')]
         if args.no_jit:
             command.append('--no-jit')
         run = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=240)

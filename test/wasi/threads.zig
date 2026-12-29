@@ -28,6 +28,8 @@
 //   threads.wasm cpustart      prints the process and thread CPU times at
 //                              the start, a thread's at its start, and the
 //                              process's after the join
+//   threads.wasm short N       spawns and joins N threads that return at
+//                              once, one after the other
 const std = @import("std");
 
 // std's default panic handler does not build for threaded wasm32-wasi in zig 0.16 (std.Io.Threaded); a panic traps.
@@ -233,6 +235,7 @@ fn sleeper() void {
     sleepMs(1000);
 }
 var thread_start_cpu = std.atomic.Value(u32).init(0);
+fn nothing() void {}
 fn startReader() void {
     thread_start_cpu.store(@intCast(clockNs(3) / 1000), .seq_cst);
     _ = work(10, 1);
@@ -253,7 +256,7 @@ pub fn main() void {
     _ = args_get(&argv, &argbuf);
     const mode = if (argc > 1) std.mem.span(argv[1]) else "";
     const n: usize = if (argc > 2) std.fmt.parseInt(usize, std.mem.span(argv[2]), 10) catch 4 else 4;
-    if (n > tids.len) fail("at most {d} threads", .{tids.len});
+    if (n > tids.len and !std.mem.eql(u8, mode, "short")) fail("at most {d} threads", .{tids.len});
 
     var fba = std.heap.FixedBufferAllocator.init(&heap);
     // Only this thread spawns and joins, so the allocator is not shared.
@@ -342,7 +345,10 @@ pub fn main() void {
         const t = std.Thread.spawn(cfg, startReader, .{}) catch fail("spawn", .{});
         t.join();
         print("process {d} ms, main {d} ms at the start; the thread {d} ms at its start; process {d} ms after the join\n", .{ p0, m0, thread_start_cpu.load(.seq_cst) / 1000, clockNs(2) / 1_000_000 });
+    } else if (std.mem.eql(u8, mode, "short")) {
+        for (0..n) |_| (std.Thread.spawn(cfg, nothing, .{}) catch fail("spawn", .{})).join();
+        print("{d} short threads joined\n", .{n});
     } else {
-        fail("usage: threads.wasm files|stdin|exit|trap|spin|cpu|cpulive|cpuidle|cpustart [N]", .{});
+        fail("usage: threads.wasm files|stdin|exit|trap|spin|cpu|cpulive|cpuidle|cpustart|short [N]", .{});
     }
 }

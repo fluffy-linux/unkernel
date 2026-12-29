@@ -5,7 +5,7 @@
 
 Checks of i386 (IA32) programs that the kernel runs as tasks of their own
 (`CONFIG_WASM_X86` with `CONFIG_COMPAT`; .agents/x64.md), from the base
-shell, which registers no binfmt_misc emulator: no Box64 or QEMU takes part.
+shell.
 
 ## What it checks
 
@@ -63,6 +63,5 @@ on two kernels, alternating fresh boots (`I386_BENCH_ROUNDS`, default 3), one CP
 ## Limits
 
 IA32 only: not the x32 ABI. The vDSO's syscall entry is int 0x80.
-`modify_ldt` and `openat2` return ENOSYS. The distro images' binfmt_misc
-entries still take x86 programs first (disable the entry to run one
-natively). Not covered: TSO on an arm64 host, Wine, games.
+`modify_ldt` and `openat2` return ENOSYS. Not covered: TSO on an arm64
+host, Wine, games.

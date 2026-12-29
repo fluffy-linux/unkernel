@@ -129,6 +129,54 @@ static void pextrw_mm(void) {
                      : "=r"(x) : "m"(b) : "mm1");
     out[0] = x; out[1] = out[2] = out[3] = 0;
 }
+static void pinsrw_mm_r(void) {
+    __asm__ volatile("movq %1, %%mm0; pinsrw $2, %k2, %%mm0; movq %%mm0, %0; emms"
+                     : "=m"(out[0]) : "m"(a[0]), "r"((uint32_t)b[0]) : "mm0");
+    out[1] = out[2] = out[3] = 0;
+}
+static void pshufw_mm_r(void) { MM("pshufw $0x1b, %%mm1, %%mm0"); }
+static void pshufw_mm_m(void) { MM("pshufw $0x9c, %2, %%mm0"); }
+static void pmovmskb_mm(void) {
+    uint32_t x;
+    __asm__ volatile("movq %1, %%mm1; pmovmskb %%mm1, %0; emms"
+                     : "=r"(x) : "m"(b) : "mm1");
+    out[0] = x; out[1] = out[2] = out[3] = 0;
+}
+/* An SSSE3 MMX form is an MMX instruction: no tag empty, TOS 0; FNSTENV
+   stores each register's tag from its contents. */
+static void pshufb_mm_tags(void) {
+    uint16_t env[14];
+    __asm__ volatile("fninit; fld1; fld1; movq %1, %%mm0; movq %2, %%mm1; pshufb %%mm1, %%mm0; fnstenv %0; emms"
+                     : "=m"(env) : "m"(a[0]), "m"(b[0]) : "mm0", "mm1", "st", "st(1)");
+    out[0] = (uint64_t)env[4] << 16 | env[2]; out[1] = out[2] = out[3] = 0;
+}
+/* The tag words FNSTENV and FNSAVE store in both operand sizes after an
+   MMX instruction, and FNSTENV's after FLDENV loaded tags that do not
+   match the contents. */
+static void x87_env_tags(void) {
+    uint16_t e32[14], e16[7], s32[54], s16[47], l[14] = {0}, e2[14];
+    __asm__ volatile("fninit; fld1; fldz; movq %6, %%mm2; "
+                     "fnstenv %0; .byte 0x66; fnstenv %1; "
+                     "fnsave %2; movq %6, %%mm3; .byte 0x66; fnsave %3; "
+                     "fninit; fldz; fld1; fnstenv %4; movw $0, 8+%4; fldenv %4; fnstenv %5; fninit"
+                     : "=m"(e32), "=m"(e16), "=m"(s32), "=m"(s16), "+m"(l), "=m"(e2)
+                     : "m"(a[0]) : "mm2", "mm3", "st", "st(1)");
+    out[0] = (uint64_t)e32[4] | (uint64_t)e16[2] << 16 | (uint64_t)s32[4] << 32 | (uint64_t)s16[2] << 48;
+    out[1] = e2[4]; out[2] = out[3] = 0;
+}
+/* Bit 7 of the immediate that names the mask register counts in long mode
+   only: XMM11 there, XMM3 in 32-bit code. */
+static void vblendvps_is4(void) {
+#ifdef __x86_64__
+    __asm__ volatile("vmovdqa %1, %%xmm1; vmovdqa %2, %%xmm2; vmovdqa %1, %%xmm3; vmovdqa %2, %%xmm11; "
+                     ".byte 0xc4, 0xe3, 0x71, 0x4a, 0xc2, 0xb0; vmovdqa %%ymm0, %0; vzeroupper"
+                     : "=m"(out) : "m"(a), "m"(b) : "ymm0", "ymm1", "ymm2", "ymm3", "ymm11");
+#else
+    __asm__ volatile("vmovdqa %1, %%xmm1; vmovdqa %2, %%xmm2; vmovdqa %1, %%xmm3; "
+                     ".byte 0xc4, 0xe3, 0x71, 0x4a, 0xc2, 0xb0; vmovdqa %%ymm0, %0; vzeroupper"
+                     : "=m"(out) : "m"(a), "m"(b) : "ymm0", "ymm1", "ymm2", "ymm3");
+#endif
+}
 static void movntq_mm(void) {
     __asm__ volatile("movq %1, %%mm0; movntq %%mm0, %0; sfence; emms"
                      : "=m"(out[0]) : "m"(a) : "mm0", "memory");
@@ -243,6 +291,8 @@ static const struct form forms[] = {
     IMM_VALUES(IMM_ENTRIES, mpsadbw) IMM_VALUES(ALIGN_ENTRIES, palignr)
     SHIFT_OPS(SHIFT_ENTRIES)
     ENTRY(pinsrw_mm) ENTRY(pextrw_mm) ENTRY(movntq_mm)
+    ENTRY(pinsrw_mm_r) ENTRY(pshufw_mm_r) ENTRY(pshufw_mm_m) ENTRY(pmovmskb_mm)
+    ENTRY(pshufb_mm_tags) ENTRY(x87_env_tags) ENTRY(vblendvps_is4)
     ENTRY(vmovss_store_reg) ENTRY(vmovsd_store_reg)
     STRING_OPS(STRING_ENTRIES)
     UNPACK_QUAD_OPS(SIMD_ENTRIES)

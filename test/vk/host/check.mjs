@@ -15,7 +15,8 @@
 //   node test/vk/host/check.mjs [--chrome PATH] [--gpu] [--keep]
 //
 // Chrome: $KWVK_CHROME or $CHROME, else the newest Playwright Chromium
-// (test/chromium.ts); the system's chromium-headless has no WebGPU adapter.
+// (test/chromium.ts); the system's chromium-headless has no WebGPU adapter
+// without a GPU.
 // SwiftShader's adapter, or the host's GPU with --gpu or KW_GPU=1.
 
 import { createServer } from "node:http";

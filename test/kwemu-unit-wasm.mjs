@@ -4,7 +4,8 @@
 // (src/tests_a64_wasm.zig + src/test_runner_wasm.zig, run by `zig build
 // test`) against an eager JS JIT host, and checks the host's slot bookkeeping:
 // every compile goes into a free slot, every free into an installed one,
-// no module fails to compile, and nothing is left installed at the end
+// no module fails to compile, some modules carry branch hints (the data-TLB
+// miss arms), and nothing is left installed at the end
 // (each test's Machine.deinit resets the block cache).
 // usage: node test/kwemu-unit-wasm.mjs <unit-test.wasm> [--name NAME]
 //   --name: the label in the output (default a64)
@@ -41,7 +42,8 @@ const n = (p) => lines.filter(([, st]) => st?.startsWith(p)).length;
 const s = jit.stats;
 console.log(`${name} unit (wasm64+jit): ${n("ok")} passed, ${n("skip")} skipped, ${failed} failed; ` +
   `host: ${s.compiles} compiles, ${s.frees} frees, ${s.failures} compile failures, ${jit.installed()} left installed, ` +
-  `${(Number(s.compileNs) / 1e6).toFixed(0)} ms compiling ${(s.bytes / 1024).toFixed(0)} KiB`);
+  `${(Number(s.compileNs) / 1e6).toFixed(0)} ms compiling ${(s.bytes / 1024).toFixed(0)} KiB with ${s.hints} branch hints`);
 for (const e of s.errors) console.log(`FAIL jit host: ${e}`);
 if (jit.installed()) console.log("FAIL jit host: slots left installed");
-if (failed || s.errors.length || jit.installed() || s.compiles === 0) process.exit(1);
+if (s.hints === 0) console.log("FAIL jit host: no module has branch hints");
+if (failed || s.errors.length || jit.installed() || s.compiles === 0 || s.hints === 0) process.exit(1);

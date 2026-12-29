@@ -31,7 +31,9 @@ gzip -9; 2026-11-29, config.md).
 
 `drivers/tty/hvc/hvc_wasm.c`, `console=hvc0`, on WASI fd 1 (output) and fd
 0 (input, read only after a zero-timeout `poll_oneoff`, so it never
-blocks). The size comes from `wasm_driver_console_size()` (`rows << 16 |
+blocks). Input that nothing reads (the tty throttled or not open, or the
+SMP FIFO full) stays in the host, and the idle loop leaves stdin out of its
+`poll_oneoff` until the next read, or it would spin. The size comes from `wasm_driver_console_size()` (`rows << 16 |
 cols`, 0 = unknown): set on the tty when it is opened and re-read on each
 input poll; the host raises IRQ 1 after a resize, and programs get
 SIGWINCH. The images set `TERM=xterm-256color` for the console shell
@@ -91,8 +93,8 @@ ARGB8888 with the kernel parameter `kwfb.alpha=1`), write and mmap.
   pixels is divided by the smallest integer that fits (1920x1032 becomes
   960x516); if the allocation still fails, the size is halved.
   `FBIOPUT_VSCREENINFO` changes the size only while the caller's file is
-  the only one open and nothing is mapped (EBUSY otherwise);
-  `line_length` is always 4 * xres.
+  the only one open, nothing is mapped and no `read()` or `write()` is
+  under way (EBUSY otherwise); `line_length` is always 4 * xres.
 - One program has the display at a time: a user open fails with EBUSY
   while another user open file exists (kernel opens, `user == 0`, are not
   refused; there is no fbcon). The claim is the file's, so it lasts
@@ -335,11 +337,33 @@ lives in virtio_transport.c, so kwvsock has its own).
 - Sends keep their order: a packet the host refuses (-EAGAIN) goes back to
   the head of the queue and is retried after IRQ 6 (the SDK refuses only
   through its `refuse` test hook, since credit bounds the data).
-- RX takes packets into linear skbs of at most `rx_max` (32 KiB less the
-  shared info; the host keeps every packet within it) and calls
-  `virtio_transport_recv_pkt(..., NULL)` (global mode, like virtio-vsock);
-  a failed skb allocation leaves the packet with the host and retries 10 ms
-  later.
+- RX takes packets into skbs of at most `rx_max` (32 KiB less the shared
+  info; the host keeps every packet within it) and calls
+  `virtio_transport_recv_pkt(..., NULL)` (global mode, like virtio-vsock).
+- RX must never wait for memory: host file systems run over it, so a
+  process the OOM killer chose may wait for a packet before it can exit.
+  The skb is GFP_ATOMIC, linear or, without a free order-3 run, of smaller
+  pages (GFP_NOWAIT, or linear skbs only, stall under pressure); a failed
+  allocation leaves the packet with the host and retries 10 ms later; the
+  small allocations of `virtio_transport_recv_pkt()` run with PF_MEMALLOC.
+- Receiving, and sending what waits in the queue, run as the items of two
+  `kthread_worker`s of their own (`kwvsock-rx`, `kwvsock-tx`; on SMP
+  `kwvsock-rx/0`, `kwvsock-tx/0`), so that a queued send does not wait
+  while the receive work sleeps (`lock_sock()`); between batches each
+  yields to the other.
+  With more than one CPU they are `SCHED_FIFO` at priority 50
+  (`sched_set_fifo()`, as threaded interrupt handlers): they preempt the
+  default policy's tasks and real-time tasks below 50, and those wait while
+  they run, also tasks at 50 that wake meanwhile. A `SCHED_FIFO` task at
+  50 or above, or a `SCHED_RR` task above 50, that never sleeps on their
+  CPU then stops vsock traffic until it sleeps (`chrt` on the two threads
+  changes their priority), and a stream that never pauses keeps the fair
+  tasks of that CPU to the fair server's 5 %. On one CPU (the UP kernel, or
+  the SMP kernel where the host offers one) they keep the default policy:
+  `SCHED_FIFO` made `exec()` beside a busy process take 10 ms instead of
+  0.8 ms there, and a tty echo inline 20 ms instead of 0.03 ms (2026-12-22),
+  since a default-policy reader that a real-time thread wakes gets no
+  wakeup preemption check.
 - After a snapshot restore it resets connections (parking.md).
 - kw_defconfig: VSOCKETS, VSOCKETS_DIAG (`ss --vsock`), KWVSOCK, not
   VSOCKETS_LOOPBACK.
@@ -475,11 +499,11 @@ There is no udev: the kw layer's rc gives `card*` to video (0660) and
   counts the host's idles), then an idle guest has no periodic timer.
   No kthreads (its work items run on the system workqueue), so parking
   needs nothing new.
-- A DIRTYFB transfers its rectangle only: the series backports
-  a9cc9905ddb7 ("drm/virtio: Recalculate ignore_damage_clips on every
-  update", 7.4), without which the flag sticks after the first commit that
+- A DIRTYFB transfers its rectangle only: upstream since 7.4
+  (a9cc9905ddb7, "drm/virtio: Recalculate ignore_damage_clips on every
+  update", without which the flag sticks after the first commit that
   changes the framebuffer, and 730f8554f35c, which keeps a rendered
-  resource's damage clips across page flips.
+  resource's damage clips across page flips).
 - DRM_IOCTL_VIRTGPU_GET_CAPS waits up to 30 s for a capset the kernel has
   not cached, killably (patch 0048, "drm/virtio: wait up to 30 s for a
   capset"; upstream 5 s, then -EBUSY): the host loads its 3D renderer on
@@ -772,6 +796,12 @@ mode with CACHE_WRITEBACK (mmap, loose, fscache, or a bitmask with that
 bit): the CACHE_META getattr path skips the flush of dirty pages and a
 refresh rewrites the inode from the server, which could truncate pending
 writes.
+
+The patch `9p: do not wait for the server when memory reclaim drops a fid`
+clunks from a work item what reclaim (PF_MEMALLOC) drops with a dentry.
+Otherwise kswapd, or any task that allocates, waits in the shrinker for an
+answer that kwvsock may need that very task, its socket lock or its memory
+to receive: every vsock connection then hangs for good.
 
 kw_defconfig: NETWORK_FILESYSTEMS (the menu that holds 9P_FS; nothing else
 in it is on), NET_9P (selects NETFS_SUPPORT), NET_9P_FD, 9P_FS; not
