@@ -1161,7 +1161,12 @@ pub const fp_fail_value = 2;
 /// hand-back was a failed FP check (which `ivHandBack` must not count: an
 /// entry check hands op 0 back, which may be a page-window site).
 pub fn fpHandBack(cpu: *Cpu, s: u32, b: *const Block, insns: u64) bool {
+    return fpHandBackFor(cpu, s, b, insns, false);
+}
+
+pub fn fpHandBackFor(cpu: *Cpu, s: u32, b: *const Block, insns: u64, comptime x86: bool) bool {
     const st = &cpu.priv.jit;
+    const again = if (x86) &st.x86_again else &st.fp_again;
     if (st.fp_flag == 0) return false;
     const value = st.fp_flag == fp_fail_value;
     st.fp_flag = 0;
@@ -1173,8 +1178,8 @@ pub fn fpHandBack(cpu: *Cpu, s: u32, b: *const Block, insns: u64) bool {
         p.fp_since = t;
     }
     p.fp_miss +|= 1;
-    if (p.fp_miss < fp_miss_limit or st.fp_again != 0) return true;
-    st.fp_again = s + 1;
+    if (p.fp_miss < fp_miss_limit or again.* != 0) return true;
+    again.* = s + 1;
     if (value and table_ok) if (fpMark(cpu, b.pc, insns)) |e| {
         e.calls = 1;
         return true;
@@ -3070,11 +3075,12 @@ pub fn Jit(comptime I: type) type {
             if (!@hasDecl(I, "fpStateLevel") or s >= cpu.priv.lay.npool) return;
             const p = &pool(cpu)[s];
             if (p.owner == 0 or p.fp_up == fp_no_raise or p.fp_level >= I.fpStateLevel(cpu)) return;
-            if (fpTime(cpu.icount) < p.fp_hold or cpu.priv.jit.fp_again != 0) return;
+            const again = relevelSlot(cpu);
+            if (fpTime(cpu.icount) < p.fp_hold or again.* != 0) return;
             p.fp_up += 1;
             if (p.fp_up < fp_sample_limit) return;
             p.fp_up = 0;
-            cpu.priv.jit.fp_again = s + 1;
+            again.* = s + 1;
         }
 
         /// `run` starts: compile the module that `fpHandBack`, `fpSample` or

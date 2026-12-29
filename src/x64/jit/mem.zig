@@ -1646,6 +1646,7 @@ fn descOf(o: Op, pc: u64, compat: bool) ?Desc {
             break :blk operandDesc(o, compat, n, o.h == .store_v);
         },
         .vec_m => operandDesc(ops.vecMemAddress(o, next, compat), compat, ops.vecMemBytes(o), false),
+        .fma => if ((o.aux & 0x80) != 0) operandDesc(ops.immediateMemAddress(o, next, compat), compat, ops.fmaBytes(o), false) else null,
         .mmx => if (ops.mmxIsMem(o)) operandDesc(o, compat, ops.mmxMemBytes(o), ops.mmxMemWrites(o)) else null,
         .push_r, .push_i => .{ .base = state.RSP, .disp = -@as(i64, o.sz >> 3), .size = o.sz >> 3, .write = true },
         .pop_r => .{ .base = state.RSP, .disp = 0, .size = o.sz >> 3, .write = false },

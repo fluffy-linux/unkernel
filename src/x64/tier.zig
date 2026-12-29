@@ -568,7 +568,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                     continue;
                 }
                 jc.handedBack(cpu);
-                const fp_fail = jc.fpHandBack(cpu, xs, blk, cpu.icount +% (start - left));
+                const fp_fail = jc.fpHandBackFor(cpu, xs, blk, cpu.icount +% (start - left), true);
                 jc.ivHandBack(cpu, xs, blk, jc.missedOp(cpu, code), fp_fail);
                 if (!fp_fail) jc.spanHandBack(cpu, xs, blk, code, cpu.icount +% (start - left), true);
                 o = first_op + code;
