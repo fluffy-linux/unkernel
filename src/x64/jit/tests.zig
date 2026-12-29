@@ -8917,3 +8917,24 @@ test "x64 jit: unaligned vector loads crossing page ends stay compiled through t
         if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
     }
 }
+
+test "x64 jit: a translated prefix of a block keeps the flags live at its hand-back" {
+    // add eax, ebx; mov edx, ecx; mov esi, ecx; adc ecx, 0; xor edi, edi; int3
+    // Only CF is live from ADD to ADC, but a module that stops in between
+    // hands back and needs the exact flags there.
+    const code = [_]u8{ 0x01, 0xd8, 0x89, 0xca, 0x89, 0xce, 0x83, 0xd1, 0x00, 0x31, 0xff, 0xcc };
+    if (!jc.enabled) return;
+    var m = try Machine.init(t.allocator, false);
+    defer m.deinit();
+    m.code(0x10000, &code);
+    m.regs.rip = 0x10000;
+    try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), m.run(64));
+    const b = for (m.cpu.blocks()) |*b| {
+        if (b.n >= 5 and @import("branch.zig").stripKey(b.pc) == 0x10000) break b;
+    } else return error.NoBlock;
+    for (1..b.n + 1) |n| {
+        var limit: usize = n;
+        _ = try emit_mod.C.emitModule(m.cpu, b, null, &limit);
+        try t.expectEqual(n, limit);
+    }
+}

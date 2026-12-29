@@ -157,6 +157,8 @@ pub const Lazy = struct {
 pub const Ext = struct {
     lazy: Lazy = .{},
     head_dead: bool = false,
+    /// The ops of the member that are translated (`beginMember`).
+    n_ops: u16 = 0,
     /// Bit k: nothing can see the arithmetic flags op k leaves (`liveness`).
     dead_ops: OpSet = .initEmpty(),
     /// Bit k: only CF can be seen after op k before all 6 flags are overwritten,
@@ -273,6 +275,7 @@ pub fn usage(o: Op) Use {
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
     e.x.alu = .{};
+    e.x.alu.n_ops = @intCast(o.len);
     if (o.len == 0) return;
     const l = livenessFor(e, o, false);
     e.x.alu.dead_ops = l.dead;
@@ -283,7 +286,10 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
 /// After `mem.planMember` at op 0: refine per-op dead/cf_only sets using
 /// prechecked memory ops (`.use`/`.hoist_use`/`.rg_use` cannot fault).
 /// `head_dead` is kept conservative (used by `helperCount` before emit).
-pub fn refineLiveness(e: *Emit, o: []const Op) void {
+/// `all` may hold more ops than the module translates (`beginMember` got
+/// those): it hands back after the last of them, with every flag live.
+pub fn refineLiveness(e: *Emit, all: []const Op) void {
+    const o = all[0..@min(all.len, e.x.alu.n_ops)];
     if (o.len == 0) return;
     const l = livenessFor(e, o, true);
     e.x.alu.dead_ops = l.dead;
