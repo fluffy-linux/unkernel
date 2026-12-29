@@ -474,9 +474,15 @@ describe("WebAssembly programs", { skip: noProgs }, () => {
 		assert.ok(took[0]! < 1000, `it took ${took} ms`);
 	});
 
-	test("a worker that does not start is replaced, as long as it is spare, and when it is in use", several, async (t) => {
-		const workers = page(t, "unkernel-cpu1", 2);
-		assert.deepEqual(await run(["&1 0 /plugins", "0 /plugins"], web), ["its own function (0)", "its own function (0)"]);
-		assert.deepEqual(workers.names, [...names, "unkernel-cpu1", "unkernel-cpu1"]);
+	test("a spare worker that does not start is replaced", several, async (t) => {
+		const workers = page(t, "unkernel-cpu1", 1), all: string[] = [];
+		assert.deepEqual(await run(["&1 0 /plugins", "0 /plugins"], { ...web, all }), ["its own function (0)", "its own function (0)"]);
+		assert.deepEqual(workers.names, [...names, "unkernel-cpu1"]);
+		assert.ok(!all.some((l) => l.includes("CPU 1")), "the kernel has heard nothing of it");
+	});
+
+	test("a machine whose CPU gets no worker that starts ends, and says so", several, async (t) => {
+		page(t, "unkernel-cpu1", Infinity);
+		await assert.rejects(run(["0 /plugins"], web), /fatal: CPU 1: Error: it does not start/);
 	});
 });
