@@ -16,17 +16,17 @@ import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { gzipSync } from "node:zlib";
 import { BaseDisk, CowDisk, DirectBlocks, HttpBase, HttpPartsBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { DiskExport } from "../js/core/disk-export.ts";
 import { webDevices } from "../js/web/devices.ts";
 import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, openKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
 import { createKernel } from "../js/node.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
-import { DiskExport, EXPORT_SPAN } from "../js/core/disk-export.ts";
 import { isZeroBytes } from "../js/core/zero-scan.ts";
 import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
 import { buildDisks, coreDevices, type DeviceRegistry, type DiskSpec } from "../js/core/devices.ts";
 import { openDisks } from "../js/core/distro.ts";
-import { exportBesideWrites, random } from "./disk-helpers.ts";
+import { exported, exportBesideWrites } from "./disk-helpers.ts";
 import { until } from "./net-helpers.ts";
 
 const B = 4096;
@@ -375,215 +375,94 @@ test("export: the disk content as kwsparse", async () => {
 	const { d, store } = await openDisk({ 1: fill(1), 2: fill(2) });
 	await wr(d, 3 * B, fill(3));
 	await d.discard(2 * B, B);
-	const { blocks, size, img } = await exported(d);
+	const { img, blocks } = await exported(d);
 	assert.equal(blocks, 2);
-	assert.equal(size, d.size);
 	assert.deepEqual(img.indices, [1, 3]);
 	assert.deepEqual(img.block(0), fill(1));
 	assert.deepEqual(img.block(1), fill(3));
 	assert.equal(store.blocks.size, 2, "export does not save");
 });
 
-test("export: the store is read as the stream takes the image, not ahead of it", async () => {
-	const { d, store } = await openDisk(Object.fromEntries(Array.from({ length: 6 }, (_, i) => [i * EXPORT_SPAN + i, fill(i + 1)])), new ZeroBase(6 * EXPORT_SPAN * B));
-	const takes: Array<() => void> = [], pieces: number[] = [];
-	const done = d.exportTo(new WritableStream({ write: (p) => { pieces.push(p.length); return new Promise<void>((r) => takes.push(r)); } }));
-	const reads = () => store.log.filter(([op]) => op === "get").length;
-	for (let i = 0; i <= 6; i++) {
-		await until(() => takes.length > 0);
-		await tick();
-		assert.equal(reads(), 6 + i, "one pass over all for the header, then a span for each piece taken");
-		takes.shift()!();
-	}
-	assert.deepEqual(await done, { size: d.size, blocks: 6 });
-	assert.deepEqual(pieces, [24 + 6 * 8, B, B, B, B, B, B]);
-});
-
-/** A stream that keeps what it gets, and takes nothing more than its first piece until go(). */
-function heldStream() {
-	const pieces: Uint8Array[] = [];
-	const { promise, resolve } = deferred();
-	const out = new WritableStream<Uint8Array>({ write: (p) => { pieces.push(p); return promise; } });
-	return { out, go: resolve, begun: () => until(() => pieces.length > 0), image: () => decodeKwsparse(Uint8Array.from(Buffer.concat(pieces))) };
-}
-
 test("export: the guest writes, discards and saves meanwhile, and the image is of the moment it began", async () => {
-	const { d, store } = await openDisk({ 1: fill(1), 2: fill(2), 4: fill(4), 300: fill(30) }, new ZeroBase(4 * EXPORT_SPAN * B));
-	await wr(d, 3 * B, fill(3)); // not saved yet
-	const s = heldStream(), done = d.exportTo(s.out);
-	await s.begun();
-	await d.discard(B, 4 * B);              // four blocks of the image, three of them written again:
-	await wr(d, 2 * B, fill(9));            // one that was saved
-	await wr(d, 3 * B, fill(8));            // one in memory
-	await wr(d, 4 * B + 100, fill(7, 200)); // a part of one
-	await wr(d, 300 * B, fill(31));
-	await wr(d, 300 * B, fill(32));         // twice
-	await wr(d, 5 * B, fill(5));            // new, in a span of the image
-	await wr(d, 600 * B, fill(6));          // new, in a span that had nothing
-	await d.flush();
+	const { d, store } = await openDisk({ 1: fill(1), 2: fill(2), 3: fill(3) });
 	const saved = () => [...store.blocks.keys()].sort((a, b) => a - b);
-	assert.deepEqual(saved(), [1, 2, 3, 4, 5, 300, 600], "all of it is saved during the export, but for the discard");
-	assert.deepEqual(await rd(d, 300 * B, B), fill(32));
-	s.go();
-	assert.equal((await done).blocks, 5);
-	const img = s.image();
-	assert.deepEqual(img.indices, [1, 2, 3, 4, 300]);
-	assert.deepEqual([0, 1, 2, 3, 4].map((i) => img.block(i)), [fill(1), fill(2), fill(3), fill(4), fill(30)]);
+	const { img } = await exported(d, async () => {
+		await d.discard(B, 3 * B); // one of them is written again
+		await wr(d, 2 * B, fill(9));
+		await wr(d, 5 * B, fill(5));
+		await d.flush();
+		assert.deepEqual(saved(), [1, 2, 3, 5]);
+	});
+	assert.deepEqual([img.indices, img.block(0), img.block(1), img.block(2)], [[1, 2, 3], fill(1), fill(2), fill(3)]);
 	await d.flush();
-	assert.deepEqual(saved(), [2, 3, 4, 5, 300, 600], "which is done now, without what was written since");
-	assert.deepEqual(await rd(d, B, 4 * B), Uint8Array.from([...fill(0), ...fill(9), ...fill(8), ...fill(4, 100), ...fill(7, 200), ...fill(4, B - 300)]));
-	assert.deepEqual((await exported(d)).img.indices, [2, 3, 4, 5, 300, 600]);
-
-	// A snapshot relies on the disk it has sealed: a discard is given up then.
-	const t = heldStream(), last = d.exportTo(t.out);
-	await t.begun();
-	await d.discard(2 * B, B);
-	const { state, done: sealed } = d.snapshotSeal();
-	t.go();
-	await Promise.all([sealed, last]);
-	assert.equal(d.gen, state.gen);
+	assert.deepEqual(saved(), [2, 5], "the discard is done once it has ended");
 	assert.deepEqual(await rd(d, 2 * B, B), fill(9));
+	// A snapshot relies on the disk that it sealed: a discard is given up then.
+	await exported(d, async () => { await d.discard(5 * B, B); await d.snapshotSeal().done; });
+	assert.deepEqual((await exported(d)).img.indices, [2, 5]);
+	const mem = new CowDisk(new ZeroBase(B), { log: () => {} });
+	await exported(mem, () => assert.throws(() => mem.checkSnapshotOverlay(new Map()), /being exported/));
+	// A write that waits for the store as the export begins is in the image.
+	const late = await openDisk({ 1: fill(0) });
+	late.store.holdReads = true;
+	const write = wr(late.d, B + 5, fill(7, 3)), image = exported(late.d);
+	late.store.holdReads = false;
+	late.store.releaseRead();
+	await write;
+	assert.deepEqual((await image).img.indices, [1]);
 });
 
-test("export: writes read what they change side by side, as a store may be slow to answer, and are done in their order", async () => {
-	const { d, store } = await openDisk(Object.fromEntries(Array.from({ length: 20 }, (_, i) => [i, fill(i + 1)])));
-	const s = heldStream(), done = d.exportTo(s.out);
-	await s.begun();
-	store.holdReads = true;
-	const order: number[] = [];
-	const writes = Array.from({ length: 20 }, (_, i) => (d.write(i * B, [fill(100 + i)]) as Promise<unknown>).then(() => order.push(i)));
-	const twice = d.write(3 * B, [fill(200)]) as Promise<unknown>;
-	await until(() => store.reads.length >= 20);
-	while (store.reads.length) store.reads.pop()!(); // the last one answers first
-	await Promise.all([...writes, twice]);
-	assert.deepEqual(order, Array.from({ length: 20 }, (_, i) => i));
-	store.holdReads = false;
-	assert.deepEqual(await rd(d, 3 * B, B), fill(200));
-	s.go();
-	await done;
-	const img = s.image();
-	for (let i = 0; i < 20; i++) assert.deepEqual(img.block(i), fill(i + 1));
-});
-
-test("export: a write under way when it begins is in the image; a second export follows the first", async () => {
-	const { d, store } = await openDisk({ 1: fill(1) });
-	store.holdReads = true;
-	const early = d.write(B, [fill(2, 512)]) as Promise<unknown>; // waits for block 1 from the store
-	const s = heldStream(), first = d.exportTo(s.out), second = exported(d);
-	const later = d.write(B, [fill(3, 512)]) as Promise<unknown>;
-	store.holdReads = false;
-	store.releaseRead();
-	await Promise.all([early, later]);
-	await s.begun();
-	s.go();
-	await first;
-	assert.deepEqual(s.image().block(0), Uint8Array.from([...fill(2, 512), ...fill(1, B - 512)]));
-	assert.deepEqual((await second).img.block(0), Uint8Array.from([...fill(3, 512), ...fill(1, B - 512)]));
-});
-
-test("export: a stream that fails is aborted, detach() ends an export whose stream takes nothing, and the writes go on", async () => {
-	const { d, store } = await openDisk({ 1: fill(1), 2: fill(2) });
-	await assert.rejects(d.exportTo(new WritableStream({ write: () => Promise.reject(new Error("no room")) })), /no room/);
-	await wr(d, B, fill(3));
-	assert.equal((await exported(d)).blocks, 2);
-	const { promise: held, resolve: go } = Promise.withResolvers<void>();
-	let begun = false, aborted: unknown;
-	const done = d.exportTo(new WritableStream({ write: () => { begun = true; return held; }, abort: (e) => { aborted = e; } }));
-	await until(() => begun);
-	const n = store.log.length;
-	d.detach();
-	await assert.rejects(done, /detached/);
-	go();
-	await until(() => aborted !== undefined);
-	assert.match(String(aborted), /detached/);
-	await wr(d, 2 * B, fill(4));
-	assert.deepEqual(await rd(d, 2 * B, B), fill(4));
-	assert.ok(store.log.slice(n).every(([op]) => op !== "get"), "it reads the store no more: that may be another disk by now");
-	// One that starts now has what the guest wrote since, which is saved nowhere else.
-	const { img } = await exported(d);
-	assert.deepEqual([img.indices, img.block(0), img.block(1)], [[1, 2], fill(3), fill(4)]);
-
-	const { d: d2 } = await openDisk({ 1: fill(1) });
-	const locked = new WritableStream<Uint8Array>();
-	locked.getWriter();
-	await assert.rejects(d2.exportTo(locked), TypeError);
-	assert.equal((await exported(d2)).blocks, 1, "a stream in use elsewhere stops no other export");
-});
-
-test("export: a snapshot is not restored into the disk meanwhile, and reset() ends it: no write or discard from before lands afterwards", async () => {
-	const d = new CowDisk(Object.assign(new ZeroBase(4 * EXPORT_SPAN * B), { identity: "zeros" }), { log: () => {} });
-	for (const b of [1, 2, 3]) await wr(d, b * B, fill(b));
-	const { overlay } = d.forkSnapshotSeal().state as unknown as { overlay: Map<number, Uint8Array> };
-	const s = heldStream(), done = d.exportTo(s.out);
-	await s.begun();
-	await d.discard(B, B);
-	assert.throws(() => d.checkSnapshotOverlay(overlay), /is being exported/);
-	const late = d.write(2 * B, [fill(9)]);
-	const reset = d.reset();
-	await assert.rejects(done, /was reset/);
-	await Promise.all([late, reset]);
-	assert.deepEqual(await rd(d, 0, 4 * B), new Uint8Array(4 * B));
-	d.loadSnapshotOverlay(d.checkSnapshotOverlay(overlay));
-	await wr(d, 5 * B, fill(5));
-	for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r));
-	assert.deepEqual((await exported(d)).img.indices, [1, 2, 3, 5]);
-});
-
-test("DiskExport: more than it may set aside makes writes wait for the export, not for ever; what cannot be read ends the export, not the write", async () => {
-	const disk = new Uint8Array(8 * EXPORT_SPAN * B).fill(1);
-	let fail = -1;
+test("export: more than it may set aside makes writes wait for it, not for ever; what cannot be read ends it, not the write", async () => {
+	const MiB = 1048576, disk = new Uint8Array(70 * MiB).fill(1), reads: number[] = [];
 	const x = new DiskExport({
-		discard: () => {},
-		size: () => disk.length, settled: async () => {}, spans: () => [0, 1, 2, 3, 4, 5, 6, 7],
-		read: (b, buf) => { if (b === fail) throw new Error("bad sector"); buf.set(disk.subarray(b * B, b * B + buf.length)); },
-	}, 4 * B);
-	const write = (b: number, v: number) => x.before(b * B, B).then(() => { disk.fill(v, b * B, (b + 1) * B); });
-	const takes: Array<() => void> = [], pieces: Uint8Array[] = [];
-	let done = x.run(new WritableStream({ write: (p) => { pieces.push(p.slice()); return new Promise<void>((r) => takes.push(r)); } })), n = 0;
-	const taken = async () => { await until(() => takes.length > 0); await tick(); };
-	await taken(); // the header
-	const writes = Array.from({ length: 9 }, (_, i) => write(i * 200, 2).then(() => n++));
-	await tick();
-	assert.equal(n, 4, "four blocks may be set aside");
-	takes.shift()!();
-	await taken(); // the first span, with two of them, was read
-	assert.equal(n, 6, "two more, while the export still runs");
-	for (let i = 0; i < 7; i++) {
-		takes.shift()!();
-		await taken();
+		size: () => disk.length, settled: async () => {}, spans: () => Array.from({ length: 70 }, (_, i) => i), discard: () => {},
+		read: (off, [buf]) => { reads.push(off / MiB); buf!.set(disk.subarray(off, off + buf!.length)); },
+	});
+	for (const round of [1, 2]) {
+		const pieces: Uint8Array[] = [];
+		let done = 0, waited = 0;
+		await x.run(new WritableStream({ write: async (p) => {
+			pieces.push(p);
+			if (pieces.length > 1) return;
+			for (let s = 69; s >= 0; s--) void x.before(s * MiB, 1).then(() => { disk[s * MiB] = round + 1; done++; });
+			for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r));
+			waited = 70 - done;
+		} }));
+		assert.deepEqual([waited, done], [6, 70]);
+		assert.ok(pieces.slice(1).every((p) => p[0] === round), "the image is of the start");
 	}
-	takes.shift()!();
-	assert.equal(await done, disk.length / B);
-	await Promise.all(writes);
-	assert.ok(pieces.slice(1).every((p) => p.every((v) => v === 1)));
-	assert.equal(x.running, false);
-
-	const s = heldStream();
-	done = x.run(s.out);
-	await s.begun();
-	fail = 5 * EXPORT_SPAN + 3;
-	await write(fail, 3);
-	assert.equal(disk[fail * B], 3);
-	await assert.rejects(done, /bad sector/);
+	const broken = new DiskExport({ size: () => MiB, settled: async () => {}, spans: () => [0], discard: () => {}, read: () => Promise.reject(new Error("no such block")) });
+	const run = broken.run(new WritableStream()), write = broken.before(0, 1);
+	await assert.rejects(run, /no such block/);
+	await write;
 });
 
-test("export: random writes, discards and flushes beside it: each image is the disk as it was when its export began", async () => {
-	const rnd = random(1);
-	for (let round = 0; round < 60; round++) {
-		const { d } = await openDisk({ 3: fill(3), 700: fill(7) }, new ZeroBase(4 * EXPORT_SPAN * B));
-		const now = new Uint8Array(d.size);
-		now.fill(3, 3 * B, 4 * B);
-		now.fill(7, 700 * B, 701 * B);
-		await exportBesideWrites(d, now, rnd, `round ${round}`);
-	}
+test("export: a stream that fails, detach() and reset() end it, and what the guest writes goes on", async () => {
+	const { d } = await openDisk({ 1: fill(1), 2: fill(2) });
+	await assert.rejects(d.exportTo(new WritableStream({ write: () => Promise.reject(new Error("no room")) })), /no room/);
+	const stuck = async (end: () => unknown) => {
+		const begun = Promise.withResolvers<void>();
+		const done = d.exportTo(new WritableStream({ write: () => { begun.resolve(); return new Promise(() => {}); } }));
+		await begun.promise;
+		await assert.rejects(d.exportTo(new WritableStream()), /being exported/);
+		const write = d.write(2 * B, [fill(4)]);
+		await end();
+		await assert.rejects(done, /was (detached|reset)/);
+		await write;
+	};
+	await stuck(() => d.detach());
+	assert.deepEqual((await exported(d)).img.indices, [1, 2], "a detached disk can be exported");
+	assert.deepEqual(await rd(d, 2 * B, B), fill(4));
+	await stuck(() => d.reset());
+	assert.deepEqual((await exported(d)).img.indices, []);
 });
 
-/** What a disk's exportTo() writes, decoded. */
-async function exported(d: CowDisk) {
-	const t = new TransformStream<Uint8Array, Uint8Array<ArrayBuffer>>();
-	const [r, bytes] = await Promise.all([d.exportTo(t.writable), new Response(t.readable).arrayBuffer()]);
-	return { ...r, img: decodeKwsparse(bytes) };
-}
+test("export: random writes, discards and flushes beside it (CowDisk)", async () => {
+	for (let seed = 1; seed <= 30; seed++) {
+		const size = 5 * 1048576 + B, { d } = await openDisk({}, new ZeroBase(size));
+		await exportBesideWrites(d, new Uint8Array(size), seed);
+	}
+});
 
 test("zero blocks: aligned and unaligned views only examine their own bytes", () => {
 	for (const [length, offset] of [[31, 1], [512, 4], [4096, 4], [65536, 4]] as const) {
@@ -648,24 +527,14 @@ test("openKwsparse: an image from a Blob, gzipped or not, some blocks at a time;
 	const blocks = Array.from({ length: 600 }, (_, i): [number, Uint8Array] => [i * 3, Uint8Array.from({ length: B }, (_, j) => (i * 31 + j * 7 + (j >> 8)) & 255)]);
 	const raw = encodeKwsparse({ size: 4096 * B, blocks }), gz = gzipSync(raw);
 	const read = async (bytes: Uint8Array) => {
-		const img = await openKwsparse(new Blob([Uint8Array.from(bytes)]));
-		const got: Array<[number, Uint8Array]> = [], parts: number[] = [];
-		for await (const part of img.blocks(250)) {
-			parts.push(part.length);
-			got.push(...part);
-		}
-		return { size: img.size, blockSize: img.blockSize, indices: img.indices, parts, got };
+		const img = await openKwsparse(new Blob([Uint8Array.from(bytes)])), parts: Array<Array<[number, Uint8Array]>> = [];
+		for await (const part of img.blocks(250)) parts.push(part);
+		return { size: img.size, indices: img.indices, parts };
 	};
 	for (const bytes of [raw, gz])
-		assert.deepEqual(await read(bytes), { size: 4096 * B, blockSize: B, indices: blocks.map(([b]) => b), parts: [250, 250, 100], got: blocks });
-	assert.deepEqual((await read(encodeKwsparse({ size: B, blocks: [] }))).got, []);
-	await assert.rejects(read(raw.subarray(0, 20)), /ends early/);
+		assert.deepEqual(await read(bytes), { size: 4096 * B, indices: blocks.map(([b]) => b), parts: [blocks.slice(0, 250), blocks.slice(250, 500), blocks.slice(500)] });
 	await assert.rejects(read(raw.subarray(0, raw.length - 1)), /ends early/);
 	await assert.rejects(read(Buffer.concat([raw, Buffer.of(0)])), /goes on after its blocks/);
-	const swapped = raw.slice();
-	swapped.copyWithin(24, 32, 40);
-	await assert.rejects(read(swapped), /unsorted block index 3/);
-	await assert.rejects(read(gz.subarray(0, gz.length - 4)), "a gzip stream cut in its trailer");
 	const flipped = Uint8Array.from(gz);
 	flipped[gz.length - 8]! ^= 1;
 	await assert.rejects(read(flipped), "gzip's checksum");

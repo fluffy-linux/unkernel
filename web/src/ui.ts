@@ -705,12 +705,12 @@ export function createUi(cfg: Config) {
 		return sorted(nextSettings()) !== sorted(cfg.settings) || !!$.get().options.tsauthkey.trim() || exitPending($.get().options);
 	}
 	let rebooting = false;
-	/** What is being done to the data disk (dataAction); a reset or import ends in a reload. */
-	let dataBusy: "" | "exported" | "replaced" = "";
+	/** A data disk reset, import or export is running (dataAction). */
+	let dataBusy = false;
 	function reboot() {
 		if (rebooting) return;
 		// A reload now would cut it off (and a reset or import reloads the page itself).
-		if (dataBusy) { ui.toast(`The data disk is being ${dataBusy}; ${dataBusy === "exported" ? "wait for it to finish" : "the page reloads when it is done"}`); return; }
+		if (dataBusy) { ui.toast("The data disk is busy; wait for it to finish"); return; }
 		rebooting = true;
 		// Save the options and load the URL without settings (the URL's applied to
 		// one load, and are saved with the rest now). Where localStorage refuses,
@@ -745,8 +745,8 @@ export function createUi(cfg: Config) {
 	function dataAction(name: "exportData" | "importData" | "resetData", run: () => Promise<unknown>) {
 		if (!KW[name]) { ui.toast("The data disk is not ready yet"); return; }
 		if (dataBusy) { ui.toast("The data disk is busy; wait for it to finish"); return; }
-		dataBusy = name === "exportData" ? "exported" : "replaced";
-		run().finally(() => { dataBusy = ""; }).catch((e: Error) => KW.report("data", `Data disk: ${e?.message ?? String(e)}`, e?.stack ?? "", false));
+		dataBusy = true;
+		run().finally(() => { dataBusy = false; }).catch((e: Error) => KW.report("data", `Data disk: ${e?.message ?? String(e)}`, e?.stack ?? "", false));
 	}
 	function dataExport() {
 		dataAction("exportData", async () => {

@@ -95,8 +95,9 @@ export class IdbStore implements OverlayStore {
 
 	/**
 	 * Run fn(tx) in a transaction and wait for it to commit; returns what fn
-	 * returned (awaited). A failure other than a full quota is retried once
-	 * on a fresh connection (fn must be idempotent).
+	 * returned (awaited). If fn fails, nothing of it stays. A failure other
+	 * than a full quota is retried once on a fresh connection (fn must be
+	 * idempotent).
 	 */
 	async #run<T>(stores: string | string[], mode: IDBTransactionMode, fn: (tx: IDBTransaction) => T | Promise<T>, retry = true): Promise<T> {
 		try {
@@ -111,8 +112,11 @@ export class IdbStore implements OverlayStore {
 				tx.abort();
 				throw e;
 			}
-			r.catch(() => {});
-			await done;
+			r.catch(() => { try { tx.abort(); } catch {} });
+			await done.catch(async (e: unknown) => {
+				if (!tx.error) await r; // fn's reason: the browser has none
+				throw e;
+			});
 			return await r;
 		} catch (e) {
 			const err = e as Error;
@@ -210,54 +214,36 @@ export class IdbStore implements OverlayStore {
 			const s = tx.objectStore("blocks"), meta = tx.objectStore("meta");
 			s.clear();
 			for (const [b, v] of entries) s.put(v, b);
-			meta.put(identity, "identity");
-			meta.put(true, "initialized");
-			meta.put(uid, "uid");
-			meta.delete("gen");
-			meta.delete("reset");
+			this.#seeded(meta, identity, uid);
 		});
 		return uid;
 	}
 
-	/**
-	 * seed() with blocks that come some at a time, so that they need not be
-	 * in memory together; still one transaction, so that the old ones stay
-	 * if anything fails (and no second try, as the blocks come only once). A
-	 * transaction ends by itself once it has nothing to do, so it is kept
-	 * busy while it waits for the next blocks.
-	 */
-	async seedFrom(parts: AsyncIterable<Array<[number, Uint8Array]>>, identity: string): Promise<string> {
-		const uid = newUid(), from = parts[Symbol.asyncIterator]();
-		let failed: { e: unknown } | undefined;
-		try {
-			await this.#run(["blocks", "meta"], "readwrite", async (tx) => {
-				const s = tx.objectStore("blocks"), meta = tx.objectStore("meta");
-				try {
-					s.clear();
-					for (;;) {
-						let next: IteratorResult<Array<[number, Uint8Array]>> | undefined;
-						from.next().then((r) => { next = r; }, (e) => { failed = { e }; });
-						while (!next && !failed) await reqP(meta.get("uid"));
-						if (failed) throw failed.e;
-						if (next!.done) break;
-						await Promise.all(next!.value.map(([b, v]) => reqP(s.put(v.slice(), b))));
-					}
-					meta.put(identity, "identity");
-					meta.put(true, "initialized");
-					meta.put(uid, "uid");
-					meta.delete("gen");
-					meta.delete("reset");
-				} catch (e) {
-					failed ??= { e };
-					try { tx.abort(); } catch {} // aborted already
-				}
-			}, false);
-		} catch (e) {
-			// A transaction that the browser ended says why itself (the quota, say); the request it cut off does not.
-			throw failed && (e as Error)?.name === "AbortError" ? failed.e : e;
-		} finally {
-			void from.return?.();
-		}
+	#seeded(meta: IDBObjectStore, identity: string, uid: string): void {
+		meta.put(identity, "identity");
+		meta.put(true, "initialized");
+		meta.put(uid, "uid");
+		meta.delete("gen");
+		meta.delete("reset");
+	}
+
+	/** seed() with blocks that come some at a time. It is one transaction, too: if anything fails, the old blocks stay. */
+	async seedFrom(parts: AsyncGenerator<Array<[number, Uint8Array]>>, identity: string): Promise<string> {
+		const uid = newUid();
+		await this.#run(["blocks", "meta"], "readwrite", async (tx) => {
+			const s = tx.objectStore("blocks"), meta = tx.objectStore("meta");
+			s.clear();
+			for (;;) {
+				// A transaction ends once nothing is asked of it: keep it busy until the next blocks are here.
+				let next: IteratorResult<Array<[number, Uint8Array]>> | undefined, failed: { e: unknown } | undefined;
+				parts.next().then((r) => { next = r; }, (e) => { failed = { e }; });
+				while (!next && !failed) await reqP(meta.get("uid"));
+				if (failed) throw failed.e;
+				if (next!.done) break;
+				await Promise.all((next!.value as Array<[number, Uint8Array]>).map(([b, v]) => reqP(s.put(v.slice(), b))));
+			}
+			this.#seeded(meta, identity, uid);
+		}, false);
 		return uid;
 	}
 
@@ -681,11 +667,10 @@ async function warnOtherVersions(name: string, version: string, log: (msg: strin
 /**
  * Replace the persisted data disk with a kwsparse image (gzipped or not),
  * best a File: it is read a few MiB at a time, once to check it, so that a
- * damaged one leaves the saved disk as it is, and once to store it. An
- * import that fails while it is stored leaves the old disk in IndexedDB
- * (one transaction) and none in OPFS. The disk must not be attached (or be
- * detached, followed by a reload). With backend "opfs" this runs only in a
- * dedicated worker (OpenDataDiskOptions).
+ * damaged one leaves the saved disk as it is, and once to store it. If that
+ * fails, IndexedDB still has the old disk (one transaction), and OPFS none.
+ * The disk must not be attached (or be detached, followed by a reload).
+ * With backend "opfs" this runs only in a dedicated worker (OpenDataDiskOptions).
  */
 export async function importDataDisk(image: Blob | Uint8Array | ArrayBuffer, { name = DATA_DISK_NAME, version = DATA_DISK_VERSION, size, log, backend = "idb", waitMs, dir }: DataDiskNameOptions & { size?: number; waitMs?: number } = {}): Promise<{ size: number; blocks: number }> {
 	const file = image instanceof Blob ? image : new Blob([image as BlobPart]);
@@ -693,14 +678,14 @@ export async function importDataDisk(image: Blob | Uint8Array | ArrayBuffer, { n
 	if (img.blockSize !== BLOCK) throw new Error(`block size ${img.blockSize}, need ${BLOCK}`);
 	if (size !== undefined && img.size !== size)
 		throw new Error(`the image is ${img.size} bytes, the data disk is ${size}`);
-	for await (const _ of img.blocks()); // only its end shows a damage
+	for await (const _ of img.blocks(256)); // only its end shows a damage
 	img = await openKwsparse(file);
 	const { store, identity } = dataDiskStore(img.size, { name, version, log });
 	if (backend === "opfs") {
 		const disk = await openOpfsDisk(name, version, { dir, log, waitMs });
 		try {
 			await disk.beginFormat({ identity, size: img.size, origin: "imported" });
-			for await (const part of img.blocks()) await disk.putBlocks(part);
+			for await (const part of img.blocks(256)) await disk.putBlocks(part);
 			await disk.completeFormat();
 		} finally {
 			disk.close();

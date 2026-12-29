@@ -82,7 +82,7 @@ export function encodeKwsparse({ size, blockSize = 4096, blocks }: {
 	return out;
 }
 
-/** The first HEADER bytes: the disk's size, the block size and the number of blocks. */
+/** The header's first HEADER bytes: the disk's size, the block size and the number of blocks. */
 function parseHeader(u8: Uint8Array): { size: number; blockSize: number; n: number } {
 	if (u8.length < HEADER) throw new Error("kwsparse: truncated header");
 	for (let i = 0; i < 8; i++)
@@ -95,14 +95,17 @@ function parseHeader(u8: Uint8Array): { size: number; blockSize: number; n: numb
 	return { size, blockSize, n };
 }
 
-/** Add the block indices in `u8` (8 bytes each) to `indices`. */
-function parseIndices(u8: Uint8Array, { size, blockSize }: { size: number; blockSize: number }, indices: number[]): void {
+/** The rest of the header: the block indices, 8 bytes each. */
+function parseIndices(u8: Uint8Array, size: number, blockSize: number): number[] {
 	const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-	for (let at = 0; at < u8.length; at += 8) {
-		const b = Number(dv.getBigUint64(at, true));
-		if (!(b > (indices.at(-1) ?? -1)) || (b + 1) * blockSize > size) throw new Error(`kwsparse: bad or unsorted block index ${b}`);
-		indices.push(b);
+	const indices: number[] = new Array(u8.length / 8);
+	let prev = -1;
+	for (let i = 0; i < indices.length; i++) {
+		const b = Number(dv.getBigUint64(8 * i, true));
+		if (!(b > prev) || (b + 1) * blockSize > size) throw new Error(`kwsparse: bad or unsorted block index ${b}`);
+		indices[i] = prev = b;
 	}
+	return indices;
 }
 
 /** Parse an uncompressed kwsparse image (see gunzipIfNeeded). The result views `bytes`. */
@@ -112,8 +115,7 @@ export function decodeKwsparse(bytes: Uint8Array | ArrayBuffer): KwsparseImage {
 	const dataAt = HEADER + 8 * n;
 	if (u8.length !== dataAt + n * blockSize)
 		throw new Error(`kwsparse: ${u8.length} bytes, expected ${dataAt + n * blockSize} for ${n} blocks`);
-	const indices: number[] = [];
-	parseIndices(u8.subarray(HEADER, dataAt), { size, blockSize }, indices);
+	const indices = parseIndices(u8.subarray(HEADER, dataAt), size, blockSize);
 	const data = u8.subarray(dataAt);
 	const block = (i: number) => data.subarray(i * blockSize, (i + 1) * blockSize);
 	return {
@@ -137,60 +139,43 @@ export async function readKwsparse(bytes: Uint8Array | ArrayBuffer): Promise<Kws
 	return decodeKwsparse(await gunzipIfNeeded(bytes));
 }
 
-/** Blocks of an image in ascending order, some at a time: [index, data] pairs. */
-export type KwsparseBlocks = AsyncIterable<Array<[number, Uint8Array]>>;
-
 /**
- * Read a kwsparse image, gzipped or not, from a Blob (a file) as it comes,
- * for one that may be too large to be in memory as a whole (readKwsparse()).
- * blocks() gives the blocks, `batch` at a time, and can be called once; it
- * throws if the image ends early, goes on after them or is damaged (gzip's
- * checksum), which only its end tells.
+ * Read a kwsparse image, gzipped or not, from a Blob (a file) as it comes:
+ * it may be too large to be in memory as a whole (readKwsparse()). blocks()
+ * gives [index, data] pairs, `batch` at a time, and can be called once. It
+ * throws if the image ends early, goes on after its blocks or is damaged
+ * (gzip's checksum), which only its end tells.
  */
-export async function openKwsparse(image: Blob): Promise<{ size: number; blockSize: number; indices: number[]; blocks(batch?: number): KwsparseBlocks }> {
+export async function openKwsparse(image: Blob): Promise<{ size: number; blockSize: number; indices: number[]; blocks(batch: number): AsyncGenerator<Array<[number, Uint8Array]>> }> {
 	const gz = isGzip(new Uint8Array(await image.slice(0, 2).arrayBuffer()));
-	// Unpacked in small pieces: what one unpacks to, up to a thousand times its size, is in memory at once.
-	const small = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
-		transform(p, c) { for (let o = 0; o < p.length; o += 65536) c.enqueue(p.subarray(o, o + 65536)); },
-	});
-	const reader = (gz ? image.stream().pipeThrough(small).pipeThrough(new DecompressionStream("gzip")) : image.stream()).getReader();
-	let buf: Uint8Array = new Uint8Array(0);
-	/** Is there more (in `buf` then)? */
-	const more = async (): Promise<boolean> => {
-		while (!buf.length) {
-			const { done, value } = await reader.read();
-			if (done) return false;
-			buf = value;
-		}
-		return true;
-	};
+	const reader = (gz ? image.stream().pipeThrough(new DecompressionStream("gzip")) : image.stream()).getReader();
+	let rest: Uint8Array = new Uint8Array(0);
 	/** The next n bytes. */
 	const take = async (n: number): Promise<Uint8Array> => {
 		const out = new Uint8Array(n);
 		for (let at = 0; at < n;) {
-			if (!await more()) throw new Error("kwsparse: the image ends early");
-			const part = buf.subarray(0, n - at);
+			if (!rest.length) {
+				const { done, value } = await reader.read();
+				if (done) throw new Error("kwsparse: the image ends early");
+				rest = value;
+			}
+			const part = rest.subarray(0, n - at);
 			out.set(part, at);
 			at += part.length;
-			buf = buf.subarray(part.length);
+			rest = rest.subarray(part.length);
 		}
 		return out;
 	};
 	const { size, blockSize, n } = parseHeader(await take(HEADER));
-	const indices: number[] = [];
-	while (indices.length < n) parseIndices(await take(8 * Math.min(n - indices.length, 8192)), { size, blockSize }, indices);
+	const indices = parseIndices(await take(8 * n), size, blockSize);
 	return {
 		size, blockSize, indices,
-		async *blocks(batch = 256) {
-			try {
-				for (let i = 0; i < n; i += batch) {
-					const part = indices.slice(i, i + batch), data = await take(part.length * blockSize);
-					yield part.map((b, j): [number, Uint8Array] => [b, data.subarray(j * blockSize, (j + 1) * blockSize)]);
-				}
-				if (await more()) throw new Error("kwsparse: the image goes on after its blocks");
-			} finally {
-				void reader.cancel().catch(() => {});
+		async *blocks(batch) {
+			for (let i = 0; i < n; i += batch) {
+				const part = indices.slice(i, i + batch), data = await take(part.length * blockSize);
+				yield part.map((b, j): [number, Uint8Array] => [b, data.subarray(j * blockSize, (j + 1) * blockSize)]);
 			}
+			if (rest.length || !(await reader.read()).done) throw new Error("kwsparse: the image goes on after its blocks");
 		},
 	};
 }

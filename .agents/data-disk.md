@@ -235,11 +235,7 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
   finish, flushes and closes every handle, and later requests fail), and
   refuse while the kernel is still starting. An OPFS import runs in a
   worker of the page's own (`web/src/data-worker.ts`); an OPFS reset
-  removes the directory, `meta` first. An import (`importDataDisk()`)
-  reads its file twice, once to check it and once to store it: in
-  IndexedDB in one transaction, so that the old disk stays if anything
-  fails, while in OPFS one that is cut off leaves a disk whose header is
-  not complete. The worker reports the kernel's exit only after the saves
+  removes the directory, `meta` first. The worker reports the kernel's exit only after the saves
   in flight have settled, because ending a worker aborts its transactions.
 - Migration, one way (`web/src/boot.ts` migrationCheck(), the SDK's
   `migrateDataDisk()` and `clearMovedDataDisk()`): in worker mode on OPFS,
@@ -313,10 +309,10 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
 - Set-aside directories (`discarded-*`) are never deleted automatically.
 - There is no e2fsck in the base. After an unclean stop, the journal is
   replayed on the next mount.
-- Without OPFS (plain http, some private windows), or when the quota has
-  no room for it, the compressed export is put together in memory.
-- During an export, once the guest has overwritten 64 MiB that the export
-  has yet to read, its writes wait until it has got past some of that:
-  `sync()` may time out meanwhile, and Suspend is refused.
+- An export's compressed file is held in memory as a whole without OPFS
+  (plain http, some private windows) or when the quota has no room for it.
+- During an export, once the guest has changed 64 of the disk's 1 MiB
+  spans that the export has yet to read, its writes wait until it has got
+  past some: `sync()` may time out meanwhile, and Suspend is refused.
 - Without a data disk the changes are in RAM (a tmpfs upper), so `apk
   add` must fit in it.

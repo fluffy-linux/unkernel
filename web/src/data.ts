@@ -202,8 +202,7 @@ const SPARE = 64 * 1048576;
 
 /**
  * Remove an export's file, or at load all that are older than ten minutes:
- * nothing tells when the browser has finished a download, and a younger
- * one may still be under way.
+ * nothing tells when the browser has finished a download.
  */
 export async function dropExports(name?: string): Promise<void> {
 	try {
@@ -214,34 +213,10 @@ export async function dropExports(name?: string): Promise<void> {
 }
 
 /**
- * Joins chunks to 1 MiB (CompressionStream's are 16 KiB in Chrome, and
- * every write to a file waits for the browser's answer) and counts them.
- */
-function joinChunks(count: (bytes: number) => void): TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>> {
-	let buf = new Uint8Array(1048576), n = 0;
-	return new TransformStream({
-		transform(chunk, c) {
-			count(chunk.length);
-			for (let o = 0; o < chunk.length;) {
-				const part = chunk.subarray(o, o + buf.length - n);
-				buf.set(part, n);
-				n += part.length;
-				o += part.length;
-				if (n < buf.length) continue;
-				c.enqueue(buf);
-				buf = new Uint8Array(buf.length);
-				n = 0;
-			}
-		},
-		flush(c) { c.enqueue(buf.subarray(0, n)); },
-	});
-}
-
-/**
- * `bytes`, at most `most` of them, as a file in OPFS, never in memory as a
- * whole; as a Blob where the quota has no room for that (the page tells a
- * user whose quota is full to export the disk) or there is no OPFS (plain
- * http, some private windows).
+ * `bytes`, at most `most` of them, as a file in OPFS; as a Blob in memory
+ * where the quota has no room for that (the page tells a user whose quota is
+ * full to export the disk) or there is no OPFS (plain http, some private
+ * windows).
  */
 async function toFile(name: string, bytes: ReadableStream<Uint8Array<ArrayBuffer>>, most: number): Promise<Blob> {
 	let file: FileSystemFileHandle, out: FileSystemWritableFileStream | undefined;
@@ -256,8 +231,22 @@ async function toFile(name: string, bytes: ReadableStream<Uint8Array<ArrayBuffer
 		void dropExports(name);
 		return new Response(bytes).blob();
 	}
-	let size = 0;
-	await bytes.pipeThrough(joinChunks((n) => { size += n; })).pipeTo(out, { preventClose: true });
+	// Joined to 1 MiB: Chrome compresses into pieces of 16 KiB, and each write to the file waits for an answer.
+	let parts: Uint8Array<ArrayBuffer>[] = [], n = 0, size = 0;
+	const put = (to: TransformStreamDefaultController<Blob>) => {
+		to.enqueue(new Blob(parts));
+		size += n;
+		parts = [];
+		n = 0;
+	};
+	await bytes.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, Blob>({
+		transform(b, to) {
+			parts.push(b);
+			n += b.length;
+			if (n >= 1048576) put(to);
+		},
+		flush: put,
+	})).pipeTo(out, { preventClose: true });
 	await out.truncate(size);
 	await out.close();
 	return file.getFile();
