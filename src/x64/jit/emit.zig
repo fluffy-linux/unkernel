@@ -249,7 +249,10 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
     const cur_raw_off = e.x.raw_off;
     e.x.raw_off +%= o.len;
 
-    if (k == 0) mem.planMember(e, ops(e.cpu(), b), b);
+    if (k == 0) {
+        mem.planMember(e, ops(e.cpu(), b), b);
+        alu.refineLiveness(e, ops(e.cpu(), b));
+    }
     const at: At = .{ .k = k, .pc = pc, .b = b, .self_loop = self_loop };
     if (k == 0 and self_loop and e.x.flags.enabled) e.x.alu.lazy = .{ .kind = .dynamic };
     // A region's hoisted checks do not outlive a barrier op or a write of

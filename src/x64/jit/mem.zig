@@ -223,6 +223,17 @@ fn sharedCheck(e: *Emit, k: usize, pc: u64, write: bool, page: bool, span: u16) 
     if (page or narrow(e)) e.tlbCheck(k, pc, tlb, n) else e.tlbCheckSpan(k, pc, tlb, n);
 }
 
+/// Whether op k's memory access uses an already-checked TLB host address
+/// (cluster follow or preheader/region hoist use) and therefore cannot fault
+/// or hand back on TLB translation.
+pub fn isPrechecked(e: *const Emit, k: usize) bool {
+    if (!e.x.mem.planned or k >= max_plan_ops) return false;
+    return switch (e.x.mem.plan[k].mode) {
+        .use, .hoist_use, .rg_use => true,
+        else => false,
+    };
+}
+
 /// Before anything of a module is emitted.
 pub fn beginModule(e: *Emit, cpu: *kwemu.Cpu, b: *const kwemu.Block, rg: ?*const jc.Region) void {
     e.x.mem.narrow = 0;
