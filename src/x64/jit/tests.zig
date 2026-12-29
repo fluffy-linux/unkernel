@@ -8938,3 +8938,41 @@ test "x64 jit: a translated prefix of a block keeps the flags live at its hand-b
         try t.expectEqual(n, limit);
     }
 }
+
+test "x64 jit: a scalar FP op with a prechecked memory operand keeps the flags it hands back with" {
+    // mov ecx, [rsi]; add eax, ebx; OPss/OPsd xmm0, [rsi + 8]; adc edx, 0 (or
+    // xor edx, edx); xor edi, edi; int3
+    // The operand shares the load's TLB check, but the operation still hands
+    // back on its own (a denormal input), and raises #XM when it is unmasked.
+    if (!jc.enabled) return;
+    for ([_]bool{ false, true }) |compat| for ([_]u8{ 0xf3, 0xf2 }) |width| for ([_]u8{ 0x58, 0x59, 0x5c, 0x5e }) |fp| for ([_]bool{ false, true }) |dead| {
+        const code = [_]u8{ 0x8b, 0x0e, 0x01, 0xd8, width, 0x0f, fp, 0x46, 0x08 } ++
+            (if (dead) [_]u8{ 0x31, 0xd2, 0x90 } else [_]u8{ 0x83, 0xd2, 0x00 }) ++ [_]u8{ 0x31, 0xff, 0xcc };
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &code);
+            // 1 as an f32 and as an f64: the smallest denormal
+            std.mem.writeInt(u64, m.mapPage(0x20000, PTE_R)[8..16], 1, .little);
+        }
+        // The second value unmasks the denormal exception.
+        for ([_]u32{ 0x1f80, 0x1e80 }) |mxcsr| for ([_]u64{ 1, 0xffff_ffff }) |ebx| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.rflags = 0x202;
+                m.regs.mxcsr = mxcsr;
+                m.regs.gpr[state.RAX] = 1;
+                m.regs.gpr[state.RBX] = ebx;
+                m.regs.gpr[state.RDX] = 5;
+                m.regs.gpr[state.RSI] = 0x20000;
+                m.regs.ymm[0][0] = if (width == 0xf3) 0x3f80_0000 else 0x3ff0_0000_0000_0000;
+                m.cpu.icount = 0;
+            }
+            const a = ms[0].run(100);
+            const b = ms[1].runRef(100);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+        };
+        try t.expect(jitStats(&ms[0]).compiles != 0);
+        try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    };
+}

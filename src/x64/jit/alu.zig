@@ -363,8 +363,13 @@ fn flagEffect(em: ?*const Emit, o: Op, k: usize, use_plan: bool) FlagEffect {
             switch (o.h) {
                 .load_u, .load_s, .store_r, .store_i, .push_r, .pop_r, .mulx_m => return .none,
                 .load_v => if (e.simd) {
+                    // ADDSS and the like (sz bit 6, aux bits 6-7 the operation)
+                    // hand back for inputs they do not compute inline. An
+                    // aligned load (aux bit 7) checks its address itself.
                     const nsc: u64 = o.sz & 0x0f;
-                    if (((nsc == 4 or nsc == 8) and (o.sz & 0x40) == 0) or (o.aux & 0x80) == 0) return .none;
+                    if (nsc == 4 or nsc == 8) {
+                        if ((o.sz & 0x40) == 0) return .none;
+                    } else if ((o.aux & 0x80) == 0) return .none;
                 },
                 .store_v => if (e.simd) {
                     const nsc: u64 = o.sz & 0x3f;
