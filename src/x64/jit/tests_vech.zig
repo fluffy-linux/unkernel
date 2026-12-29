@@ -731,3 +731,54 @@ test "x64 jit vech: inline F16C, DPPS, DPPD and MPSADBW loops stay compiled" {
         }
     }
 }
+
+test "x64 jit vech: inline gather and masked moves stay compiled" {
+    const code = comptime blk: {
+        var c = [_]u8{
+            0xc4, 0xe2, 0x75, 0x8c, 0x03, // vpmaskmovd ymm0, ymm1, [rbx] (partial)
+            0xc4, 0xe2, 0x65, 0x8c, 0x17, // vpmaskmovd ymm2, ymm3, [rdi] (all-zero mask on unmapped)
+            0xc4, 0xe2, 0x75, 0x8e, 0x43, 0x40, // vpmaskmovd [rbx + 0x40], ymm1, ymm0 (partial store)
+            0xc4, 0xe2, 0x65, 0x8e, 0x07, // vpmaskmovd [rdi], ymm3, ymm0 (all-zero store on unmapped)
+            0xc4, 0xe2, 0x5d, 0x8e, 0x43, 0x60, // vpmaskmovd [rbx + 0x60], ymm4, ymm0 (all-ones store)
+            0xc5, 0xfd, 0x6f, 0xf4, // vmovdqa ymm6, ymm4
+            0xc4, 0xe2, 0x4d, 0x90, 0x2c, 0xbb, // vpgatherdd ymm5, [rbx + ymm7*4], ymm6
+            0xc4, 0xc1, 0x7d, 0x6f, 0xf0, // vmovdqa ymm6, ymm8
+            0xc4, 0x22, 0xcd, 0x91, 0x0c, 0xd3, // vpgatherqq ymm9, [rbx + ymm10*8], ymm6
+            0xc5, 0xfd, 0xfe, 0xc5, // vpaddd ymm0, ymm0, ymm5
+            0xc4, 0xc1, 0x7d, 0xd4, 0xc1, // vpaddq ymm0, ymm0, ymm9
+            0xc5, 0xfd, 0xd4, 0xc2, // vpaddq ymm0, ymm0, ymm2
+            0xff, 0xcd, 0x75, 0x00, // dec ebp; jnz loop
+            0xcc,
+        };
+        c[c.len - 2] = @bitCast(@as(i8, -@as(i8, c.len - 1)));
+        break :blk c;
+    };
+    var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(0x10000, &code);
+        const page = m.mapPage(0x20000, PTE_R | PTE_W);
+        for (0..128) |i| std.mem.writeInt(u32, page[i * 4 ..][0..4], @intCast(i * 17 + 3), .little);
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RBX] = 0x20000;
+        m.regs.gpr[state.RDI] = 0x30000; // unmapped: all-zero mask must never fault
+        m.regs.gpr[state.RBP] = 500;
+        m.regs.ymm[1] = .{ 0x0000_0000_8000_0000, 0x8000_0000_8000_0000, 0x8000_0000_0000_0000, 0x8000_0000_0000_0000 };
+        m.regs.ymm[2] = @splat(0xdead_beef_cafe_babe);
+        m.regs.ymm[3] = @splat(0);
+        m.regs.ymm[4] = @splat(std.math.maxInt(u64));
+        m.regs.ymm[7] = .{ 0x0000_0005_0000_0001, 0x0000_000d_0000_0009, 0x0000_0015_0000_0011, 0x0000_001d_0000_0019 };
+        m.regs.ymm[8] = .{ 0x8000_0000_0000_0000, 0, 0x8000_0000_0000_0000, 0 };
+        m.regs.ymm[9] = .{ 0x1111, 0x2222, 0x3333, 0x4444 };
+        m.regs.ymm[10] = .{ 2, 10000, 6, 20000 }; // inactive lanes point out of page
+    }
+    const a = run(&ms[0], 100000);
+    const b = runRef(&ms[1], 100000);
+    try expectSame(&ms[0], &ms[1], a, b);
+    try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+    try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &ms[0].regs.ymm[2]);
+    if (jc.enabled) {
+        try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+        try t.expect(ms[0].cpu.priv.jit.handbacks <= 4);
+    }
+}
