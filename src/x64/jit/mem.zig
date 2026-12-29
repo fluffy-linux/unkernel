@@ -108,6 +108,12 @@ pub fn loadScalar(e: *Emit, o: Op, at: At, size: u64) void {
     }, 0, off);
 }
 
+/// The checks of a stack access of `size` bytes at RSP + `delta`: leaves the
+/// host address on the stack and returns the offset the access adds to it.
+pub fn stackAccess(e: *Emit, delta: i64, at: At, size: u64, writing: bool) u64 {
+    return accessAt(e, null, delta, at, 3, size, writing, 0);
+}
+
 /// The checks of a write of `size` bytes at memory operand `o`: leaves the
 /// host address on the stack and returns the offset to add, as `access`.
 pub fn storeOperand(e: *Emit, o: Op, at: At, size: u64) u64 {
@@ -1535,8 +1541,11 @@ fn descOf(o: Op, pc: u64, compat: bool) ?Desc {
         },
         .vec_m => operandDesc(ops.vecMemAddress(o, next, compat), compat, ops.vecMemBytes(o), false),
         .mmx => if (ops.mmxIsMem(o)) operandDesc(o, compat, ops.mmxMemBytes(o), ops.mmxMemWrites(o)) else null,
-        .push_r => .{ .base = state.RSP, .disp = -@as(i64, o.sz >> 3), .size = o.sz >> 3, .write = true },
+        .push_r, .push_i => .{ .base = state.RSP, .disp = -@as(i64, o.sz >> 3), .size = o.sz >> 3, .write = true },
         .pop_r => .{ .base = state.RSP, .disp = 0, .size = o.sz >> 3, .write = false },
+        .call_f, .call_r => .{ .base = state.RSP, .disp = -@as(i64, o.sz >> 3), .size = o.sz >> 3, .write = true },
+        .ret_op => .{ .base = state.RSP, .disp = 0, .size = o.sz >> 3, .write = false },
+        .leave => .{ .base = state.RBP, .disp = 0, .size = o.sz >> 3, .write = false },
         else => null,
     };
 }
@@ -1591,13 +1600,18 @@ fn stepSym(syms: *[16]Sym, o: Op, compat: bool, next_id: *u16) void {
             addSym(syms, o.d, syms[o.d], if (o.aux == 0) imm else -imm, compat, next_id);
             return;
         },
-        .push_r, .push_m => {
+        .push_r, .push_m, .push_i, .call_f, .call_r => {
             addSym(syms, state.RSP, syms[state.RSP], -@as(i64, o.sz >> 3), compat, next_id);
             return;
         },
         .pop_r => {
             addSym(syms, state.RSP, syms[state.RSP], @as(i64, o.sz >> 3), compat, next_id);
             if (o.d < 16) fresh(syms, o.d, next_id);
+            return;
+        },
+        .leave => {
+            addSym(syms, state.RSP, syms[state.RBP], @as(i64, o.sz >> 3), compat, next_id);
+            fresh(syms, state.RBP, next_id);
             return;
         },
         else => {},

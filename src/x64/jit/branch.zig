@@ -152,10 +152,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             checkFixedTarget(e, at, o.imm);
             const step: u64 = o.sz >> 3;
             const ret_va = stripKey(at.b.end_pc);
-            mem.emitStackVa(e, -@as(i64, @intCast(step)));
-            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, step);
+            const off = mem.stackAccess(e, -@as(i64, @intCast(step)), at, step, true);
             e.k64(ret_va);
-            if (o.sz == 32) e.mem(W.i64_store32, 0, 0) else e.mem(W.i64_store, 0, 0);
+            if (o.sz == 32) e.mem(W.i64_store32, 0, off) else e.mem(W.i64_store, 0, off);
             mem.advanceStack(e, -@as(i64, @intCast(step)));
 
             const tgt_key = keyOf(at.b, o.imm);
@@ -169,9 +168,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .ret_op => {
             const step: u64 = o.sz >> 3;
             if (e.rg == null) jit.syncExact(e);
-            mem.emitStackVa(e, 0);
-            e.tlbCheck(at.k, at.pc, jc.tlb_r_off, step);
-            if (o.sz == 32) e.mem(W.i64_load32_u, 0, 0) else e.mem(W.i64_load, 0, 0);
+            const off = mem.stackAccess(e, 0, at, step, false);
+            if (o.sz == 32) e.mem(W.i64_load32_u, 0, off) else e.mem(W.i64_load, 0, off);
             if (isCompatBlock(at.b)) {
                 e.k64(@as(u64, 1) << 63);
                 e.op(W.i64_or);
@@ -209,10 +207,15 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.set(cm.l_t);
             checkTarget(e, at, cm.l_t);
 
-            mem.emitStackVa(e, -@as(i64, @intCast(step)));
-            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, step);
+            const off = if (o.h == .call_r)
+                mem.stackAccess(e, -@as(i64, @intCast(step)), at, step, true)
+            else blk: {
+                mem.emitStackVa(e, -@as(i64, @intCast(step)));
+                e.tlbCheck(at.k, at.pc, jc.tlb_w_off, step);
+                break :blk 0;
+            };
             e.k64(ret_va);
-            if (o.sz == 32) e.mem(W.i64_store32, 0, 0) else e.mem(W.i64_store, 0, 0);
+            if (o.sz == 32) e.mem(W.i64_store32, 0, off) else e.mem(W.i64_store, 0, off);
 
             mem.advanceStack(e, -@as(i64, @intCast(step)));
 
