@@ -640,6 +640,8 @@ static VkFormatFeatureFlags fmt_features(uint32_t c)
  * sampled, copied and blitted from (vk/PROTOCOL.md, Amendments,
  * "Linear-tiling images"); nothing without the bit (an older host) */
 #define KW_CAP_LINEAR 128u
+/* images of one sample only (Amendments, "One sample only") */
+#define KW_CAP_ONE_SAMPLE 256u
 #define KW_LINEAR_FEATURES (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | \
 	VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)
 #define KW_LINEAR_USAGE (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
@@ -707,7 +709,7 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	if (type == VK_IMAGE_TYPE_1D)
 		out->maxMipLevels = 1;
 	out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-	if (type == VK_IMAGE_TYPE_2D && (c & (4 | 16)) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
+	if (type == VK_IMAGE_TYPE_2D && (c & (4 | 16)) && !(c & KW_CAP_ONE_SAMPLE) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
 		out->sampleCounts |= VK_SAMPLE_COUNT_4_BIT;
 	out->maxResourceSize = 1ull << 31;
 	return VK_SUCCESS;
@@ -1384,6 +1386,15 @@ static API VkResult CALL kw_vkCreateImage(VkDevice dh, const VkImageCreateInfo *
 	uint32_t caps = ci->format > 0 && ci->format < 256 ? d->pd->fmtcaps[ci->format] : 0;
 	if (!(caps & ~64u)) { /* the host has no texture format for it */
 		kw_err("vkCreateImage: format %u is not supported (no format features): VK_ERROR_FORMAT_NOT_SUPPORTED", ci->format);
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	}
+	if (ci->samples != VK_SAMPLE_COUNT_1_BIT && (caps & KW_CAP_ONE_SAMPLE)) {
+		kw_err("vkCreateImage: format %u has images of one sample only, not %u: VK_ERROR_FORMAT_NOT_SUPPORTED", ci->format, ci->samples);
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	}
+	if (ci->samples != VK_SAMPLE_COUNT_1_BIT && ci->arrayLayers > 1) {
+		kw_err("vkCreateImage: %u samples and %u layers: WebGPU has no multisampled array images: VK_ERROR_FORMAT_NOT_SUPPORTED", ci->samples,
+		       ci->arrayLayers);
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	}
 	if (ci->tiling == VK_IMAGE_TILING_LINEAR && linear_ok(caps, ci->imageType, ci->usage, ci->flags) && ci->mipLevels == 1 &&

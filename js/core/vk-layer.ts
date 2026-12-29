@@ -282,13 +282,15 @@ const LAYER_CAPS = new Set([5254, 69, 70]);
 const LAYER_EXTENSION = "SPV_EXT_shader_viewport_index_layer";
 
 /**
- * A vertex stage (SPIR-V) that writes gl_Layer: the same module with the
- * layer (and gl_ViewportIndex, of which there is one: maxViewports 1) as
- * plain outputs at locations no output of the module has, and without the
- * capability and extension; `layerLocation` is the layer's, for opts
- * layerOut. Undefined when the module writes neither.
+ * A vertex stage (SPIR-V, entry point `entry`) of a module that writes
+ * gl_Layer: the same module with the layer (and gl_ViewportIndex, of which
+ * there is one: maxViewports 1) as plain outputs at locations no output of
+ * the module has, and without the capability and extension;
+ * `layerLocation` is the layer's, for opts layerOut, undefined when that
+ * entry point does not have it in its interface (another one of the
+ * module does). Undefined when the module writes neither.
  */
-export function vertexLayer(code: Uint8Array): { code: Uint8Array; layerLocation?: number } | undefined {
+export function vertexLayer(code: Uint8Array, entry: string): { code: Uint8Array; layerLocation?: number } | undefined {
 	if (code.length < 20 || code.length & 3) return undefined;
 	const w = new Uint32Array(code.buffer.slice(code.byteOffset, code.byteOffset + code.length));
 	if (w[0] !== 0x07230203) return undefined;
@@ -297,6 +299,7 @@ export function vertexLayer(code: Uint8Array): { code: Uint8Array; layerLocation
 	const consts = new Map<number, number>();
 	const types = new Map<number, number[]>(); // the composite types' element types and counts
 	const outputs: { v: number; type: number }[] = [];
+	const iface = new Set<number>(); // the entry point's interface variables
 	const each = (f: (op: number, a: Uint32Array, i: number, n: number) => void) => {
 		for (let i = 5; i < w.length; ) {
 			const n = w[i]! >>> 16 || 1;
@@ -306,7 +309,12 @@ export function vertexLayer(code: Uint8Array): { code: Uint8Array; layerLocation
 	};
 	const ptrs = new Map<number, number>();
 	each((op, a) => {
-		if (op === OP.Decorate && a[1] === DEC_BUILTIN && (a[2] === BI_LAYER || a[2] === BI_VIEWPORT_INDEX)) special.set(a[0]!, a[2]!);
+		if (op === OP.EntryPoint && a[0] === 0) {
+			// execution model Vertex, function, name (a string, zero-terminated and padded to a word), interface
+			const end = a.findIndex((x, k) => k >= 2 && x >>> 24 === 0) + 1;
+			const name = new TextDecoder().decode(new Uint8Array(a.slice(2, end).buffer)).split("\0")[0];
+			if (name === entry) for (const v of a.subarray(end)) iface.add(v);
+		} else if (op === OP.Decorate && a[1] === DEC_BUILTIN && (a[2] === BI_LAYER || a[2] === BI_VIEWPORT_INDEX)) special.set(a[0]!, a[2]!);
 		else if (op === OP.Decorate && a[1] === DEC_LOCATION) loc.set(a[0]!, a[2]!);
 		else if (op === OP.Constant) consts.set(a[1]!, a[2]!);
 		else if (op === OP.TypeMatrix || op === OP.TypeArray || op === OP.TypeStruct) types.set(a[0]!, [op, ...a.subarray(1)]);
@@ -339,7 +347,7 @@ export function vertexLayer(code: Uint8Array): { code: Uint8Array; layerLocation
 		while (used.has(l)) l++;
 		used.add(l);
 		to.set(o.v, l);
-		if (special.get(o.v) === BI_LAYER) layerLocation = l;
+		if (special.get(o.v) === BI_LAYER && iface.has(o.v)) layerLocation = l;
 	}
 	const out: number[] = [...w.subarray(0, 5)];
 	each((op, a, i, n) => {

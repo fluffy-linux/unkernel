@@ -144,7 +144,10 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   control flow are allowed (`diagnostic(off, subgroup_uniformity)`).
   OpGroupNonUniformElect, which naga lacks, becomes WGSL's `subgroupElect`,
   and a barrier that ends the elected invocations' branch (UE 5.0's
-  depth-of-field gather) moves after it (`src/elect.rs`). Uniform blocks WGSL cannot lay out (std430 push
+  depth-of-field gather) moves after it (`src/elect.rs`). A builtin the
+  module declares signed (DXC's `int i : SV_GroupIndex`) is read through
+  its conversion. 16-bit norm storage images (r16unorm and its family)
+  put `texture-formats-tier1` in `requires`. Uniform blocks WGSL cannot lay out (std430 push
   constants with arrays of stride 4, as llama.cpp's rope, which Firefox
   and Safari refused) are repacked into `array<vec4<u32>, N>` words
   (`src/uniform.rs`; vk/PROTOCOL.md, Amendments), and naga validates
@@ -215,13 +218,17 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   also runs and compares every value of a repacked push block, and
   subgroup.v13.comp every value of lowered subgroup builtins, under
   virtual invocations too, wgflat.v13.comp every id of a flattened
-  4x2x2 workgroup on a device with subgroups, elect.v13.comp the elected
+  4x2x2 workgroup on a device with subgroups (wgflatsigned.v13.comp: with
+  signed index and workgroup id), elect.v13.comp the elected
   invocations and workgroup memory after their barrier there, texel.comp every element of 45 texel buffer
   view formats at a nonzero first byte, wgload.comp loops bounded by
   workgroup memory read after a barrier, imgatom.comp every texel of image
   atomics on words laid out as the host's, texelrt.comp every storage format
   stored back to its bytes, texelimg.comp storage texel buffers with and
-  without a format, atomics and narrow stores, hlsl.comp DXC's SPV_GOOGLE
+  without a format, atomics and narrow stores, texeldxc.comp DXC's R32
+  texel buffers bound as 16- and 32-bit views, signedidx.comp a signed
+  local_invocation_index, norm16.comp 16-bit norm storage images where the
+  device has `texture-formats-tier1`, hlsl.comp DXC's SPV_GOOGLE
   decorations);
   `corpus.sh`: a real-world corpus (Sascha Willems' examples, vkmark,
   GTK 4, SDL 3). `vk/naga/test/compile.sh` (the test shaders' SPIR-V;
@@ -334,9 +341,9 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   RX 9070 XT (RADV, adapter "amd" "rdna-4"): `texture-formats-tier2`,
   `shader-f16`, `subgroups`, 1024 invocations per workgroup, 48 sampled
   textures and 16 storage buffers per stage, no ASTC; transferToImageBitmap
-  keeps the device. host/check.mjs passes 248 of 248 there (233 of 233 on
+  keeps the device. host/check.mjs passes 278 of 278 there (246 of 246 on
   SwiftShader: the 256-invocation refusals and the ASTC copies apply only
-  there, the 16-bit UNORM images only on the GPU), vk/naga/test/run.ts 468 of 468 there, 460 of 460 on SwiftShader.
+  there, the 16-bit UNORM images only on the GPU), vk/naga/test/run.ts 512 of 512 there, 503 of 503 on SwiftShader.
 
 ## What runs (2026-11-24, SwiftShader WebGPU)
 
@@ -650,7 +657,19 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   them; B10G11R11 is uniform only), atomics other than on R32_UINT and
   R32_SINT. A storage texel buffer the module writes whose SPIR-V format
   is 8/16-bit or Unknown (vkd3d's UAV clears) has atomic words, every
-  access to it atomic. Measured only on SwiftShader.
+  access to it atomic, and so has one DXC (SPIR-V generator 14) declares
+  R32ui, R32i or R32f: it does so for every RWBuffer of a scalar, and UE
+  5.0 binds R16_UINT views, whose neighbouring texels plain stores lose.
+  The bindings and layout are the same either way; a 32-bit view pays for
+  it with atomicLoad and atomicStore instead of plain ones (2026-12-29, RX
+  9070 XT, 2M invocations: 0.0265 against 0.0258 ms for a store each,
+  0.0291 against 0.0295 for a load and a store, 0.129 both for 16 loads
+  and a store; other GPUs not measured). Another compiler's R32 format is
+  taken at its word: its stores to a 16-bit view race (the binding's
+  reflection says `texel32`). `opts.storageFormats` naming the bound
+  view's format decides instead of either; the host does not pass it for
+  texel buffers. Two invocations storing different values to the same
+  texel under 4 bytes may leave the OR of both.
 - Storage images (2026-12-15): the translator gives each the access its
   uses need (`src/spirv.rs` mark_storage_image_access: DXC never marks
   RWTexture NonReadable/NonWritable), except that one of a format the
@@ -734,7 +753,8 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   immutable samplers needs no write.
 - Rendering approximations kept, logged by the host (not errors): polygon
   modes drawn filled, logic ops, component swizzles without the feature,
-  view formats other than the image's (or its sRGB twin), indirect draws
+  view formats other than the image's (or its sRGB twin; formats kept in a
+  wider one are refused, below), indirect draws
   of triangle fans drawn as lists (indexed fans are rewritten as lists
   before their render pass), CLAMP_TO_BORDER as clamp-to-edge,
   unnormalizedCoordinates ignored, timestamps inside render passes read 0,
@@ -759,16 +779,27 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
     so an image only sampled or copied is r32float, rg32float or
     rgba32float. One with COLOR_ATTACHMENT or STORAGE usage is
     r16unorm's (`attach`), which clamps and rounds what is written, but a
-    linear sampler reads it as nearest, and a multisampled one cannot be
-    resolved. UE 5.0 uploads its pre-integrated BRDF table as UNORM into
+    linear sampler reads it as nearest (logged once): the pipeline layout
+    then has every sampler its WGSL samples such an image with
+    (`samplerPairs`) as non-filtering, and a linear one is bound as its
+    nearest twin (`samplerFor`), so the other textures the same sampler
+    reads in that pipeline are nearest too. Blits from it are nearest. One
+    sample only (formats caps bit 256; WebGPU resolves none). UE 5.0 uploads its pre-integrated BRDF table as UNORM into
     whatever format it falls back to: read as R16G16_SFLOAT it holds NaN
     and huge values (bright strips in the SM5 renderer's reflections).
+  - Blits and clears into a widened image write what the narrow format
+    would hold. A copy larger than maxStorageBufferBindingSize goes in
+    parts. A view of one of these formats is only made of an image of that
+    format (R8_UNORM of R8_SRGB and R8G8_UNORM of R8G8_SRGB excepted), and
+    such an image has no views of other formats: refused, the first use of
+    the view losing the device, named.
 - Layered rendering (2026-12-29): WebGPU renders to one layer per pass
   and has no geometry stage or gl_Layer. A render pass whose framebuffer
   (or vkCmdBeginRendering's layerCount) has more than one layer, as many
   as every attachment's view has, is drawn one layer at a time: its first
   use clears every layer (layers 1 and up by passes of their own, before
-  layer 0's; refused over a partial render area), a draw of a pipeline
+  layer 0's; by draws over a partial render area, where a read-only depth
+  attachment it clears is refused, as in any pass), a draw of a pipeline
   whose geometry or vertex stage chose the layer runs once per layer (a new
   WebGPU pass each, loading; the cost is not measured), other draws go to layer 0, vkCmdClearAttachments
   clears each layer of its rects. A vertex stage may write gl_Layer
@@ -789,9 +820,13 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   variant per layer setting the override; other geometry stages are
   refused with VK_ERROR_FEATURE_NOT_PRESENT, naming what they do. A
   fragment stage's gl_Layer reads `kwvk_layer` (0 where no stage chose the
-  layer: Vulkan's layer then). Not supported in a layered pass:
-  occlusion queries across layers and framebuffer fetch (refused at the
-  draw, device lost). The ICD offers no geometryShader (UE uses it
+  layer: Vulkan's layer then). An occlusion query over several layers
+  counts each WebGPU pass in a scratch query set, added up at the
+  subpass's end (`sumParts`; at most 4096 queries a subpass, more lose the
+  device, named). Not supported in a layered pass: framebuffer fetch
+  (refused at the draw, device lost) and multisampling (WebGPU has no
+  multisampled array textures: vkCreateImage returns
+  VK_ERROR_FORMAT_NOT_SUPPORTED). The ICD offers no geometryShader (UE uses it
   regardless), and maxFramebufferLayers is maxImageArrayLayers. Test:
   `test/vk/guest/vk-layer.c`.
 - Input attachments (2026-12-15): one its subpass also writes (framebuffer

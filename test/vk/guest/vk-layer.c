@@ -3,7 +3,8 @@
 // kwvk layered rendering with Vulkan 1.2's shaderOutputLayer (UE 5.0's
 // point-light shadows): the vertex stage picks the layer of a framebuffer
 // of 4, the fragment stage reads it. Also what the ICD lists for it, and
-// the features of the sRGB formats kept as RGBA8 (R8_SRGB, R8G8_SRGB).
+// the features of the sRGB formats kept as RGBA8 (R8_SRGB, R8G8_SRGB) and
+// the sample counts of 16-bit UNORM.
 // Exit 0 on success.
 #include "vk-common.h"
 
@@ -45,6 +46,31 @@ int main(void)
 						  VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
 		ok = (fp.optimalTilingFeatures & want) == want && !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) && !fp.linearTilingFeatures;
 		printf("  VkFormat %d: optimal features %#x, linear %#x: %s\n", srgb[i], fp.optimalTilingFeatures, fp.linearTilingFeatures, ok ? "ok" : "WRONG");
+		bad += !ok;
+	}
+
+	/* 16-bit UNORM attachments (a GPU with texture-formats-tier1) have one sample, others 4 too */
+	const VkFormat norm[] = {VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
+	for (int i = 0; i < 4; i++) {
+		VkImageFormatProperties ip;
+		VkResult r = vkGetPhysicalDeviceImageFormatProperties(c.pd, norm[i], VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, &ip);
+		if (r == VK_ERROR_FORMAT_NOT_SUPPORTED && i < 3) {
+			printf("  VkFormat %d: not an attachment here\n", norm[i]);
+			continue;
+		}
+		CHECK(r);
+		ok = ip.sampleCounts == (i < 3 ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
+		VkImageCreateInfo ms4 = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = norm[i],
+			.extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_4_BIT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+		VkImage im4;
+		r = vkCreateImage(c.dev, &ms4, NULL, &im4);
+		ok &= r == (i < 3 ? VK_ERROR_FORMAT_NOT_SUPPORTED : VK_SUCCESS);
+		if (r == VK_SUCCESS)
+			vkDestroyImage(c.dev, im4, NULL);
+		ms4.arrayLayers = 2; /* no multisampled array images at all */
+		ok &= vkCreateImage(c.dev, &ms4, NULL, &im4) == VK_ERROR_FORMAT_NOT_SUPPORTED;
+		printf("  VkFormat %d: sampleCounts %#x, vkCreateImage with 4 samples %d: %s\n", norm[i], ip.sampleCounts, r, ok ? "ok" : "WRONG");
 		bad += !ok;
 	}
 

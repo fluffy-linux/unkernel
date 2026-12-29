@@ -10,7 +10,7 @@
 // than being skipped.
 
 import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, linearCopy, type Conn, type LinearTexels } from "./vk-host.ts";
-import { encodeClear, formatCaps, hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
+import { encodeClear, formatCaps, gpuBytes, hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
 
 const ALIGN = 256;
 
@@ -221,6 +221,7 @@ class Exec {
 		if (this.activeQuery !== undefined) {
 			this.pass.endOcclusionQuery();
 			this.activeQuery = undefined;
+			this.partOf = undefined;
 		}
 		this.occlusionPool = undefined;
 		if (this.pass) this.pass.end();
@@ -237,10 +238,13 @@ class Exec {
 
 	/**
 	 * Begins the WebGPU render pass of the current subpass; `resume`: again
-	 * after a framebuffer-fetch copy split it (feedbackCopies), every
-	 * attachment loaded.
+	 * after a framebuffer-fetch copy or a change of layer split it
+	 * (feedbackCopies, toLayer), every attachment loaded; `cont`: an
+	 * occlusion query goes on in it. Of a layered render pass, layer
+	 * rp.layer: beginning at 0, the other layers are cleared first
+	 * (otherLayers, which calls this for each).
 	 */
-	beginSubpass(resume = false): void {
+	beginSubpass(resume = false, cont = false): void {
 		const rp = this.rp!;
 		const pass = rp.pass;
 		const sp = pass.subpasses[rp.subpass];
@@ -259,7 +263,7 @@ class Exec {
 		// a layered pass is drawn one layer at a time: every part keeps what it drew
 		const layered = rp.layers > 1;
 		const store = (a: number, op: number) => (split || layered || !last(a) || op !== 1 || partial ? "store" : "discard");
-		if (layered && !resume) this.clearOtherLayers(sp, partial);
+		if (layered && !resume && !rp.layer) this.otherLayers(sp);
 		const colorAttachments = sp.colors.map((a: number, j: number) => {
 			if (a === UNUSED) return null;
 			const att = pass.atts[a];
@@ -319,12 +323,17 @@ class Exec {
 			desc.depthStencilAttachment = ds;
 		}
 		// occlusion queries inside this pass: WebGPU wants their query set at the pass's start
+		let queries = 0;
 		for (let i = this.index + 1; i < this.cmds.length; i++) {
 			const k = this.cmds[i];
 			const kc = k?.c;
 			if (kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
 			if (kc === "vkCmdBeginQuery") {
 				const p = this.c.objs.get(k.queryPool);
+				if (layered) {
+					if (p?.t === "queryPool" && p.type === 0) queries++;
+					continue;
+				}
 				if (p?.t === "queryPool" && p.type === 0 && p.set) {
 					desc.occlusionQuerySet = p.set;
 					this.occlusionPool = p;
@@ -332,14 +341,16 @@ class Exec {
 				break;
 			}
 		}
-		if (!resume) {
+		// a layered pass counts them in parts (queryPart): the one toLayer goes on with, and those that begin
+		if (layered && (resume || !rp.layer) && queries + (cont ? 1 : 0)) desc.occlusionQuerySet = this.querySet(queries + (cont ? 1 : 0));
+		if (!resume && !rp.layer) {
 			this.prepareFans();
 			this.argsAside();
 		}
 		this.pass = this.enc.beginRenderPass(desc);
 		this.passKind = "render";
 		this.bound = { groups: [], vbs: [] };
-		if (clears.length) this.clearAttachments({ attachments: clears, rects: [{ rect: ar }] });
+		if (clears.length) this.clearAttachments({ attachments: clears, rects: [{ rect: ar }] }, !rp.layer);
 		else this.applyDynamic();
 	}
 
@@ -1099,12 +1110,26 @@ class Exec {
 	 */
 	widenCopy(toImage: boolean, buf: any, base: number, bytesPerRow: number, rowsPerImage: number, img: any, mip: number, origin: number[], w: number, h: number, d: number): void {
 		const { bpb, widen } = img.info;
-		const wideBpt = widen === "srgb8" ? 4 : bpb * 2;
 		const a0 = alignDown(base, 4);
 		const end = base + ((d - 1) * rowsPerImage + h - 1) * bytesPerRow + w * bpb;
 		if (end > buf.size) throw new Error(`copy of ${end} bytes past the end of its buffer (${buf.size})`);
 		const bytes = alignUp(end, 4) - a0;
-		const pitch = alignUp(w * wideBpt, 256);
+		const pitch = alignUp(w * gpuBytes(img.info), 256);
+		// more than a storage binding holds: in halves, by layers or slices, then by rows
+		const max = Math.min(this.dev.limits?.maxStorageBufferBindingSize ?? 2 ** 27, this.dev.limits?.maxBufferSize ?? 2 ** 28);
+		if (Math.max(bytes, pitch * h * d) > max && (d > 1 || h > 1)) {
+			const [x, y, z] = origin as [number, number, number];
+			if (d > 1) {
+				const n = d >> 1;
+				this.widenCopy(toImage, buf, base, bytesPerRow, rowsPerImage, img, mip, origin, w, h, n);
+				this.widenCopy(toImage, buf, base + n * rowsPerImage * bytesPerRow, bytesPerRow, rowsPerImage, img, mip, [x, y, z + n], w, h, d - n);
+			} else {
+				const n = h >> 1;
+				this.widenCopy(toImage, buf, base, bytesPerRow, rowsPerImage, img, mip, origin, w, n, 1);
+				this.widenCopy(toImage, buf, base + n * bytesPerRow, bytesPerRow, rowsPerImage, img, mip, [x, y + n, z], w, h - n, 1);
+			}
+			return;
+		}
 		const app = this.dev.createBuffer({ size: Math.max(16, bytes), usage: BU.STORAGE | BU.COPY_SRC | BU.COPY_DST, label: "kwvk widen: bytes" });
 		const wide = this.dev.createBuffer({ size: pitch * h * d, usage: BU.STORAGE | BU.COPY_SRC | BU.COPY_DST, label: "kwvk widen: texels" });
 		this.scratch.push(app, wide);
@@ -1223,46 +1248,96 @@ class Exec {
 	toLayer(l: number): void {
 		const rp = this.rp!;
 		if (rp.layer === l && this.passKind === "render") return;
-		if (this.activeQuery !== undefined) throw new Error(`subpass ${rp.subpass}: an occlusion query in a layered render pass drawn to more than one layer: unsupported`);
+		// an active occlusion query goes on in the new pass
+		const q = this.partOf;
 		this.endPass();
 		rp.layer = l;
 		this.stateVer++;
-		this.beginSubpass(true);
+		this.beginSubpass(true, !!q);
+		if (q) this.queryPart(q);
+	}
+
+	/** the query the active occlusion query of a layered render pass is a part of */
+	partOf?: { p: any; q: number };
+	/** the scratch query set those parts are counted in, and how many it has taken */
+	partSet?: { set: any; used: number };
+	/** the subpass's parts, to add up at its end (sumParts) */
+	parts: { set: any; i: number; p: any; q: number }[] = [];
+
+	/**
+	 * The scratch query set of a WebGPU pass of a layered render pass that
+	 * begins at most n queries: a query may count over several passes (one
+	 * per layer drawn), where a WebGPU query holds the last pass's count only.
+	 */
+	querySet(n: number): any {
+		const max = 4096; // WebGPU's largest query set
+		if (n > max) throw new Error(`subpass ${this.rp!.subpass}: ${n} occlusion queries in a layered render pass (${max} supported)`);
+		if (!this.partSet || this.partSet.used + n > max) {
+			this.partSet = { set: this.dev.createQuerySet({ type: "occlusion", count: max, label: "kwvk layered queries" }), used: 0 };
+			this.scratch.push(this.partSet.set);
+		}
+		return this.partSet.set;
+	}
+
+	/** Begins the next part of a query in the current pass of a layered render pass. */
+	queryPart(of: { p: any; q: number }): void {
+		const s = this.partSet!;
+		this.parts.push({ set: s.set, i: s.used, ...of });
+		this.pass.beginOcclusionQuery(s.used++);
+		this.activeQuery = of.q;
+		this.partOf = of;
+	}
+
+	/** At the end of a layered subpass: each query's result, the sum of its parts. */
+	sumParts(): void {
+		const parts = this.parts.splice(0);
+		if (!parts.length) return;
+		const slots = new Map<any, Map<number, number>>(); // pool -> query -> slot of `sums`
+		let n = 0;
+		const slot = (p: any, q: number): number => {
+			let m = slots.get(p);
+			if (!m) slots.set(p, (m = new Map()));
+			if (!m.has(q)) m.set(q, n++);
+			return m.get(q)!;
+		};
+		const to = parts.map((x) => slot(x.p, x.q));
+		const sums = this.dev.createBuffer({ size: n * 8, usage: BU.STORAGE | BU.COPY_SRC, label: "kwvk query sums" });
+		this.scratch.push(sums);
+		const h = sumPipeline(this.c);
+		// a run of parts per query set, its indices consecutive
+		for (let a = 0, b = 0; a < parts.length; a = b) {
+			while (b < parts.length && parts[b]!.set === parts[a]!.set) b++;
+			const counts = this.dev.createBuffer({ size: (b - a) * 8, usage: BU.QUERY_RESOLVE | BU.STORAGE, label: "kwvk query parts" });
+			const map = this.dev.createBuffer({ size: (b - a) * 4, usage: BU.STORAGE, mappedAtCreation: true, label: "kwvk query part slots" });
+			new Uint32Array(map.getMappedRange()).set(to.slice(a, b));
+			map.unmap();
+			this.scratch.push(counts, map);
+			this.enc.resolveQuerySet(parts[a]!.set, parts[a]!.i, b - a, counts, 0);
+			const pass = this.enc.beginComputePass({ label: "kwvk query sums" });
+			pass.setPipeline(h.pipeline);
+			pass.setBindGroup(0, this.dev.createBindGroup({ layout: h.bgl, entries: [counts, map, sums].map((buffer, binding) => ({ binding, resource: { buffer } })) }));
+			pass.dispatchWorkgroups(1);
+			pass.end();
+		}
+		for (const [p, m] of slots) for (const [q, s] of m) this.enc.copyBufferToBuffer(sums, s * 8, p.results, q * 8, 8);
 	}
 
 	/**
-	 * A layered render pass's first subpass that uses an attachment clears
-	 * every layer: layers 1 and up by passes of their own, before the
-	 * subpass's pass on layer 0.
+	 * Layers 1 and up of a layered render pass, as a subpass begins, by a
+	 * pass of their own each before layer 0's, when it clears an attachment
+	 * (first used here). Nothing to resolve: WebGPU has no multisampled
+	 * array textures, so no layered pass is multisampled.
 	 */
-	clearOtherLayers(sp: any, partial: boolean): void {
+	otherLayers(sp: any): void {
 		const rp = this.rp!;
-		const pass = rp.pass;
-		const first = (a: number) => pass.first.get(a) === rp.subpass;
-		const atts = [...sp.colors, sp.depth].filter((a: number) => a !== UNUSED && first(a));
-		const clears = atts.filter((a: number) => pass.atts[a].loadOp === 1 || pass.atts[a].stencilLoadOp === 1);
-		if (!clears.length) return;
-		if (partial) throw new Error(`subpass ${rp.subpass}: a layered render pass that clears over a partial render area: unsupported`);
+		const { atts, first } = rp.pass;
+		if (![...sp.colors, sp.depth].some((a: number) => a !== UNUSED && first.get(a) === rp.subpass && (atts[a].loadOp === 1 || atts[a].stencilLoadOp === 1))) return;
 		for (let l = 1; l < rp.layers; l++) {
-			const colorAttachments: any[] = [];
-			let depthStencilAttachment: any;
-			for (const a of clears) {
-				const att = pass.atts[a];
-				const view = this.c.viewFor(this.c.get(rp.fb.views[a], "imageView"), "att", undefined, undefined, l);
-				if (a === sp.depth) {
-					const dc = depthClearOf(rp.clear[a]);
-					depthStencilAttachment = { view };
-					if (hasDepth(att.tex)) Object.assign(depthStencilAttachment, { depthLoadOp: att.loadOp === 1 ? "clear" : "load", depthStoreOp: "store", depthClearValue: dc.depth });
-					if (hasStencil(att.tex)) Object.assign(depthStencilAttachment, { stencilLoadOp: att.stencilLoadOp === 1 ? "clear" : "load", stencilStoreOp: "store", stencilClearValue: dc.stencil });
-				} else if (att.loadOp === 1) {
-					const ca: any = { view, loadOp: "clear", storeOp: "store", clearValue: clearColorOf(rp.clear[a], att.tex) };
-					const slice = this.attachmentSlice(rp.fb.views[a]);
-					if (slice !== undefined) ca.depthSlice = slice + l;
-					colorAttachments.push(ca);
-				}
-			}
-			this.enc.beginRenderPass({ colorAttachments, depthStencilAttachment, label: `kwvk layer ${l} clear` }).end();
+			rp.layer = l;
+			this.beginSubpass();
+			this.endPass();
 		}
+		rp.layer = 0;
 	}
 
 	renderableView(img: any, mip: number, layer: number): any {
@@ -1314,7 +1389,7 @@ class Exec {
 	 */
 	clearByCopy(img: any, ranges: any[], color: any): void {
 		const texel = encodeClear(img.format, clearColorOf(color, img.format));
-		if (!texel || texel.length !== img.info.bpb || img.info.bw > 1) throw new Error(`vkCmdClearColorImage: image of format ${img.format} cannot be cleared (block-compressed, or no texel encoding)`);
+		if (!texel || texel.length !== gpuBytes(img.info) || img.info.bw > 1) throw new Error(`vkCmdClearColorImage: image of format ${img.format} cannot be cleared (block-compressed, or no texel encoding)`);
 		if (img.samples > 1) throw new Error(`vkCmdClearColorImage: multisampled image of format ${img.format} that cannot be a render target`);
 		const subs: [number, number, number, number, number][] = []; // mip, first layer or slice, count, width, height
 		let rowBytes = 0;
@@ -1369,7 +1444,7 @@ class Exec {
 				throw new Error(`scaled blit of ${dst.format} is unsupported`);
 			}
 			const linear = k.filter === 1 && (formatCaps(src.info, this.dev.features ?? new Set()) & 2) !== 0;
-			const h = blitPipeline(this.c, dst.format, linear);
+			const h = blitPipeline(this.c, dst.format, linear, dst.info.widen && `${dst.info.widen}:${dst.info.bpb}`);
 			const smw = Math.max(1, src.width >> (ss.mipLevel || 0));
 			const smh = Math.max(1, src.height >> (ss.mipLevel || 0));
 			for (let l = 0; l < layers; l++) {
@@ -1444,7 +1519,8 @@ class Exec {
 		}
 	}
 
-	clearAttachments(k: any): void {
+	/** vkCmdClearAttachments, or a partial render area's clears; `counted`: scanSize made room for its parameters. */
+	clearAttachments(k: any, counted = true): void {
 		if (this.passKind !== "render") throw new Error("vkCmdClearAttachments outside a render pass");
 		const rp = this.rp!;
 		const sp = rp.pass.subpasses[rp.subpass];
@@ -1473,8 +1549,8 @@ class Exec {
 			}
 			const dc = depthClearOf(a.clearValue);
 			new Float32Array(data, 16, 1)[0] = dc.depth;
-			const off = this.up.alloc(new Uint8Array(data), ALIGN);
-			const bg = this.dev.createBindGroup({ layout: h.bgl, entries: [{ binding: 0, resource: { buffer: this.up.buf, offset: off, size: 32 } }] });
+			const pb = this.params(new Uint32Array(data), counted);
+			const bg = this.dev.createBindGroup({ layout: h.bgl, entries: [{ binding: 0, resource: { buffer: pb.buf, offset: pb.offset, size: 32 } }] });
 			this.pass.setPipeline(h.pipeline);
 			this.pass.setBindGroup(0, bg);
 			if (a.aspectMask & 4) this.pass.setStencilReference(dc.stencil);
@@ -1529,6 +1605,7 @@ class Exec {
 				break;
 			case "vkCmdEndRendering":
 				this.endPass();
+				this.sumParts();
 				this.rp = undefined;
 				break;
 			case "vkCmdSetCullMode":
@@ -1572,6 +1649,7 @@ class Exec {
 			case "vkCmdNextSubpass2":
 			case "vkCmdNextSubpass":
 				this.endPass();
+				this.sumParts();
 				this.rp!.subpass++;
 				this.rp!.layer = 0;
 				this.beginSubpass();
@@ -1579,6 +1657,7 @@ class Exec {
 			case "vkCmdEndRenderPass2":
 			case "vkCmdEndRenderPass":
 				this.endPass();
+				this.sumParts();
 				this.rp = undefined;
 				break;
 			case "vkCmdBindPipeline": {
@@ -1686,6 +1765,14 @@ class Exec {
 					this.touchAvail(p, q);
 					break;
 				}
+				if (this.passKind === "render" && this.rp!.layers > 1) {
+					if (this.activeQuery !== undefined) this.pass.endOcclusionQuery();
+					// its result is made at the subpass's end (sumParts), not in the pool's query set
+					this.touchAvail(p, q);
+					p.written[q] = 0;
+					this.queryPart({ p, q });
+					break;
+				}
 				if (this.passKind !== "render" || this.occlusionPool !== p) throw new Error("occlusion queries must begin inside a render pass (one pool per pass)");
 				if (this.activeQuery !== undefined) this.pass.endOcclusionQuery();
 				this.pass.beginOcclusionQuery(q);
@@ -1697,6 +1784,7 @@ class Exec {
 				if (this.activeQuery !== undefined && this.passKind === "render") {
 					this.pass.endOcclusionQuery();
 					this.activeQuery = undefined;
+					this.partOf = undefined;
 				}
 				break;
 			case "vkCmdWriteTimestamp":
@@ -2109,6 +2197,32 @@ fn srcByte(i: u32) -> u32 { let b = p.srcOff + i; return (src[b >> 2u] >> ((b & 
 	return h;
 }
 
+/** sumParts' addition: each count (64 bits) onto its slot's sum. */
+function sumPipeline(c: Conn): any {
+	let h = c.r.helpers.get("querysums");
+	if (h) return h;
+	const dev = c.dev;
+	const module = dev.createShaderModule({
+		code: `
+@group(0) @binding(0) var<storage, read> counts: array<vec2u>;
+@group(0) @binding(1) var<storage, read> slots: array<u32>;
+@group(0) @binding(2) var<storage, read_write> sums: array<vec2u>;
+@compute @workgroup_size(1) fn main() {
+	for (var i = 0u; i < arrayLength(&slots); i++) {
+		let a = sums[slots[i]];
+		let lo = a.x + counts[i].x;
+		sums[slots[i]] = vec2u(lo, a.y + counts[i].y + select(0u, 1u, lo < a.x));
+	}
+}`,
+		label: "kwvk query sums",
+	});
+	const bgl = dev.createBindGroupLayout({ entries: [0, 1, 2].map((binding) => ({ binding, visibility: 4, buffer: { type: binding < 2 ? "read-only-storage" : "storage" } })) });
+	const pipeline = dev.createComputePipeline({ layout: dev.createPipelineLayout({ bindGroupLayouts: [bgl] }), compute: { module, entryPoint: "main" } });
+	h = { pipeline, bgl };
+	c.r.helpers.set("querysums", h);
+	return h;
+}
+
 /** widenCopy's conversion: packed bytes (app) to the wider texels (wide), or back. */
 function widenPipeline(c: Conn, toImage: boolean, widen: string): any {
 	const key = `widen:${toImage}:${widen}`;
@@ -2169,11 +2283,13 @@ ${toImage ? `fn byte(b: u32) -> u32 { return (app[b >> 2u] >> ((b & 3u) * 8u)) &
 	return h;
 }
 
-function blitPipeline(c: Conn, format: string, linear: boolean): any {
-	const key = `blit:${format}:${linear}`;
+/** `widen`: of a widened destination (vk-formats.ts), its kind and texel size: the texels take the values the narrow format would hold. */
+function blitPipeline(c: Conn, format: string, linear: boolean, widen?: string): any {
+	const key = `blit:${format}:${linear}:${widen}`;
 	let h = c.r.helpers.get(key);
 	if (h) return h;
 	const dev = c.dev;
+	const store = !widen ? "c" : widen.startsWith("unorm16") ? "round(clamp(c, vec4f(0.0), vec4f(1.0)) * 65535.0) / 65535.0" : `vec4f(c.r, ${widen === "srgb8:1" ? "0.0" : "c.g"}, 0.0, 1.0)`;
 	const module = dev.createShaderModule({
 		code: `
 @group(0) @binding(0) var t: texture_2d<f32>;
@@ -2187,7 +2303,7 @@ struct VO { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 	o.uv = mix(u.xy, u.zw, c);
 	return o;
 }
-@fragment fn fs(v: VO) -> @location(0) vec4f { return textureSampleLevel(t, s, v.uv, 0.0); }
+@fragment fn fs(v: VO) -> @location(0) vec4f { let c = textureSampleLevel(t, s, v.uv, 0.0); return ${store}; }
 `,
 	});
 	const bgl = dev.createBindGroupLayout({

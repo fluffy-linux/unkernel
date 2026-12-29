@@ -76,7 +76,8 @@ translates compute shaders for (Amendments, "Subgroup size").
 (Amendments, "Y flip hint").
 caps bits: 1 sampled, 2 linear filter, 4 colour attachment, 8 blend, 16
 depth/stencil attachment, 32 storage image, 64 vertex attribute format,
-128 linear-tiling images (Amendments, "Linear-tiling images").
+128 linear-tiling images (Amendments, "Linear-tiling images"),
+256 images of one sample only (Amendments, "One sample only").
 Only formats the host can map are listed; the ICD derives
 VkFormatProperties, VkPhysicalDeviceLimits and features from this reply
 alone (it has no format table of its own). One queue family (graphics,
@@ -1144,3 +1145,9 @@ sides can (Amendments, "External present").
   host keeps their texels in a wider format; every message, vkCmdCopy* and
   readback carries the Vulkan format's own bytes. An ICD of any age works
   with them, as it takes the formats from the hello reply.
+- One sample only (2026-12-29, ICD, host): formats caps bit 256: the host
+  makes no multisampled image of the format although it is an attachment
+  one (the 16-bit UNORM formats, which WebGPU does not resolve). The ICD
+  reports VK_SAMPLE_COUNT_1_BIT for it and refuses vkCreateImage with more
+  (VK_ERROR_FORMAT_NOT_SUPPORTED). An older ICD ignores the bit; the
+  host then refuses the image, and its first use loses the device, named.

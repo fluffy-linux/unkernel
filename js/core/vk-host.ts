@@ -18,7 +18,7 @@
 // use fails with the reason. Pipelines are requests with a reply that waits
 // for WGSL compilation and pipeline validation (pipelineCheck).
 
-import { formatTable, formatCaps, attachInfo, CAP_FILTER, CAP_STORAGE, CAP_LINEAR, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
+import { formatTable, formatCaps, attachInfo, CAP_FILTER, CAP_STORAGE, CAP_LINEAR, CAP_ONE_SAMPLE, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
 import { runSubmit, resolveQueries } from "./vk-exec.ts";
 import { layerInputs, passThroughLayer, vertexLayer } from "./vk-layer.ts";
 
@@ -1195,7 +1195,7 @@ export class Conn implements VkConnection {
 		const layout = this.dev.createPipelineLayout({ bindGroupLayouts: groups });
 		const hasFloatTex = sets.some((s) => s.entries.some((e: any) => e.texture?.sampleType === "float"));
 		const hasStorageTex = sets.some((s) => s.entries.some((e: any) => e.storageTexture));
-		return { layout, sets, pushGroup, pushSize, hasFloatTex, hasStorageTex };
+		return { layout, sets, pushGroup, pushSize, hasFloatTex, hasStorageTex, wgsl: stages.map((s) => s.res.wgsl) };
 	}
 
 	placeholders = new Map<string, any>();
@@ -1241,6 +1241,22 @@ export class Conn implements VkConnection {
 		return bg;
 	}
 
+	/**
+	 * The GPUSampler of a sampler for a layout entry: for a "non-filtering"
+	 * one (refine: it samples an image WebGPU does not filter) a linear
+	 * sampler's twin with nearest filters.
+	 */
+	samplerFor(id: number, e: any): any {
+		const s = this.get(id, "sampler");
+		if (!s.filtering || e.sampler.type !== "non-filtering") return s.gpu;
+		if (!s.nearest) {
+			this.log("kwvk: a linear sampler reads an image of a format WebGPU does not filter: nearest, for every texture that shader samples with it");
+			const { maxAnisotropy, ...desc } = s.desc;
+			s.nearest = this.dev.createSampler({ ...desc, magFilter: "nearest", minFilter: "nearest", mipmapFilter: "nearest" });
+		}
+		return s.nearest;
+	}
+
 	/** The bind group of a descriptor set for a pipeline's set slot. */
 	bindGroup(set: any, slot: any, override?: Map<number, any>): any {
 		if (!slot.entries.length) return this.emptyBG;
@@ -1254,7 +1270,7 @@ export class Conn implements VkConnection {
 			const immutable = e.sampler ? set.layout.bindings.get(vkb)?.immutable?.[el] : undefined;
 			if (!d && immutable) {
 				// a sampler binding with immutable samplers needs no write
-				entries.push({ binding: e.binding, resource: this.get(immutable, "sampler").gpu });
+				entries.push({ binding: e.binding, resource: this.samplerFor(immutable, e) });
 				continue;
 			}
 			if (!d) {
@@ -1308,7 +1324,7 @@ export class Conn implements VkConnection {
 				else entries.push({ binding: e.binding, resource: { buffer: b.buf, offset: d.offset, size: Math.min(alignUp(size, step), b.buf.size - d.offset) } });
 			} else if (e.sampler) {
 				const sid = d.sampler || set.layout.bindings.get(vkb)?.immutable?.[el];
-				entries.push({ binding: e.binding, resource: this.get(sid, "sampler").gpu });
+				entries.push({ binding: e.binding, resource: this.samplerFor(sid, e) });
 			} else if (e.texture) {
 				// an input attachment the subpass also writes: the draw's copy (vk-exec.ts feedbackCopies)
 				const sub = override?.get(e.binding);
@@ -1333,7 +1349,10 @@ export class Conn implements VkConnection {
 	 * but WebGPU binds depth and other unfilterable formats only as
 	 * "unfilterable-float" with "non-filtering" samplers. Given the bound
 	 * descriptor sets, return a refined copy of a pipeline layout (cached
-	 * on it) when any bound view needs that, else undefined.
+	 * on it) when any bound view needs that, else undefined. The samplers
+	 * are those the stages' WGSL samples such a texture with
+	 * (samplerPairs), in any set; a linear one is bound as its nearest twin
+	 * (samplerFor), also for the filterable textures it samples there.
 	 */
 	refine(pl: any, sets: any[]): any {
 		if (!pl.hasFloatTex) return undefined;
@@ -1353,18 +1372,14 @@ export class Conn implements VkConnection {
 		let r = pl.refined?.get(key);
 		if (r) return r;
 		const marks = new Set(key.split(",").filter(Boolean));
+		pl.pairs ||= pl.wgsl.flatMap(samplerPairs);
+		const samplers = new Set(pl.pairs.filter(([t]: [string, string]) => marks.has(t)).map(([, s]: [string, string]) => s));
 		const sl = pl.sets.map((slot: any, s: number) => {
-			const hit = slot.entries.some((e: any) => marks.has(`${s}:${e.binding}`));
+			const hit = slot.entries.some((e: any) => marks.has(`${s}:${e.binding}`) || samplers.has(`${s}:${e.binding}`));
 			if (!hit) return slot;
 			const entries = slot.entries.map((e: any) => {
 				if (e.texture && marks.has(`${s}:${e.binding}`)) return { ...e, texture: { ...e.texture, sampleType: "unfilterable-float" } };
-				if (e.sampler?.type === "filtering") {
-					const paired = marks.has(`${s}:${e.binding - 1}`);
-					const [vkb, el] = slot.src?.get(e.binding) || [e.binding >> 1, 0];
-					const d = sets[s]?.desc.get(dkey(vkb, el));
-					const smp = d?.sampler && this.objs.get(d.sampler);
-					if (paired || (smp && !smp.filtering)) return { ...e, sampler: { type: "non-filtering" } };
-				}
+				if (e.sampler?.type === "filtering" && samplers.has(`${s}:${e.binding}`)) return { ...e, sampler: { type: "non-filtering" } };
 				return e;
 			});
 			const { key: k, layout } = this.bgl(entries);
@@ -1467,8 +1482,9 @@ export class Conn implements VkConnection {
 			let sm = this.get(st.module, "shader");
 			if (kind === "vertex") {
 				// a vertex stage that writes gl_Layer: an output at a location, as layerOut (vk-layer.ts)
-				sm.vertexLayer ??= vertexLayer(sm.code) || null;
-				const vl = sm.vertexLayer;
+				const vls: Map<string, any> = (sm.vertexLayers ||= new Map());
+				if (!vls.has(opts.entryPoint)) vls.set(opts.entryPoint, vertexLayer(sm.code, opts.entryPoint));
+				const vl = vls.get(opts.entryPoint);
 				if (vl) {
 					if (!gst && vl.layerLocation !== undefined) opts.layerOut = vl.layerLocation;
 					sm = vl.module ||= { ...sm, code: vl.code, cache: new Map() };
@@ -1664,6 +1680,68 @@ export function pruneDeadBindings(res: VkShaderResult): VkShaderResult {
 		return uses > 1;
 	});
 	return { ...res, wgsl: t, bindings };
+}
+
+/**
+ * The (texture, sampler) pairs a WGSL module samples with, each a
+ * "group:binding": what WebGPU holds a pipeline layout's sample and
+ * sampler types to. Through a function's parameters as Chrome counts them:
+ * every texture some call passes with every sampler some call passes.
+ */
+export function samplerPairs(wgsl: string): [string, string][] {
+	const globals = new Map<string, string>();
+	for (const m of wgsl.matchAll(/@group\((\d+)\)\s*@binding\((\d+)\)\s*var\s+(\w+)\s*:\s*(?:texture_|sampler\b)/g)) globals.set(m[3]!, `${m[1]}:${m[2]}`);
+	const fns = new Map<string, string[]>(); // function -> parameters
+	const calls: { from: string; to: string; args: string[] }[] = [];
+	for (const m of wgsl.matchAll(/\bfn\s+(\w+)\s*\(/g)) fns.set(m[1]!, callArgs(wgsl, m.index + m[0].length).map((p) => /(\w+)\s*:/.exec(p)?.[1] ?? ""));
+	let from = "";
+	for (const m of wgsl.matchAll(/\b(fn\s+)?(\w+)\s*\(/g)) {
+		if (m[1]) from = m[2]!;
+		else if (fns.has(m[2]!) || /^texture(Sample|Gather)/.test(m[2]!)) calls.push({ from, to: m[2]!, args: callArgs(wgsl, m.index + m[0].length) });
+	}
+	// the bindings a name stands for in a function: a global's, or what the calls pass for the parameter
+	const passed = new Map<string, Set<string>>();
+	const bindings = (fn: string, name: string): Iterable<string> => (fns.get(fn)?.includes(name) ? (passed.get(`${fn} ${name}`) ?? []) : globals.has(name) ? [globals.get(name)!] : []);
+	for (let grew = true; grew; ) {
+		grew = false;
+		for (const c of calls)
+			fns.get(c.to)?.forEach((param, i) => {
+				for (const b of bindings(c.from, c.args[i] ?? "")) {
+					const key = `${c.to} ${param}`;
+					if (!passed.has(key)) passed.set(key, new Set());
+					if (passed.get(key)!.has(b)) continue;
+					passed.get(key)!.add(b);
+					grew = true;
+				}
+			});
+	}
+	const pairs: [string, string][] = [];
+	for (const c of calls) {
+		if (fns.has(c.to)) continue;
+		// textureGather's component comes first
+		const at = /^\d/.test(c.args[0]!) ? 1 : 0;
+		for (const t of bindings(c.from, c.args[at]!)) for (const smp of bindings(c.from, c.args[at + 1] ?? "")) pairs.push([t, smp]);
+	}
+	return pairs;
+}
+
+/** The top-level comma-separated parts of a parenthesized list whose content starts at `at`, trimmed. */
+function callArgs(t: string, at: number): string[] {
+	const out: string[] = [];
+	const open: string[] = [];
+	let from = at;
+	for (let i = at; i < t.length; i++) {
+		const c = t[i]!;
+		// a "<" right between a name and what follows opens a template list; others compare or shift
+		if (c === "(" || c === "[" || (c === "<" && /\w<\w/.test(t.slice(i - 1, i + 2)))) open.push(c);
+		else if (c === ">" && open[open.length - 1] === "<") open.pop();
+		else if ((c === "," || c === ")") && !open.length) {
+			out.push(t.slice(from, i).trim());
+			from = i + 1;
+			if (c === ")") return out;
+		} else if (c === ")" || c === "]") open.pop();
+	}
+	return out;
 }
 
 /**
@@ -2023,6 +2101,8 @@ const handlers: Record<string, Handler> = {
 		const listed = vkFormat(msg.format);
 		if (!listed?.tex) throw new Error(`unsupported image format ${msg.format}`);
 		const info = attachInfo(listed, msg.usage || 0);
+		if ((msg.samples || 1) > 1 && formatCaps(listed, c.dev.features ?? new Set()) & CAP_ONE_SAMPLE) throw new VkResultError(`an image of VkFormat ${msg.format} with ${msg.samples} samples: WebGPU resolves no ${info.tex}`, VK_ERROR_FORMAT_NOT_SUPPORTED);
+		if ((msg.samples || 1) > 1 && msg.arrayLayers > 1) throw new VkResultError(`an image of ${msg.samples} samples and ${msg.arrayLayers} layers: WebGPU has no multisampled array textures`, VK_ERROR_FORMAT_NOT_SUPPORTED);
 		const linear = msg.tiling === 1 && msg.linearBuffer !== undefined;
 		if (msg.tiling === 1 && !linear) c.log("kwvk: vkCreateImage: linear tiling without linearBuffer (an older ICD) is treated as optimal");
 		let pitch = 0;
@@ -2073,13 +2153,12 @@ const handlers: Record<string, Handler> = {
 			// kept in a wider format (vk-formats.ts widen): its own format, or an sRGB one's channels without the decode
 			const { bpb, vk, widen } = image.info;
 			if (widen === "srgb8" && msg.format === (bpb === 1 ? 9 : 16)) tex = srgbTwin(image.format)!;
-			else if (msg.format !== vk) {
-				c.log(`kwvk: vkCreateImageView: view format ${msg.format} of an image kept as ${image.format} (VkFormat ${vk}) is unsupported, using the image's`);
-				tex = image.format;
-			}
+			else if (msg.format !== vk) throw new Error(`a view of VkFormat ${msg.format} of an image of VkFormat ${vk}, which is kept as ${image.format}: unsupported`);
 		} else if (info?.widen && image.info !== info.attach) {
-			c.log(`kwvk: vkCreateImageView: view format ${msg.format} of a ${image.format} image is unsupported, using the image's`);
-			tex = image.format;
+			// the image's texels are not in the wider format the view's reads need
+			throw new Error(`a view of VkFormat ${msg.format} of a ${image.format} image: unsupported (only of an image made with that format)`);
+		} else if (vkFormat(image.info.vk)?.attach === image.info && msg.format !== image.info.vk) {
+			throw new Error(`a view of VkFormat ${msg.format} of a ${image.format} image: unsupported`);
 		}
 		if (tex !== image.format && tex !== srgbTwin(image.format)) {
 			c.log(`kwvk: vkCreateImageView: view format ${tex} of a ${image.format} image is unsupported, using the image's`);
@@ -2126,7 +2205,7 @@ const handlers: Record<string, Handler> = {
 		if ([msg.addressModeU, msg.addressModeV, msg.addressModeW].includes(3)) c.log("kwvk: vkCreateSampler: CLAMP_TO_BORDER is approximated as clamp-to-edge (no border colour)");
 		if (msg.unnormalizedCoordinates) c.log("kwvk: vkCreateSampler: unnormalizedCoordinates is unsupported (coordinates are taken as normalized)");
 		const filtering = desc.magFilter === "linear" || desc.minFilter === "linear" || desc.mipmapFilter === "linear";
-		c.put(msg.id, { t: "sampler", gpu: c.dev.createSampler(desc), filtering });
+		c.put(msg.id, { t: "sampler", gpu: c.dev.createSampler(desc), filtering, desc });
 		return undefined;
 	},
 

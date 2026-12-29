@@ -14,6 +14,8 @@ export const CAP_STORAGE = 32;
 export const CAP_VERTEX = 64;
 /** a linear-tiling image of the format (vk/PROTOCOL.md, Amendments, "Linear-tiling images") */
 export const CAP_LINEAR = 128;
+/** images of one sample only (vk/PROTOCOL.md, Amendments, "One sample only") */
+export const CAP_ONE_SAMPLE = 256;
 
 export interface VkFormatInfo {
 	vk: number;
@@ -43,9 +45,15 @@ export interface VkFormatInfo {
 	/**
 	 * What a widened format's images made as an attachment or a storage
 	 * image are instead (attachInfo): WebGPU's own format, which clamps and
-	 * rounds what is written but samples without filtering
+	 * rounds what is written but samples without filtering and has no
+	 * multisample resolve
 	 */
 	attach?: VkFormatInfo;
+}
+
+/** Bytes of a texel (or block) of the format's GPU texture, as copies lay it out: bpb, but for a widened format. */
+export function gpuBytes(info: VkFormatInfo): number {
+	return info.widen === "srgb8" ? 4 : info.widen === "unorm16" ? info.bpb * 2 : info.bpb;
 }
 
 /** The entry an image of this format and VkImageUsageFlags is made with. */
@@ -122,7 +130,7 @@ def(83, "rg16float", "float16x2", 4, SFRB);
 def(91, "rgba32float", "unorm16x4", 8, SF, "float", "float32-filterable");
 for (const [vk, tex] of [[70, "r16unorm"], [77, "rg16unorm"], [91, "rgba16unorm"]] as const) {
 	const info = table.get(vk)!;
-	const attach: VkFormatInfo = { vk, bpb: info.bpb, bw: 1, bh: 1, kind: "float", caps: SR | CAP_BLEND | CAP_STORAGE, tex, feature: "texture-formats-tier1" };
+	const attach: VkFormatInfo = { vk, bpb: info.bpb, bw: 1, bh: 1, kind: "float", caps: SR | CAP_BLEND | CAP_STORAGE | CAP_ONE_SAMPLE, tex, feature: "texture-formats-tier1" };
 	info.widen = "unorm16";
 	info.attach = attach;
 	byTex.set(tex, attach);
@@ -330,7 +338,8 @@ export function encodeClear(tex: string, v: { r: number; g: number; b: number; a
 			switch (m[3]) {
 				case "unorm":
 					if (m[4] && i < 3) x = srgbEncode(x);
-					out.setUint8(at, Math.round(Math.min(1, Math.max(0, x)) * 255));
+					if (bits === 16) out.setUint16(at, Math.round(Math.min(1, Math.max(0, x)) * 65535), true);
+					else out.setUint8(at, Math.round(Math.min(1, Math.max(0, x)) * 255));
 					break;
 				case "snorm":
 					out.setInt8(at, Math.round(Math.min(1, Math.max(-1, x)) * 127));
