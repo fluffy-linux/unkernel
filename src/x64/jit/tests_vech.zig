@@ -57,6 +57,7 @@ const f32_edges = [_]u32{
     0x0080_0000, 0x0080_0001, 1,           0x007f_ffff, 0x8000_0001, 0xbf80_0000, 0x7f80_0000, 0xff80_0000,
     0x7fc0_0001, 0x7fa0_0001, 0xffc0_0000, 0x4780_0000, 0x477f_e000, 0x477f_f000, 0x3880_0000, 0x3380_0000,
     0x3300_0000, 0x3f00_0000, 0x4b00_0001, 0x5f00_0000, 0x7fff_ffff, 0x0000_0003, 0xffff_fffd, 0x3c00_3c00,
+    0x7e7f_ffff, 0x7e80_0000, 0x7e80_0001, 0xfe80_0001,
 };
 
 const f64_edges = [_]u64{
@@ -124,7 +125,7 @@ const Form = struct {
 };
 
 const imm_pclmul = [_]u8{ 0x00, 0x01, 0x10, 0x11 };
-const imm_str = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x08, 0x0c, 0x0d, 0x12, 0x18, 0x1a, 0x30, 0x3a, 0x40, 0x44, 0x4c, 0x70, 0x7c, 0x0f };
+const imm_str = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x08, 0x0c, 0x0d, 0x12, 0x18, 0x1a, 0x28, 0x30, 0x38, 0x3a, 0x40, 0x44, 0x48, 0x4c, 0x58, 0x68, 0x70, 0x78, 0x7c, 0x0f };
 const imm_sha = [_]u8{ 0, 1, 2, 3 };
 const imm_any = [_]u8{ 0x00, 0x1b, 0x4e, 0xb1, 0xe4, 0xff, 0x93, 0x72, 0x31, 0xf1 };
 const imm_mpsad = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 0x2d, 0x38 };
@@ -442,6 +443,232 @@ test "x64 jit vech: string and CRC loops stay compiled" {
         if (ms[0].cpu.priv.jit.handbacks > 4) {
             std.debug.print("{} hand-backs, {} entries\n", .{ ms[0].cpu.priv.jit.handbacks, ms[0].cpu.priv.jit.entries });
             return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "x64 jit vech: inlined phaddsub, phminpos, pcmpistri equal-each and packed approx" {
+    // 1. Packed RCPPS/RSQRTPS boundary around 0x7e80_0000 (subnormal flush threshold)
+    //    and mixed normal/edge lanes (both fast path and fallback path, reg and mem, 128 and 256).
+    const boundary_vecs = [_][4]u64{
+        .{ 0x7e7f_ffff_3f80_0000, 0xbf80_0000_4080_0000, 0x7e7f_ffff_3f00_0000, 0x42c8_0000_3f80_0000 }, // all normal fast path (rcp)
+        .{ 0x7e80_0000_3f80_0000, 0x7e80_0001_fe80_0001, 0x3f80_0000_3f80_0000, 0x3f80_0000_3f80_0000 }, // flush boundary -> fallback
+        .{ 0x3f80_0000_3f80_0000, 0x3f80_0000_3f80_0000, 0x8000_0000_3f80_0000, 0x0000_0001_7f80_0000 }, // upper 128-bit edge -> fallback
+        .{ 0x3f80_0000_4080_0000, 0x4180_0000_4280_0000, 0x0080_0000_7f7f_ffff, 0x3f00_0000_4000_0000 }, // all positive normal (rsqrt fast path)
+        .{ 0xbf80_0000_3f80_0000, 0x7fc0_0001_0000_0000, 0xff80_0000_007f_ffff, 0x3f80_0000_3f80_0000 }, // negative/NaN/0/denormal -> fallback
+    };
+    for ([_]u8{ 0x52, 0x53 }) |op| for ([_]bool{ false, true }) |vex| for ([_]u1{ 0, 1 }) |l| for ([_]bool{ false, true }) |is_mem| {
+        if (l == 1 and !vex) continue;
+        const f: Form = .{ .map = .of, .op = op, .pp = 0, .l256 = true, .unary = true };
+        var code: [16]u8 = undefined;
+        const n = encode(&code, f, vex, l, 0, is_mem, null);
+        code[n] = 0xcc;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, code[0 .. n + 1]);
+        for (boundary_vecs) |vec| {
+            var data: [64]u8 = @splat(0);
+            for (0..4) |i| std.mem.writeInt(u64, data[i * 8 ..][0..8], vec[i], .little);
+            const regs = [4][4]u64{
+                .{ 0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0000 },
+                .{ 0, 0, 0, 0 },
+                vec,
+                .{ 0, 0, 0, 0 },
+            };
+            for (&ms) |*m| setup(m, false, f, 0x20040, 0x1f80, 0x202, regs, &data, 0, 0);
+            const a = run(&ms[0], 100);
+            const b = runRef(&ms[1], 100);
+            try expectSame(&ms[0], &ms[1], a, b);
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+    };
+
+    // 2. PCMPISTRI byte equal-each across all 16 inline imm8 forms + self-aliasing.
+    const str_pairs = [_][2][2]u64{
+        .{ .{ 0x6867666564636261, 0x706f6e6d6c6b6a69 }, .{ 0x6867666564636261, 0x706f6e6d6c6b6a69 } }, // equal, no NUL
+        .{ .{ 0x6867666564636261, 0x706f6e6d6c6b6a69 }, .{ 0x6867666558636261, 0x706f6e6d6c6b6a69 } }, // diff at byte 3
+        .{ .{ 0x000064636261, 0 }, .{ 0x000064636261, 0 } }, // equal with NUL at 4
+        .{ .{ 0x000064636261, 0 }, .{ 0x006564636261, 0 } }, // prefix with different lengths
+        .{ .{ 0, 0 }, .{ 0, 0 } }, // both empty
+        .{ .{ 0, 0 }, .{ 0x61, 0 } }, // one empty
+        .{ .{ 0xff807f01_00000000, 0 }, .{ 0xff807f01_00000000, 0 } }, // NUL at byte 0, high bytes after
+    };
+    const eq_each_imms = [_]u8{
+        0x08, 0x0a, 0x18, 0x1a, 0x28, 0x2a, 0x38, 0x3a,
+        0x48, 0x4a, 0x58, 0x5a, 0x68, 0x6a, 0x78, 0x7a,
+    };
+    {
+        const f: Form = .{ .map = .of3a, .op = 0x63, .pp = 1, .unary = true, .kind = .str };
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (eq_each_imms) |imm| {
+            var code: [16]u8 = undefined;
+            const n = encode(&code, f, false, 0, 0, false, imm);
+            code[n] = 0xcc;
+            for (&ms) |*m| m.code(0x10000, code[0 .. n + 1]);
+            for (str_pairs) |pair| {
+                const regs = [4][4]u64{
+                    .{ pair[0][0], pair[0][1], 0, 0 },
+                    .{ 0, 0, 0, 0 },
+                    .{ pair[1][0], pair[1][1], 0, 0 },
+                    .{ 0, 0, 0, 0 },
+                };
+                const data: [64]u8 = @splat(0);
+                for (&ms) |*m| setup(m, false, f, 0x20040, 0x1f80, 0x202 | 0x8d5, regs, &data, 0, 0);
+                const a = run(&ms[0], 100);
+                const b = runRef(&ms[1], 100);
+                try expectSame(&ms[0], &ms[1], a, b);
+            }
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+    }
+
+    // 3. Hot loop combining all 4 inlined families stays compiled with zero hand-backs.
+    const loop = [_]u8{
+        0xc4, 0xe2, 0x75, 0x03, 0xc2, // vphaddsw ymm0, ymm1, ymm2
+        0xc4, 0xe2, 0x75, 0x06, 0xdb, // vphsubd ymm3, ymm1, ymm3 (dst==rm)
+        0x66, 0x0f, 0x38, 0x41, 0xe1, // phminposuw xmm4, xmm1
+        0x66, 0x0f, 0x3a, 0x63, 0xc9, 0x18, // pcmpistri xmm1, xmm1, 0x18
+        0xc5, 0xfc, 0x53, 0xea, // vrcpps ymm5, ymm2
+        0xc5, 0xfc, 0x52, 0xf2, // vrsqrtps ymm6, ymm2
+        0xff, 0xcf, // dec edi
+        0x75, 0xdf, // jnz -33
+        0xcc,
+    };
+    {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &loop);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 500;
+            m.regs.ymm[1] = .{ 0x7fff_7fff_8000_8000, 0x0002_0001_0001_0005, 0x7fff_0001_8000_0001, 0x0003_0004_0005_0006 };
+            m.regs.ymm[2] = .{ 0x3f80_0000_4000_0000, 0x4080_0000_4100_0000, 0x3f00_0000_4040_0000, 0x4120_0000_4180_0000 };
+            m.regs.ymm[3] = m.regs.ymm[2];
+        }
+        const a = run(&ms[0], 50000);
+        const b = runRef(&ms[1], 50000);
+        try expectSame(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        if (jc.enabled) {
+            try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+            try t.expect(ms[0].cpu.priv.jit.handbacks <= 1);
+        }
+    }
+}
+
+test "x64 jit vech: inline 8-bit PCMPxSTRx (all modes), AESKEYGENASSIST and scalar approx" {
+    // 1. Scalar RCPSS/RSQRTSS across normal, subnormal-flush boundary and edge values.
+    const scalar_edges = [_]u32{
+        0x3f80_0000, 0x4080_0000, 0xbf80_0000, 0x0080_0000, 0x7e7f_ffff, 0x7e80_0000,
+        0x7e80_0001, 0xfe80_0001, 0x7f7f_ffff, 0x0000_0000, 0x8000_0000, 0x0000_0001,
+        0x7f80_0000, 0xff80_0000, 0x7fc0_0001,
+    };
+    for ([_]u8{ 0x52, 0x53 }) |op| for ([_]bool{ false, true }) |vex| for ([_]bool{ false, true }) |is_mem| {
+        const f: Form = .{ .map = .of, .op = op, .pp = 2 };
+        var code: [16]u8 = undefined;
+        const n = encode(&code, f, vex, 0, 0, is_mem, null);
+        code[n] = 0xcc;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, code[0 .. n + 1]);
+        for (scalar_edges) |bits| {
+            var data: [64]u8 = @splat(0);
+            std.mem.writeInt(u32, data[0..4], bits, .little);
+            const regs = [4][4]u64{
+                .{ 0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0000 },
+                .{ 0xaaaa_bbbb_cccc_dddd, 0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210, 0x0102_0304_0506_0708 },
+                .{ @as(u64, bits) | (0x3f80_0000 << 32), 0, 0, 0 },
+                .{ 0, 0, 0, 0 },
+            };
+            for (&ms) |*m| setup(m, false, f, 0x20040, 0x1f80, 0x202, regs, &data, 0, 0);
+            const a = run(&ms[0], 100);
+            const b = runRef(&ms[1], 100);
+            try expectSame(&ms[0], &ms[1], a, b);
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+    };
+
+    // 2. All four 8-bit PCMPxSTRx forms across all four aggregation modes,
+    //    polarities, signed/unsigned, byte/bit mask, and INT64_MIN/INT32_MIN lengths.
+    const all_imms = [_]u8{
+        0x00, 0x02, 0x04, 0x06, 0x08, 0x0c, 0x10, 0x14, 0x1c, 0x30, 0x34, 0x38, 0x3c,
+        0x40, 0x44, 0x4c, 0x54, 0x74, 0x7c,
+    };
+    const explicit_lens = [_][2]u64{
+        .{ 0, 0 },
+        .{ 4, 16 },
+        .{ 0x8000_0000_0000_0000, 0xffff_ffff_ffff_fffc }, // INT64_MIN & -4
+        .{ 0x8000_0000, 0xffff_fff8 }, // INT32_MIN & -8
+    };
+    for ([_]u8{ 0x60, 0x61, 0x62, 0x63 }) |op| for ([_]u1{ 0, 1 }) |w| {
+        const f: Form = .{ .map = .of3a, .op = op, .pp = 1, .unary = true, .any_w = true, .kind = .str };
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (all_imms) |imm| {
+            var code: [16]u8 = undefined;
+            const n = encode(&code, f, false, 0, w, false, imm);
+            code[n] = 0xcc;
+            for (&ms) |*m| m.code(0x10000, code[0 .. n + 1]);
+            for (explicit_lens) |lens| {
+                const regs = [4][4]u64{
+                    .{ 0x0000_7a61_5a41_3930, 0x0000_0000_0000_0000, 0x1111, 0x2222 }, // "09AZaz"
+                    .{ 0, 0, 0, 0 },
+                    .{ 0x217a_4135_80ff_7f62, 0x0063_6261_3930_417a, 0, 0 },
+                    .{ 0, 0, 0, 0 },
+                };
+                const data: [64]u8 = @splat(0);
+                for (&ms) |*m| setup(m, false, f, 0x20040, 0x1f80, 0x202 | 0x8d5, regs, &data, lens[0], lens[1]);
+                const a = run(&ms[0], 100);
+                const b = runRef(&ms[1], 100);
+                try expectSame(&ms[0], &ms[1], a, b);
+            }
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+    };
+
+    // 3. Hot loop combining all newly inlined forms stays compiled with zero hand-backs.
+    const hot = comptime blk: {
+        var c = [_]u8{
+            0x66, 0x0f, 0x3a, 0x63, 0x0b, 0x04, // pcmpistri xmm1, [rbx], 0x04 (ranges)
+            0x66, 0x0f, 0x3a, 0x63, 0x13, 0x00, // pcmpistri xmm2, [rbx], 0x00 (equal-any)
+            0x66, 0x0f, 0x3a, 0x62, 0x0b, 0x44, // pcmpistrm xmm1, [rbx], 0x44 (ranges byte-mask -> xmm0)
+            0x66, 0x0f, 0x3a, 0x61, 0x1b, 0x0c, // pcmpestri xmm3, [rbx], 0x0c (equal-ordered)
+            0x66, 0x0f, 0x3a, 0xdf, 0xe4, 0x1b, // aeskeygenassist xmm4, xmm4, 0x1b
+            0xf3, 0x0f, 0x53, 0xed, // rcpss xmm5, xmm5
+            0xf3, 0x0f, 0x52, 0xf6, // rsqrtss xmm6, xmm6
+            0xff, 0xcd, 0x75, 0x00, // dec ebp; jnz loop
+            0xcc,
+        };
+        c[c.len - 2] = @bitCast(@as(i8, -@as(i8, c.len - 1)));
+        break :blk c;
+    };
+    {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &hot);
+            const page = m.mapPage(0x20000, PTE_R | PTE_W);
+            @memcpy(page[0..16], "hello, \"json\":42");
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RAX] = 4;
+            m.regs.gpr[state.RDX] = 16;
+            m.regs.gpr[state.RBX] = 0x20000;
+            m.regs.gpr[state.RBP] = 500;
+            m.regs.ymm[1] = .{ 0x0000_0000_5c5c_2222, 0, 0, 0 }; // ranges: '"'..'"', '\'..'\'
+            m.regs.ymm[2] = .{ 0x0000_0000_3a2c_2220, 0, 0, 0 }; // equal-any: ' ', '"', ',', ':'
+            m.regs.ymm[3] = .{ 0x0000_0000_6e6f_736a, 0, 0, 0 }; // equal-ordered: "json"
+            m.regs.ymm[4] = .{ 0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210, 0, 0 };
+            m.regs.ymm[5] = .{ 0x3f80_0000_4020_0000, 0, 0, 0 };
+            m.regs.ymm[6] = .{ 0x4080_0000_4080_0000, 0, 0, 0 };
+        }
+        const a = run(&ms[0], 100000);
+        const b = runRef(&ms[1], 100000);
+        try expectSame(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        if (jc.enabled) {
+            try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+            try t.expect(ms[0].cpu.priv.jit.handbacks <= 2);
         }
     }
 }
