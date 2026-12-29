@@ -371,14 +371,6 @@ export class IdbStore implements OverlayStore {
 // ---------------------------------------------------------------------------
 // HTTP disks.
 
-/**
- * What stays in memory of an image (HttpBaseOptions.keep). The guest caches
- * what it reads itself, and reads it here again only once it has dropped
- * that. What does not stay then comes from the browser's HTTP cache in
- * Chrome, and over the network in Firefox, which caches no ranges.
- */
-export const HTTP_KEEP: number = 32 * 1024 * 1024;
-
 export interface HttpDiskOptions {
 	/** Name of the saved overlay (default: the URL). */
 	name?: string;
@@ -387,8 +379,6 @@ export interface HttpDiskOptions {
 	chunkSize?: number;
 	/** Take turns on the HTTP cache (HttpBaseOptions.cacheTurns), default true. */
 	cacheTurns?: boolean;
-	/** HttpBaseOptions.keep, default 32 MiB. */
-	keep?: number;
 	log?: (msg: string) => void;
 	/** A save failed (e.g. QuotaExceededError). */
 	onError?: (err: unknown) => void;
@@ -400,8 +390,8 @@ export interface HttpDiskOptions {
  * A saved overlay that belongs to another version of the image (size, ETag)
  * is dropped, loudly (it would corrupt the file system).
  */
-export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, keep = HTTP_KEEP, cacheTurns = true, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
-	const base = await HttpBase.open(url, { chunkSize, keep, cacheTurns });
+export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, cacheTurns = true, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
+	const base = await HttpBase.open(url, { chunkSize, cacheTurns });
 	const store = persist && typeof indexedDB !== "undefined" ? new IdbStore(name, { log }) : null;
 	return new CowDisk(base, { store, log, onError }).open({ onMismatch: "clear" });
 }
@@ -429,11 +419,11 @@ export async function resetHttpDisk(name: string): Promise<void> {
  * createKernel({ distro: url }) opens it the same way. The disk's `stats`
  * say what was fetched. `sha256` (the image's, hex) is the stamp a snapshot
  * records instead of the URL, size and ETag (distro.ts). `cacheTurns`
- * (HttpBaseOptions.cacheTurns) defaults to true, `keep` to 32 MiB.
+ * (HttpBaseOptions.cacheTurns) defaults to true.
  */
-export async function openDistroDisk(url: string, { chunkSize, keep = HTTP_KEEP, prefetch, ignoreValidator, cacheTurns = true, log, sha256 }: { chunkSize?: number; keep?: number; prefetch?: number | false; ignoreValidator?: boolean; cacheTurns?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
+export async function openDistroDisk(url: string, { chunkSize, prefetch, ignoreValidator, cacheTurns = true, log, sha256 }: { chunkSize?: number; prefetch?: number | false; ignoreValidator?: boolean; cacheTurns?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
 	const abs = typeof location === "object" && location?.href ? new URL(url, location.href).href : url;
-	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, keep, prefetch, ignoreValidator, cacheTurns, log, strict: true })), { name: abs, log, sha256 });
+	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, ignoreValidator, cacheTurns, log, strict: true })), { name: abs, log, sha256 });
 }
 
 

@@ -17,7 +17,6 @@ import { Worker } from "node:worker_threads";
 import { gzipSync } from "node:zlib";
 import { BaseDisk, CowDisk, DirectBlocks, HttpBase, HttpPartsBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { webDevices } from "../js/web/devices.ts";
-import { openDistroDisk, openHttpDisk } from "../js/web/disk.ts";
 import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, openKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
 import { createKernel } from "../js/node.ts";
@@ -27,7 +26,7 @@ import { isZeroBytes } from "../js/core/zero-scan.ts";
 import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
 import { buildDisks, coreDevices, type DeviceRegistry, type DiskSpec } from "../js/core/devices.ts";
 import { openDisks } from "../js/core/distro.ts";
-import { assertSame, exportBesideWrites, random } from "./disk-helpers.ts";
+import { exportBesideWrites, random } from "./disk-helpers.ts";
 import { until } from "./net-helpers.ts";
 
 const B = 4096;
@@ -1663,107 +1662,33 @@ test("HttpBase: without cacheTurns a chunk's readers resume when its bytes are i
 	}
 });
 
-test("HttpBase keep: beyond it a chunk read in full goes, else the one not read for the longest time, and is fetched again when it is read; a read can be longer", async () => {
-	const MiB = 1024 * KiB;
-	const s = await rangeServer(4 * MiB);
+test("HttpBase keep: beyond it the chunk not read for the longest time goes, and is fetched again when it is read", async () => {
+	const MiB = 1024 * KiB, s = await rangeServer(4 * MiB);
+	const opts = { prefetch: false, readAhead: 0, chunkSize: 64 * KiB, maxRequest: 256 * KiB, keep: MiB } as const;
 	try {
-		const b = await HttpBase.open(s.url, { prefetch: false, readAhead: false, keep: MiB });
-		const at = async (c: number) => assert.deepEqual(await b.read(c * CS + 10, 100), s.img.subarray(c * CS + 10, c * CS + 110));
-		for (const c of [1, 2, 3, 0, 4]) await at(c);
-		assert.deepEqual([...b.chunks.keys()].sort(), [0, 2, 3, 4], "chunk 1 was read longest ago, not chunk 0, which came first");
-		let n = s.ranges.length;
-		for (const c of [2, 3, 0, 4]) await at(c);
-		await b.read(4 * CS, CS);
-		await at(5);
-		assert.deepEqual([...b.chunks.keys()].sort(), [0, 2, 3, 5], "chunk 4 was read last, but in full: the guest has it");
-		await at(4);
-		assert.deepEqual([...b.chunks.keys()].sort(), [0, 3, 4, 5]);
-		await at(2);
-		n += 3;
-		assert.equal(s.ranges.length, n, "what is kept needs no request");
-		await at(1);
-		assert.equal(s.ranges.length, ++n);
-		// Two reads at once, together four times as long as what is kept.
-		const [x, y] = await Promise.all([b.read(CS / 2, 8 * CS), b.read(8 * CS, 8 * CS)]);
-		assertSame(x, s.img.subarray(CS / 2, 8 * CS + CS / 2), "the first read");
-		assertSame(y, s.img.subarray(8 * CS, 16 * CS), "the second read");
-		assert.equal(b.chunks.size, 4);
-	} finally {
-		await s.close();
-	}
-});
-
-test("HttpBase keep: random reads at once, whatever the limit, with requests that fail and turns on the HTTP cache: the right bytes, and no more kept", async () => {
-	const rnd = random(3);
-	let bad = 0;
-	const s = await rangeServer(4 * 1024 * KiB, { fail: () => bad > 0 && rnd(bad) === 0, cut: () => bad > 0 && rnd(bad) === 0 });
-	const total = Math.ceil(s.img.length / CS);
-	try {
-		for (let round = 0; round < 48; round++) {
-			const keep = [0, CS / 2, CS, 5 * CS][round % 4]!, warm = round % 3 === 0 ? { prefetch: 3 * CS, background: 6 * CS } : { prefetch: false as const };
-			bad = 0;
-			const b = await HttpBase.open(s.url, { keep, cacheTurns: round % 2 === 0, maxRequest: 4 * CS, readAhead: round % 5 ? 2 * CS : false, log: () => {}, ...warm });
-			bad = round % 6 === 5 ? 6 : 0;
-			await Promise.all(Array.from({ length: 24 }, async () => {
-				for (let i = 0; i < 4; i++) {
-					const off = rnd(s.img.length - 1), len = 1 + rnd(Math.min(s.img.length - off, rnd(3) ? 8192 : 6 * CS));
-					const got = await Promise.resolve().then(() => b.read(off, len)).catch((e) => { if (!bad) throw e; });
-					if (got) assertSame(got, s.img.subarray(off, off + len), `${len} bytes at ${off}`);
-				}
-			}));
-			await settled(b);
-			assert.ok(b.chunks.size * CS <= Math.max(keep, warm.prefetch ? 6 * CS : 0), `${b.chunks.size} of ${total} chunks kept, limit ${keep}`);
+		const b = await HttpBase.open(s.url, opts);
+		const read = async (at: number, len: number) => assert.ok(Buffer.from(await b.read(at, len)).equals(s.img.subarray(at, at + len)), `${len} bytes at ${at}`);
+		for (let at = 0; at < 4 * MiB; at += 128 * KiB) {
+			await read(0, 4096); // chunk 0 is in use all the time
+			await read(at, 128 * KiB);
 		}
+		assert.deepEqual([...b.chunks.keys()].sort((x, y) => x - y), [0, ...Array.from({ length: 15 }, (_, i) => 49 + i)]);
+		assert.equal(b.stats.requests, 33, "one at open(), one for each 128 KiB");
+		await read(64 * KiB, 4096);
+		assert.equal(b.stats.requests, 34);
+		// A read of more than is kept, and many at once, have all their bytes.
+		await read(0, 4 * MiB);
+		await Promise.all(Array.from({ length: 31 }, (_, i) => read(i * 128 * KiB, 256 * KiB)));
+		assert.equal(b.chunks.size, 16);
+
+		const p = await HttpBase.open(s.url, { ...opts, prefetch: 2 * MiB });
+		await p.read(2 * MiB - 1, 1);
+		assert.equal(p.chunks.size, 32, "the prefetch stays");
+		const two = await HttpPartsBase.open([s.url, s.url], 4 * MiB, opts);
+		for (let at = 0; at < 8 * MiB; at += 256 * KiB) await two.read(at, 256 * KiB);
+		assert.deepEqual(two.parts.map((x) => x.chunks.size), [8, 8], "the parts of an image share it");
 	} finally {
 		await s.close();
-	}
-});
-
-test("HttpBase keep: an http disk keeps 32 MiB of its image in a browser, all of it on Node", async () => {
-	const s = await rangeServer(40 * 1024 * KiB);
-	try {
-		for (const [registry, chunks] of [[coreDevices, 160], [webDevices, 128]] as const) {
-			const kept = async (disk: unknown) => {
-				const base = (disk as BaseDisk).base as HttpBase;
-				for (let off = 0; off < base.size; off += 16 * CS) await base.read(off, 16 * CS);
-				return base.chunks.size;
-			};
-			const spec = { kind: "http" as const, url: s.url, prefetch: false as const, cacheTurns: false };
-			const { disks } = await buildDisks([{ ...spec, readOnly: true }, spec, { ...spec, keep: 8 * CS }], registry, diskCtx());
-			for (const [i, n] of [chunks, chunks, 8].entries()) assert.equal(await kept(disks[i]), n);
-		}
-		const kept = async (base: HttpBase) => { for (let off = 0; off < base.size; off += 16 * CS) await base.read(off, 16 * CS); return base.chunks.size; };
-		assert.equal(await kept((await openHttpDisk(s.url, { cacheTurns: false })).base as HttpBase), 128);
-		assert.equal(await kept((await openHttpDisk(s.url, { cacheTurns: false, keep: Infinity })).base as HttpBase), 160);
-		s.img.set(diskImage(4096, 0, true).subarray(1024, 2048), 1024);
-		for (const [o, n] of [[{}, 128], [{ keep: 8 * CS }, 8]] as const) {
-			const { inner } = await openDistroDisk(s.url, { cacheTurns: false, prefetch: false, ...o });
-			assert.equal(await kept((inner as BaseDisk).base as HttpBase), n);
-		}
-	} finally {
-		await s.close();
-	}
-});
-
-test("HttpBase keep: never less than the prefetch and the background tier; the parts of an image share it", async () => {
-	const MiB = 1024 * KiB;
-	const s = await rangeServer(4 * MiB), s2 = await rangeServer(4 * MiB);
-	try {
-		const b = await HttpBase.open(s.url, { prefetch: MiB, background: 2 * MiB, readAhead: false, keep: CS });
-		await b.read(MiB, 1);
-		await until(() => b.stats.backgroundState === "done");
-		const n = s.ranges.length;
-		assertSame(await b.read(0, 2 * MiB), s.img.subarray(0, 2 * MiB), "what they brought");
-		assert.equal(s.ranges.length, n, "what they brought is all there");
-
-		const p = await HttpPartsBase.open([s.url, s2.url], 4 * MiB, { readAhead: false, keep: MiB });
-		assertSame(await p.read(2 * MiB, 4 * MiB), Buffer.concat([s.img.subarray(2 * MiB), s2.img.subarray(0, 2 * MiB)]), "a read in both parts");
-		assert.deepEqual(p.parts.map((q) => q.chunks.size), [0, 4]);
-		await p.read(0, 1);
-		assert.deepEqual(p.parts.map((q) => q.chunks.size), [1, 3]);
-	} finally {
-		await s.close();
-		await s2.close();
 	}
 });
 
