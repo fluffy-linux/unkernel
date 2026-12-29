@@ -536,6 +536,11 @@ fn fastMove(e: *Emit, f: Form) void {
 
 /// Set exact SUB8 architectural RFLAGS from `l_last_a` and `l_last_b` (both u8).
 fn commitScanFlags(e: *Emit) void {
+    // Every flag, whatever of them is live after the op: this runs in a
+    // conditional arm, whose others leave exact flags in l_rflags.
+    const cf_only = e.x.alu.cf_only;
+    e.x.alu.cf_only = false;
+    defer e.x.alu.cf_only = cf_only;
     jit.alu.emitAluValue(e, 7, 8, l_last_a, null, l_last_b);
     jit.alu.exactNow(e);
 }

@@ -558,3 +558,40 @@ test "x64 jit string: REP SCASB and CMPSB match the reference across pages, tail
         }
     };
 }
+
+test "x64 jit string: REP CMPSB and SCASB set CF for a following SBB" {
+    // loop: lea rsi, [rbx]; lea rdi, [rbx + 0x1000]; mov ecx, 32; <scan>;
+    //       sbb edx, edx; or edx, 1; add r8d, edx; dec ebp; jnz loop; int3
+    // SBB only needs CF and OR then writes every flag, so the scan's flags are
+    // live in CF alone.
+    for ([_]u8{ 0xa6, 0xae }) |op| for ([_]u8{ 0x10, 0x80 }) |last| {
+        var code = [_]u8{
+            0x48, 0x8d, 0x33, // lea rsi, [rbx]
+            0x48, 0x8d, 0xbb, 0, 0x10, 0, 0, // lea rdi, [rbx + 0x1000]
+            0xb9, 32, 0, 0, 0, // mov ecx, 32
+            0xf3, 0, // repe cmpsb / scasb
+            0x19, 0xd2, // sbb edx, edx
+            0x83, 0xca, 0x01, // or edx, 1
+            0x41, 0x01, 0xd0, // add r8d, edx
+            0xff, 0xcd, // dec ebp
+            0x75, 0xe3, // jnz loop
+            0xcc,
+        };
+        code[16] = op;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            @memset(m.mapPage(0x20000, PTE_R | PTE_W), 0x42);
+            const b = m.mapPage(0x21000, PTE_R | PTE_W);
+            @memset(b, 0x42);
+            b[20] = last;
+            m.code(0x10000, &code);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[RAX] = 0x42;
+            m.regs.gpr[RBX] = 0x20000;
+            m.regs.gpr[RBP] = 200;
+        }
+        errdefer std.debug.print("op={x} last={x}\n", .{ op, last });
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), try runPair(&ms, 1 << 24));
+    };
+}
