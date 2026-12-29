@@ -8,7 +8,7 @@
 // libraries it needs from multiarch (glibc, libgcc, libstdc++, the Vulkan
 // loader, libudev: its static SDL 2 crashes in LINUX_JoystickQuit without
 // libudev.so.1, Wayland and xkbcommon) and runs it as the session's user on
-// the kernel's x86 front end (a kernel from branch x86-exp, with the Debian
+// the kernel's x86 front end (with the Debian
 // image's x86-64 ICD) or else on box64 (KW_X86, ue.sh). It ships both
 // SF_VULKAN_ES31 and SF_VULKAN_SM5 shaders: play.sh starts the mobile
 // renderer (-featureleveles31), which ran its menu without renderer errors
@@ -67,8 +67,8 @@ export default {
 			"demo for x86-64 Linux, on guest Vulkan: kwvk on this browser's WebGPU. Experimental.\n" +
 			"The first start downloads it from itch.io (225 MiB, 362 MiB unpacked here) and the\n" +
 			"amd64 libraries it needs; the window then takes minutes to appear.\n" +
-			"x86-64 code runs on the kernel's x86 front end where the kernel has one (built from\n" +
-			"branch x86-exp), else on box64. It wants about 3 GiB of memory (Settings).\n" +
+			"x86-64 code runs on the kernel's x86 front end where the kernel has one,\n" +
+			"else on box64. It wants about 3 GiB of memory (Settings).\n" +
 			"  ./play.sh                    the mobile renderer, 640x360\n" +
 			"  RES=1280x720 ./play.sh       another window size\n" +
 			"  RENDERER=sm5 ./play.sh       the desktop renderer (crashes on kwvk today)\n" +

@@ -20,7 +20,7 @@
 //   An aarch64 game runs as it is, on the base's ICD. An x86-64 one
 //   (.agents/x64.md) needs amd64 libraries from multiarch (`dpkg
 //   --add-architecture amd64`, as kw-binfmt does) and runs one of two ways
-//   (KW_X86): on the kernel's x86 front end (a kernel from branch x86-exp),
+//   (KW_X86): on the kernel's x86 front end,
 //   with binfmt_misc's box64 entry off while it runs, the amd64 Vulkan
 //   loader and the x86-64 ICD the Debian image carries in /usr/lib/kw/x86_64
 //   (named with VK_DRIVER_FILES); or on box64, which wraps libvulkan, so the
@@ -117,7 +117,7 @@ export const UE_SH = String.raw`#!/bin/sh
 #                     (Xwayland and xwayland-satellite through ./xwl.sh,
 #                     frames read back); x11 needs no Wayland driver in SDL
 #   KW_X86=auto|native|box64   for an x86-64 PROGRAM: native runs it on the
-#                     kernel's x86 front end (a kernel from branch x86-exp)
+#                     kernel's x86 front end
 #                     with amd64 libraries and the Debian image's x86-64 ICD
 #                     (/usr/lib/kw/x86_64); box64 as arm64 code with the
 #                     arm64 Vulkan loader and ICD; auto (the default) native
@@ -205,7 +205,7 @@ if [ $arch = amd64 ]; then
 				mode=box64
 			fi
 		elif [ $mode = native ]; then
-			die "This kernel has no x86 front end (a kernel built from branch x86-exp has it). KW_X86=box64 runs the game on box64."
+			die "This kernel has no x86 front end. KW_X86=box64 runs the game on box64."
 		else
 			mode=box64
 		fi

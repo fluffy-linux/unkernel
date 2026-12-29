@@ -326,13 +326,13 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   vk/naga/test/run.ts) drops the SwiftShader flags for `--use-angle=vulkan`;
   SwiftShader stays the default, so results match on hosts without a GPU.
   It needs a GPU with a Vulkan driver in the container (`/dev/dri`). The
-  scripts print the adapter. Measured 2026-12-15, Chrome 160 on an AMD
+  scripts print the adapter. Measured 2026-12-29, Chromium 1260 on an AMD
   RX 9070 XT (RADV, adapter "amd" "rdna-4"): `texture-formats-tier2`,
   `shader-f16`, `subgroups`, 1024 invocations per workgroup, 48 sampled
   textures and 16 storage buffers per stage, no ASTC; transferToImageBitmap
-  keeps the device. host/check.mjs passes 202 of 202 there (205 of 205 on
+  keeps the device. host/check.mjs passes 211 of 211 there (214 of 214 on
   SwiftShader: the 256-invocation refusals and the ASTC copies do not
-  apply), vk/naga/test/run.ts 399 of 399 there, 393 of 393 on SwiftShader.
+  apply), vk/naga/test/run.ts 463 of 463 there, 455 of 455 on SwiftShader.
 
 ## What runs (2026-11-24, SwiftShader WebGPU)
 

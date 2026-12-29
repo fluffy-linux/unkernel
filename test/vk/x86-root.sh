@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # An ext4 disk with a minimal amd64 Debian (trixie) root for x86-64 Vulkan
-# programs on the x86 front end (branch x86-exp; .agents/x64.md): glibc,
+# programs on the x86 front end (.agents/x64.md): glibc,
 # libstdc++, the Vulkan loader, vulkan-tools, libudev (SDL 2's joystick
 # code crashes at SDL_Init without it), the ICD built for x86-64 glibc
 # (/usr/lib/kw/libvulkan_kw.so and its manifest), a user "user" (uid 1000)

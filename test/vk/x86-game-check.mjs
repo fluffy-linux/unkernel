@@ -3,7 +3,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // An x86-64 Linux Vulkan program (e.g. an Unreal Engine game) on guest
 // Vulkan in headless Chrome with WebGPU: a kernel bundle with the x86
-// front end (branch x86-exp; .agents/x64.md) boots the base shell with
+// front end (.agents/x64.md) boots the base shell with
 // the disk of x86-root.sh, which the script below mounts at /mnt/r and
 // chroots into (proc, sys, dev and a tmpfs /tmp in it). The program runs
 // there as uid 1000 (/usr/bin/runas) with KWVK_DEBUG=1, from /game, for
@@ -17,7 +17,7 @@
 // PROGRAM is a path in the disk's root, e.g. for Unreal Engine 5.0's
 // IslandScene (x86-root.sh OUT DIR with the game's Linux directory):
 //
-//   node test/vk/x86-game-check.mjs --kernel ../x86-exp/vendor/build/bundle/unkernel.wasm -- \
+//   node test/vk/x86-game-check.mjs --kernel vendor/build/bundle/unkernel.wasm -- \
 //     /game/IslandScene/Binaries/Linux/IslandScene IslandScene -vulkan -RenderOffScreen \
 //     -nosound -stdout -FullStdOutLogOutput -unattended -NoSplash -ResX=640 -ResY=360 -windowed
 //
