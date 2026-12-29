@@ -37,7 +37,7 @@ pub const kinds = [_]H{
     .bit_r,
 };
 
-pub const FlagKind = enum { exact, add8, add16, add32, add64, sub8, sub16, sub32, sub64, logic8, logic16, logic32, logic64, shift8, shift16, shift32, shift64, dynamic };
+pub const FlagKind = enum { exact, add8, add16, add32, add64, sub8, sub16, sub32, sub64, logic8, logic16, logic32, logic64, shift8, shift16, shift32, shift64, dynamic, cf_local };
 
 pub fn isShift(k: FlagKind) bool {
     return switch (k) {
@@ -159,9 +159,16 @@ pub const Ext = struct {
     head_dead: bool = false,
     /// Bit k: nothing can see the arithmetic flags op k leaves (`liveness`).
     dead_ops: OpSet = .initEmpty(),
+    /// Bit k: only CF can be seen after op k before all 6 flags are overwritten,
+    /// with no possible exit/fault/sync in between.
+    cf_only_ops: OpSet = .initEmpty(),
     /// The op being emitted is one of them: it neither reads the flags it
     /// would keep nor writes any (`beginOp`).
     dead: bool = false,
+    /// Only CF is live after the op being emitted.
+    cf_only: bool = false,
+    /// Active between keepCf and keptCf when INC/DEC runs under cf_only.
+    inc_cf_only: bool = false,
 };
 
 const i32_lt_s = 0x48;
@@ -181,6 +188,8 @@ const lt2 = cm.l_t + 2;
 const lt3 = cm.l_t + 3;
 const lt4 = cm.l_t + 4;
 const lt5 = cm.l_t + 5;
+const lt6 = cm.l_t + 6;
+const lt7 = cm.l_t + 7;
 
 const mask_6flags: u64 = ~(state.CF | state.PF | state.AF | state.ZF | state.SF | state.OF);
 const mask_5flags: u64 = ~(state.PF | state.AF | state.ZF | state.SF | state.OF);
@@ -265,51 +274,132 @@ pub fn usage(o: Op) Use {
 pub fn beginMember(e: *Emit, o: []const Op) void {
     e.x.alu = .{};
     if (o.len == 0) return;
-    const l = liveness(o);
+    const l = livenessFor(e, o, false);
     e.x.alu.dead_ops = l.dead;
+    e.x.alu.cf_only_ops = l.cf_only;
     e.x.alu.head_dead = l.head_dead;
 }
 
+/// After `mem.planMember` at op 0: refine per-op dead/cf_only sets using
+/// prechecked memory ops (`.use`/`.hoist_use`/`.rg_use` cannot fault).
+/// `head_dead` is kept conservative (used by `helperCount` before emit).
+pub fn refineLiveness(e: *Emit, o: []const Op) void {
+    if (o.len == 0) return;
+    const l = livenessFor(e, o, true);
+    e.x.alu.dead_ops = l.dead;
+    e.x.alu.cf_only_ops = l.cf_only;
+}
+
+const FlagLive = enum { dead, cf_only, all };
+
 /// Backward over a member's ops: can the arithmetic flags still be seen
-/// after op k (`dead`: no), and those the member starts with? The member's
-/// end can see them (its successor, `run`, or the op it hands back), and so
-/// can every op that may leave.
+/// after op k (`dead`: no; `cf_only`: only CF before full overwrite), and
+/// those the member starts with? The member's end can see them (its successor,
+/// `run`, or the op it hands back), and so can every op that may leave.
 pub fn liveness(o: []const Op) struct { dead: OpSet, head_dead: bool } {
+    const r = livenessFor(null, o, false);
+    return .{ .dead = r.dead, .head_dead = r.head_dead };
+}
+
+fn livenessFor(e: ?*const Emit, o: []const Op, use_plan: bool) struct { dead: OpSet, cf_only: OpSet, head_dead: bool } {
     var dead: OpSet = .initEmpty();
-    var live = true;
+    var cf_only: OpSet = .initEmpty();
+    var live: FlagLive = .all;
     var k = o.len;
     while (k > 0) {
         k -= 1;
-        if (!live) dead.set(k);
-        live = switch (flagEffect(o[k])) {
-            .none, .partial => live,
-            .write => false,
-            .use => true,
+        switch (live) {
+            .dead => dead.set(k),
+            .cf_only => cf_only.set(k),
+            .all => {},
+        }
+        live = switch (flagEffect(e, o[k], k, use_plan)) {
+            .none => live,
+            .partial => if (live == .dead) .dead else .all,
+            .write => .dead,
+            .write_use_cf => .cf_only,
+            .use_cf => if (live == .dead) .cf_only else live,
+            .use => .all,
         };
     }
-    return .{ .dead = dead, .head_dead = !live };
+    return .{ .dead = dead, .cf_only = cf_only, .head_dead = live == .dead };
 }
 
-/// What an op does with CF, PF, AF, ZF, SF and OF, for liveness: `none`;
-/// `partial`, writes some and keeps the others (they are needed only if the
-/// result is); `write`, all six whatever they were; `use`, reads them or
-/// may leave the compiled code, whose exits need the exact flags.
-const FlagEffect = enum { none, partial, write, use };
+/// What an op does with CF, PF, AF, ZF, SF and OF, for liveness:
+/// `none`, untouched and cannot fault/exit;
+/// `partial`, writes some and keeps others (no fault/exit);
+/// `write`, overwrites all six without reading any (no fault/exit);
+/// `write_use_cf`, reads only CF and overwrites all six (no fault/exit);
+/// `use_cf`, reads only CF and writes none (no fault/exit);
+/// `use`, reads other flags or may leave compiled code.
+const FlagEffect = enum { none, partial, write, write_use_cf, use_cf, use };
 
-fn flagEffect(o: Op) FlagEffect {
-    // The other families' ops may hand back or call the interpreter.
-    if (o.h == .lea_m) return .none;
+fn vecNonFaultingNone(o: Op) bool {
+    return switch (o.h) {
+        .vec_op => @as(ops.VecKind, @enumFromInt(o.sz & 0x3f)) != .fp_s,
+        .vec_x => switch (@as(ops.VecXKind, @enumFromInt(o.sz & 0x3f))) {
+            .fsqrt, .fminmax, .fcmp, .fcvtsi => false,
+            else => true,
+        },
+        .vec_f => switch (ops.vf.kind(o)) {
+            .movmsk, .shuf, .movq2, .dup, .halves, .perm4x64, .permilpd, .permilv, .permd, .insertps => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn flagEffect(em: ?*const Emit, o: Op, k: usize, use_plan: bool) FlagEffect {
+    if (o.h == .lea_m or o.h == .sign_fill or o.h == .xchg_rr) return .none;
+    if (em) |e| {
+        if (e.simd and vecNonFaultingNone(o)) return .none;
+        if (use_plan and jit.mem.isPrechecked(e, k)) {
+            switch (o.h) {
+                .load_u, .load_s, .store_r, .store_i, .push_r, .pop_r, .mulx_m => return .none,
+                .load_v => if (e.simd) {
+                    const nsc: u64 = o.sz & 0x0f;
+                    if (((nsc == 4 or nsc == 8) and (o.sz & 0x40) == 0) or (o.aux & 0x80) == 0) return .none;
+                },
+                .store_v => if (e.simd) {
+                    const nsc: u64 = o.sz & 0x3f;
+                    if (nsc == 4 or nsc == 8 or (o.aux & 0x80) == 0) return .none;
+                },
+                .alu_m => {
+                    const opk: u3 = @truncate(o.d >> 5);
+                    return if (opk == 2 or opk == 3) .write_use_cf else .write;
+                },
+                .alu_mem => {
+                    if (o.aux & 0x40 != 0) return .write; // TEST
+                    const opk: u3 = @truncate(o.d >> 5);
+                    return if (opk == 2 or opk == 3) .write_use_cf else .write;
+                },
+                .unary_m => return switch (@as(u2, @truncate(o.d))) {
+                    2 => .none,
+                    3 => .write,
+                    else => .partial,
+                },
+                .mul_m, .imul_m, .bscan_m => return .partial,
+                .bit_m => return switch (@as(ops.BitKind, @enumFromInt(ops.bitMemOp(o).aux))) {
+                    .bswap, .mulx, .shlx, .shrx, .sarx, .rorx, .pdep, .pext => .none,
+                    else => .partial,
+                },
+                else => {},
+            }
+        }
+    }
     if (jit.family(o.h) != .alu) return .use;
     if (writesAll6(o)) return .write;
     return switch (o.h) {
         .nop, .mov_rr, .mov_ri, .movzx_rr, .movsx_rr => .none,
         .neg_not_r => .none, // NOT; NEG writes all
+        .alu_rr, .alu_ri => .write_use_cf, // ADC, SBB (others handled by writesAll6)
+        .cmov_rr, .setcc_r => if ((o.aux & 0xe) == 2) .use_cf else .use,
         .inc_dec_r, .shift_ri, .shift_rc, .imul_rr, .imul_ri, .mul_r, .shd_r, .bscan_r => .partial,
         .bit_r => switch (@as(ops.BitKind, @enumFromInt(o.aux))) {
             .bswap, .mulx, .shlx, .shrx, .sarx, .rorx, .pdep, .pext => .none,
             else => .partial,
         },
-        else => .use, // ADC, SBB, CMOVcc, SETcc
+        else => .use,
     };
 }
 
@@ -326,16 +416,18 @@ fn writesAll6(o: Op) bool {
 /// Before op k of a member.
 pub fn beginOp(e: *Emit, k: usize) void {
     e.x.alu.dead = e.x.alu.dead_ops.isSet(k);
+    e.x.alu.cf_only = e.x.alu.cf_only_ops.isSet(k);
 }
 
 /// After an op: dead flags are not lazy state either.
 pub fn endOp(e: *Emit) void {
-    if (!e.x.alu.dead) return;
-    e.x.alu.lazy = .{};
+    if (e.x.alu.dead) e.x.alu.lazy = .{};
     e.x.alu.dead = false;
+    e.x.alu.cf_only = false;
 }
 
 pub fn sync(e: *Emit) void {
+    std.debug.assert(e.x.alu.lazy.kind != .cf_local);
     if (e.x.alu.lazy.kind == .exact) {
         if (e.x.flags.enabled) jit.flags.clear(e);
         return;
@@ -531,6 +623,11 @@ pub fn exactNow(e: *Emit) void {
 /// (static kinds only) for a condition.
 fn pushCf(e: *Emit) void {
     const k = e.x.alu.lazy.kind;
+    if (k == .cf_local) {
+        e.get(l_cf);
+        e.op(W.i32_wrap);
+        return;
+    }
     if (k == .dynamic) {
         jit.flags.carryOnly(e);
         e.get(cm.l_rflags);
@@ -555,6 +652,13 @@ fn pushCf(e: *Emit) void {
 
 pub fn cond(e: *Emit, cc: u4) void {
     const k = e.x.alu.lazy.kind;
+    if (k == .cf_local) {
+        std.debug.assert((cc & 0xe) == 2);
+        e.get(l_cf);
+        e.op(W.i32_wrap);
+        if ((cc & 1) != 0) e.op(W.i32_eqz);
+        return;
+    }
     if (k == .dynamic) {
         // Materialised on the path that evaluates the condition: a later
         // consumer on it reads the exact flags without another helper call.
@@ -799,6 +903,51 @@ fn emitAluDest(e: *Emit, opk: u3, size: u8, dst: AluDest, rhs_imm: ?u64, rhs_reg
                 binary(e, opk, size, .{ .dst = dst }, rhs_imm, rhs_reg);
                 return setResult(e, dst, size);
             }
+            if (e.x.alu.cf_only) {
+                getAluDest(e, dst, size);
+                e.set(lt2);
+                getRhs(e, rhs_imm, rhs_reg, size);
+                e.set(lt1);
+                if (opk == 0) {
+                    e.get(lt2);
+                    e.get(lt1);
+                    e.op(W.i64_add);
+                    e.tee(lt0);
+                    if (size < 64) {
+                        e.k64(size);
+                        e.op(W.i64_shr_u);
+                        e.set(l_cf);
+                        e.get(lt0);
+                        e.k64(widthMask(size));
+                        e.op(W.i64_and);
+                    } else {
+                        e.get(lt2);
+                        e.op(W.i64_lt_u);
+                        e.op(W.i64_ext_u);
+                        e.set(l_cf);
+                        e.get(lt0);
+                    }
+                    setAluDest(e, dst, size);
+                } else {
+                    e.get(lt2);
+                    e.get(lt1);
+                    e.op(W.i64_lt_u);
+                    e.op(W.i64_ext_u);
+                    e.set(l_cf);
+                    if (opk == 5) {
+                        e.get(lt2);
+                        e.get(lt1);
+                        e.op(W.i64_sub);
+                        if (size < 64) {
+                            e.k64(widthMask(size));
+                            e.op(W.i64_and);
+                        }
+                        setAluDest(e, dst, size);
+                    }
+                }
+                e.x.alu.lazy = .{ .kind = .cf_local };
+                return;
+            }
             getRawDest(e, dst, size);
             e.set(l_lhs);
             if (rhs_imm) |iv| e.k64(iv & widthMask(size)) else e.get(rhs_reg);
@@ -812,11 +961,74 @@ fn emitAluDest(e: *Emit, opk: u3, size: u8, dst: AluDest, rhs_imm: ?u64, rhs_reg
         },
         1, 4, 6 => {
             binary(e, opk, size, .{ .dst = dst }, rhs_imm, rhs_reg);
+            if (e.x.alu.cf_only) {
+                setResult(e, dst, size);
+                e.k64(0);
+                e.set(l_cf);
+                e.x.alu.lazy = .{ .kind = .cf_local };
+                return;
+            }
             if (!e.x.alu.dead) e.tee(l_res);
             setResult(e, dst, size);
             e.x.alu.lazy = .{ .kind = aluKind(.logic, size) };
         },
         2 => {
+            if (e.x.alu.dead) {
+                if (e.x.alu.lazy.kind != .cf_local) {
+                    pushCf(e);
+                    e.op(W.i64_ext_u);
+                    e.set(l_cf);
+                }
+                getAluDest(e, dst, size);
+                getRhs(e, rhs_imm, rhs_reg, size);
+                e.op(W.i64_add);
+                e.get(l_cf);
+                e.op(W.i64_add);
+                if (size < 64) {
+                    e.k64(widthMask(size));
+                    e.op(W.i64_and);
+                }
+                return setAluDest(e, dst, size);
+            }
+            if (e.x.alu.cf_only) {
+                if (e.x.alu.lazy.kind != .cf_local) {
+                    pushCf(e);
+                    e.op(W.i64_ext_u);
+                    e.set(l_cf);
+                }
+                getAluDest(e, dst, size);
+                e.set(lt2);
+                e.get(lt2);
+                getRhs(e, rhs_imm, rhs_reg, size);
+                e.op(W.i64_add);
+                e.tee(lt0);
+                e.get(l_cf);
+                e.op(W.i64_add);
+                e.set(lt1);
+                if (size < 64) {
+                    e.get(lt1);
+                    e.k64(size);
+                    e.op(W.i64_shr_u);
+                    e.set(l_cf);
+                    e.get(lt1);
+                    e.k64(widthMask(size));
+                    e.op(W.i64_and);
+                } else {
+                    e.get(lt0);
+                    e.get(lt2);
+                    e.op(W.i64_lt_u);
+                    e.get(lt1);
+                    e.get(lt0);
+                    e.op(W.i64_lt_u);
+                    e.op(W.i32_or);
+                    e.op(W.i64_ext_u);
+                    e.set(l_cf);
+                    e.get(lt1);
+                }
+                setAluDest(e, dst, size);
+                e.x.alu.lazy = .{ .kind = .cf_local };
+                return;
+            }
             pushCf(e);
             e.op(W.i64_ext_u);
             e.set(l_cf);
@@ -864,6 +1076,58 @@ fn emitAluDest(e: *Emit, opk: u3, size: u8, dst: AluDest, rhs_imm: ?u64, rhs_reg
             e.x.alu.lazy = .{ .kind = aluKind(.add, size), .cf_kept = true };
         },
         3 => {
+            if (e.x.alu.dead) {
+                if (e.x.alu.lazy.kind != .cf_local) {
+                    pushCf(e);
+                    e.op(W.i64_ext_u);
+                    e.set(l_cf);
+                }
+                getAluDest(e, dst, size);
+                getRhs(e, rhs_imm, rhs_reg, size);
+                e.op(W.i64_sub);
+                e.get(l_cf);
+                e.op(W.i64_sub);
+                if (size < 64) {
+                    e.k64(widthMask(size));
+                    e.op(W.i64_and);
+                }
+                return setAluDest(e, dst, size);
+            }
+            if (e.x.alu.cf_only) {
+                if (e.x.alu.lazy.kind != .cf_local) {
+                    pushCf(e);
+                    e.op(W.i64_ext_u);
+                    e.set(l_cf);
+                }
+                getAluDest(e, dst, size);
+                e.set(lt2);
+                getRhs(e, rhs_imm, rhs_reg, size);
+                e.set(lt1);
+                e.get(lt2);
+                e.get(lt1);
+                e.op(W.i64_sub);
+                e.get(l_cf);
+                e.op(W.i64_sub);
+                if (size < 64) {
+                    e.k64(widthMask(size));
+                    e.op(W.i64_and);
+                }
+                setAluDest(e, dst, size);
+                e.get(lt2);
+                e.get(lt1);
+                e.op(W.i64_lt_u);
+                e.get(lt2);
+                e.get(lt1);
+                e.op(W.i64_eq);
+                e.get(l_cf);
+                e.op(W.i32_wrap);
+                e.op(W.i32_and);
+                e.op(W.i32_or);
+                e.op(W.i64_ext_u);
+                e.set(l_cf);
+                e.x.alu.lazy = .{ .kind = .cf_local };
+                return;
+            }
             pushCf(e);
             e.op(W.i64_ext_u);
             e.set(l_cf);
@@ -1377,6 +1641,13 @@ fn emitRotate(e: *Emit, dst: AluDest, right: bool, size: u8, immediate: ?u64) vo
 /// Before INC or DEC: the current CF into l_rflags, where the op keeps it.
 pub fn keepCf(e: *Emit) void {
     if (e.x.alu.dead) return;
+    if (e.x.alu.cf_only) {
+        // INC/DEC preserve CF and only write OF/SF/ZF/AF/PF, which are dead.
+        e.x.alu.inc_cf_only = true;
+        e.x.alu.dead = true;
+        e.x.alu.cf_only = false;
+        return;
+    }
     if (e.x.alu.lazy.kind == .dynamic) return jit.flags.carryOnly(e);
     if (!e.x.alu.lazy.cf_kept and e.x.alu.lazy.kind != .exact) {
         pushCf(e);
@@ -1393,17 +1664,22 @@ pub fn keepCf(e: *Emit) void {
 
 /// After INC's or DEC's add or sub: CF is the one `keepCf` left.
 pub fn keptCf(e: *Emit) void {
+    if (e.x.alu.inc_cf_only) {
+        e.x.alu.inc_cf_only = false;
+        e.x.alu.dead = false;
+        return;
+    }
     std.debug.assert(e.x.alu.dead or !e.x.alu.lazy.res_lazy);
     e.x.alu.lazy.cf_kept = true;
 }
 
 /// The 128-bit product of lt0 and lt1 (unsigned, or signed): the low half
 /// in l_res, the high half on the stack.
-fn mulWide64(e: *Emit, signed: bool) void {
+fn mulWide64(e: *Emit, signed: bool, lo_out: u32) void {
     e.get(lt0);
     e.get(lt1);
     e.op(W.i64_mul);
-    e.set(l_res);
+    e.set(lo_out);
 
     e.get(lt0);
     e.k64(0xffff_ffff);
@@ -1431,7 +1707,7 @@ fn mulWide64(e: *Emit, signed: bool) void {
     e.get(lt2);
     e.get(lt5);
     e.op(W.i64_mul);
-    e.tee(l_tmp);
+    e.tee(lt6);
     e.k64(0xffff_ffff);
     e.op(W.i64_and);
     e.op(W.i64_add);
@@ -1439,19 +1715,19 @@ fn mulWide64(e: *Emit, signed: bool) void {
     e.get(lt3);
     e.get(lt4);
     e.op(W.i64_mul);
-    e.tee(l_cf);
+    e.tee(lt7);
     e.k64(0xffff_ffff);
     e.op(W.i64_and);
     e.op(W.i64_add);
     e.k64(32);
     e.op(W.i64_shr_u);
 
-    e.get(l_tmp);
+    e.get(lt6);
     e.k64(32);
     e.op(W.i64_shr_u);
     e.op(W.i64_add);
 
-    e.get(l_cf);
+    e.get(lt7);
     e.k64(32);
     e.op(W.i64_shr_u);
     e.op(W.i64_add);
@@ -1522,7 +1798,6 @@ pub fn emitBitScan(e: *Emit, d_rev: u8, src: u32, size: u8) void {
 /// MULX: hi_reg, lo_reg = RDX * local b_local (hi written last), flags
 /// kept (made exact first: the product uses their locals).
 pub fn emitMulx(e: *Emit, hi_reg: u8, lo_reg: u8, b_local: u32, size: u8) void {
-    keepFlags(e);
     const m = widthMask(size);
     e.get(cm.localGpr(state.RDX));
     if (size == 32) {
@@ -1545,9 +1820,9 @@ pub fn emitMulx(e: *Emit, hi_reg: u8, lo_reg: u8, b_local: u32, size: u8) void {
     e.set(lt0);
     e.get(b_local);
     e.set(lt1);
-    mulWide64(e, false);
+    mulWide64(e, false, cm.l_u + 5);
     e.set(cm.l_u + 4);
-    e.get(l_res);
+    e.get(cm.l_u + 5);
     e.set(cm.localGpr(lo_reg));
     e.get(cm.l_u + 4);
     e.set(cm.localGpr(hi_reg));
@@ -1595,7 +1870,7 @@ pub fn emitMulAcc(e: *Emit, signed: bool, size: u8, b_local: u32) void {
         e.set(lt0);
         e.get(b_local);
         e.set(lt1);
-        mulWide64(e, signed);
+        mulWide64(e, signed, l_res);
         if (e.x.alu.dead) {
             e.set(rdx);
             e.get(l_res);
@@ -1693,7 +1968,7 @@ pub fn emitImulLocal(e: *Emit, dst_reg: u8, a_local: u32, b_imm: ?u64, b_local: 
     if (b_imm) |iv| e.k64(iv) else e.get(b_local);
     e.set(lt1);
 
-    mulWide64(e, true);
+    mulWide64(e, true, l_res);
     e.get(l_res);
     e.k64(63);
     e.op(W.i64_shr_s);

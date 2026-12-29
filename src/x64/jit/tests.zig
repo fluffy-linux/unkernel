@@ -8056,3 +8056,94 @@ test "x64 jit: revalidation sees a change of any byte of a block, and of none ar
         }
     };
 }
+
+test "x64 jit: cf_only liveness and MULX carry chains match the reference" {
+    // 64-bit multi-precision carry chain: add + mulx + adc + prechecked load +
+    // sbb + logic-clears-CF + cmovb/jb, plus dead-flag overwrites.
+    const code64 = [_]u8{
+        0x48, 0x8b, 0x37, // mov rsi, [rdi] (head TLB check)
+        0x48, 0x01, 0xf0, // add rax, rsi (cf_only -> adc below)
+        0xc4, 0xe2, 0xb3, 0xf6, 0xdf, // mulx rbx, r9, rdi (flags = .none)
+        0x49, 0x11, 0xd8, // adc r8, rbx (cf_only -> adc below)
+        0x48, 0x8b, 0x77, 0x08, // mov rsi, [rdi + 8] (prechecked .use)
+        0x4c, 0x11, 0xc6, // adc rsi, r8 (cf_only -> jb below)
+        0x72, 0x04, // jb +4
+        0x48, 0x83, 0xc0, 0x01, // add rax, 1
+        0x48, 0x29, 0xd8, // sub rax, rbx (cf_only -> sbb below)
+        0x66, 0x0f, 0xef, 0xc0, // pxor xmm0, xmm0 (non-faulting)
+        0x4c, 0x19, 0xc9, // sbb rcx, r9 (cf_only -> cmovb)
+        0x48, 0x0f, 0x42, 0xc1, // cmovb rax, rcx
+        0x48, 0x31, 0xd2, // xor rdx, rdx (cf_only -> adc)
+        0x48, 0x11, 0xc2, // adc rdx, rax (dead -> overwritten by xor)
+        0x48, 0x31, 0xf6, // xor rsi, rsi (all flags live at int3)
+        0xcc,
+    };
+    const vals = [_]u64{ 0, 1, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff, 0x1234_5678_9abc_def1 };
+    {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &code64);
+            const page = m.mapPage(0x20000, PTE_R | PTE_W);
+            std.mem.writeInt(u64, page[0..8], 0xffff_ffff_ffff_fff0, .little);
+            std.mem.writeInt(u64, page[8..16], 0x8000_0000_0000_0001, .little);
+        }
+        for (vals) |a| for (vals) |b| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RAX] = a;
+                m.regs.gpr[state.RCX] = b;
+                m.regs.gpr[state.RDX] = a ^ 0x5555_aaaa;
+                m.regs.gpr[state.RDI] = 0x20000;
+                m.regs.gpr[8] = b +% 7;
+                m.regs.rflags = 0x202;
+                m.cpu.icount = 0;
+            }
+            const x = ms[0].run(200);
+            const y = ms[1].runRef(200);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), x, y);
+        };
+        if (jc.enabled) {
+            try t.expect(jitStats(&ms[0]).compiles != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    }
+    // 32-bit compat carry/borrow chain with dead and cf_only producers.
+    const code32 = [_]u8{
+        0x01, 0xd8, // add eax, ebx (cf_only)
+        0xfe, 0xca, // dec dl (preserves CF under cf_only)
+        0x87, 0xd9, // xchg ecx, ebx (non-faulting)
+        0x11, 0xca, // adc edx, ecx (cf_only)
+        0xff, 0xc0, // inc eax (preserves CF under cf_only)
+        0x29, 0xd0, // sub eax, edx (cf_only)
+        0x19, 0xd9, // sbb ecx, ebx (cf_only -> setb)
+        0x0f, 0x92, 0xc0, // setb al
+        0x09, 0xd2, // or edx, edx (cf_only -> adc)
+        0x11, 0xc2, // adc edx, eax (all live at int3)
+        0xcc,
+    };
+    const vals32 = [_]u64{ 0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff };
+    {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, true), try Machine.init(t.allocator, true) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &code32);
+        for (vals32) |a| for (vals32) |b| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RAX] = a;
+                m.regs.gpr[state.RBX] = b;
+                m.regs.gpr[state.RCX] = a ^ 0x1357_9bdf;
+                m.regs.gpr[state.RDX] = b +% 3;
+                m.regs.rflags = 0x202;
+                m.cpu.icount = 0;
+            }
+            const x = ms[0].run(200);
+            const y = ms[1].runRef(200);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), x, y);
+        };
+        if (jc.enabled) {
+            try t.expect(jitStats(&ms[0]).compiles != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    }
+}
