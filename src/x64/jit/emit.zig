@@ -74,7 +74,7 @@ pub const EmitExt = struct {
     is_compat: bool = false,
     raw_off: u16 = 0,
     /// FP level of the module (`fpBegin`): 0 per-op guards, 1 MXCSR masked+RNE+PE
-    /// (FTZ/DAZ clear), 2 also DE/ZE/OE/UE set.
+    /// with FTZ clear (DAZ either way), 2 also DE/ZE/OE/UE set and DAZ clear.
     fp_level: u8 = 0,
     /// The current member starts with the entry check of `fp_level` (`fpEntry`).
     fp_checked: bool = false,
@@ -839,7 +839,8 @@ fn fpCheckedOp(o: Op) bool {
 
 /// FP level that the guest's current MXCSR allows:
 /// 2 if masked+RNE, FTZ/DAZ clear, and DE|ZE|OE|UE|PE all set;
-/// 1 if masked+RNE, FTZ/DAZ clear, and PE set; else 0.
+/// 1 if masked+RNE, FTZ clear, and PE set (DAZ may be set: a denormal input
+/// hands back at levels 0 and 1, so neither DE nor DAZ matters); else 0.
 pub fn fpStateLevel(cpu: *Cpu) u8 {
     if (!jc.simd_ok or cpu.priv.jit.run_regs == 0) return 0;
     const regs: *const state.Regs = @ptrFromInt(@as(usize, @intCast(cpu.priv.jit.run_regs)));

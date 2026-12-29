@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa
+//
+// Random self-loops of float ops under changing MXCSR states and of strided
+// memory accesses over pages that come, go and hold the loop's own code,
+// compared with the reference executor (the hoisted MXCSR checks and
+// known-normal lanes of vec.zig and vecf.zig; the page windows, hoisted and
+// coalesced TLB checks of mem.zig). -Dkwemu-x64-fuzz=N runs N/50 loops of
+// each kind, -Dkwemu-x64-fuzz-seed=S others.
+const std = @import("std");
+const t = std.testing;
+const kw = @import("kw_h");
+const kw_options = @import("kwemu_options");
+const jc = @import("../../emu/jitcore.zig");
+const state = @import("../state.zig");
+const xrun = @import("../run.zig");
+const base = @import("tests.zig");
+const Machine = base.Machine;
+
+const PTE_V: u64 = 1 << 0;
+const PTE_R: u64 = 1 << 1;
+const PTE_W: u64 = 1 << 2;
+const PTE_X: u64 = 1 << 3;
+
+const loops: usize = if (kw_options.x64_fuzz != 0) kw_options.x64_fuzz / 50 else 300;
+
+fn run(m: *Machine, budget: u64) u32 {
+    m.cpu.budget = budget;
+    return xrun.run(m.cpu, &m.regs);
+}
+
+fn runRef(m: *Machine, budget: u64) u32 {
+    m.cpu.budget = budget;
+    return xrun.runRef(m.cpu, &m.regs);
+}
+
+fn expectSame(ms: *[2]Machine, a: u32, b: u32) !void {
+    var u = [2]Machine{ ms[0], ms[1] };
+    for (&u) |*m| m.mem = m.mem[0..@intCast(m.next)];
+    try base.expectEqMachines(&u[0], &u[1], a, b);
+}
+
+const Code = struct {
+    b: [512]u8 = undefined,
+    n: usize = 0,
+
+    fn put(c: *Code, bs: []const u8) void {
+        @memcpy(c.b[c.n..][0..bs.len], bs);
+        c.n += bs.len;
+    }
+    /// jcc (0x70 + cc) back to `to`, in its long form.
+    fn back(c: *Code, cc: u8, to: usize) void {
+        c.put(&.{ 0x0f, 0x80 | cc });
+        const rel: i32 = @as(i32, @intCast(to)) - @as(i32, @intCast(c.n + 4));
+        c.put(std.mem.asBytes(&rel));
+    }
+    /// A legacy or VEX SSE instruction: map 1-3, pp, opcode, ModR/M.
+    fn sse(c: *Code, vex: bool, map: u8, pp: u8, op: u8, l: u8, w: u8, vvvv: u8, modrm: u8) void {
+        if (vex) {
+            c.put(&.{ 0xc4, 0xe0 | map, w << 7 | (~vvvv & 15) << 3 | l << 2 | pp, op, modrm });
+            return;
+        }
+        switch (pp) {
+            0 => {},
+            1 => c.put(&.{0x66}),
+            2 => c.put(&.{0xf3}),
+            else => c.put(&.{0xf2}),
+        }
+        c.put(&.{0x0f});
+        if (map == 2) c.put(&.{0x38});
+        if (map == 3) c.put(&.{0x3a});
+        c.put(&.{ op, modrm });
+    }
+};
+
+// ---- float loops ---------------------------------------------------------------
+
+fn f32Lane(r: std.Random) u32 {
+    return switch (r.uintLessThan(u8, 24)) {
+        0 => 0,
+        1 => 0x8000_0000,
+        2 => r.int(u32) & 0x807f_ffff, // denormal
+        3 => 0x0080_0000 | (r.int(u32) & 0x8000_0003),
+        4 => 0x7f80_0000,
+        5 => 0x7fc0_0000 | (r.int(u32) & 0x8000_0fff),
+        6 => 0x7f7f_ffff,
+        7 => r.int(u32),
+        8, 9 => (0x0080_0000 * r.intRangeAtMost(u32, 1, 3)) | (r.int(u32) & 0x8000_0003),
+        10...15 => @bitCast(@as(f32, @floatFromInt(r.intRangeAtMost(i32, -16, 16))) * 0.5),
+        else => @bitCast(@as(f32, 1.0) + r.float(f32)),
+    };
+}
+
+fn f64Lane(r: std.Random) u64 {
+    return switch (r.uintLessThan(u8, 24)) {
+        0 => 0,
+        1 => 1 << 63,
+        2 => r.int(u64) & 0x800f_ffff_ffff_ffff,
+        3 => 0x0010_0000_0000_0000 | (r.int(u64) & 0x8000_0000_0000_0003),
+        4 => 0x7ff0_0000_0000_0000,
+        5 => 0x7ff8_0000_0000_0000 | (r.int(u64) & 0xfff),
+        6 => 0x7fef_ffff_ffff_ffff,
+        7 => r.int(u64),
+        8, 9 => (0x0010_0000_0000_0000 * r.intRangeAtMost(u64, 1, 3)) | (r.int(u64) & 0x8000_0000_0000_0003),
+        10...15 => @bitCast(@as(f64, @floatFromInt(r.intRangeAtMost(i32, -16, 16))) * 0.5),
+        else => @bitCast(@as(f64, 1.0) + r.float(f64)),
+    };
+}
+
+fn lane(r: std.Random, wide: bool) u64 {
+    if (wide) return f64Lane(r);
+    return f32Lane(r) | @as(u64, f32Lane(r)) << 32;
+}
+
+fn fpOp(c: *Code, r: std.Random, wide: bool, compat: bool) void {
+    const reg = r.uintLessThan(u8, 6);
+    const rm = r.uintLessThan(u8, 6);
+    const v = r.uintLessThan(u8, 6);
+    const vex = r.boolean();
+    const l: u8 = if (vex) r.uintLessThan(u8, 2) else 0;
+    const pd: u8 = @intFromBool(wide);
+    const sd: u8 = if (wide) 3 else 2;
+    // [rbx + 32 * n], or a register
+    const mem = r.uintLessThan(u8, 4) == 0;
+    const modrm: u8 = if (mem) 0x43 | reg << 3 else 0xc0 | reg << 3 | rm;
+    const disp: u8 = r.uintLessThan(u8, 4) * 32;
+    const D = struct {
+        fn f(cc: *Code, m: bool, d: u8) void {
+            if (m) cc.put(&.{d});
+        }
+    }.f;
+    const reg_only: u8 = 0xc0 | reg << 3 | rm;
+    switch (r.uintLessThan(u8, 28)) {
+        24, 25 => { // MOVD from EAX, a denormal; MOVQ, MOVDQU, MOVSD/SS or MOVLPS from memory
+            const k = r.uintLessThan(u8, 5);
+            switch (k) {
+                0 => return c.sse(vex, 1, 1, 0x6e, 0, 0, 0, 0xc0 | reg << 3),
+                1 => c.sse(vex, 1, 2, 0x7e, 0, 0, 0, 0x43 | reg << 3),
+                2 => c.sse(vex, 1, 2, 0x6f, l, 0, 0, 0x43 | reg << 3),
+                3 => c.sse(vex, 1, sd, 0x10, 0, 0, 0, 0x43 | reg << 3),
+                else => c.sse(vex, 1, 0, 0x12, 0, 0, v, 0x43 | reg << 3),
+            }
+            c.put(&.{disp});
+        },
+        26 => { // reg = v - v * 1 where rm holds 1: an exact zero of any product
+            c.sse(true, 2, 1, 0xbc, l, pd, v, 0xc0 | reg << 3 | rm);
+        },
+        0...6 => {
+            c.sse(vex, 1, pd, ([_]u8{ 0x58, 0x59, 0x5c, 0x5e, 0x58, 0x59, 0x5d, 0x5f })[r.uintLessThan(usize, 8)], l, 0, v, modrm);
+            D(c, mem, disp);
+        },
+        7...12 => {
+            c.sse(vex, 1, sd, ([_]u8{ 0x58, 0x59, 0x5c, 0x5e, 0x58, 0x59, 0x5d, 0x5f })[r.uintLessThan(usize, 8)], 0, 0, v, modrm);
+            D(c, mem, disp);
+        },
+        13 => {
+            const scalar = r.boolean();
+            c.sse(vex, 1, if (scalar) sd else pd, 0x51, if (scalar) 0 else l, 0, if (scalar) v else 0, modrm);
+            D(c, mem, disp);
+        },
+        14 => c.sse(vex, 1, if (wide) 1 else 3, ([_]u8{ 0x7c, 0x7d, 0xd0 })[r.uintLessThan(usize, 3)], l, 0, v, reg_only),
+        15 => {
+            c.sse(vex, 1, pd, 0xc2, l, 0, v, modrm);
+            D(c, mem, disp);
+            c.put(&.{r.uintLessThan(u8, 8)});
+        },
+        16 => c.sse(vex, 1, r.uintLessThan(u8, 4), 0x5a, 0, 0, 0, reg_only),
+        17, 18 => if (compat or !wide) {
+            // integer lanes under the float ones: MOVD, PADDD, PSRLD, XORPS, UNPCKLPS
+            switch (r.uintLessThan(u8, 4)) {
+                0 => c.sse(vex, 1, 1, 0x6e, 0, 0, 0, 0xc0 | reg << 3 | 0),
+                1 => c.sse(vex, 1, 1, 0xfe, l, 0, v, reg_only),
+                2 => c.sse(vex, 1, 0, 0x57, l, 0, v, reg_only),
+                else => c.sse(vex, 1, 0, 0x14, l, 0, v, reg_only),
+            }
+        } else c.sse(vex, 1, 1, ([_]u8{ 0xd4, 0x14, 0x15, 0x57 })[r.uintLessThan(usize, 4)], l, 0, v, reg_only),
+        19 => c.sse(vex, 1, ([_]u8{ 0, 1, 2, 3 })[r.uintLessThan(usize, 4)], 0x10, 0, 0, v, reg_only),
+        20 => { // MOVQ2DQ, the stale lanes of a generic op; MOVQ
+            if (r.boolean()) c.put(&.{ 0xf3, 0x0f, 0xd6, 0xc0 | reg << 3 | (rm & 7) }) else c.put(&.{ 0xf3, 0x0f, 0x7e, reg_only });
+        },
+        21 => {
+            c.sse(vex, 3, 1, 0x08 + r.uintLessThan(u8, 2), l, 0, 0, reg_only);
+            c.put(&.{r.uintLessThan(u8, 5)});
+        },
+        else => { // 22, 23, 27
+            const op = ([_]u8{ 0x90, 0xa0, 0xb0 })[r.uintLessThan(usize, 3)] | (6 + r.uintLessThan(u8, 10));
+            c.sse(true, 2, 1, op, r.uintLessThan(u8, 2), pd, v, modrm);
+            D(c, mem, disp);
+        },
+    }
+}
+
+const csrs = [_]u32{ 0x1f80, 0x1fa0, 0x1fbe, 0x1fbf, 0x1fe0, 0x1ffe, 0x9fa0, 0x9fbe, 0x9fe0, 0x3fa0, 0x5fbe, 0x7fa0, 0x1ea0, 0x0fa0, 0x1da0, 0x1fa1, 0x1fc0, 0x1f20 };
+
+test "x64 jit fpmem: random float loops match the reference as MXCSR changes between runs" {
+    var prng = std.Random.DefaultPrng.init(kw_options.x64_fuzz_seed +% 0x6670);
+    const r = prng.random();
+    for (0..loops) |li| {
+        const compat = r.boolean();
+        const wide = r.boolean();
+        var c: Code = .{};
+        for (0..r.intRangeAtMost(usize, 1, 9)) |_| fpOp(&c, r, wide, compat);
+        c.put(&.{ 0xff, 0xc9 }); // dec ecx
+        c.back(5, 0);
+        c.put(&.{0xcc});
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, c.b[0..c.n]);
+        for (0..8) |round| {
+            var regs: [8][4]u64 = undefined;
+            for (&regs) |*q| for (q) |*x| {
+                x.* = if (round < 2) (if (wide) @bitCast(@as(f64, 1.0) + r.float(f64)) else @as(u64, 0x3f80_0000_3f80_0000) | (r.int(u64) & 0x007f_ffff_007f_ffff)) else lane(r, wide);
+            };
+            var data: [20]u64 = undefined;
+            const denormals = round >= 2 and r.boolean();
+            for (&data) |*x| x.* = if (denormals) r.int(u64) & @as(u64, if (wide) 0x800f_ffff_ffff_ffff else 0x807f_ffff_807f_ffff) else lane(r, wide);
+            const csr = if (round == 0) 0x1fa0 else csrs[r.uintLessThan(usize, csrs.len)];
+            const rax = r.int(u32) & 0x807f_ffff;
+            const n = r.intRangeAtMost(u64, 1, 6);
+            for (&ms) |*m| {
+                const page = m.mapPage(0x20000, PTE_R | PTE_W);
+                @memcpy(page[0..160], std.mem.sliceAsBytes(&data));
+                m.regs.rip = 0x10000;
+                m.regs.mxcsr = csr;
+                for (0..8) |i| m.regs.ymm[i] = regs[i];
+                m.regs.gpr[state.RAX] = rax;
+                m.regs.gpr[state.RCX] = n;
+                m.regs.gpr[state.RBX] = 0x20000;
+            }
+            for (0..3) |_| {
+                const budget = r.intRangeAtMost(u64, 1, 40);
+                const a = run(&ms[0], budget);
+                const b = runRef(&ms[1], budget);
+                expectSame(&ms, a, b) catch |err| {
+                    std.debug.print("float loop {} round {} compat={} wide={} mxcsr={x} n={} code={x}\n in {any}\n data {any}\n", .{ li, round, compat, wide, csr, n, c.b[0..c.n], regs, data });
+                    return err;
+                };
+                if (a != kw.KW_EV_BUDGET) break;
+            }
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+    }
+}
+
+// ---- memory loops ----------------------------------------------------------------
+
+fn pte(m: *Machine, va: u64) *u64 {
+    var pa = m.root;
+    var level: u6 = 3;
+    while (true) : (level -= 1) {
+        const tbl: *[512]u64 = @ptrCast(@alignCast(m.mem[@intCast(pa - 0x8000_0000)..][0..4096].ptr));
+        const e = &tbl[@intCast((va >> (12 + 9 * level)) & 511)];
+        if (level == 0) return e;
+        pa = (e.* >> 10) << 12;
+    }
+}
+
+const area: u64 = 0x20000;
+const n_pages = 6;
+
+/// Give page i of the area permissions `perms` (0: none), as mprotect or munmap.
+fn protect(m: *Machine, va: u64, perms: u64) void {
+    const e = pte(m, va);
+    e.* = (e.* & ~(PTE_V | PTE_R | PTE_W | PTE_X)) | perms | @as(u64, if (perms != 0) PTE_V else 0);
+    m.cpu.flushRange(va, va + 4096);
+}
+
+const Mem = struct {
+    c: Code = .{},
+    r: std.Random,
+    compat: bool,
+    stack: bool,
+    /// How many of five accesses go through FS.
+    fs: u8,
+    /// Loads change nothing that is stored, and stores write NOP bytes: what
+    /// overwrites the loop stays harmless.
+    moves: bool,
+
+    /// ModR/M, SIB and displacement of a random operand: reg field `reg`.
+    fn operand(g: *Mem, reg: u8) void {
+        const r = g.r;
+        const b = ([_]u8{ 3, 6, 7, 5 })[r.uintLessThan(usize, 4)]; // rbx rsi rdi rbp
+        const disp: i8 = switch (r.uintLessThan(u8, 5)) {
+            0 => 0,
+            1 => r.int(i8),
+            else => @intCast(@as(i32, r.intRangeAtMost(i32, -8, 15)) * 8),
+        };
+        if (g.fs == 3 and !g.compat and r.boolean()) { // [disp32], off FS when prefixed
+            g.c.put(&.{ 0x04 | reg << 3, 0x25 });
+            const at: u32 = @intCast(area + 0x1000 + r.uintLessThan(u32, 8) * 4);
+            return g.c.put(std.mem.asBytes(&at));
+        }
+        switch (r.uintLessThan(u8, 8)) {
+            0...4 => g.c.put(&.{ 0x40 | reg << 3 | b, @bitCast(disp) }),
+            // [base + rdx * scale + disp8]
+            5, 6 => g.c.put(&.{ 0x44 | reg << 3, r.uintLessThan(u8, 4) << 6 | 2 << 3 | b, @bitCast(disp) }),
+            // [rdx * 4 + disp32]
+            else => {
+                g.c.put(&.{ 0x04 | reg << 3, 2 << 6 | 2 << 3 | 5 });
+                const at: u32 = @intCast(area + r.uintLessThan(u32, 0x3000));
+                g.c.put(std.mem.asBytes(&at));
+            },
+        }
+    }
+
+    fn rexw(g: *Mem) void {
+        if (!g.compat and g.r.uintLessThan(u8, 8) != 0) g.c.put(&.{0x48});
+    }
+
+    fn step(g: *Mem) void {
+        const r = g.r;
+        const k = r.uintLessThan(u8, 30);
+        if (g.fs == 3 and !g.compat and r.uintLessThan(u8, 8) == 0) return g.c.put(&.{ 0xf3, 0x48, 0x0f, 0xae, 0xd2 }); // wrfsbase rdx
+        if (g.moves) switch (k) {
+            0...3 => { // cmp eax, [m]
+                g.c.put(&.{0x3b});
+                return g.operand(0);
+            },
+            8, 10, 11, 12, 14, 23...29 => return g.c.put(&.{0x90}),
+            else => {},
+        };
+        // an FS segment access: the thread area of a few bytes to a page
+        if (!g.compat and k <= 11 and r.uintLessThan(u8, 5) < g.fs) g.c.put(&.{0x64});
+        switch (k) {
+            0...3 => { // mov eax, [m]
+                g.c.put(&.{0x8b});
+                g.operand(0);
+            },
+            4...7 => { // mov [m], eax
+                g.c.put(&.{0x89});
+                g.operand(0);
+            },
+            8 => { // movzx eax, byte [m] / word
+                g.c.put(&.{ 0x0f, 0xb6 + r.uintLessThan(u8, 2) });
+                g.operand(0);
+            },
+            9 => { // mov [m], al
+                g.c.put(&.{0x88});
+                g.operand(0);
+            },
+            10 => { // add eax, [m]
+                g.c.put(&.{0x03});
+                g.operand(0);
+            },
+            11 => { // add [m], eax
+                g.c.put(&.{0x01});
+                g.operand(0);
+            },
+            12 => { // movdqu xmm0, [m]
+                g.c.put(&.{ 0xf3, 0x0f, 0x6f });
+                g.operand(0);
+            },
+            13 => { // movdqu [m], xmm0
+                g.c.put(&.{ 0xf3, 0x0f, 0x7f });
+                g.operand(0);
+            },
+            14 => { // vmovdqu ymm1, [m]
+                g.c.put(&.{ 0xc5, 0xfe, 0x6f });
+                g.operand(1);
+            },
+            15 => { // vmovdqu [m], ymm1
+                g.c.put(&.{ 0xc5, 0xfe, 0x7f });
+                g.operand(1);
+            },
+            16 => { // vpaddd ymm2, ymm1, [m]
+                g.c.put(&.{ 0xc5, 0xf5, 0xfe });
+                g.operand(2);
+            },
+            17 => { // movaps xmm3, [m]
+                g.c.put(&.{ 0x0f, 0x28 });
+                g.operand(3);
+            },
+            18...21 => { // add/sub pointer or index, imm
+                g.rexw();
+                const reg = ([_]u8{ 3, 6, 7, 5, 2 })[r.uintLessThan(usize, 5)];
+                const sub: u8 = if (r.uintLessThan(u8, 3) == 0) 0xe8 else 0xc0;
+                if (r.uintLessThan(u8, 4) == 0) {
+                    g.c.put(&.{ 0x81, sub | reg });
+                    const imm: i32 = ([_]i32{ 256, 512, 1024, 2048, 2040, 4096, 24 })[r.uintLessThan(usize, 7)];
+                    g.c.put(std.mem.asBytes(&imm));
+                } else g.c.put(&.{ 0x83, sub | reg, ([_]u8{ 1, 4, 8, 16, 32, 64, 12, 24 })[r.uintLessThan(usize, 8)] });
+            },
+            22 => { // lea ptr, [ptr + disp8]
+                g.rexw();
+                const reg = ([_]u8{ 3, 6, 7, 5 })[r.uintLessThan(usize, 4)];
+                g.c.put(&.{ 0x8d, 0x40 | reg << 3 | reg, r.int(u8) });
+            },
+            23 => { // inc/dec edx or mov rsi, rdi
+                if (r.boolean()) {
+                    g.rexw();
+                    g.c.put(&.{ 0xff, if (r.boolean()) 0xc2 else 0xca });
+                } else {
+                    g.rexw();
+                    g.c.put(&.{ 0x89, 0xfe });
+                }
+            },
+            24, 25 => if (g.stack) { // push/pop, push imm
+                switch (r.uintLessThan(u8, 6)) {
+                    0, 1 => g.c.put(&.{0x50}),
+                    2 => g.c.put(&.{ 0x66, 0x50 }),
+                    3 => g.c.put(&.{ 0x6a, r.int(u8) }),
+                    4 => g.c.put(&.{0x58}),
+                    else => g.c.put(&.{ 0x66, 0x58 }),
+                }
+            } else g.c.put(&.{0x90}),
+            26 => { // a side exit: test al, 0x55; jz +1 (over the int3 below)
+                g.c.put(&.{ 0xa8, @as(u8, 1) << r.uintLessThan(u3, 7) });
+                g.c.put(&.{ 0x75, 0x00 }); // jnz next: both ways the same place
+            },
+            27 => { // adc eax, 1; an op that keeps CF live
+                g.c.put(&.{ 0x83, 0xd0, 0x01 });
+            },
+            28 => if (r.uintLessThan(u8, 3) == 0) g.c.put(&.{ 0x9c, 0x9d }) else g.c.put(&.{0x90}), // pushf; popf
+            else => { // fsincos-free generic op: xchg [m], eax
+                g.c.put(&.{0x87});
+                g.operand(0);
+            },
+        }
+    }
+};
+
+test "x64 jit fpmem: random strided memory loops match the reference while pages change" {
+    var prng = std.Random.DefaultPrng.init(kw_options.x64_fuzz_seed +% 0x6d65);
+    const r = prng.random();
+    for (0..loops * 2) |li| {
+        const compat = r.boolean();
+        const smc = r.uintLessThan(u8, 5) == 0;
+        const wrap = compat and r.uintLessThan(u8, 5) == 0;
+        var g: Mem = .{ .r = r, .compat = compat, .stack = r.uintLessThan(u8, 3) == 0, .fs = r.uintLessThan(u8, 4), .moves = smc };
+        for (0..r.intRangeAtMost(usize, 1, 10)) |_| g.step();
+        g.c.put(&.{ 0xff, 0xc9 }); // dec ecx
+        g.c.back(5, 0);
+        g.c.put(&.{0xcc});
+        const c = &g.c;
+        const code_at: u64 = if (smc) area + 0x2f00 - 0x200 else 0x10000;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const lo: u64 = if (wrap) 0xffff_e000 else area;
+        for (&ms) |*m| {
+            for (0..n_pages) |i| {
+                const va = if (compat) (lo + i * 4096) & 0xffff_ffff else lo + i * 4096;
+                const p = m.mapPage(va, PTE_R | PTE_W);
+                for (p, 0..) |*x, k| x.* = if (smc) 0x90 else @truncate(k *% 7 +% i *% 31 +% 1);
+            }
+            m.code(code_at, c.b[0..c.n]);
+        }
+        const init_regs = ms[0].regs;
+        for (0..3) |round| {
+            var gpr: [16]u64 = undefined;
+            for (&gpr) |*x| {
+                x.* = lo + 0x1000 + r.uintLessThan(u64, 0x3000);
+                if (r.uintLessThan(u8, 4) != 0) x.* &= ~@as(u64, 7);
+                if (compat) x.* &= 0xffff_ffff;
+            }
+            gpr[state.RDX] = r.uintLessThan(u64, 64);
+            gpr[state.RCX] = r.intRangeAtMost(u64, 1, 300);
+            gpr[state.RSP] &= ~@as(u64, 7);
+            for (&ms) |*m| {
+                m.regs = init_regs;
+                for (0..8) |i| m.regs.gpr[i] = gpr[i];
+                m.regs.gpr[state.RAX] = if (smc) 0x9090_9090 else 0x1234_5678;
+                if (smc) for (0..4) |i| {
+                    m.regs.ymm[i] = @splat(0x9090_9090_9090_9090);
+                };
+                m.regs.rip = code_at;
+                if (!compat) m.regs.fs_base = gpr[8] & 0x7f8;
+                m.regs.mxcsr = 0x1fa0;
+            }
+            if (smc) for (&ms) |*m| m.code(code_at, c.b[0..c.n]);
+            for (0..12) |slice| {
+                // mprotect, munmap or a page back again between the slices
+                if (r.uintLessThan(u8, 2) == 0) {
+                    const va = (lo + r.uintLessThan(u64, n_pages) * 4096) & @as(u64, if (compat) 0xffff_ffff else ~@as(u64, 0));
+                    const x: u64 = if (smc and va == code_at & ~@as(u64, 0xfff)) PTE_X else 0;
+                    const perms = ([_]u64{ 0, PTE_R, PTE_R | PTE_W, PTE_R | PTE_W })[r.uintLessThan(usize, 4)];
+                    if (x == 0 or perms & PTE_W != 0) for (&ms) |*m| protect(m, va, perms | x);
+                }
+                const budget = r.intRangeAtMost(u64, 1, 900);
+                const a = run(&ms[0], budget);
+                const b = runRef(&ms[1], budget);
+                expectSame(&ms, a, b) catch |err| {
+                    std.debug.print("memory loop {} round {} slice {} compat={} smc={} wrap={} code={x}\n gpr {any}\n", .{ li, round, slice, compat, smc, wrap, c.b[0..c.n], gpr });
+                    return err;
+                };
+                if (a == kw.KW_EV_FAULT) {
+                    // as a demand fault or a COW break, or the end of it
+                    const va = ms[1].cpu.ev.addr & ~@as(u64, 0xfff);
+                    var known = false;
+                    for (0..n_pages) |i| {
+                        const p = lo + i * 4096;
+                        known = known or va == if (compat) p & 0xffff_ffff else p;
+                    }
+                    if (!known) break;
+                    const x: u64 = if (smc and va == code_at & ~@as(u64, 0xfff)) PTE_X else 0;
+                    for (&ms) |*m| protect(m, va, PTE_R | PTE_W | x);
+                } else if (a != kw.KW_EV_BUDGET) break;
+            }
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+    }
+}
+
+test "x64 jit fpmem: values that decay into denormals match the reference under DAZ and FTZ at every guard level" {
+    // loop: <mul> x0, x1; <add> x2, x0; <max> x3, x0; dec ecx; jnz loop; int3
+    // x0 halves from 2^8 smallest normals to zero, so the module compiled
+    // for normal values meets denormal results, then denormal operands.
+    for ([_]bool{ false, true }) |compat| for ([_]u8{ 0, 1, 2, 3 }) |pp| for (csrs) |csr| {
+        const wide = pp & 1 != 0;
+        var c: Code = .{};
+        c.sse(false, 1, pp, 0x59, 0, 0, 0, 0xc1);
+        c.sse(false, 1, pp, 0x58, 0, 0, 0, 0xd0);
+        c.sse(false, 1, pp, 0x5f, 0, 0, 0, 0xd8);
+        c.put(&.{ 0xff, 0xc9 });
+        c.back(5, 0);
+        c.put(&.{0xcc});
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const start: u64 = if (wide) @bitCast(std.math.ldexp(@as(f64, 1), -1014)) else @as(u32, @bitCast(std.math.ldexp(@as(f32, 1), -118)));
+        const half: u64 = if (wide) @bitCast(@as(f64, 0.5)) else @as(u32, @bitCast(@as(f32, 0.5)));
+        for (&ms) |*m| {
+            m.code(0x10000, c.b[0..c.n]);
+            m.regs.rip = 0x10000;
+            m.regs.mxcsr = csr;
+            m.regs.gpr[state.RCX] = 90;
+            m.regs.ymm[0] = @splat(if (wide) start else start | start << 32);
+            m.regs.ymm[1] = @splat(if (wide) half else half | half << 32);
+        }
+        for (0..500) |_| {
+            const a = run(&ms[0], 7);
+            const b = runRef(&ms[1], 7);
+            expectSame(&ms, a, b) catch |err| {
+                std.debug.print("decay pp={} compat={} mxcsr={x}\n", .{ pp, compat, csr });
+                return err;
+            };
+            if (a != kw.KW_EV_BUDGET) break;
+        }
+    };
+}
