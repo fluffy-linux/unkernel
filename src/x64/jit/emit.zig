@@ -72,6 +72,11 @@ pub const EmitExt = struct {
     stale: Stale = .{},
     is_compat: bool = false,
     raw_off: u16 = 0,
+    /// FP level of the module (`fpBegin`): 0 per-op guards, 1 MXCSR masked+RNE+PE
+    /// (FTZ/DAZ clear), 2 also DE/ZE/OE/UE set.
+    fp_level: u8 = 0,
+    /// The current member starts with the entry check of `fp_level` (`fpEntry`).
+    fp_checked: bool = false,
     alu: alu.Ext = .{},
     flags: flags.Ext = .{},
     mem: mem.Ext = .{},
@@ -310,6 +315,10 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
         .intx => intx.emit(e, o, at),
         .none => crossOp(e, o, at, cur_raw_off),
     }
+    if (fam != .vec and !(o.h == .load_v and (o.sz & 0x40) != 0)) {
+        const vw = usage(o).vwrite;
+        if (vw != 0) e.x.vec.clearOk(vw);
+    }
 }
 
 /// The address registers of a memory operand (all GPRs for 16-bit
@@ -521,6 +530,7 @@ fn reload(e: *Emit) void {
     if (!e.simd) part.vread = 0;
     loadRegs(e, part);
     if (st.other) e.x.vec.mxcsr_cached = false;
+    if (st.v != 0 or st.other) e.x.vec.clearOk(if (st.other) 0xffff else st.v);
 }
 
 pub const l_npc = cm.l_npc;
@@ -764,6 +774,107 @@ pub fn beginModule(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region) 
 
 pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
     mem.beginRegion(e, cpu, rg, use);
+}
+
+fn writesFpEnv(o: Op) bool {
+    return switch (o.h) {
+        .generic, .cross => true,
+        .vec_h => O.vh.kind(o) == .ldmxcsr,
+        else => false,
+    };
+}
+
+fn fpCheckedOp(o: Op) bool {
+    return switch (o.h) {
+        .load_v => (o.sz & 0x40) != 0,
+        .vec_op => @as(O.VecKind, @enumFromInt(o.sz & 0x3f)) == .fp_s and (o.aux & 8) == 0,
+        .vec_x => switch (@as(O.VecXKind, @enumFromInt(o.sz & 0x3f))) {
+            .fsqrt, .fcvtsi => true,
+            else => false,
+        },
+        .vec_f => switch (O.vf.kind(o)) {
+            .arith, .sqrt, .cvt2si, .cvt, .round => true,
+            else => false,
+        },
+        .vec_m => fpCheckedOp(O.vecMemOp(o, 0)),
+        else => false,
+    };
+}
+
+/// FP level that the guest's current MXCSR allows:
+/// 2 if masked+RNE, FTZ/DAZ clear, and DE|ZE|OE|UE|PE all set;
+/// 1 if masked+RNE, FTZ/DAZ clear, and PE set; else 0.
+pub fn fpStateLevel(cpu: *Cpu) u8 {
+    if (!jc.simd_ok or cpu.priv.jit.run_regs == 0) return 0;
+    const regs: *const state.Regs = @ptrFromInt(@as(usize, @intCast(cpu.priv.jit.run_regs)));
+    if ((regs.mxcsr & 0xffa0) != 0x1fa0) return 0;
+    return if ((regs.mxcsr & 0xfffe) == 0x1fbe) 2 else 1;
+}
+
+pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
+    e.x.fp_level = 0;
+    if (!e.simd) return;
+    const st = &cpu.priv.jit;
+    var level = fpStateLevel(cpu);
+    var can = false;
+    const n = if (rg) |r| r.n else 1;
+    for (0..n) |m| {
+        const blk = if (rg) |r| r.block(m) else b;
+        level = jc.fpCapped(cpu, blk.pc, level, &st.fp_emit_hold);
+        for (ops(cpu, blk)) |o| {
+            if (writesFpEnv(o)) return;
+            can = can or fpCheckedOp(o);
+        }
+    }
+    e.x.fp_level = level;
+    st.fp_emit_level = level;
+    st.fp_emit_can = can;
+}
+
+pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
+    e.x.fp_checked = false;
+    if (e.x.fp_level == 0) return;
+    var need_f32_consts = false;
+    var has_fp = false;
+    for (o) |x| {
+        if (!fpCheckedOp(x)) continue;
+        has_fp = true;
+        const inner = if (x.h == .vec_m) O.vecMemOp(x, 0) else x;
+        if (inner.h == .vec_f and (inner.imm & 8) == 0) {
+            const k = O.vf.kind(inner);
+            if (k == .arith or k == .sqrt) need_f32_consts = true;
+        }
+    }
+    if (!has_fp) return;
+    e.x.fp_checked = true;
+    e.x.vec.mxcsr_cached = true;
+    const mask: i32 = if (e.x.fp_level == 2) 0xfffe else 0xffa0;
+    const want: i32 = if (e.x.fp_level == 2) 0x1fbe else 0x1fa0;
+    cm.xAddr(e);
+    e.mem(W.i32_load, 2, @offsetOf(state.Regs, "mxcsr"));
+    e.tee(vec.fp_mxcsr);
+    e.k32(mask);
+    e.op(W.i32_and);
+    e.k32(want);
+    e.op(W.i32_ne);
+    e.open(W.@"if", W.void_t);
+    fpFail(e, jc.fp_fail_entry);
+    e.handBack(0, b.pc);
+    e.close();
+    if (e.x.fp_level == 1 and need_f32_consts) {
+        const two_min: u64 = @as(u32, @bitCast(2 * std.math.floatMin(f32)));
+        cm.k128(e, two_min | (two_min << 32), two_min | (two_min << 32));
+        e.set(cm.l_fpk + 1);
+        const inf32: u64 = 0x7f80_0000;
+        cm.k128(e, inf32 | (inf32 << 32), inf32 | (inf32 << 32));
+        e.set(cm.l_fpk + 2);
+    }
+}
+
+pub fn fpFail(e: *Emit, what: i32) void {
+    const off = e.cpuAddr(jc.jit_off + @offsetOf(jc.State, "fp_flag"));
+    e.k32(what);
+    e.mem(W.i32_store, 2, off);
 }
 pub const targets = branch.targets;
 pub const clusterEdges = branch.clusterEdges;

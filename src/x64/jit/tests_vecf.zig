@@ -415,3 +415,57 @@ test "x64 jit vecf: changing sticky PE at a packed loop checks both halves when 
         if (jc.enabled) try t.expect(ms[0].cpu.priv.jit.entries != 0);
     }
 }
+
+test "x64 jit vecf: FP guard hoisting adapts to MXCSR level transitions" {
+    // Packed + scalar FP loop exercising Level 1 (PE=1 hoisted) -> Level 2
+    // (PE=0 exact check) -> non-default rounding/unmasked -> denormal input,
+    // plus chained known-normal propagation (vmulps -> vaddps -> vsqrtps).
+    const code = comptime blk: {
+        var c = [_]u8{
+            0xc5, 0xfc, 0x59, 0xc1, // vmulps ymm0, ymm0, ymm1
+            0xc5, 0xfc, 0x58, 0xc2, // vaddps ymm0, ymm0, ymm2
+            0xc5, 0xfc, 0x51, 0xc0, // vsqrtps ymm0, ymm0
+            0xc5, 0xe3, 0x58, 0xdc, // vaddsd xmm3, xmm3, xmm4
+            0xff, 0xc9, 0x75, 0x00, // dec ecx; jnz loop
+            0xcc,
+        };
+        c[c.len - 2] = @bitCast(@as(i8, -@as(i8, c.len - 1)));
+        break :blk c;
+    };
+    const one_f32: u64 = 0x3f80_0000_3f80_0000;
+    const inexact_f32: u64 = 0x3f80_0001_3f80_0001;
+    const denorm_f32: u64 = 0x0000_0001_3f80_0000;
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &code);
+        const cases = [_]struct { csr: u32, y1: u64, y2: u64, iters: u64 }{
+            .{ .csr = 0x1fa0, .y1 = inexact_f32, .y2 = one_f32, .iters = 40 },
+            .{ .csr = 0x1f80, .y1 = inexact_f32, .y2 = one_f32, .iters = 16 },
+            .{ .csr = 0x3f80, .y1 = inexact_f32, .y2 = one_f32, .iters = 8 },
+            .{ .csr = 0x1fa0, .y1 = denorm_f32, .y2 = one_f32, .iters = 8 },
+            .{ .csr = 0x1fa0, .y1 = one_f32, .y2 = one_f32, .iters = 40 },
+        };
+        for (cases) |cs| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RCX] = cs.iters;
+                m.regs.mxcsr = cs.csr;
+                m.regs.ymm[0] = @splat(one_f32);
+                m.regs.ymm[1] = @splat(cs.y1);
+                m.regs.ymm[2] = @splat(cs.y2);
+                m.regs.ymm[3] = .{ @bitCast(@as(f64, 1.25)), 0, 0, 0 };
+                m.regs.ymm[4] = .{ @bitCast(@as(f64, 0.375)), 0, 0, 0 };
+                m.cpu.icount = 0;
+            }
+            const a = run(&ms[0], 10000);
+            const b = runRef(&ms[1], 10000);
+            try expectSame(&ms[0], &ms[1], a, b);
+            try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        }
+        if (jc.enabled) {
+            try t.expect(ms[0].cpu.priv.jit.entries != 0);
+            try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+        }
+    }
+}

@@ -42,6 +42,8 @@ const F = struct {
     const f32x4_replace_lane = 0x20;
     const f64x2_extract_lane = 0x21;
     const f64x2_replace_lane = 0x22;
+    const i32x4_lt_u = 0x3a;
+    const i32x4_ge_u = 0x40;
     const f32x4_eq = 0x41;
     const f32x4_ne = 0x42;
     const f32x4_lt = 0x43;
@@ -70,6 +72,7 @@ const F = struct {
     const i64x2_bitmask = 0xc4;
     const i64x2_shr_u = 0xcd;
     const i64x2_mul = 0xd5;
+    const i64x2_lt_s = 0xd8;
     const f32x4_abs = 0xe0;
     const f32x4_sqrt = 0xe3;
     const f32x4_add = 0xe4;
@@ -168,9 +171,24 @@ fn okInput(e: *Emit, l: u32, wide: bool) void {
     splatF(e, wide, minNormal(wide));
     fv(e, wide, F.f32x4_ge, F.f64x2_ge);
     e.get(l);
-    splatF(e, wide, 0);
+    if (e.x.fp_checked and e.x.fp_level == 1) e.get(cm.l_fpk) else splatF(e, wide, 0);
     fv(e, wide, F.f32x4_eq, F.f64x2_eq);
     e.vop(S.v128_or);
+}
+
+/// Lanes of `l` that are not denormal (zero, normal, Inf or NaN; NaN/Inf
+/// are caught by the result check).
+fn notDenormal(e: *Emit, l: u32, wide: bool) void {
+    if (!wide) {
+        e.get(l);
+        e.vop(F.f32x4_abs);
+        cm.k128(e, 0x0000_0001_0000_0001, 0x0000_0001_0000_0001);
+        e.vop(S.i32x4_sub);
+        cm.k128(e, 0x007f_ffff_007f_ffff, 0x007f_ffff_007f_ffff);
+        e.vop(F.i32x4_ge_u);
+        return;
+    }
+    okInput(e, l, true);
 }
 
 /// Lanes of `l` that are denormal.
@@ -195,32 +213,64 @@ fn nan(e: *Emit, l: u32, wide: bool) void {
 /// Lanes of result `l` that are normal and away from the edge binades
 /// (exponent 2 to max - 1): no overflow, underflow or FTZ.
 fn safeResult(e: *Emit, l: u32, wide: bool) void {
-    e.get(l);
-    fv(e, wide, F.f32x4_abs, F.f64x2_abs);
-    splatF(e, wide, 2 * minNormal(wide));
-    fv(e, wide, F.f32x4_ge, F.f64x2_ge);
-    e.get(l);
-    fv(e, wide, F.f32x4_abs, F.f64x2_abs);
-    splatF(e, wide, if (wide) std.math.ldexp(@as(f64, 1), 1023) else std.math.ldexp(@as(f64, 1), 127));
-    fv(e, wide, F.f32x4_lt, F.f64x2_lt);
-    e.vop(S.v128_and);
+    if (!wide) {
+        e.get(l);
+        e.vop(F.f32x4_abs);
+        cm.k128(e, 0x0100_0000_0100_0000, 0x0100_0000_0100_0000);
+        e.vop(S.i32x4_sub);
+        cm.k128(e, 0x7e00_0000_7e00_0000, 0x7e00_0000_7e00_0000);
+        e.vop(F.i32x4_lt_u);
+    } else {
+        e.get(l);
+        e.vop(F.f64x2_abs);
+        cm.k128(e, 0x7fe0_0000_0000_0000, 0x7fe0_0000_0000_0000);
+        e.vop(S.i64x2_add);
+        cm.k128(e, 0xfdc0_0000_0000_0000, 0xfdc0_0000_0000_0000);
+        e.vop(F.i64x2_lt_s);
+    }
+}
+
+/// Lanes of result `l` that are normal (exponent 1 to max - 1): finite and
+/// not denormal (for level 1 add/sub where FTZ=0, PE=1).
+fn normalResult(e: *Emit, l: u32, wide: bool) void {
+    if (!wide) {
+        e.get(l);
+        e.vop(F.f32x4_abs);
+        cm.k128(e, 0x0080_0000_0080_0000, 0x0080_0000_0080_0000);
+        e.vop(S.i32x4_sub);
+        cm.k128(e, 0x7f00_0000_7f00_0000, 0x7f00_0000_7f00_0000);
+        e.vop(F.i32x4_lt_u);
+    } else {
+        e.get(l);
+        e.vop(F.f64x2_abs);
+        cm.k128(e, 0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0000);
+        e.vop(S.i64x2_add);
+        cm.k128(e, 0xffe0_0000_0000_0000, 0xffe0_0000_0000_0000);
+        e.vop(F.i64x2_lt_s);
+    }
 }
 
 fn isZero(e: *Emit, l: u32, wide: bool) void {
     e.get(l);
-    splatF(e, wide, 0);
+    if (e.x.fp_checked and e.x.fp_level == 1) e.get(cm.l_fpk) else splatF(e, wide, 0);
     fv(e, wide, F.f32x4_eq, F.f64x2_eq);
 }
 
-/// i32 accumulator `w` (&=) the all-true of the mask on the stack; `first`
-/// sets it.
-fn acc(e: *Emit, w: u32, first: bool) void {
-    e.vop(F.i32x4_all_true);
+/// i32 accumulator `w` (&=) whether every lane of the mask on the stack is
+/// all ones (`bitmask == all`, 2 x86 insns in V8 vs 5 for `all_true`).
+fn accLanes(e: *Emit, w: u32, first: bool, wide: bool) void {
+    e.vop(if (wide) F.i64x2_bitmask else F.i32x4_bitmask);
+    e.k32(if (wide) 0b11 else 0b1111);
+    e.op(W.i32_eq);
     if (!first) {
         e.get(w);
         e.op(W.i32_and);
     }
     e.set(w);
+}
+
+fn acc(e: *Emit, w: u32, first: bool) void {
+    accLanes(e, w, first, false);
 }
 
 /// IE (MXCSR bit 0) of the cached MXCSR, as 0 or 1 (after vec.mxcsrFast).
@@ -312,7 +362,9 @@ fn arith(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
     const wide = (o.imm & 8) != 0;
     const k: of.Arith = @enumFromInt(o.imm & 7);
     const s1: u8 = o.e >> 4;
+    const s2_reg: ?u8 = if (b.lo == cm.l_q + 6) null else o.e & 0xf;
     const halves: usize = if (is_256) 2 else 1;
+    const lvl: u8 = if (e.x.fp_checked) e.x.fp_level else 0;
     // the basic operation of a, b once rearranged: sums use TwoSum
     const basic: u2 = switch (k) {
         .add, .addsub, .hadd => 0,
@@ -321,9 +373,8 @@ fn arith(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
         .div => 3,
     };
     const lane_exact = !(wide and basic >= 2);
-    // Keep the MXCSR test under the range result on the Wasm stack.
-    // The cached MXCSR is also needed before deciding to check precision.
-    vec.mxcsrFast(e);
+    // Keep the MXCSR test under the range result on the Wasm stack (level 0 only).
+    if (lvl == 0) vec.mxcsrFast(e);
     for (0..halves) |h| {
         const a_l = half(s1, h);
         const b_l = srcHalf(b, h);
@@ -369,11 +420,30 @@ fn arith(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
             3 => if (wide) F.f64x2_div else F.f32x4_div,
         });
         e.set(r_l);
+        if (lvl == 2) {
+            // All 5 non-IE flags set, FTZ=0, DAZ=0: only a NaN result hands back.
+            nan(e, r_l, wide);
+            if (h == 1) e.vop(S.v128_or);
+            continue;
+        }
         // range
-        okInput(e, q_a, wide);
-        okInput(e, q_b, wide);
-        e.vop(S.v128_and);
-        safeResult(e, r_l, wide);
+        const ok_h: u16 = if (wide) (if (h == 0) e.x.vec.ok_lo64 else e.x.vec.ok_hi64) else (if (h == 0) e.x.vec.ok_lo32 else e.x.vec.ok_hi32);
+        const rearr = k == .hadd or k == .hsub;
+        const a_ok = !rearr and (ok_h & cm.vbit(s1)) != 0;
+        const b_ok = !rearr and if (s2_reg) |r2| (ok_h & cm.vbit(r2)) != 0 else false;
+        const both_ok = rearr and (ok_h & cm.vbit(s1)) != 0 and (if (s2_reg) |r2| (ok_h & cm.vbit(r2)) != 0 else false);
+        var have_mask = false;
+        if (!both_ok) {
+            if (!a_ok) {
+                notDenormal(e, q_a, wide);
+                have_mask = true;
+            }
+            if (!b_ok and !(s2_reg != null and s2_reg.? == s1 and !rearr)) {
+                notDenormal(e, q_b, wide);
+                if (have_mask) e.vop(S.v128_and) else have_mask = true;
+            }
+        }
+        if (lvl == 1 and basic <= 1) normalResult(e, r_l, wide) else safeResult(e, r_l, wide);
         isZero(e, r_l, wide);
         switch (basic) {
             0, 1 => {},
@@ -389,9 +459,9 @@ fn arith(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
             },
         }
         e.vop(S.v128_or);
-        e.vop(S.v128_and);
-        acc(e, w_rng, h == 0);
-        if (!lane_exact) continue;
+        if (have_mask) e.vop(S.v128_and);
+        accLanes(e, w_rng, h == 0, wide);
+        if (lvl == 1 or !lane_exact) continue;
         // PE is sticky. Once set, an inexact operation cannot change it.
         // Retain the operand and result range checks on both paths.
         e.get(vec.fp_mxcsr);
@@ -423,17 +493,32 @@ fn arith(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
                 // exact iff the error is zero
                 splatF(e, wide, 0);
                 fv(e, wide, F.f32x4_eq, F.f64x2_eq);
+                accLanes(e, w_rng, false, wide);
             },
-            2 => productEq32(e, q_a, q_b, r_l),
-            3 => productEq32(e, r_l, q_b, q_a),
+            2 => {
+                productEq32(e, q_a, q_b, r_l);
+                accLanes(e, w_rng, false, true);
+            },
+            3 => {
+                productEq32(e, r_l, q_b, q_a);
+                accLanes(e, w_rng, false, true);
+            },
         }
-        acc(e, w_rng, false);
         e.close();
     }
+    if (lvl == 2) {
+        e.vop(F.v128_any_true);
+        e.open(W.@"if", W.void_t);
+        e.handBack(at.k, at.pc);
+        e.close();
+        writeResult(e, o.d, is_vex, is_256);
+        e.x.vec.clearOk(cm.vbit(o.d));
+        return;
+    }
     e.get(w_rng);
-    e.op(W.i32_and);
+    if (lvl == 0) e.op(W.i32_and);
     guard(e, at);
-    if (!lane_exact) {
+    if (lvl == 0 and !lane_exact) {
         // binary64 products and quotients: vec.exactScalar per lane
         e.get(vec.fp_mxcsr);
         e.k32(0x20);
@@ -453,6 +538,22 @@ fn arith(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
         e.close();
     }
     writeResult(e, o.d, is_vex, is_256);
+    if (wide) {
+        e.x.vec.ok_lo64 |= cm.vbit(s1);
+        if (is_256) e.x.vec.ok_hi64 |= cm.vbit(s1);
+        if (s2_reg) |r2| {
+            e.x.vec.ok_lo64 |= cm.vbit(r2);
+            if (is_256) e.x.vec.ok_hi64 |= cm.vbit(r2);
+        }
+    } else {
+        e.x.vec.ok_lo32 |= cm.vbit(s1);
+        if (is_256) e.x.vec.ok_hi32 |= cm.vbit(s1);
+        if (s2_reg) |r2| {
+            e.x.vec.ok_lo32 |= cm.vbit(r2);
+            if (is_256) e.x.vec.ok_hi32 |= cm.vbit(r2);
+        }
+    }
+    e.x.vec.setVecOk(o.d, wide, is_vex, is_256);
 }
 
 // ---- MIN, MAX and CMP ---------------------------------------------------------
@@ -564,6 +665,7 @@ fn compare(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
     e.op(W.i32_and);
     guard(e, at);
     writeResult(e, o.d, is_vex, is_256);
+    e.x.vec.clearOk(cm.vbit(o.d));
 }
 
 // ---- SQRT ----------------------------------------------------------------------
@@ -571,83 +673,103 @@ fn compare(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
 fn sqrt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
     const wide = (o.imm & 8) != 0;
     const halves: usize = if (is_256) 2 else 1;
+    const lvl: u8 = if (e.x.fp_checked) e.x.fp_level else 0;
     for (0..halves) |h| {
         const x = srcHalf(b, h);
         const r_l = if (h == 0) q_r0 else q_r1;
         e.get(x);
         fv(e, wide, F.f32x4_sqrt, F.f64x2_sqrt);
         e.set(r_l);
+        if (lvl == 2) {
+            nan(e, r_l, wide);
+            if (h == 1) e.vop(S.v128_or);
+            continue;
+        }
         // a positive normal (not infinite) or a zero
         e.get(x);
         splatF(e, wide, minNormal(wide));
         fv(e, wide, F.f32x4_ge, F.f64x2_ge);
         e.get(x);
-        splatF(e, wide, std.math.inf(f64));
+        if (!wide and lvl == 1) e.get(cm.l_fpk + 2) else splatF(e, wide, std.math.inf(f64));
         fv(e, wide, F.f32x4_lt, F.f64x2_lt);
         e.vop(S.v128_and);
         isZero(e, x, wide);
         e.vop(S.v128_or);
-        acc(e, w_rng, h == 0);
-        if (!wide) {
+        accLanes(e, w_rng, h == 0, wide);
+        if (lvl == 0 and !wide) {
             // exact: r*r (exact in binary64) equals the input
             productEq32(e, r_l, r_l, x);
-            acc(e, w_ex, h == 0);
+            accLanes(e, w_ex, h == 0, true);
         }
     }
-    vec.mxcsrFast(e);
-    e.get(w_rng);
-    e.op(W.i32_and);
-    guard(e, at);
-    if (!wide) {
-        vec.peSet(e);
-        e.get(w_ex);
-        e.op(W.i32_or);
-        guard(e, at);
-    } else {
-        e.get(vec.fp_mxcsr);
-        e.k32(0x20);
-        e.op(W.i32_and);
-        e.op(W.i32_eqz);
+    if (lvl == 2) {
+        e.vop(F.v128_any_true);
         e.open(W.@"if", W.void_t);
-        for (0..halves) |h| for (0..2) |i| {
-            const li: u8 = @intCast(i);
-            const lr = cm.l_t + 2;
-            const lx = cm.l_t + 1;
-            e.get(srcHalf(b, h));
-            e.vlane(S.i64x2_extract_lane, li);
-            e.set(lx);
-            e.get(if (h == 0) q_r0 else q_r1);
-            e.vlane(S.i64x2_extract_lane, li);
-            e.set(lr);
-            // r*r is representable (odd part of r's significand at most
-            // floor(sqrt(2^53 - 1))) and equals the input; or a zero
-            e.get(lr);
-            e.k64(0x000f_ffff_ffff_ffff);
-            e.op(W.i64_and);
-            e.k64(@as(u64, 1) << 52);
-            e.op(W.i64_or);
-            e.tee(cm.l_t + 3);
-            e.get(cm.l_t + 3);
-            e.op(W.i64_ctz);
-            e.op(W.i64_shr_u);
-            e.k64(94906266);
-            e.op(W.i64_lt_u);
-            vec.getFloat(e, lr, true, false);
-            vec.getFloat(e, lr, true, false);
-            e.op(W.f64_mul);
-            vec.getFloat(e, lx, true, false);
-            e.op(W.f64_eq);
-            e.op(W.i32_and);
-            e.get(lx);
-            e.k64(1);
-            e.op(W.i64_shl);
-            e.op(W.i64_eqz);
+        e.handBack(at.k, at.pc);
+        e.close();
+        writeResult(e, o.d, is_vex, is_256);
+        e.x.vec.clearOk(cm.vbit(o.d));
+        return;
+    }
+    e.get(w_rng);
+    if (lvl == 0) {
+        vec.mxcsrFast(e);
+        e.op(W.i32_and);
+    }
+    guard(e, at);
+    if (lvl == 0) {
+        if (!wide) {
+            vec.peSet(e);
+            e.get(w_ex);
             e.op(W.i32_or);
             guard(e, at);
-        };
-        e.close();
+        } else {
+            e.get(vec.fp_mxcsr);
+            e.k32(0x20);
+            e.op(W.i32_and);
+            e.op(W.i32_eqz);
+            e.open(W.@"if", W.void_t);
+            for (0..halves) |h| for (0..2) |i| {
+                const li: u8 = @intCast(i);
+                const lr = cm.l_t + 2;
+                const lx = cm.l_t + 1;
+                e.get(srcHalf(b, h));
+                e.vlane(S.i64x2_extract_lane, li);
+                e.set(lx);
+                e.get(if (h == 0) q_r0 else q_r1);
+                e.vlane(S.i64x2_extract_lane, li);
+                e.set(lr);
+                // r*r is representable (odd part of r's significand at most
+                // floor(sqrt(2^53 - 1))) and equals the input; or a zero
+                e.get(lr);
+                e.k64(0x000f_ffff_ffff_ffff);
+                e.op(W.i64_and);
+                e.k64(@as(u64, 1) << 52);
+                e.op(W.i64_or);
+                e.tee(cm.l_t + 3);
+                e.get(cm.l_t + 3);
+                e.op(W.i64_ctz);
+                e.op(W.i64_shr_u);
+                e.k64(94906266);
+                e.op(W.i64_lt_u);
+                vec.getFloat(e, lr, true, false);
+                vec.getFloat(e, lr, true, false);
+                e.op(W.f64_mul);
+                vec.getFloat(e, lx, true, false);
+                e.op(W.f64_eq);
+                e.op(W.i32_and);
+                e.get(lx);
+                e.k64(1);
+                e.op(W.i64_shl);
+                e.op(W.i64_eqz);
+                e.op(W.i32_or);
+                guard(e, at);
+            };
+            e.close();
+        }
     }
     writeResult(e, o.d, is_vex, is_256);
+    e.x.vec.setVecOk(o.d, wide, is_vex, is_256);
 }
 
 // ---- CVT(T)SS/SD2SI -------------------------------------------------------------
@@ -663,6 +785,7 @@ fn cvt2si(e: *Emit, o: Op, at: At, b: Src) void {
     const wide = (o.imm & 8) != 0;
     const trunc = (o.imm & 1) != 0;
     const q = (o.imm & 2) != 0;
+    const lvl: u8 = if (e.x.fp_checked) e.x.fp_level else 0;
     const lx: u32 = if (wide) cm.l_t + 1 else cm.l_w + 1;
     scalarIn(e, b, wide, lx);
     // the rounded value: trunc, or nearest (MXCSR RC nearest)
@@ -672,25 +795,27 @@ fn cvt2si(e: *Emit, o: Op, at: At, b: Src) void {
     e.op(if (trunc) W.f64_trunc else W.f64_nearest);
     e.op(W.i64_reinterpret);
     e.set(lr);
-    vec.mxcsrFast(e);
+    if (lvl == 0) vec.mxcsrFast(e);
     // in range (NaN is not): [-2^31, 2^31) or [-2^63, 2^63)
     const bound: f64 = if (q) std.math.ldexp(@as(f64, 1), 63) else std.math.ldexp(@as(f64, 1), 31);
     vec.getFloat(e, lr, true, false);
     e.kf(-bound);
     e.op(W.f64_ge);
-    e.op(W.i32_and);
+    if (lvl == 0) e.op(W.i32_and);
     vec.getFloat(e, lr, true, false);
     e.kf(bound);
     e.op(W.f64_lt);
     e.op(W.i32_and);
     // exact, or PE set (the binary32 input is exact in binary64)
-    vec.peSet(e);
-    vec.getFloat(e, lr, true, false);
-    vec.getFloat(e, lx, wide, false);
-    if (!wide) e.op(W.f64_promote);
-    e.op(W.f64_eq);
-    e.op(W.i32_or);
-    e.op(W.i32_and);
+    if (lvl == 0) {
+        vec.peSet(e);
+        vec.getFloat(e, lr, true, false);
+        vec.getFloat(e, lx, wide, false);
+        if (!wide) e.op(W.f64_promote);
+        e.op(W.f64_eq);
+        e.op(W.i32_or);
+        e.op(W.i32_and);
+    }
     guard(e, at);
     vec.getFloat(e, lr, true, false);
     if (q) {
@@ -855,28 +980,33 @@ fn cvt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
     const cv: of.Cvt = @enumFromInt(o.imm & 0xf);
     const s1: u8 = o.e >> 4;
     const dst = o.d;
+    const lvl: u8 = if (e.x.fp_checked) e.x.fp_level else 0;
     // w_rng: in range; w_ex: exact (1 where the conversion is always exact)
-    e.k32(1);
-    e.set(w_ex);
+    if (lvl == 0) {
+        e.k32(1);
+        e.set(w_ex);
+    }
+    var always_in_range = false;
     switch (cv) {
-        .dq2ps => for (0..(if (is_256) @as(usize, 2) else 1)) |h| {
-            const r_l = if (h == 0) q_r0 else q_r1;
-            const x = srcHalf(b, h);
-            e.get(x);
-            e.vop(F.f32x4_convert_i32x4_s);
-            e.set(r_l);
-            for (0..2) |p| {
-                if (p == 0) e.get(x) else highPair(e, x);
-                e.vop(F.f64x2_convert_low_i32x4_s);
-                promote(e, r_l, p == 1);
-                e.vop(F.f64x2_eq);
+        .dq2ps => {
+            for (0..(if (is_256) @as(usize, 2) else 1)) |h| {
+                const r_l = if (h == 0) q_r0 else q_r1;
+                const x = srcHalf(b, h);
+                e.get(x);
+                e.vop(F.f32x4_convert_i32x4_s);
+                e.set(r_l);
+                if (lvl == 0) {
+                    for (0..2) |p| {
+                        if (p == 0) e.get(x) else highPair(e, x);
+                        e.vop(F.f64x2_convert_low_i32x4_s);
+                        promote(e, r_l, p == 1);
+                        e.vop(F.f64x2_eq);
+                    }
+                    e.vop(S.v128_and);
+                    accLanes(e, w_ex, false, true);
+                }
             }
-            e.vop(S.v128_and);
-            acc(e, w_ex, false);
-            if (h == 0) {
-                e.k32(1);
-                e.set(w_rng);
-            }
+            always_in_range = true;
         },
         .ttps2dq, .ps2dq => for (0..(if (is_256) @as(usize, 2) else 1)) |h| {
             const r_l = if (h == 0) q_r0 else q_r1;
@@ -895,10 +1025,12 @@ fn cvt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
             e.vop(F.f32x4_lt);
             e.vop(S.v128_and);
             acc(e, w_rng, h == 0);
-            e.get(q_t);
-            e.get(x);
-            e.vop(F.f32x4_eq);
-            acc(e, w_ex, false);
+            if (lvl == 0) {
+                e.get(q_t);
+                e.get(x);
+                e.vop(F.f32x4_eq);
+                acc(e, w_ex, false);
+            }
         },
         .dq2pd => {
             e.get(b.lo);
@@ -909,8 +1041,7 @@ fn cvt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
                 e.vop(F.f64x2_convert_low_i32x4_s);
                 e.set(q_r1);
             }
-            e.k32(1);
-            e.set(w_rng);
+            always_in_range = true;
         },
         .ttpd2dq, .pd2dq => {
             for (0..(if (is_256) @as(usize, 2) else 1)) |h| {
@@ -928,11 +1059,13 @@ fn cvt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
                 splatF(e, true, std.math.ldexp(@as(f64, 1), 31));
                 e.vop(F.f64x2_lt);
                 e.vop(S.v128_and);
-                acc(e, w_rng, h == 0);
-                e.get(q_t);
-                e.get(x);
-                e.vop(F.f64x2_eq);
-                acc(e, w_ex, false);
+                accLanes(e, w_rng, h == 0, true);
+                if (lvl == 0) {
+                    e.get(q_t);
+                    e.get(x);
+                    e.vop(F.f64x2_eq);
+                    accLanes(e, w_ex, false, true);
+                }
             }
             if (is_256) {
                 e.get(q_r0);
@@ -954,7 +1087,7 @@ fn cvt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
                 e.vop(F.f64x2_ge);
                 isZero(e, r_l, true);
                 e.vop(S.v128_or);
-                acc(e, w_rng, h == 0);
+                accLanes(e, w_rng, h == 0, true);
             }
         },
         .pd2ps => {
@@ -963,7 +1096,7 @@ fn cvt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
                 e.get(x);
                 e.vop(F.f32x4_demote_f64x2_zero);
                 e.set(if (h == 0) q_r0 else q_r1);
-                demoteChecks(e, x, if (h == 0) q_r0 else q_r1, h == 0);
+                demoteChecks(e, x, if (h == 0) q_r0 else q_r1, h == 0, lvl == 0);
             }
             if (is_256) {
                 e.get(q_r0);
@@ -1000,7 +1133,7 @@ fn cvt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
             e.get(q_a);
             e.vop(F.f32x4_demote_f64x2_zero);
             e.set(q_t);
-            demoteChecks(e, q_a, q_t, true);
+            demoteChecks(e, q_a, q_t, true, lvl == 0);
             e.get(lo(s1));
             e.get(q_t);
             e.vlane(S.i32x4_extract_lane, 0);
@@ -1008,14 +1141,21 @@ fn cvt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
             e.set(q_r0);
         },
     }
-    vec.mxcsrFast(e);
-    e.get(w_rng);
-    e.op(W.i32_and);
-    guard(e, at);
-    vec.peSet(e);
-    e.get(w_ex);
-    e.op(W.i32_or);
-    guard(e, at);
+    if (lvl == 0) {
+        vec.mxcsrFast(e);
+        if (!always_in_range) {
+            e.get(w_rng);
+            e.op(W.i32_and);
+        }
+        guard(e, at);
+        vec.peSet(e);
+        e.get(w_ex);
+        e.op(W.i32_or);
+        guard(e, at);
+    } else if (!always_in_range) {
+        e.get(w_rng);
+        guard(e, at);
+    }
     switch (cv) {
         // an xmm result (the narrowing forms zeroed its unused lanes)
         .ttpd2dq, .pd2dq, .pd2ps, .ss2sd, .sd2ss => {
@@ -1025,11 +1165,18 @@ fn cvt(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
         },
         else => writeResult(e, dst, is_vex, is_256),
     }
+    switch (cv) {
+        .dq2ps => e.x.vec.setVecOk(dst, false, is_vex, is_256),
+        .dq2pd, .ps2pd => e.x.vec.setVecOk(dst, true, is_vex, is_256),
+        .ss2sd => e.x.vec.setScalarOk(dst, s1, true, is_vex),
+        .sd2ss => e.x.vec.setScalarOk(dst, s1, false, is_vex),
+        else => e.x.vec.clearOk(cm.vbit(dst)),
+    }
 }
 
 /// CVTPD2PS on f64 lanes of `x` with the result's two f32 lanes in `r`:
-/// w_rng (set when `first`) and w_ex (&=).
-fn demoteChecks(e: *Emit, x: u32, r: u32, first: bool) void {
+/// w_rng (set when `first`) and w_ex (&=, when `check_exact`).
+fn demoteChecks(e: *Emit, x: u32, r: u32, first: bool, check_exact: bool) void {
     // the input: no NaN, no denormal; the result: safe, or the input a zero
     // or an infinity (converted exactly)
     okInput(e, x, true);
@@ -1044,11 +1191,13 @@ fn demoteChecks(e: *Emit, x: u32, r: u32, first: bool) void {
     e.vop(F.f64x2_eq);
     e.vop(S.v128_or);
     e.vop(S.v128_and);
-    acc(e, w_rng, first);
-    e.get(q_u);
-    e.get(x);
-    e.vop(F.f64x2_eq);
-    acc(e, w_ex, false);
+    accLanes(e, w_rng, first, true);
+    if (check_exact) {
+        e.get(q_u);
+        e.get(x);
+        e.vop(F.f64x2_eq);
+        accLanes(e, w_ex, false, true);
+    }
 }
 
 /// f64 lanes of `l` in binary32's safe range (as safeResult's).
@@ -1071,6 +1220,7 @@ fn round(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
     const wide = (imm & 0x10) != 0;
     const scalar = (imm & 0x20) != 0;
     const s1: u8 = o.e >> 4;
+    const lvl: u8 = if (e.x.fp_checked) e.x.fp_level else 0;
     const mode: u2 = if ((imm & 4) != 0) 0 else @truncate(imm & 3);
     const rop: u32 = switch (mode) {
         0 => if (wide) F.f64x2_nearest else F.f32x4_nearest,
@@ -1098,17 +1248,21 @@ fn round(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
         e.vop(rop);
         e.set(r_l);
         okInput(e, x, wide);
-        acc(e, w_rng, h == 0);
-        e.get(r_l);
-        e.get(x);
-        fv(e, wide, F.f32x4_eq, F.f64x2_eq);
-        acc(e, w_ex, h == 0);
+        accLanes(e, w_rng, h == 0, wide);
+        if (lvl == 0 and (imm & 8) == 0) {
+            e.get(r_l);
+            e.get(x);
+            fv(e, wide, F.f32x4_eq, F.f64x2_eq);
+            accLanes(e, w_ex, h == 0, wide);
+        }
     }
-    vec.mxcsrFast(e);
     e.get(w_rng);
-    e.op(W.i32_and);
+    if (lvl == 0) {
+        vec.mxcsrFast(e);
+        e.op(W.i32_and);
+    }
     guard(e, at);
-    if ((imm & 8) == 0) {
+    if (lvl == 0 and (imm & 8) == 0) {
         vec.peSet(e);
         e.get(w_ex);
         e.op(W.i32_or);
@@ -1126,9 +1280,11 @@ fn round(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
         }
         e.set(lo(o.d));
         vec.storeDst(e, o.d, is_vex, false);
+        e.x.vec.setScalarOk(o.d, s1, wide, is_vex);
         return;
     }
     writeResult(e, o.d, is_vex, is_256);
+    e.x.vec.setVecOk(o.d, wide, is_vex, is_256);
 }
 
 // ---- data movement ----------------------------------------------------------------
@@ -1280,4 +1436,5 @@ fn move(e: *Emit, o: Op, b: Src, is_vex: bool, is_256: bool) void {
     }
     const both = is_256 or of.kind(o) == .halves or of.kind(o) == .perm4x64 or of.kind(o) == .permd;
     writeResult(e, dst, is_vex, both);
+    e.x.vec.clearOk(cm.vbit(dst));
 }
