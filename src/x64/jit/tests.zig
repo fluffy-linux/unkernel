@@ -9124,3 +9124,32 @@ test "x64 jit: a carry kept alone reaches every kind of consumer and exit" {
         try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
     }
 }
+
+test "x64 jit: a self-loop reading constant pages 2^63 apart compiles" {
+    // loop: mov rax, 0x7ffffffffffff000; mov ecx, [rax]; mov ecx, [-4096];
+    // dec edi; jnz loop; int3
+    // The two constant pages are further apart than an i64 holds.
+    const code = [_]u8{
+        0x48, 0xb8, 0x00, 0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        0x8b, 0x08,
+        0x8b, 0x0c, 0x25, 0x00, 0xf0, 0xff, 0xff,
+        0xff, 0xcf,
+        0x75, 0xe9,
+        0xcc,
+    };
+    if (!jc.enabled) return;
+    var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(0x10000, &code);
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 4;
+    }
+    const ev = ms[0].run(64);
+    try expectEqMachines(&ms[0], &ms[1], ev, ms[1].runRef(64));
+    const b = for (ms[0].cpu.blocks()) |*b| {
+        if (@import("branch.zig").stripKey(b.pc) == 0x10000) break b;
+    } else return error.NoBlock;
+    var limit: usize = b.n;
+    _ = try emit_mod.C.emitModule(ms[0].cpu, b, null, &limit);
+}

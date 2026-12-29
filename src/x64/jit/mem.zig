@@ -2058,7 +2058,8 @@ fn addCand(c: []Hoist, n: *usize, base: u8, off: i64, size: u8, write: bool, joi
         if (h.write != write and !join_write) continue;
         const lo = @min(h.off, lo0);
         const hi = @max(h.off + @as(i64, h.span), hi0);
-        if (hi - lo > (if (page) 0xfff else max_span_hoist)) continue;
+        // Two constant pages can be further apart than an i64 holds.
+        if (@as(u64, @bitCast(hi -% lo)) > (if (page) 0xfff else max_span_hoist)) continue;
         if (own and (lo != h.off or hi != h.off + @as(i64, h.span))) continue;
         h.off = lo;
         h.span = @intCast(hi - lo);
