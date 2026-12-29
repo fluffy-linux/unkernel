@@ -82,7 +82,7 @@ pub fn emit(e: *Emit, o: Op, at: At, f: Form, raw: [*]const u8) void {
     e.close();
     if (f == .xrstor) {
         e.x.stale.v = 0xffff;
-        e.x.vec.mxcsr_cached = false;
+        jit.vec.invalidateMxcsr(e);
         jit.x87.cwChanged(e);
     }
 }

@@ -541,7 +541,7 @@ fn reload(e: *Emit) void {
     };
     if (!e.simd) part.vread = 0;
     loadRegs(e, part);
-    if (st.other) e.x.vec.mxcsr_cached = false;
+    if (st.other) vec.invalidateMxcsr(e);
     if (st.v != 0 or st.other) e.x.vec.clearOk(if (st.other) 0xffff else st.v);
 }
 

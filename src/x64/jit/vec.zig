@@ -26,6 +26,7 @@ const vech = @import("vech.zig");
 
 pub const Ext = struct {
     mxcsr_cached: bool = false,
+    mxcsr_pe_cached: bool = false,
     /// Registers whose lane 0 (s32/s64), low 128b (lo32/lo64), or high 128b
     /// (hi32/hi64) are known not to contain denormals on the current path.
     ok_s32: u16 = 0,
@@ -77,6 +78,11 @@ pub const Ext = struct {
         }
     }
 };
+
+pub fn invalidateMxcsr(e: *Emit) void {
+    e.x.vec.mxcsr_cached = false;
+    e.x.vec.mxcsr_pe_cached = false;
+}
 
 const aes_off: u64 = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "jit") + @offsetOf(jc.State, "aes");
 const tab_te: u64 = @offsetOf(jc.AesTab, "te");
@@ -503,7 +509,7 @@ fn emitSha256Msg2(e: *Emit, dst: u8, s1: u8, b: Src) void {
     e.set(cm.vloLoc(dst));
 }
 
-const mxcsr_off: u64 = @offsetOf(state.Regs, "mxcsr");
+pub const mxcsr_off: u64 = @offsetOf(state.Regs, "mxcsr");
 const op_i32_sub: u8 = 0x6b;
 const op_i32_lt_u: u8 = 0x49;
 const op_i32_ge_u: u8 = 0x4f;
@@ -2000,11 +2006,13 @@ pub fn genericEffects(insn: d.Insn) ?jit.Effects {
 
 // ---- FMA -----------------------------------------------------------------
 
-/// A call to opexec.jitFma with the three registers in memory: the
-/// operands it reads stored, the destination reloaded; it hands back (its
-/// result 1) before any change when an MXCSR exception is unmasked.
+/// FMA3: inline via Wasm Relaxed SIMD (f32x4/f64x2 relaxed_madd / nmadd)
+/// when the host guarantees fused single-rounding (`jc.fma_ok`), handing
+/// back on MXCSR mismatch (including PE clear), special inputs, or
+/// edge-binade / non-trivial-zero results. Without `jc.fma_ok`, calls
+/// opexec.jitFma directly (or hands back when `!e.table`).
 fn emitFma(e: *Emit, o: Op, at: At) void {
-    // No function table on this host: the decoded tier runs the op.
+    if (jc.fma_ok) return vecf.emitFma(e, o, at);
     if (!e.table) return e.handBack(at.k, at.pc);
     const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
     const is_mem = (o.aux & 0x80) != 0;
@@ -2032,5 +2040,5 @@ fn emitFma(e: *Emit, o: Op, at: At) void {
     e.handBack(at.k, at.pc);
     e.close();
     cm.loadV(e, o.d);
-    e.x.vec.mxcsr_cached = false;
+    invalidateMxcsr(e);
 }

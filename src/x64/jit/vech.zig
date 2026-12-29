@@ -344,7 +344,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             cm.xAddr(e);
             e.get(cm.l_t);
             e.mem(W.i64_store32, 2, mxcsr_off);
-            e.x.vec.mxcsr_cached = false;
+            jit.vec.invalidateMxcsr(e);
             return;
         },
         .stmxcsr => {
@@ -411,5 +411,5 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         e.mem(W.i64_load, 3, cm.rflags_off);
         e.set(cm.l_rflags);
     }
-    if (oh.isFp(f.k)) e.x.vec.mxcsr_cached = false;
+    if (oh.isFp(f.k)) jit.vec.invalidateMxcsr(e);
 }

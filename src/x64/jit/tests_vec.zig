@@ -763,3 +763,69 @@ test "x64 jit vec: inline FMA loops stay compiled across MXCSR levels and rescue
         try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
     };
 }
+
+test "x64 jit vec: inline FMA3 loops match reference across packed, alt, scalar and edge values" {
+    defer freePool();
+    // Loop with packed 256-bit vfmadd231pd [rbx+rcx*8], vfnmadd213ps ymm2, ymm3, ymm4,
+    // vfmaddsub231pd ymm5, ymm6, ymm7, vfmsubadd231ps ymm8, ymm9, ymm10,
+    // scalar vfmadd231sd xmm11, xmm12, [rbx+rcx*8], vfmsub132ss xmm13, xmm14, xmm15.
+    const code = [_]u8{
+        // vfmadd231pd ymm0, ymm1, [rbx+rcx*8]
+        0xc4, 0xe2, 0xf5, 0xb8, 0x04, 0xcb,
+        // vfnmadd213ps ymm2, ymm3, ymm4
+        0xc4, 0xe2, 0x65, 0xac, 0xd4,
+        // vfmaddsub231pd ymm5, ymm6, ymm7
+        0xc4, 0xe2, 0xcd, 0xb6, 0xef,
+        // vfmsubadd231ps ymm8, ymm9, ymm10
+        0xc4, 0x42, 0x35, 0xb7, 0xc2,
+        // vfmadd231sd xmm11, xmm12, [rbx+rcx*8]
+        0xc4, 0x62, 0x99, 0xb9, 0x1c, 0xcb,
+        // vfmsub132ss xmm13, xmm14, xmm15
+        0xc4, 0x42, 0x09, 0x9b, 0xef,
+        // add rcx, 4; cmp rcx, rdi; jb loop; int3
+        0x48, 0x83, 0xc1, 0x04,
+        0x48, 0x39, 0xf9,
+        0x72, 0xd7,
+        0xcc,
+    };
+    for ([_]u32{ 0x1fa0, 0x1f80 }) |mxcsr| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            const page = @as([*]u64, @ptrCast(@alignCast(m.mapPage(0x20000, PTE_R).ptr)))[0..512];
+            for (page, 0..) |*slot, idx| {
+                const v: f64 = @as(f64, @floatFromInt(@as(i64, @intCast(idx % 17)) - 8)) * 0.01 + 0.0013;
+                slot.* = @bitCast(v);
+            }
+            // Inject edge values mid-array: exact zero, tiny subnormal, NaN.
+            page[40] = 0;
+            page[80] = 1; // subnormal f64
+            page[120] = 0x7ff8_0000_0000_0001; // qNaN
+            m.code(0x10000, &code);
+            m.regs.rip = 0x10000;
+            for (0..16) |r| {
+                const f: f64 = 0.25 + @as(f64, @floatFromInt(r)) * 0.03125;
+                const f32v: u32 = @bitCast(@as(f32, @floatCast(f)));
+                if (r == 2 or r == 3 or r == 4 or r == 8 or r == 9 or r == 10 or r >= 13) {
+                    m.regs.ymm[r] = @splat(@as(u64, f32v) | (@as(u64, f32v) << 32));
+                } else {
+                    m.regs.ymm[r] = @splat(@bitCast(f));
+                }
+            }
+            // Put distinct sentinel values in upper lanes of scalar destinations
+            // (xmm11, xmm13) to verify preservation of bits 63..127 / 31..127 and
+            // zeroing of bits 128..255.
+            m.regs.ymm[11][1] = 0xdead_beef_cafe_babe;
+            m.regs.ymm[11][2] = 0x1111_2222_3333_4444;
+            m.regs.ymm[13][1] = 0xface_b00c_1234_5678;
+            m.regs.ymm[13][3] = 0x9999_aaaa_bbbb_cccc;
+            m.regs.gpr[state.RBX] = 0x20000;
+            m.regs.gpr[state.RDI] = 160;
+            m.regs.mxcsr = mxcsr;
+        }
+        const a = run(&ms[0], 20000);
+        const b = runRef(&ms[1], 20000);
+        try expectSame(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+    }
+}
