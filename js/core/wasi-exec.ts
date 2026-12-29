@@ -701,7 +701,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	}
 	const { module } = compiled;
 	let threads = false, memoryImport = false, extended = false, posix = false;
-	const imports: Record<string, string> = {};
+	const imports = Object.create(null) as Record<string, string>; // by the program's names: one may be __proto__
 	for (const imp of WebAssembly.Module.imports(module)) {
 		if (WASI_MODULES.includes(imp.module)) continue;
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;

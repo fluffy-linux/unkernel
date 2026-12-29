@@ -1011,8 +1011,10 @@ class Program {
 				return self.memory;
 			},
 		});
+		// What it has from a class of the embedder's counts, what every object has from Object.prototype does not: the program names it.
+		const has = (fn: string) => typeof made?.[fn] === "function" && (Object.hasOwn(made, fn) || !(fn in Object.prototype));
 		for (const imp of WebAssembly.Module.imports(module)) {
-			if (imp.module === mod && imp.kind === "function" && typeof made?.[imp.name] !== "function")
+			if (imp.module === mod && imp.kind === "function" && !has(imp.name))
 				throw new TypeError(`imports ${mod}.${imp.name}, which the host's import module does not have`);
 		}
 		return made;
@@ -1510,17 +1512,18 @@ class Program {
 			},
 		};
 		const host: Record<string, Record<string, (...a: any[]) => Maybe<number | bigint>>> = { [POSIX_MODULE]: this.#posixCalls(), [LINUX_MODULE]: this.#linuxCalls() };
-		const out: Record<string, Record<string, unknown>> = {};
-		/** `table`'s own, not Object.prototype's: a module may import any name. */
+		// The program names what it imports: no lookup by its names may find Object.prototype's members.
 		const own = <T>(table: Record<string, T>, name: string): T | undefined => (Object.hasOwn(table, name) ? table[name] : undefined);
+		const none = () => Object.create(null) as Record<string, unknown>;
+		const out = Object.create(null) as Record<string, Record<string, unknown>>;
 		for (const imp of WebAssembly.Module.imports(module)) {
 			if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") {
-				(out[imp.module] ??= {})[imp.name] = this.memory;
+				(out[imp.module] ??= none())[imp.name] = this.memory;
 				continue;
 			}
 			if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") {
 				// The new thread's tid (kwwasi's pthread for it has connected; the owner starts it on "spawned"), or a negative errno.
-				(out[imp.module] ??= {})[imp.name] = (arg: number) => {
+				(out[imp.module] ??= none())[imp.name] = (arg: number) => {
 					if (!this.#ch) return -E.NOTSUP;
 					const r = this.#call(R_SPAWN, new Enc().u32(arg)) as Reply;
 					if (r.err) return -r.err;
@@ -1534,7 +1537,7 @@ class Program {
 			}
 			const ours = HOST_FUNCTIONS.has(imp.module);
 			if ((!WASI_MODULES.includes(imp.module) && !ours) || imp.kind !== "function") continue;
-			const ns = (out[imp.module] ??= Object.create(null) as Record<string, unknown>); // not Object.prototype's: a module may import __proto__
+			const ns = (out[imp.module] ??= none());
 			if (ours) {
 				const f = own(host[imp.module]!, imp.name);
 				if (imp.name === "sigfd") this.#sigHint = false;

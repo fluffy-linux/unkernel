@@ -52,7 +52,7 @@ export function spawnWebWasi(): WasiProgramEndpoint {
 		// A Web Worker has no exit event: it is gone once terminated.
 		terminate: () => {
 			w.terminate();
-			revoke(); // a program whose calls the kernel does posts no message
+			revoke(); // a program killed before it exits, or whose calls the kernel does, may have posted no message
 			const exit = onExit;
 			onExit = undefined;
 			exit?.();
