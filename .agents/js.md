@@ -2284,7 +2284,7 @@ parts that are easy to get wrong.
   written since the last, discard deletes a whole extent; data-disk.md,
   Persistence in the browser, has its layout and rules;
   `test/opfs-disk.test.ts` tests it over an in-memory directory, `HttpBase` (read-only HTTP Range base in
-  256 KiB chunks, the 32 MiB read last kept in memory (`keep`); `open()`
+  256 KiB chunks, up to 32 MiB of them kept in memory (`keep`); `open()`
   fetches the first chunk, then the `prefetch` below), `CowDisk` (a 4 KiB copy-on-write overlay
   over a base, in memory or in IndexedDB through `IdbStore` in
   `js/web/disk.ts`), `ZeroBase`, `SparseBase` and `BaseDisk` (a base read

@@ -1662,24 +1662,37 @@ test("HttpBase: without cacheTurns a chunk's readers resume when its bytes are i
 	}
 });
 
-test("HttpBase keep: beyond it the chunk not read for the longest time goes, and is fetched again when it is read", async () => {
-	const MiB = 1024 * KiB, s = await rangeServer(4 * MiB);
+test("HttpBase keep: beyond it the least recently read chunk goes, one read in full first, and is fetched again when it is read", async () => {
+	const MiB = 1024 * KiB, end = Promise.withResolvers<void>();
+	const s = await rangeServer(4 * MiB), slow = await rangeServer(4 * MiB, { holdEnd: (start) => start === MiB ? end.promise : undefined });
 	const opts = { prefetch: false, readAhead: 0, chunkSize: 64 * KiB, maxRequest: 256 * KiB, keep: MiB } as const;
 	try {
 		const b = await HttpBase.open(s.url, opts);
 		const read = async (at: number, len: number) => assert.ok(Buffer.from(await b.read(at, len)).equals(s.img.subarray(at, at + len)), `${len} bytes at ${at}`);
-		for (let at = 0; at < 4 * MiB; at += 128 * KiB) {
-			await read(0, 4096); // chunk 0 is in use all the time
-			await read(at, 128 * KiB);
-		}
-		assert.deepEqual([...b.chunks.keys()].sort((x, y) => x - y), [0, ...Array.from({ length: 15 }, (_, i) => 49 + i)]);
-		assert.equal(b.stats.requests, 33, "one at open(), one for each 128 KiB");
+		const here = () => [...b.chunks.keys()];
+		// Chunk 0 is read in part, the others in full.
+		for (let c = 0; c < 64; c++) await read(c * 64 * KiB, c ? 64 * KiB : 4096);
+		assert.deepEqual(here(), [0, ...Array.from({ length: 15 }, (_, i) => 49 + i)]);
+		for (let c = 1; c < 16; c++) await read(c * 64 * KiB, 4096);
+		assert.deepEqual(here(), Array.from({ length: 16 }, (_, i) => i), "those read in full went first");
+		const n = b.stats.requests;
+		await read(0, 4096);
+		await read(16 * 64 * KiB, 4096);
+		assert.deepEqual([here()[0], here().includes(0), b.stats.requests], [2, true, n + 1], "then the least recently read");
 		await read(64 * KiB, 4096);
-		assert.equal(b.stats.requests, 34);
+		assert.equal(b.stats.requests, n + 2);
 		// A read of more than is kept, and many at once, have all their bytes.
 		await read(0, 4 * MiB);
 		await Promise.all(Array.from({ length: 31 }, (_, i) => read(i * 128 * KiB, 256 * KiB)));
 		assert.equal(b.chunks.size, 16);
+
+		// One that a read still waits for stays: with cacheTurns that is until its request has ended.
+		const t = await HttpBase.open(slow.url, { ...opts, keep: 0, cacheTurns: true }), waits = t.read(MiB, 64 * KiB);
+		await until(() => t.chunks.has(16));
+		for (let c = 32; c < 40; c++) await t.read(c * 64 * KiB, 4096);
+		end.resolve();
+		await waits;
+		assert.equal(slow.ranges.filter(([start]) => start === MiB).length, 1);
 
 		const p = await HttpBase.open(s.url, { ...opts, prefetch: 2 * MiB });
 		await p.read(2 * MiB - 1, 1);
@@ -1689,6 +1702,7 @@ test("HttpBase keep: beyond it the chunk not read for the longest time goes, and
 		assert.deepEqual(two.parts.map((x) => x.chunks.size), [8, 8], "the parts of an image share it");
 	} finally {
 		await s.close();
+		await slow.close();
 	}
 });
 

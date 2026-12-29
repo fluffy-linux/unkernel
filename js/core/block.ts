@@ -1498,9 +1498,9 @@ export interface HttpBaseOptions {
 	/**
 	 * How many bytes of chunks stay in memory, default 32 MiB, and at least
 	 * what the largest request, `prefetch` and `background` bring. Beyond it
-	 * the chunk goes that was not read for the longest time: the guest caches
-	 * what it reads, and a chunk that it reads again is fetched again (a
-	 * browser may have it in its HTTP cache).
+	 * the least recently read chunk goes, one that was read in full before
+	 * the others, as the guest caches what it reads. A chunk that is read
+	 * again is fetched again.
 	 */
 	keep?: number;
 	/**
@@ -1616,10 +1616,12 @@ export class HttpBase implements DiskBase {
 	identity = "";
 	chunkSize = 0;
 	maxChunks = 0;
-	/** Chunk index -> data, the one not read for the longest time first. */
+	/** Chunk index -> data, the least recently read first. */
 	chunks: Map<number, Uint8Array> = new Map();
 	/** How many chunks stay (HttpBaseOptions.keep). */
 	#keep = Infinity;
+	/** How many bytes of a chunk were read. */
+	#read = new WeakMap<Uint8Array, number>();
 	/** Chunk index -> fetch in flight (a prefetched chunk: until its bytes arrived). */
 	pending: Map<number, Promise<void>> = new Map();
 	/** The background tier's chunks [c0, c1) and what starts it, until the first read in them (HttpBaseOptions.background). */
@@ -1698,6 +1700,7 @@ export class HttpBase implements DiskBase {
 			if (data) {
 				this.chunks.delete(c);
 				this.chunks.set(c, data); // now the last to go
+				this.#read.set(data, (this.#read.get(data) ?? 0) + Math.min(off + len, (c + 1) * cs) - Math.max(off, c * cs));
 			}
 			return data;
 		};
@@ -1954,7 +1957,13 @@ export class HttpBase implements DiskBase {
 			data = full;
 		}
 		this.chunks.set(c, data);
-		if (this.chunks.size > this.#keep) this.chunks.delete(this.chunks.keys().next().value!);
+		while (this.chunks.size > this.#keep) {
+			// Not one that a read still waits for; first one that was read in full, which the guest has.
+			const free = [...this.chunks.keys()].filter((k) => !this.pending.has(k));
+			const old = free.find((k) => (this.#read.get(this.chunks.get(k)!) ?? 0) >= this.chunkSize) ?? free[0];
+			if (old === undefined) break;
+			this.chunks.delete(old);
+		}
 	}
 
 	/**
