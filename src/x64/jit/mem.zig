@@ -253,12 +253,14 @@ fn sharedCheck(e: *Emit, k: usize, pc: u64, write: bool, page: bool, span: u16) 
 }
 
 /// Whether op k's memory access uses an already-checked TLB host address
-/// (cluster follow or preheader/region hoist use) and therefore cannot fault
-/// or hand back on TLB translation.
+/// (cluster follow, preheader/region hoist or page-window use) and therefore
+/// cannot fault or hand back on TLB translation. A self-loop's window is
+/// checked at the head of the pass (`loopHead`), where the flags of the pass
+/// before are whole: a member's last op leaves them all live.
 pub fn isPrechecked(e: *const Emit, k: usize) bool {
     if (!e.x.mem.planned or k >= max_plan_ops) return false;
     return switch (e.x.mem.plan[k].mode) {
-        .use, .hoist_use, .rg_use => true,
+        .use, .hoist_use, .rg_use, .iv_use => true,
         else => false,
     };
 }

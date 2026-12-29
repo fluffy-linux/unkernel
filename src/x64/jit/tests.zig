@@ -8976,3 +8976,54 @@ test "x64 jit: a scalar FP op with a prechecked memory operand keeps the flags i
         try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
     };
 }
+
+test "x64 jit: a page-window loop keeps only the carry between its accesses, exact at every exit" {
+    // loop: mov eax, [rsi]; add [rdi], eax; mov eax, [rsi + 4]; adc [rdi + 4], eax;
+    // adc edx, 0; lea esi/rsi, [rsi + 8]; lea edi/rdi, [rdi + 8]; dec ecx; jne loop; int3
+    if (!jc.enabled) return;
+    const head = [_]u8{ 0x8b, 0x06, 0x01, 0x07, 0x8b, 0x46, 0x04, 0x11, 0x47, 0x04, 0x83, 0xd2, 0x00 };
+    const code32 = head ++ [_]u8{ 0x8d, 0x76, 0x08, 0x8d, 0x7f, 0x08, 0xff, 0xc9, 0x75, 0xe9, 0xcc };
+    const code64 = head ++ [_]u8{ 0x48, 0x8d, 0x76, 0x08, 0x48, 0x8d, 0x7f, 0x08, 0xff, 0xc9, 0x75, 0xe7, 0xcc };
+    // The destination: aligned to its page, a pair astride the page end, a
+    // read-only second page, none.
+    for ([_]bool{ false, true }) |compat| for (0..4) |scenario| for ([_]u64{ 40000, 997 }) |slice| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, if (compat) &code32 else &code64);
+            for (0..3) |p| {
+                for (m.mapPage(0x20000 + p * 4096, PTE_R), 0..) |*x, i| x.* = @truncate((i *% 97) ^ (i >> 3) ^ p);
+                if (p != 0 and scenario == 3) continue;
+                for (m.mapPage(0x30000 + p * 4096, if (p != 0 and scenario == 2) PTE_R else PTE_R | PTE_W), 0..) |*x, i| x.* = @truncate((i *% 61) ^ (i >> 2));
+            }
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RSI] = 0x20000;
+            m.regs.gpr[state.RDI] = if (scenario == 1) 0x30004 else 0x30000;
+            m.regs.gpr[state.RCX] = 1200;
+        }
+        const last: u32 = if (scenario < 2) kw.KW_EV_BREAKPOINT else kw.KW_EV_FAULT;
+        for (0..40) |_| {
+            const a = ms[0].run(slice);
+            const b = ms[1].runRef(slice);
+            try expectEqMachines(&ms[0].used(), &ms[1].used(), a, b);
+            if (a != kw.KW_EV_BUDGET) {
+                try t.expectEqual(last, a);
+                break;
+            }
+        } else return error.TestUnexpectedResult;
+        const st = jitStats(&ms[0]);
+        try t.expect(st.compiles != 0);
+        try t.expectEqual(@as(u64, 0), st.fails);
+        const b = for (ms[0].cpu.blocks()) |*b| {
+            if (b.ninsn == 9 and emit_mod.branch.stripKey(b.pc) == 0x10000) break b;
+        } else return error.NoBlock;
+        var limit: usize = b.n;
+        _ = try emit_mod.C.emitModule(ms[0].cpu, b, null, &limit);
+        const e: *const emit_mod.C.Emit = @ptrCast(&ms[0].cpu.priv.emit);
+        try t.expect(e.x.mem.n_iv != 0);
+        // the ADD and the first ADC, across the load between them
+        try t.expect(e.x.alu.cf_only_ops.isSet(1) and e.x.alu.cf_only_ops.isSet(2) and e.x.alu.cf_only_ops.isSet(3));
+        // the second ADC: DEC keeps its carry for the branch
+        try t.expect(!e.x.alu.cf_only_ops.isSet(4) and !e.x.alu.dead_ops.isSet(4));
+    };
+}
