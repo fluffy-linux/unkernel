@@ -30,8 +30,8 @@ restore notifiers and resumes the tasks.
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/park.h |   74 ++
- arch/wasm/kernel/park.c      | 1351 ++++++++++++++++++++++++++++++++++
- 2 files changed, 1425 insertions(+)
+ arch/wasm/kernel/park.c      | 1372 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 1446 insertions(+)
  create mode 100644 arch/wasm/include/asm/park.h
  create mode 100644 arch/wasm/kernel/park.c
 
@@ -118,7 +118,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/park.c
-@@ -0,0 +1,1351 @@
+@@ -0,0 +1,1372 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Parking: bring every task to a point where all of its state is in guest
@@ -535,11 +535,29 @@ new file mode 100644
 +}
 +#endif
 +
++/* SMP: a CPU's stopper (migration/N), by what sched_set_stop_task() gives it. */
++static bool kw_park_is_stopper(struct task_struct *t)
++{
++	return IS_ENABLED(CONFIG_SMP) && (t->flags & PF_KTHREAD) &&
++	       t->policy == SCHED_FIFO && t->rt_priority == MAX_RT_PRIO - 1;
++}
++
++/*
++ * The stoppers first. A task that may not stay on its CPU has that CPU's
++ * stopper move it (sched_stay_release()), with one work item per CPU, which
++ * is free again only because the stopper runs before anything else there.
++ * With the stopper still parked a second task would queue the item twice:
++ * the stopper would then find it on its list for ever.
++ */
 +static void kw_unpark_all(void)
 +{
 +	struct task_struct *g, *t;
 +
 +	rcu_read_lock();
++	if (IS_ENABLED(CONFIG_SMP))
++		for_each_process_thread(g, t)
++			if (kw_park_is_stopper(t))
++				kw_unpark(t);
 +	for_each_process_thread(g, t)
 +		kw_unpark(t);
 +	rcu_read_unlock();
@@ -549,7 +567,10 @@ new file mode 100644
 + * Ask every task of one kind that has not parked to park: user tasks get
 + * TIF_NOTIFY_SIGNAL, kernel threads sleeping interruptibly or idle are woken
 + * (other sleeps, such as kthread()'s wait for its first wakeup, may not be
-+ * woken early). Returns how many are left and names the first.
++ * woken early). One that has not run yet since the last cycle
++ * (KW_PARK_RESUMING) counts as well: a user task has to park before the
++ * stopper that may have to move it does (kw_unpark_all()). Returns how many
++ * are left and names the first.
 + */
 +static int kw_park_kick(bool kthreads)
 +{
@@ -560,7 +581,7 @@ new file mode 100644
 +	for_each_process_thread(g, t) {
 +		if (t == current || t->exit_state ||
 +		    !!(t->flags & PF_KTHREAD) != kthreads ||
-+		    READ_ONCE(t->thread.park_state) != KW_PARK_NONE)
++		    READ_ONCE(t->thread.park_state) == KW_PARK_PARKED)
 +			continue;
 +		if (kthreads)
 +			wake_up_state(t, TASK_INTERRUPTIBLE | TASK_NOLOAD);
