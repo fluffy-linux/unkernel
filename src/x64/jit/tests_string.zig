@@ -412,3 +412,149 @@ test "x64 jit string: one-page copies and fills run without the reference execut
         try t.expect(ms[0].cpu.priv.jit.handbacks <= 2);
     };
 }
+
+test "x64 jit string: multi-page copies and non-uniform fills run without the reference executor" {
+    if (!jc.enabled) return;
+    for ([_]bool{ false, true }) |compat| for ([_]Insn{
+        .{ .store = false, .step = 1, .rep = 0xf3 },
+        .{ .store = false, .step = 4, .rep = 0xf3 },
+        .{ .store = true, .step = 2, .rep = 0xf3 },
+        .{ .store = true, .step = 4, .rep = 0xf3 },
+        .{ .store = true, .step = 8, .rep = 0xf3 },
+    }) |insn| {
+        if (compat and insn.step == 8) continue;
+        // Cross 2 page boundaries (odd element count exercises SIMD + scalar tails).
+        const count: u32 = (4096 * 2 + 128) / @as(u32, insn.step) + 3;
+        const l = loopCode(insn, 0x300, 0x4500, count, false, compat);
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        if (ms[0].cpu.priv.jit.caps & jc.cap_table == 0) return;
+        for (&ms) |*m| {
+            for (0..8) |p| {
+                const pg = m.mapPage(0x20000 + p * 4096, PTE_R | PTE_W);
+                for (pg, 0..) |*b, i| b.* = @truncate(i *% 11 +% p *% 37);
+            }
+            m.code(0x10000, l.bytes[0..l.n]);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[RAX] = 0x1234_5678_9abc_def0;
+            m.regs.gpr[state.RDX] = 0x0102_0304;
+            m.regs.gpr[RBX] = 0x20000;
+            m.regs.gpr[RBP] = 80;
+        }
+        errdefer std.debug.print("multi-page compat={} insn={}\n", .{ compat, insn });
+        const before = opexec.generic_calls;
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), try runPair(&ms, 1 << 24));
+        // Only the initial TLB fills hit the reference executor.
+        try t.expect(opexec.generic_calls - before <= 6);
+        try t.expect(ms[0].cpu.priv.jit.handbacks <= 6);
+    };
+}
+
+test "x64 jit string: REP SCASB and CMPSB match the reference across pages, tails, flags and faults" {
+    const Case = struct {
+        op: u8, // 0xae (SCASB) or 0xa6 (CMPSB)
+        rep: u8, // 0xf2 (REPNE) or 0xf3 (REPE)
+        off: u32,
+        count: u32,
+        hit: ?u32, // byte index where stop condition triggers (null = exhaust count)
+        unmap_p1: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .op = 0xae, .rep = 0xf2, .off = 0x00, .count = 64, .hit = 0 },
+        .{ .op = 0xae, .rep = 0xf2, .off = 0x00, .count = 64, .hit = 15 },
+        .{ .op = 0xae, .rep = 0xf2, .off = 0x00, .count = 64, .hit = 16 },
+        .{ .op = 0xae, .rep = 0xf2, .off = 0x03, .count = 29, .hit = 28 },
+        .{ .op = 0xae, .rep = 0xf2, .off = 0x10, .count = 5000, .hit = 4500 },
+        .{ .op = 0xae, .rep = 0xf2, .off = 0xf80, .count = 256, .hit = null },
+        .{ .op = 0xae, .rep = 0xf2, .off = 0x00, .count = 0, .hit = null },
+        .{ .op = 0xae, .rep = 0xf2, .off = 0x00, .count = 1, .hit = 0 },
+        .{ .op = 0xae, .rep = 0xf2, .off = 0x00, .count = 1, .hit = null },
+        .{ .op = 0xae, .rep = 0xf3, .off = 0x05, .count = 4200, .hit = 4111 },
+        .{ .op = 0xae, .rep = 0xf3, .off = 0x05, .count = 200, .hit = null },
+        .{ .op = 0xa6, .rep = 0xf3, .off = 0x00, .count = 5000, .hit = 4321 },
+        .{ .op = 0xa6, .rep = 0xf3, .off = 0xf90, .count = 200, .hit = null },
+        .{ .op = 0xa6, .rep = 0xf3, .off = 0x00, .count = 0, .hit = null },
+        .{ .op = 0xa6, .rep = 0xf2, .off = 0x07, .count = 4500, .hit = 4105 },
+        .{ .op = 0xae, .rep = 0xf2, .off = 0xf00, .count = 512, .hit = null, .unmap_p1 = true },
+        .{ .op = 0xa6, .rep = 0xf3, .off = 0xf00, .count = 512, .hit = null, .unmap_p1 = true },
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |tc| {
+        // loop: lea rsi, [rbx + off]; lea rdi, [rbx + 0x4000 + off]; mov ecx, count;
+        //       REP SCASB/CMPSB; dec ebp; jnz loop; int3
+        var code: [64]u8 = undefined;
+        var n: usize = 0;
+        const src_off: i32 = @intCast(tc.off);
+        const dst_off: i32 = @intCast(0x4000 + tc.off);
+        for ([_]u8{ 0xb3, 0xbb }, [_]i32{ src_off, dst_off }) |modrm, off| {
+            if (!compat) {
+                code[n] = 0x48;
+                n += 1;
+            }
+            code[n..][0..2].* = .{ 0x8d, modrm };
+            std.mem.writeInt(i32, code[n + 2 ..][0..4], off, .little);
+            n += 6;
+        }
+        code[n] = 0xb9;
+        std.mem.writeInt(u32, code[n + 1 ..][0..4], tc.count, .little);
+        n += 5;
+        code[n] = tc.rep;
+        code[n + 1] = tc.op;
+        n += 2;
+        // Capture OF/ZF/SF/PF/CF into [rsp+0..4] without generic ops before dec ebp.
+        const cap = [_]u8{
+            0x0f, 0x90, 0x04, 0x24, // seto [rsp]
+            0x0f, 0x94, 0x44, 0x24, 0x01, // setz [rsp+1]
+            0x0f, 0x98, 0x44, 0x24, 0x02, // sets [rsp+2]
+            0x0f, 0x9a, 0x44, 0x24, 0x03, // setp [rsp+3]
+            0x0f, 0x92, 0x44, 0x24, 0x04, // setc [rsp+4]
+        };
+        @memcpy(code[n..][0..cap.len], &cap);
+        n += cap.len;
+        code[n..][0..3].* = .{ 0xff, 0xcd, 0x75 };
+        n += 3;
+        code[n] = @bitCast(@as(i8, @intCast(-@as(isize, @intCast(n + 1)))));
+        code[n + 1] = 0xcc;
+        n += 2;
+
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const is_cmps = tc.op == 0xa6;
+        const is_repz = tc.rep == 0xf3;
+        const fill_a: u8 = if (is_repz) 0x42 else 0x55;
+        const fill_b: u8 = if (is_repz) 0x42 else 0x33;
+        const stop_b: u8 = if (is_repz) 0x99 else 0x55;
+        for (&ms) |*m| {
+            _ = m.mapPage(0x28000, PTE_R | PTE_W);
+            for (0..2) |p| {
+                if (tc.unmap_p1 and p == 1) continue;
+                @memset(m.mapPage(0x20000 + p * 4096, PTE_R | PTE_W), fill_a);
+                @memset(m.mapPage(0x24000 + p * 4096, PTE_R | PTE_W), fill_b);
+            }
+            if (tc.hit) |h| {
+                const pos = tc.off + h;
+                const pg = m.mapPage(0x24000 + (pos / 4096) * 4096, PTE_R | PTE_W);
+                pg[pos % 4096] = stop_b;
+            }
+            m.code(0x10000, code[0..n]);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[RAX] = fill_a;
+            m.regs.gpr[RBX] = 0x20000;
+            m.regs.gpr[state.RSP] = 0x28800;
+            m.regs.gpr[RBP] = if (tc.unmap_p1) 1 else 60;
+            m.regs.rflags = 0x8d7;
+        }
+        errdefer std.debug.print("scan compat={} op={x} rep={x} off={x} count={} hit={?} unmap={}\n", .{ compat, tc.op, tc.rep, tc.off, tc.count, tc.hit, tc.unmap_p1 });
+        const before = opexec.generic_calls;
+        const ev = try runPair(&ms, 1 << 24);
+        if (tc.unmap_p1) {
+            try t.expectEqual(@as(u32, kw.KW_EV_FAULT), ev);
+        } else {
+            try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), ev);
+            if (jc.enabled and tc.count > 1 and (ms[0].cpu.priv.jit.caps & jc.cap_simd != 0) and (ms[0].cpu.priv.jit.caps & jc.cap_table != 0)) {
+                // Multi-page scan stays inline once the pages are in the TLB.
+                try t.expect(opexec.generic_calls - before <= (if (is_cmps) @as(u64, 6) else 4));
+                try t.expect(ms[0].cpu.priv.jit.handbacks <= 6);
+            }
+        }
+    };
+}
