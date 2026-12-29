@@ -166,7 +166,11 @@ fn accessAt(e: *Emit, a: ?Op, stack: i64, at: At, segment: u8, size: u64, writin
     }
     switch (p.mode) {
         .normal => {
-            e.tlbCheck(at.k, at.pc, if (writing) jc.tlb_w_off else jc.tlb_r_off, size);
+            if (!writing and align_mask == 0 and splitLoad(e.x.is_compat, size) and e.table) {
+                e.tlbCheckSplit(at.k, at.pc, size);
+            } else {
+                e.tlbCheck(at.k, at.pc, if (writing) jc.tlb_w_off else jc.tlb_r_off, size);
+            }
             return 0;
         },
         .head => {
@@ -257,6 +261,12 @@ pub fn isPrechecked(e: *const Emit, k: usize) bool {
         .use, .hoist_use, .rg_use => true,
         else => false,
     };
+}
+
+/// Whether an unaligned load of `size` bytes that misses its TLB check runs
+/// on across a page end (Cpu.jitLoadSplit) instead of handing back.
+fn splitLoad(compat: bool, size: u64) bool {
+    return !compat and size >= 16 and size <= jc.split_max;
 }
 
 /// Before anything of a module is emitted.
@@ -1464,6 +1474,9 @@ const Aff = struct {
 
 const IvGroup = struct {
     is_write: bool = false,
+    /// A load of it would run on across a page end without the window
+    /// (`splitLoad`, Cpu.jitWindowFill).
+    vload: bool = false,
     n: u8 = 0,
     reg: [max_iv_terms]u8 = .{ 0, 0, 0 },
     sh: [max_iv_terms]u8 = .{ 0, 0, 0 },
@@ -2269,6 +2282,7 @@ fn ivTrips(e: *Emit, b: *const kwemu.Block) ?u64 {
 fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op, compat: bool, own: bool) void {
     const n = @min(o.len, max_plan_ops);
     if (n == 0 or e.v2) return;
+    for (o[0..n]) |op| if (barrier(e, op)) return;
     const jst = &e.cpu().priv.jit;
     if (jc.ivFields(jst, b.pc) & jc.iv_no != 0) return;
     const trips = ivTrips(e, b);
@@ -2333,12 +2347,13 @@ fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op, compat: bool, own: boo
             g.c = g.c +% @as(u64, @bitCast(lo_rel));
             g.span = @intCast(new_span);
             g.is_write = g.is_write or mi.write;
+            g.vload = g.vload or (!mi.write and splitLoad(compat, mi.size));
             gi = i;
             break;
         }
         if (gi == null) {
             if (ng == cm.n_iv) continue;
-            groups[ng] = .{ .is_write = mi.write, .n = a.n, .reg = a.reg, .sh = a.sh, .c = a.c, .span = mi.size, .stride = stride };
+            groups[ng] = .{ .is_write = mi.write, .vload = !mi.write and splitLoad(compat, mi.size), .n = a.n, .reg = a.reg, .sh = a.sh, .c = a.c, .span = mi.size, .stride = stride };
             gi = ng;
             ng += 1;
         }
@@ -2441,7 +2456,7 @@ pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
             e.set(jc.l_jl);
             e.get(cm.l_va);
             e.set(cm.l_fill_va);
-            e.k64(@as(u64, g.span) | (@as(u64, @intFromBool(g.is_write)) << 8) | (@as(u64, b.ninsn) << 16));
+            e.k64(@as(u64, g.span) | (@as(u64, @intFromBool(g.is_write)) << 8) | (@as(u64, @intFromBool(g.vload and !g.is_write)) << 9) | (@as(u64, b.ninsn) << 16));
             e.set(cm.l_fill);
             e.exit(b.pc, jc.code_retry);
             e.brExit();
