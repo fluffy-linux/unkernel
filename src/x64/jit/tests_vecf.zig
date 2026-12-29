@@ -479,26 +479,29 @@ test "x64 jit vecf: FP entry checks relevel across MXCSR changes and respect LDM
         0xff, 0xc9, 0x75, 0xf4, // dec ecx; jnz loop
         0xcc,
     };
-    var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
-    defer for (&ms) |*m| m.deinit();
-    for (&ms) |*m| m.code(0x10000, &loop_code);
-    for ([_]u32{ 0x1fbf, 0x1fa0, 0x1f80, 0x7f80, 0x9fa0, 0x1fbf }) |csr| {
-        for (&ms) |*m| {
-            m.regs.rip = 0x10000;
-            m.regs.gpr[state.RCX] = 20;
-            m.regs.mxcsr = csr;
-            m.regs.ymm[0] = @splat(@bitCast(@as(f64, 1.1)));
-            m.regs.ymm[1] = @splat(@bitCast(@as(f64, 1.0001)));
-            m.regs.ymm[2] = @splat(@bitCast(@as(f64, 0.3)));
-            m.cpu.icount = 0;
+    {
+        // Freed before part 2: compiled machines share the table slots.
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &loop_code);
+        for ([_]u32{ 0x1fbf, 0x1fa0, 0x1f80, 0x7f80, 0x9fa0, 0x1fbf }) |csr| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RCX] = 20;
+                m.regs.mxcsr = csr;
+                m.regs.ymm[0] = @splat(@bitCast(@as(f64, 1.1)));
+                m.regs.ymm[1] = @splat(@bitCast(@as(f64, 1.0001)));
+                m.regs.ymm[2] = @splat(@bitCast(@as(f64, 0.3)));
+                m.cpu.icount = 0;
+            }
+            const actual = run(&ms[0], 500);
+            try expectSame(&ms[0], &ms[1], actual, runRef(&ms[1], 500));
+            try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), actual);
         }
-        const actual = run(&ms[0], 500);
-        try expectSame(&ms[0], &ms[1], actual, runRef(&ms[1], 500));
-        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), actual);
-    }
-    if (jc.enabled) {
-        try t.expect(ms[0].cpu.priv.jit.entries != 0);
-        try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+        if (jc.enabled) {
+            try t.expect(ms[0].cpu.priv.jit.entries != 0);
+            try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+        }
     }
 
     // Part 2: LDMXCSR inside the block changes rounding mode to RTZ before ADDSD;
