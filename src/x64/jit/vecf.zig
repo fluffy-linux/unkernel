@@ -229,7 +229,7 @@ fn safeResult(e: *Emit, l: u32, wide: bool) void {
         e.vop(F.f64x2_abs);
         cm.k128(e, 0x7fe0_0000_0000_0000, 0x7fe0_0000_0000_0000);
         e.vop(S.i64x2_add);
-        cm.k128(e, 0xfdc0_0000_0000_0000, 0xfdc0_0000_0000_0000);
+        cm.k128(e, 0xffc0_0000_0000_0000, 0xffc0_0000_0000_0000);
         e.vop(F.i64x2_lt_s);
     }
 }

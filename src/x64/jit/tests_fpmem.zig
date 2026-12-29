@@ -570,3 +570,25 @@ test "x64 jit fpmem: a loop over 256 bytes a pass keeps its read window on read-
     try t.expect(ms[0].cpu.priv.jit.handbacks <= 2);
     try t.expectEqual(@as(u64, 0), jc.ivFields(&ms[0].cpu.priv.jit, 0x10000) & jc.iv_no);
 }
+
+test "x64 jit fpmem: large binary64 products stay compiled" {
+    // loop: mulpd xmm0, xmm1; dec ecx; jnz loop; int3 (1e300 * 1.0, and -1.5 * 2^1022)
+    if (!jc.enabled) return;
+    const code = [_]u8{ 0x66, 0x0f, 0x59, 0xc1, 0xff, 0xc9, 0x75, 0xf8, 0xcc };
+    for ([_]u32{ 0x1fa0, 0x1fe0 }) |csr| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &code);
+            m.regs.rip = 0x10000;
+            m.regs.mxcsr = csr;
+            m.regs.gpr[state.RCX] = 100;
+            m.regs.ymm[0] = .{ @bitCast(@as(f64, 1e300)), 0xffd8_0000_0000_0000, 0, 0 };
+            m.regs.ymm[1] = .{ @bitCast(@as(f64, 1)), @bitCast(@as(f64, 1)), 0, 0 };
+        }
+        const a = run(&ms[0], 1000);
+        const b = runRef(&ms[1], 1000);
+        try expectSame(&ms, a, b);
+        try t.expect(jc.simd_ok == false or ms[0].cpu.priv.jit.handbacks <= 2);
+    }
+}
