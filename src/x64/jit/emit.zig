@@ -833,6 +833,7 @@ fn fpCheckedOp(o: Op) bool {
             else => false,
         },
         .vec_m => fpCheckedOp(O.vecMemOp(o, 0)),
+        .fma => jc.fma_ok,
         else => false,
     };
 }
@@ -885,6 +886,7 @@ pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
     if (!has_fp) return;
     e.x.fp_checked = true;
     e.x.vec.mxcsr_cached = true;
+    e.x.vec.mxcsr_pe_cached = true;
     const mask: i32 = if (e.x.fp_level == 2) 0xfffe else 0xffa0;
     const want: i32 = if (e.x.fp_level == 2) 0x1fbe else 0x1fa0;
     cm.xAddr(e);

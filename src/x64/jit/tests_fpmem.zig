@@ -630,3 +630,55 @@ test "x64 jit fpmem: a loop of long strides drops windows that keep crossing pag
         if (!l.keep) try t.expect(st.handbacks <= pages + jc.iv_miss_limit + 2);
     }
 }
+
+test "x64 jit fpmem: FMA with PE clear, exact cancellations, denormals and NaNs match the reference without hand-backs" {
+    // loop: vfmadd231pd ymm0, ymm1, ymm2; vfnmadd213ss xmm3, xmm1, [rbx];
+    // vfmaddsub132ps ymm4, ymm5, [rbx]; dec ecx; jnz loop; int3
+    const code = [_]u8{
+        0xc4, 0xe2, 0xf5, 0xb8, 0xc2,
+        0xc4, 0xe2, 0x71, 0xad, 0x1b,
+        0xc4, 0xe2, 0x55, 0x96, 0x23,
+        0xff, 0xc9, 0x75, 0xed, 0xcc,
+    };
+    const f = struct {
+        fn d(x: f64) u64 {
+            return @bitCast(x);
+        }
+    }.d;
+    const one = @as(u64, 0x3f80_0000_3f80_0000);
+    const cases = [_]struct { c: u64, a: u64, b: u64, m: u64 }{
+        .{ .c = f(1), .a = f(2), .b = f(3), .m = one }, // exact: PE stays clear
+        .{ .c = f(-6), .a = f(2), .b = f(3), .m = one }, // +0 of a cancellation
+        .{ .c = f(-0.0), .a = f(-0.0), .b = f(3), .m = 0x8000_0000_0000_0000 },
+        .{ .c = f(1), .a = 1, .b = f(3), .m = 0x0000_0001_807f_ffff }, // denormals
+        .{ .c = 0x7ff4_0000_0000_0001, .a = f(2), .b = 0x7ff8_0000_0000_0123, .m = 0xffc0_0005_7fa0_0001 },
+        .{ .c = f(1), .a = 0x7ff0_0000_0000_0000, .b = f(0), .m = 0x7f80_0000_0000_0000 },
+        // the exact sum lies below the denormals: zero with UE and PE
+        .{ .c = 0x0010_0000_0000_0000, .a = 0xa000_0000_0000_0001, .b = 0x1fff_ffff_ffff_fffe, .m = one },
+        .{ .c = f(0.1), .a = f(0.3), .b = f(0.7), .m = 0x3f99_999a_3e4c_cccd }, // sets PE
+    };
+    for ([_]bool{ false, true }) |compat| for ([_]u32{ 0x1f80, 0x1fa0, 0x1fbe, 0x9fc0, 0x3f80, 0x1f00 }) |csr| for (cases, 0..) |v, i| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &code);
+            @memset(@as([*]u64, @ptrCast(@alignCast(m.mapPage(0x20000, PTE_R).ptr)))[0..8], v.m);
+            m.regs.rip = 0x10000;
+            m.regs.mxcsr = csr;
+            m.regs.gpr[state.RCX] = 20;
+            m.regs.gpr[state.RBX] = 0x20000;
+            m.regs.ymm[0] = .{ v.c, f(1.5), v.c, f(0.1) };
+            m.regs.ymm[1] = .{ v.a, f(1.25), v.a, f(1) };
+            m.regs.ymm[2] = .{ v.b, f(0.5), v.b, f(0) };
+            m.regs.ymm[3] = @splat(one);
+            m.regs.ymm[4] = @splat(v.m);
+            m.regs.ymm[5] = @splat(one);
+        }
+        const a = run(&ms[0], 1000);
+        const b = runRef(&ms[1], 1000);
+        errdefer std.debug.print("fma case {} compat={} mxcsr={x}\n", .{ i, compat, csr });
+        try expectSame(&ms, a, b);
+        // (a TLB miss, and an FP level that does not hold)
+        if (jc.enabled and jc.simd_ok and csr & 0x7f80 == 0x1f80) try t.expect(ms[0].cpu.priv.jit.handbacks <= 2);
+    };
+}

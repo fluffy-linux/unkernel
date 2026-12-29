@@ -26,6 +26,7 @@ const vech = @import("vech.zig");
 
 pub const Ext = struct {
     mxcsr_cached: bool = false,
+    /// PE was set at the member's entry check (`emit.fpEntry`).
     mxcsr_pe_cached: bool = false,
     /// Registers whose lane 0 (s32/s64), low 128b (lo32/lo64), or high 128b
     /// (hi32/hi64) are known not to contain denormals on the current path.
@@ -2007,13 +2008,32 @@ pub fn genericEffects(insn: d.Insn) ?jit.Effects {
 // ---- FMA -----------------------------------------------------------------
 
 /// FMA3: inline via Wasm Relaxed SIMD (f32x4/f64x2 relaxed_madd / nmadd)
-/// when the host guarantees fused single-rounding (`jc.fma_ok`), handing
-/// back on MXCSR mismatch (including PE clear), special inputs, or
-/// edge-binade / non-trivial-zero results. Without `jc.fma_ok`, calls
-/// opexec.jitFma directly (or hands back when `!e.table`).
+/// when the host guarantees fused single-rounding (`jc.fma_ok`), and
+/// opexec.jitFma for special inputs, edge-binade or non-trivial-zero results
+/// and while PE is clear. Without `jc.fma_ok`, always opexec.jitFma. Hands
+/// back where it would be called when `!e.table`.
 fn emitFma(e: *Emit, o: Op, at: At) void {
     if (jc.fma_ok) return vecf.emitFma(e, o, at);
     if (!e.table) return e.handBack(at.k, at.pc);
+    const is_mem = (o.aux & 0x80) != 0;
+    if (is_mem) {
+        const address = ops.immediateMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
+        const off = jit.mem.vecOperand(e, address, at, ops.fmaBytes(o), 0);
+        if (e.mem32) e.op(W.i64_ext_u);
+        if (off != 0) {
+            e.k64(off);
+            e.op(W.i64_add);
+        }
+        e.set(cm.l_mem);
+    }
+    callFma(e, o, at);
+    invalidateMxcsr(e);
+}
+
+/// Run FMA op o by opexec.jitFma, a memory operand at host address l_mem:
+/// the registers it reads stored before, the destination loaded after. It
+/// may set sticky MXCSR flags.
+pub fn callFma(e: *Emit, o: Op, at: At) void {
     const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
     const is_mem = (o.aux & 0x80) != 0;
     const rm: u8 = o.e & 0xf;
@@ -2024,15 +2044,7 @@ fn emitFma(e: *Emit, o: Op, at: At) void {
     e.get(jc.l_cpu);
     const meta: u64 = @as(u64, o.d) | (@as(u64, if (is_mem) 0 else rm) << 4) | (@as(u64, vvvv) << 8) | (((o.imm >> 40) & 0xff) << 16) | (((o.imm >> 48) & 3) << 24) | (@as(u64, @intFromBool(is_mem)) << 26);
     e.k64(meta);
-    if (is_mem) {
-        const address = ops.immediateMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
-        const off = jit.mem.vecOperand(e, address, at, ops.fmaBytes(o), 0);
-        if (e.mem32) e.op(W.i64_ext_u);
-        if (off != 0) {
-            e.k64(off);
-            e.op(W.i64_add);
-        }
-    } else e.k64(0);
+    if (is_mem) e.get(cm.l_mem) else e.k64(0);
     e.callTable(@intFromPtr(&opexec.jitFma));
     e.op(W.i64_eqz);
     e.op(W.i32_eqz);
@@ -2040,5 +2052,4 @@ fn emitFma(e: *Emit, o: Op, at: At) void {
     e.handBack(at.k, at.pc);
     e.close();
     cm.loadV(e, o.d);
-    invalidateMxcsr(e);
 }

@@ -1472,7 +1472,8 @@ fn fmaLoadOp(e: *Emit, src: FmaSrc, h: usize, is_scalar: bool, wide: bool, dst_q
 
 /// FMA3 (VFMADD*, VFMSUB*, VFNMADD*, VFNMSUB*, VFMADDSUB*, VFMSUBADD*,
 /// scalar SS/SD and packed 128/256-bit PS/PD) via host Relaxed SIMD fused
-/// multiply-add (`jc.fma_ok`).
+/// multiply-add (`jc.fma_ok`). A result that fails the check, or any while PE
+/// is clear, takes opexec.jitFma (a hand-back when `!e.table`).
 pub fn emitFma(e: *Emit, o: Op, at: At) void {
     const dst: u8 = o.d;
     const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
@@ -1489,60 +1490,31 @@ pub fn emitFma(e: *Emit, o: Op, at: At) void {
     const c_neg_all = !is_alt and (low == 0x0a or low == 0x0b or low == 0x0e or low == 0x0f);
 
     if (is_mem) {
+        // The operand's host address, for the call below too.
+        const lt = cm.l_mem;
         const address = ops.immediateMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
         const off = jit.mem.vecOperand(e, address, at, ops.fmaBytes(o), 0);
-        if (is_scalar) {
-            e.vop(if (wide) S.v128_load64_splat else S.v128_load32_splat);
-            e.uleb(0);
-            e.uleb(off);
-            e.set(fma_mem_src.lo);
-        } else if (!is_256) {
-            e.vop(S.v128_load);
-            e.uleb(0);
-            e.uleb(off);
-            e.set(fma_mem_src.lo);
-        } else {
-            const lt = cm.l_mem;
-            if (e.mem32) e.op(W.i64_ext_u);
-            e.set(lt);
+        if (e.mem32) e.op(W.i64_ext_u);
+        if (off != 0) {
+            e.k64(off);
+            e.op(W.i64_add);
+        }
+        e.set(lt);
+        for (0..halves) |h| {
             e.get(lt);
             e.addr();
-            e.vop(S.v128_load);
+            e.vop(if (!is_scalar) S.v128_load else if (wide) S.v128_load64_splat else S.v128_load32_splat);
             e.uleb(0);
-            e.uleb(off);
-            e.set(fma_mem_src.lo);
-            e.get(lt);
-            e.addr();
-            e.vop(S.v128_load);
-            e.uleb(0);
-            e.uleb(off + 16);
-            e.set(fma_mem_src.hi);
+            e.uleb(16 * h);
+            e.set(if (h == 0) fma_mem_src.lo else fma_mem_src.hi);
         }
     }
 
-    // Require all exceptions masked, RC = round-to-nearest, and sticky PE
-    // already set (so inexact results cannot change MXCSR). Once checked on
-    // the member's main path, nothing compiled clears PE until invalidateMxcsr.
-    if (!e.x.vec.mxcsr_pe_cached) {
-        if (!e.x.vec.mxcsr_cached) {
-            cm.xAddr(e);
-            e.mem(W.i32_load, 2, vec.mxcsr_off);
-            e.tee(vec.fp_mxcsr);
-            e.k32(0x7fa0);
-            e.op(W.i32_and);
-            e.k32(0x1fa0);
-            e.op(W.i32_ne);
-        } else {
-            e.get(vec.fp_mxcsr);
-            e.k32(0x20);
-            e.op(W.i32_and);
-            e.op(W.i32_eqz);
-        }
-        e.open(W.@"if", W.void_t);
-        e.handBack(at.k, at.pc);
-        e.close();
-        e.x.vec.mxcsr_cached = true;
-        e.x.vec.mxcsr_pe_cached = true;
+    // Require every exception masked and RC = round-to-nearest. An inexact
+    // result needs PE set already, too (it cannot change MXCSR then).
+    if (!e.x.vec.mxcsr_cached) {
+        vec.mxcsrFast(e);
+        guard(e, at);
     }
 
     const s_dst: FmaSrc = .{ .reg = dst };
@@ -1604,7 +1576,23 @@ pub fn emitFma(e: *Emit, o: Op, at: At) void {
     }
 
     e.get(w_rng);
-    guard(e, at);
+    if (!e.x.vec.mxcsr_pe_cached) {
+        e.get(vec.fp_mxcsr);
+        e.k32(5);
+        e.op(W.i32_shr_u);
+        e.op(W.i32_and);
+    }
+    if (!e.table) guard(e, at) else {
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.void_t);
+        vec.callFma(e, o, at);
+        // Only sticky flags may have changed.
+        cm.xAddr(e);
+        e.mem(W.i32_load, 2, vec.mxcsr_off);
+        e.set(vec.fp_mxcsr);
+        e.op(W.@"else");
+    }
+    defer if (e.table) e.close();
 
     if (is_scalar) {
         if (wide) {
