@@ -60,6 +60,7 @@ int main(int argc, char **argv)
 		"pipe", "dup2", "getfd", "setfd", "PD_FD_CLOFORK", "poll", "getown", "setown", "PD_POLLPRI", "PD_POLLNVAL", "PD_POLLWRBAND", "PD_OWNER_PGRP",
 		"tcgetattr", "tcgetsid", "openpt", "PT_IXANY", "PT_FLUSH_IN", "PT_FFDLY", "open.setctty",
 		"ipc_limit", "mq_open", "mq_notify", "sem_open", "sem_wait", "msgget", "msgrcv", "semop", "semctl", "PP_SI_MESGQ", "PI_LIMIT_SEMS", "PI_NOTIFY_NONE", "PI_UNDO",
+		"thread_self", "thread_wait", "thread_exit", "thread_robust", "PH_WAITERS", "PH_OWNER_DIED",
 		// Every module that has functions for a program; "wasi" is the test's to ask, as it depends on how this host runs.
 		"posix_v0", "linux_v0", "wasi_snapshot_preview1", "wasi_unstable",
 	};

@@ -68,7 +68,7 @@
 
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
-	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
+	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, H_THREAD_CPU, hostClockNs,
 	absentModule, EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_FORKED, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, settlesPaths, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiForkState, type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
@@ -767,8 +767,8 @@ class Link {
 	/** The message path's requests, in order (each waits for the one before). */
 	#queue = Promise.resolve();
 	#ctl: Int32Array | undefined;
-	/** H_CPU's answer (a threaded program's channel): the CPU time of the program's other threads (ns). */
-	cpu: (() => Promise<bigint>) | undefined;
+	/** H_CPU's answer (a threaded program's channel): the CPU time of the program's other threads (ns); and H_THREAD_CPU's, that of thread `tid`, undefined if there is none. */
+	cpu: ((tid?: number) => Promise<bigint | undefined>) | undefined;
 
 	constructor(conn: VsockConnection, reader: ByteReader, ctx: RunContext, name: string, broken: () => void) {
 		this.conn = conn;
@@ -965,12 +965,12 @@ class Link {
 				seen = seq;
 				const len = Atomics.load(ctl, CH_LEN);
 				let n: number;
-				if (this.cpu && len === 8 && op[0] === H_CPU) {
-					const ns = await this.cpu();
-					if (this.stopped) return;
+				if (this.cpu && ((len === 8 && op[0] === H_CPU) || (len === 12 && op[0] === H_THREAD_CPU))) {
 					const dv = new DataView(channel, CH_DATA, 12);
-					dv.setInt32(0, 0, true);
-					dv.setBigUint64(4, ns, true);
+					const ns = await this.cpu(len === 12 ? dv.getUint32(8, true) : undefined);
+					if (this.stopped) return;
+					dv.setInt32(0, ns === undefined ? ESRCH : 0, true);
+					dv.setBigUint64(4, ns ?? 0n, true);
 					n = 12;
 				} else {
 					// The reply is read straight into the channel, over the request.
@@ -1010,7 +1010,7 @@ interface Part {
 	link: Link;
 	worker: ProgramWorker;
 	tid: number;
-	/** A thread whose wasi_thread_start returned. */
+	/** A thread that returned, or ended by thread_exit, as the first one may too. */
 	done: boolean;
 	/** A threaded program's: the channel's CH_CPU0 (the thread's start), the CPU time (ns) its last sample gave, and its total once it returned. */
 	cpu0?: BigInt64Array;
@@ -1020,6 +1020,9 @@ interface Part {
 
 /** How long after its spawner's thread-spawn returned a thread starts (ms; Program's #held). A new worker takes longer to start anyway. */
 const SPAWN_GRACE_MS = 1;
+
+/** Linux's errno for a thread that there is not. */
+const ESRCH = 3;
 
 /** How long a sample of a worker's CPU time may take (ms) before its last one stands in. */
 const CPU_SAMPLE_MS = 250;
@@ -1065,7 +1068,11 @@ class Program {
 	#cpuDone: BigInt64Array | undefined;
 	#cpuLive: Int32Array | undefined;
 	#main: Part | undefined;
+	/** The threads that are not over. The first one's connection stays when it is (#threadDone()). */
 	#parts = new Set<Part>();
+	/** How many threads "spawned" told of, and how many connections of threads came: one that is not there yet is a thread too. */
+	#spawned = 0;
+	#attached = 0;
 	/**
 	 * Threads by tid of which one of two things is there, which come in either
 	 * order: the spawner has the tid (`true`), or the thread's connection is
@@ -1112,6 +1119,7 @@ class Program {
 		const part: Part = { link, worker, tid: thread?.tid ?? 0, done: false, seen: 0n };
 		this.#parts.add(part);
 		if (thread) {
+			this.#attached++;
 			ctx.stats.threads++;
 		} else {
 			this.#main = part;
@@ -1126,7 +1134,7 @@ class Program {
 			part.cpu0 = new BigInt64Array(channel, 0, CH_DATA / 8);
 			Atomics.store(part.cpu0, CH_CPU0, -1n);
 			Atomics.add(this.#cpuLive!, 0, 1);
-			link.cpu = () => this.#othersCpu(part);
+			link.cpu = (tid) => tid === undefined ? this.#othersCpu(part) : this.#threadCpu(tid);
 		}
 		worker.on = {
 			message: (m) => {
@@ -1140,6 +1148,7 @@ class Program {
 					this.#threadDone(part, m.cpu);
 				} else if (m.t === "spawned") {
 					// The worker is about to return the tid: wait until it is, then SPAWN_GRACE_MS.
+					this.#spawned++;
 					const { tid, n } = m;
 					const returned = () => {
 						if (this.ended) return;
@@ -1160,7 +1169,8 @@ class Program {
 			},
 		};
 		void link.conn.closed.then(() => {
-			if (this.ended || part.done) return;
+			// The first thread's connection is the program's, also when that thread is over.
+			if (this.ended || (part.done && part !== this.#main)) return;
 			if (![...this.#parts].some((p) => p.link.execing)) ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
 			this.end();
 		});
@@ -1227,7 +1237,10 @@ class Program {
 		child.run(link, undefined, copy.state);
 	}
 
-	/** A thread returned (`cpu`: its CPU time, ns): its connection ends (and kwwasi's pthread for it), its worker can run something else. */
+	/**
+	 * A thread is over (`cpu`: its CPU time, ns): its connection ends (and kwwasi's pthread for it), its worker can run something else.
+	 * But the first one's connection stays, for the program's end, which comes with its last thread: status 0.
+	 */
 	#threadDone(part: Part, cpu?: bigint): void {
 		if (this.ended || part.done) return;
 		part.done = true;
@@ -1237,10 +1250,15 @@ class Program {
 			Atomics.sub(this.#cpuLive!, 0, 1);
 		}
 		this.#parts.delete(part);
-		this.#ctx.stats.threads--;
-		part.link.stop();
-		part.link.closeWrite();
+		if (part === this.#main) {
+			part.link.busyEnd();
+		} else {
+			this.#ctx.stats.threads--;
+			part.link.stop();
+			part.link.closeWrite();
+		}
 		this.#ctx.pool.release(part.worker, true);
+		if (!this.#parts.size && this.#spawned <= this.#attached) this.end({ code: 0, msg: "" });
 	}
 
 	/**
@@ -1255,6 +1273,13 @@ class Program {
 		const parts = [...this.#parts].filter((p) => p !== asker);
 		for (const ns of await Promise.all(parts.map(partCpu))) sum += ns;
 		return sum;
+	}
+
+	/** H_THREAD_CPU: that of one thread that runs (0: the first one). Without the platform's samples, the time it ran. */
+	async #threadCpu(tid: number): Promise<bigint | undefined> {
+		const part = [...this.#parts].find((p) => p.tid === tid);
+		if (!part) return undefined;
+		return part.worker.ep.cpuUsage ? partCpu(part) : BigInt(Math.round(part.link.busyMs(hostClockNs()) * 1e6));
 	}
 
 	/**
@@ -1277,6 +1302,7 @@ class Program {
 			}
 			ctx.pool.release(part.worker, part.worker === by);
 		}
+		this.#main?.link.stop();
 		this.#parts.clear();
 		this.#held.clear();
 		// Children whose state this program's worker cannot send any more.

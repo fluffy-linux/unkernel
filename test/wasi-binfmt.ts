@@ -90,10 +90,16 @@ for (const t of ["threads", "posix-threads", "posix-ipc-threads"]) execFileSync(
 	"-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory", "--max-memory=67108864", "--export=wasi_thread_start",
 	`-femit-bin=${path.join(dir, `${t}.wasm`)}`], { cwd: dir });
 
+// posix-thread.c, without a C library: for one thread, and for wasi-threads.
+{
+	const flags = ["-nostdlib", "-fno-builtin", "-mcpu=generic+bulk_memory+exception_handling"], src = path.join(root, "test/wasi/posix-thread.c");
+	cc("wasm32-wasi", src, "posix-alone.wasm", [...flags, "-DALONE"]);
+	cc("wasm32-wasi", src, "posix-thread.wasm", [...flags, "-matomics", "-Wl,--import-memory,--shared-memory,--max-memory=67108864"]);
+}
 execFileSync(zig, ["build-exe", path.join(root, "test/wasi/preopen.zig"), "-target", "wasm32-wasi", "-O", "ReleaseSmall", `-femit-bin=${path.join(dir, "preopen.wasm")}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
-for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posix-fs-child", "posix_v0"], ["posix-ipc", "posix_v0"], ["posix-threads", "posix_v0"], ["posix-tty", "posix_v0"], ["posix-tty-jobs", "posix_v0"], ["linux", "linux_v0 posix_v0"], ["linux-alone", "linux_v0"]] as const) {
+for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posix-fs-child", "posix_v0"], ["posix-ipc", "posix_v0"], ["posix-threads", "posix_v0"], ["posix-alone", "posix_v0"], ["posix-thread", "posix_v0"], ["posix-tty", "posix_v0"], ["posix-tty-jobs", "posix_v0"], ["linux", "linux_v0 posix_v0"], ["linux-alone", "linux_v0"]] as const) {
 	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, `${f}.wasm`)))).map((i) => i.module);
 	assert.equal([...new Set(mods)].filter((m) => /_v0$/.test(m)).sort().join(" "), want, `${f}.wasm's import modules`);
 }
@@ -124,19 +130,6 @@ PP_TIMER_ABSTIME
 PP_SCHED_OTHER
 PP_SCHED_FIFO
 PP_SCHED_RR
-// threads
-thread_self
-thread_kill
-thread_interrupt
-thread_wait
-thread_wake
-thread_cputime
-thread_getscheduler
-thread_setscheduler
-thread_exit
-thread_robust
-PH_WAITERS
-PH_OWNER_DIED
 // sockets
 socket_limit
 socket
@@ -340,6 +333,7 @@ try {
 	await threadChecks();
 	await posixChecks();
 	await forkChecks();
+	await posixThreadChecks();
 	await posixFsChecks();
 	await posixFdChecks();
 	await posixIpcChecks();
@@ -1014,6 +1008,32 @@ async function forkChecks() {
 	await check("posix: fork: under a frame of the embedder's", back, { stdout: "", stderr: /^$/, code: 58 });
 	await reserve();
 	await until(quiet, 5000, "the forked programs' workers to end");
+}
+
+/** posix.h's threads (posix-thread.c): what a program without one is told, on both ways, and those of a program that has them. */
+async function posixThreadChecks() {
+	const one = "timeout -s KILL 60 /root/work/posix-alone.wasm", many = "timeout -s KILL 60 /root/work/posix-thread.wasm";
+	await check("posix: a program of one thread: signals to it, thread_interrupt, a word, its clocks, its end from the middle", `${one} alone`, { stdout: "alone ok\n", code: 0 });
+	await check("posix: ... how it is scheduled, as root", `${one} schedule`, { stdout: "schedule ok\n", code: 0 });
+	await check("posix: ... and without the privilege", `cp /root/work/posix-alone.wasm /tmp/w/ && su nobody -s /bin/sh -c "/tmp/w/posix-alone.wasm schedule"`, { stdout: "schedule ok\n", code: 0 });
+	if (messages) return;
+	const { failed: failures } = wasi.stats, logged = hostLogged.length;
+	await check("posix: threads: signals for one, its mask, what ends its calls", `${many} signals`, { stdout: "signals ok\n", code: 0 });
+	await check("posix: threads: a signal's default for one ends all", `${many} term; echo $?`, { stdout: "143\n", code: 0 });
+	await check("posix: threads: waiting for a word, in turn and in a crowd", `${many} words`, { stdout: "words ok\n", code: 0 });
+	await check("posix: threads: 64 that end below 100 calls, and no handler runs", `${many} deep`, { stdout: "deep ok\n", code: 0 });
+	await check("posix: threads: the first one ends, the last one returns", `${many} lastreturns`, { stdout: "the first\nthe last returns\n", code: 0 });
+	await check("posix: threads: ... or leaves", `${many} lastleaves`, { stdout: "the first\nthe last leaves\n", code: 0 });
+	await check("posix: threads: ... or exits with a status", `${many} exit`, { stdout: "", code: 7 });
+	await check("posix: threads: the locks of one that ends, however it does", `${many} robust && ${many} odd`, { stdout: "robust ok\nlists ok\n", code: 0 });
+	await check("posix: threads: the first one's locks, signals once it is over, and an exec then",
+		`/root/work/posix-thread.wasm first & echo $! > /tmp/w/first.pid; wait $!`, { stdout: "first ok\n", code: 4 });
+	await check("posix: threads: the clock of each", `${many} clocks`, { stdout: "clocks ok\n", code: 0 });
+	await check("posix: threads: how each is scheduled, and who is woken first", `${many} plan`, { stdout: "scheduled ok\n", code: 0 });
+	await until(quiet, 2000, "no program and no thread");
+	assert.equal(wasi.stats.failed, failures, "a thread that ends by itself is no failure");
+	assert.deepEqual(hostLogged.slice(logged).filter((m) => !/kwwasi went away/.test(m)), [], "the host's log");
+	console.log("ok   ... and nothing is left of them");
 }
 
 /** The workers of a program that made an exec are gone, without a word in the host's log since `logged`. */

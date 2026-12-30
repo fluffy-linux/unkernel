@@ -21,7 +21,8 @@
 // once kwwasi's pthread for it has connected; the spawning thread says that
 // it has the tid ("spawned"), and the owner then starts the new thread's
 // worker, whose "start" brings `thread`, and it calls
-// `wasi_thread_start(tid, arg)`. A thread that returns sends "done";
+// `wasi_thread_start(tid, arg)`. A thread that returns sends "done", as does
+// any that leaves by the POSIX module's thread_exit, the main one too;
 // proc_exit or a trap in any thread sends "exit", which ends the program.
 // Threads need the shared path (the owner refuses them on the other).
 //
@@ -139,6 +140,13 @@ const R_WAIT = 58;
 const R_OPEN = 59;
 const R_FDFLAGS = 60;
 const R_LIMIT = 61;
+const R_THREAD_KILL = 64;
+const R_THREAD_INTERRUPT = 65;
+const R_THREAD_WAIT = 66;
+const R_THREAD_WAKE = 67;
+const R_THREAD_CPU = 68;
+const R_THREAD_SCHED = 69;
+const R_THREAD_END = 70;
 const R_IPC_LIMIT = 80;
 const R_MQ_OPEN = 81;
 const R_IPC_UNLINK = 82;
@@ -243,8 +251,11 @@ export const POSIX_SECTIONS: Record<"processes" | "files" | "descriptors" | "ter
 			"PT_FLUSH_BOTH PT_FLOW_STOP PT_FLOW_START PT_FLOW_SEND_STOP PT_FLOW_SEND_START",
 	},
 	threads: {
-		functions: [],
-		names: "",
+		functions: [
+			"thread_self", "thread_kill", "thread_interrupt", "thread_wait", "thread_wake", "thread_cputime", "thread_getscheduler", "thread_setscheduler",
+			"thread_exit", "thread_robust",
+		],
+		names: "PH_WAITERS PH_OWNER_DIED",
 	},
 	ipc: {
 		functions: [
@@ -293,7 +304,7 @@ export const absentModule = (name: string): boolean => /^posix_([a-z0-9_]+_)?v[0
 /** The longest name that `has` looks at, with its NUL. */
 const NAME_ASKED = 256;
 /** Those answered here without a request, in either way of passing them; `fork` makes its own once the program's stack is gone (Program's #forked()). */
-const LOCAL_CALLS: ReadonlySet<string> = new Set(["has", "start_cwd", "start_exe", "fork"]);
+const LOCAL_CALLS: ReadonlySet<string> = new Set(["has", "start_cwd", "start_exe", "fork", "thread_self", "thread_exit", "thread_robust"]);
 /**
  * What a program that can fork exports (posix.h, pp_fork()): Asyncify's
  * functions, and its stack pointer, without which a child would start on another
@@ -381,7 +392,7 @@ const IPC_CREAT = 0o1000, IPC_EXCL = 0o2000, IPC_NOWAIT = 0o4000, MSG_NOERROR = 
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 /** Those that the POSIX module's look at. */
-const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENOMEM = 12, ENODEV = 19, ENOTTY = 25, ENOSPC = 28, ERANGE = 34;
+const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENOMEM = 12, ENODEV = 19, ENOTTY = 25, ENOSPC = 28, ERANGE = 34, ETIMEDOUT = 110;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -418,14 +429,20 @@ export const CH_SIGNAL = 4, CH_SPAWNED = 5;
  * the caller's (u64 ns), the finished ones' and the running ones' now.
  */
 export const H_CPU = 256;
+/** @internal ... and that of one of its other threads, by the u32 payload (0: the program's own): u64 ns, or ESRCH. */
+export const H_THREAD_CPU = 257;
 /**
- * @internal A threaded program's CPU words ("start"'s `cpu`, 16 bytes):
+ * @internal A threaded program's shared words ("start"'s `cpu`, 24 bytes):
  * BigInt64 CPU_DONE, the CPU time of its threads that returned (ns), and
  * Int32 CPU_LIVE, how many of its threads run (the main one too). The owner
  * adds a thread to CPU_LIVE before its worker starts, and on its "done"
- * adds its time to CPU_DONE, then takes it from CPU_LIVE.
+ * adds its time to CPU_DONE, then takes it from CPU_LIVE. Then two that the
+ * threads change alone, for thread_wait and thread_wake (#threadCalls()):
+ * Int32 WORD_WAKES, how many wakes there were, and WORD_WAITERS, how many
+ * threads wait, or look whether they have to.
  */
-export const CPU_DONE = 0, CPU_LIVE = 2, CPU_BYTES = 16;
+export const CPU_DONE = 0, CPU_LIVE = 2, CPU_BYTES = 24;
+const WORD_WAKES = 3, WORD_WAITERS = 4;
 /**
  * How long a thread reuses the owner's answer to H_CPU (ms) before it asks
  * again: a process clock read while other threads run costs a round trip
@@ -610,6 +627,20 @@ class ProcExit extends Error {
 		super(`proc_exit(${code})`);
 		this.code = code;
 	}
+}
+
+/**
+ * Unwinds the program's stack for thread_exit: a trap of the engine's, not an
+ * exception from here, which the program's own handlers (catch_all, a
+ * destructor's) would see on its way.
+ */
+let unwinder: (() => void) | undefined;
+function unwind(): never {
+	// (module (func (export "") unreachable))
+	const code = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 7, 4, 1, 0, 0, 0, 10, 5, 1, 3, 0, 0, 0x0b);
+	unwinder ??= new WebAssembly.Instance(new WebAssembly.Module(code)).exports[""] as () => void;
+	unwinder();
+	throw new Error("unreachable");
 }
 
 /** @internal Little-endian frame builder. */
@@ -866,6 +897,12 @@ class Program {
 	#cpuLast = 0n;
 	/** START's identity, when the program imports POSIX_MODULE (and so may catch signals). */
 	#posix: { ids: number[]; cwd: Uint8Array; exe: Uint8Array } | undefined;
+	/** This thread's number, the first one's is the pid; the list of its locks (thread_robust, 0: none); and once it is to end by thread_exit, the word to clear (0: none). */
+	#tid = 0;
+	#robust = 0;
+	#leaving: number | undefined;
+	/** WORD_WAKES and WORD_WAITERS: the threaded program's (start's `cpu`), or this one thread's own. */
+	#words: Int32Array = new Int32Array(CPU_BYTES / 4);
 	#embedded: string[] = [];
 	/** The program can fork (ASYNCIFY), and is entered: its instance, the globals that a child gets, and this thread's entry. */
 	#forks = false;
@@ -925,6 +962,7 @@ class Program {
 		this.#thread = thread ?? start.fork?.thread;
 		const exported = new Map(WebAssembly.Module.exports(module).map((e) => [e.name, e.kind]));
 		this.#forks = ASYNCIFY.every((f) => exported.get(f) === "function") && exported.get(STACK_POINTER) === "global";
+		this.#tid = thread?.tid ?? start.posix?.ids[0] ?? 0;
 		this.#embedded = start.embedded ?? [];
 		this.#sigHint = !!this.#ctl && !thread;
 		this.#clock = start.clock;
@@ -935,6 +973,7 @@ class Program {
 		if (start.cpu) {
 			this.#cpuDone = new BigInt64Array(start.cpu, 0, 1);
 			this.#cpuLive = new Int32Array(start.cpu, CPU_LIVE * 4, 1);
+			this.#words = new Int32Array(start.cpu);
 			// The owner's samples of this worker's CPU time count from here (threads run on the shared path only).
 			if (this.#ch && threadCpuUs) Atomics.store(new BigInt64Array(this.#ch, 0, CH_DATA / 8), CH_CPU0, BigInt(this.#cpu0));
 		}
@@ -968,13 +1007,36 @@ class Program {
 				const again = this.#forked(this.#fork);
 				if (again) await again;
 			}
-			if (thread) this.#port.post({ t: "done", cpu: threadCpuUs ? this.#threadCpu() : undefined });
-			else this.#exit(0);
+			if (thread) return this.#threadOver(0);
+			this.#exit(0);
 		} catch (e) {
+			if (this.#leaving !== undefined) return this.#threadOver(this.#leaving);
 			if (e instanceof ProcExit) return this.#exit(e.code);
 			const msg = e instanceof WebAssembly.RuntimeError ? `wasm trap: ${e.message}` : `${(e as Error)?.message ?? e}`;
 			this.#exit(134, `kwwasi: ${name}: ${msg}${thread ? ` (in thread ${thread.tid})` : ""}`, true);
 		}
+	}
+
+	/**
+	 * This thread has returned, or left by thread_exit, and its stack is
+	 * unwound: it is none of the program's for kwwasi any more, its locks are
+	 * marked, and last `word` is cleared for who waits for it. The program goes on in its others: the
+	 * owner ends it with the last ("done"). One without a shared memory has no other.
+	 */
+	#threadOver(word: number): void {
+		if (!this.#cpuLive) return this.#exit(0);
+		// Threads run on the shared path only, so none of these is a promise.
+		if (this.#posix) {
+			this.#call(R_THREAD_END, new Enc());
+			this.#orphan();
+			if (word) {
+				const mem = this.#i32;
+				Atomics.store(mem, word >>> 2, 0);
+				Atomics.notify(mem, word >>> 2);
+				this.#wake(word, 0xffffffff);
+			}
+		}
+		this.#port.post({ t: "done", cpu: threadCpuUs ? this.#threadCpu() : undefined });
 	}
 
 	/** Call one of ASYNCIFY's. */
@@ -1073,6 +1135,9 @@ class Program {
 
 	get #u8(): Uint8Array<ArrayBuffer> {
 		return new Uint8Array(this.memory!.buffer as ArrayBuffer);
+	}
+	get #i32(): Int32Array {
+		return new Int32Array(this.memory!.buffer);
 	}
 	get #dv(): DataView {
 		return new DataView(this.memory!.buffer);
@@ -1301,6 +1366,26 @@ class Program {
 		return threadCpuUs ? BigInt(Math.round((threadCpuUs() - this.#cpu0) * 1000)) : hostClockNs() - this.#runStart;
 	}
 	/**
+	 * CPU time (ns) as the POSIX module has it, with that of the calls, which
+	 * kwwasi has: of the process (`tid` 0), or of one of its threads; or an errno. Where
+	 * the engine tells no CPU time, this thread's and the process's are real time, with the calls in it.
+	 */
+	#cpuTime(tid: number): Maybe<bigint | number> {
+		if (!threadCpuUs && (!tid || tid === this.#tid)) return tid ? this.#threadCpu() : this.#processCpu();
+		return then(this.#call(R_THREAD_CPU, new Enc().u32(tid)), (r) => {
+			if (r.err) return r.err;
+			const calls = this.#u64(r);
+			if (!tid) return calls + this.#processCpu();
+			if (tid === this.#tid) return calls + this.#threadCpu();
+			return then(this.#call(H_THREAD_CPU, new Enc().u32(tid === this.#posix!.ids[0] ? 0 : tid)), (r) => r.err || calls + this.#u64(r));
+		});
+	}
+	/** The thread that a clock's number is of, to #cpuTime(), for a program with the POSIX module: preview 1's 2 and 3, and PH_CLOCK()'s. Undefined for any other. */
+	#cpuClock(id: number): number | undefined {
+		if (!this.#posix) return undefined;
+		return id === 2 ? 0 : id === 3 ? this.#tid : id < 0 && id << 1 ? id & 0x7fffffff : undefined;
+	}
+	/**
 	 * The process's CPU time: this thread's, and for a threaded program its
 	 * other threads' too. Those that returned are in CPU_DONE; while others
 	 * run, the owner adds theirs up now (H_CPU, a round trip; its answer is
@@ -1378,7 +1463,7 @@ class Program {
 			return E.SUCCESS;
 		};
 		// A program that may catch signals sleeps in kwwasi, where one ends the sleep (EINTR).
-		if (fdSubs.length || (this.#posix && min > 0)) {
+		if (fdSubs.length || (this.#posix && min > 0 && !events.length)) {
 			// kwwasi's timeout is an i32 of ms: a longer one takes several requests.
 			const wait = (left: number): Maybe<number> => {
 				const ms = Math.min(Math.ceil(left), 0x7fffffff);
@@ -2151,9 +2236,129 @@ class Program {
 		});
 	}
 
-	/** The threads' section: ph_*. */
+	/** Why `ptr` is no word to wait for: outside of the memory or NULL (FAULT), or not aligned (INVAL); 0 if it is one. */
+	#noWord(ptr: number): number {
+		return !this.#inside(ptr, 4) ? E.FAULT : ptr & 3 ? E.INVAL : 0;
+	}
+	/**
+	 * Wakes `count` of the threads that wait for `word` in thread_wait, which
+	 * wait in kwwasi; how many there were. The program has changed the word before: who looks at it
+	 * after WORD_WAITERS was read here sees that, and who looked before knows an earlier WORD_WAKES,
+	 * by which kwwasi tells that this wake may be for it, also if it comes there first.
+	 */
+	#wake(word: number, count: number): Maybe<number> {
+		const wake = Atomics.add(this.#words, WORD_WAKES, 1) + 1;
+		if (!count || !Atomics.load(this.#words, WORD_WAITERS)) return 0;
+		return then(this.#call(R_THREAD_WAKE, new Enc().u32(word).u32(count).u32(wake)), (r) => r.err ? 0 : this.#u32(r));
+	}
+	/**
+	 * The locks of a thread that is over (struct ph_robust, at #robust): Linux's
+	 * exit_robust_list(). What cannot be read, or is no word, ends the list.
+	 */
+	#orphan(): void {
+		const OWNER = 0x3fffffff, OWNER_DIED = 0x40000000, WAITERS = 0x80000000, MOST = 2048;
+		const list = this.#robust, mem = this.#i32;
+		if (!list) return;
+		const load = (ptr: number) => this.#noWord(ptr) ? undefined : Atomics.load(mem, ptr >>> 2) >>> 0;
+		const offset = load(list + 4) ?? 0;
+		/** The lock of `entry`, which is marked if it is this thread's; false if it is none. */
+		const died = (entry: number, pending: boolean): boolean => {
+			const word = (entry + offset) >>> 0;
+			for (;;) {
+				const had = load(word);
+				if (had === undefined) return false;
+				// Let go of, and nobody was told yet.
+				if (pending && !(had & OWNER)) break;
+				if ((had & OWNER) !== this.#tid) return true;
+				if (Atomics.compareExchange(mem, word >>> 2, had | 0, had & WAITERS | OWNER_DIED) === (had | 0)) break;
+			}
+			this.#wake(word, 1);
+			return true;
+		};
+		// The lowest bit of an entry says of Linux's that it is another kind of lock, which is not here.
+		const pending = ((load(list + 8) ?? 0) & ~1) >>> 0;
+		let entry: number | undefined = load(list);
+		for (let i = 0; i < MOST && entry !== undefined; i++) {
+			entry = (entry & ~1) >>> 0;
+			if (entry === list) break;
+			// Before the lock is let go of, whose memory is another's then.
+			const next = load(entry);
+			if (entry !== pending && !died(entry, false)) return;
+			entry = next;
+		}
+		if (pending) died(pending, true);
+	}
+
+	/** The threads' section: ph_*. A thread that waits for a word, and one that a signal is for, is kwwasi's to know. */
 	#threadCalls(): Record<string, (...a: any[]) => Maybe<number>> {
-		return {};
+		const signal = (sig: number) => sig >>> 0 < 32 || (sig >= SIGRTMIN && sig <= SIGNALS);
+		return {
+			// (i32 *tid)
+			thread_self: (out: number) => this.#inside(out >>>= 0, 4) ? this.#put32(out, this.#tid) : E.FAULT,
+			// (i32 tid, u32 signal)
+			thread_kill: (tid: number, sig: number) => !signal(sig) ? E.INVAL : then(this.#simple(R_THREAD_KILL, new Enc().u32(tid).u32(sig)), (err) => {
+				// One to itself has come, and its EV_SIGNAL may not have.
+				if (!err && this.#sigHint) Atomics.store(this.#ctl!, CH_SIGNAL, 1);
+				return err;
+			}),
+			// (i32 tid)
+			thread_interrupt: (tid: number) => this.#simple(R_THREAD_INTERRUPT, new Enc().u32(tid)),
+			// (const u32 *word, u32 value, u64 ns: ~0 for ever)
+			thread_wait: (word: number, value: number, ns: bigint) => {
+				const bad = this.#noWord(word >>>= 0), words = this.#words;
+				if (bad) return bad;
+				ns = BigInt.asUintN(64, ns);
+				Atomics.add(words, WORD_WAITERS, 1);
+				const over = (err: number) => {
+					Atomics.sub(words, WORD_WAITERS, 1);
+					return err;
+				};
+				const wakes = Atomics.load(words, WORD_WAKES);
+				if (Atomics.load(this.#i32, word >>> 2) !== (value | 0)) return over(wasiErrno(EAGAIN));
+				if (!ns) return over(wasiErrno(ETIMEDOUT));
+				return then(this.#simple(R_THREAD_WAIT, new Enc().u32(word).u32(wakes).u64(ns)), over);
+			},
+			// (const u32 *word, u32 count, u32 *woken)
+			thread_wake: (word: number, count: number, out: number) => {
+				const bad = this.#inside(out >>>= 0, 4) ? this.#noWord(word >>>= 0) : E.FAULT;
+				return bad || then(this.#wake(word, count >>> 0), (n) => this.#put32(out, n));
+			},
+			// (i32 tid, u64 *ns)
+			thread_cputime: (tid: number, out: number) => {
+				if (!this.#inside(out >>>= 0, 8)) return E.FAULT;
+				if (tid <= 0) return wasiErrno(ESRCH);
+				return then(this.#cpuTime(tid), (ns) => {
+					if (typeof ns === "number") return ns;
+					this.#dv.setBigUint64(out, ns, true);
+					return E.SUCCESS;
+				});
+			},
+			// (i32 tid: 0 this one, u32 *policy, i32 *priority), (i32 tid, u32 policy: 0 other, 1 FIFO, 2 RR, i32 priority)
+			thread_getscheduler: (tid: number, policy: number, priority: number) => {
+				policy >>>= 0, priority >>>= 0;
+				if (!this.#inside(policy, 4) || !this.#inside(priority, 4)) return E.FAULT;
+				return tid < 0 ? E.INVAL : then(this.#call(R_THREAD_SCHED, new Enc().u32(tid).u32(0).u32(0).u32(0)), (r) => {
+					if (!r.err) this.#u8.set(r.data.subarray(0, 4), policy), this.#u8.set(r.data.subarray(4, 8), priority);
+					return r.err;
+				});
+			},
+			thread_setscheduler: (tid: number, policy: number, priority: number) =>
+				tid < 0 || policy >>> 0 > 2 || (policy ? priority < 1 || priority > 99 : priority !== 0) ? E.INVAL
+					: this.#simple(R_THREAD_SCHED, new Enc().u32(tid).u32(1).u32(policy).u32(priority)),
+			// (u32 *word): #threadOver(), once the stack is unwound
+			thread_exit: (word: number) => {
+				const bad = (word >>>= 0) && this.#noWord(word);
+				if (bad) return bad;
+				this.#leaving = word;
+				return unwind();
+			},
+			// (const struct ph_robust *): u32 the first entry, i32 from one to its lock's word, u32 the one that is being taken or let go of
+			thread_robust: (list: number) => {
+				if ((list >>>= 0) && !this.#inside(list, 12)) return E.FAULT;
+				this.#robust = list;
+				return E.SUCCESS;
+			},
+		};
 	}
 
 	/** The ipc section: pi_*. */
@@ -2644,7 +2849,7 @@ class Program {
 			poll_oneoff: (inp: number, out: number, n: number, nev: number) => this.#poll(inp, out, n, nev, true),
 		};
 		delete remote0.sock_accept;
-		const local: Record<string, (...a: any[]) => number> = {
+		const local: Record<string, (...a: any[]) => Maybe<number>> = {
 			args_sizes_get: (c: number, s: number) => this.#sizes(this.#args, c, s),
 			args_get: (p: number, b: number) => this.#strings(this.#args, p, b),
 			environ_sizes_get: (c: number, s: number) => this.#sizes(this.#env, c, s),
@@ -2666,11 +2871,26 @@ class Program {
 			fd_fdstat_set_rights: () => E.SUCCESS,
 			// The CPU-time clocks count in us where the engine has them (threadCpuUs), else they are the monotonic clock's.
 			clock_res_get(id: number, out: number) {
+				const tid = self.#cpuClock(id);
+				if (id < 0 && tid) {
+					return then(tid === self.#tid ? 0 : self.#simple(R_THREAD_KILL, new Enc().u32(tid).u32(0)), (err) => {
+						if (!err) self.#dv.setBigUint64(out, threadCpuUs ? 1000n : nowResolution(), true);
+						return err ? E.INVAL : E.SUCCESS;
+					});
+				}
 				if (id < 0 || id > 3) return E.INVAL;
 				self.#dv.setBigUint64(out, id >= 2 && threadCpuUs ? 1000n : nowResolution(), true);
 				return E.SUCCESS;
 			},
 			clock_time_get(id: number, _precision: bigint, out: number) {
+				const tid = self.#cpuClock(id);
+				if (tid !== undefined) {
+					return then(self.#cpuTime(tid), (ns) => {
+						if (typeof ns === "number") return E.INVAL;
+						self.#dv.setBigUint64(out, ns, true);
+						return E.SUCCESS;
+					});
+				}
 				const t = self.#now(id);
 				if (t === undefined) return E.INVAL;
 				self.#dv.setBigUint64(out, t, true);
@@ -2719,7 +2939,8 @@ class Program {
 			const ns = (out[imp.module] ??= {});
 			if (ours) {
 				const f = !absent && HOST_FUNCTIONS.get(imp.module)!.includes(imp.name) && host[imp.module]![imp.name];
-				if (f && imp.name === "sigfd") this.#sigHint = false;
+				// Nor in a threaded program with `thread_kill`: the thread that sent a signal can say so before the owner has.
+				if (f && (imp.name === "sigfd" || (imp.name === "thread_kill" && this.#cpuLive))) this.#sigHint = false;
 				if (!f && (absent || HOST_NAMES.has(imp.module))) {
 					// The module's header promises it: a program may be newer than its host. Said once, as it may not expect that.
 					let said = false;
@@ -2737,7 +2958,8 @@ class Program {
 			if (r) {
 				ns[imp.name] = this.#ch ? r : new WebAssembly.Suspending(r as (...a: any[]) => Promise<number>);
 			} else if (l) {
-				ns[imp.name] = l;
+				// The CPU clocks of a program with the POSIX module ask kwwasi.
+				ns[imp.name] = this.#ch || !this.#posix || !imp.name.startsWith("clock_") ? l : new WebAssembly.Suspending(l as (...a: any[]) => Promise<number>);
 			} else {
 				this.#port.post({ t: "log", msg: `[wasi] ${imp.module}.${imp.name} is not implemented (ENOSYS)` });
 				ns[imp.name] = () => E.NOSYS;

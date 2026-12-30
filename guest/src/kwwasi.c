@@ -206,13 +206,23 @@
  *   ioctl of a terminal that the kernel sent them for (from the background),
  *   with EINTR every time (tty_signal()). A program with an event loop, or a thread that waits for
  *   signals, polls the descriptor R_SIGFD gives instead: an eventfd that is
- *   readable while a caught signal is not taken (sig_sync()). That holds for the program's own thread; other wasm
- *   threads are not interrupted. SIGCHLD has a handler (for wait4 and waitid) unless it
+ *   readable while a caught signal is not taken (sig_sync()). A signal for the
+ *   process is the first thread's to hear of, so whose call it ends: another
+ *   one's only if the first one blocks it, or is over, and the kernel gives it
+ *   to that one. SIGCHLD has a handler (for wait4 and waitid) unless it
  *   is ignored, by the program or from its start: then the kernel reaps the
  *   children, and a wait looks every 20 ms whether any are left. So it does
  *   while SIGCHLD is blocked, and for what does not come with one
  *   (PP_SA_NOCLDSTOP, PP_SA_NOCLDWAIT, which are the handler's SA_ flags). The signals of a fault (SIGSEGV...) can be
  *   neither caught nor ignored.
+ * - A thread (posix.h's threads; struct thread) is known here by its pthread's
+ *   tid. A signal for one (R_THREAD_KILL) is the kernel's for that pthread, so
+ *   its mask holds it back; caught, it is that thread's alone to hear of and to
+ *   take (`own`, note_for[]). R_THREAD_INTERRUPT ends a call as a signal does,
+ *   and leaves none. One that waits for a word of the program's memory does so
+ *   in wait_fds() (R_THREAD_WAIT), and is woken by another's request. A thread
+ *   says when it is over (R_THREAD_END), before the program can know. The first
+ *   one's pthread and connection stay until the program's end, as EXIT comes there.
  * - The signal mask (R_SIGMASK) is the kernel's of the thread that serves the
  *   calling wasm thread, which starts with its creator's: what
  *   pthread_sigmask() is to a native program. It means something although no
@@ -503,6 +513,13 @@ enum {
 	R_OPEN = 59,      /* u32 dirfd, u32 flags (this architecture's; O_PATH: open_file()), u32 mode, path with its NUL -> u32 fd */
 	R_FDFLAGS = 60,   /* u32 fd, u32 1: set them to u32 PD_FD_* -> u32 the flags */
 	R_LIMIT = 61,     /* u32 PP_LIMIT_PROCESSES, _PROCESSORS or _MEMORY -> u64 */
+	R_THREAD_KILL = 64, /* i32 tid, u32 signal (0: only looks whether there is that thread) */
+	R_THREAD_INTERRUPT = 65, /* i32 tid */
+	R_THREAD_WAIT = 66, /* u32 the word's address, u32 how many wakes there were before it was looked at, u64 ns (~0: for ever) */
+	R_THREAD_WAKE = 67, /* u32 the word's address, u32 the most to wake, u32 which wake this is -> u32 how many were woken */
+	R_THREAD_CPU = 68, /* i32 tid (0: all of this process) -> u64 ns of CPU time here */
+	R_THREAD_SCHED = 69, /* i32 tid (0: the caller), u32 1: set it to u32 PP_SCHED_*, i32 priority -> u32 policy, i32 priority */
+	R_THREAD_END = 70, /* the calling thread is over, but for the wakes that this connection may still ask for */
 	/* From here on, numbers by section of posix.h: 64 to 79 threads, 80 to 95 ipc, 96 to 111 sockets, 112 to 127 processes, 128 to 143 descriptors. */
 	R_IPC_LIMIT = 80,  /* u32 PI_LIMIT_* -> u64 */
 	R_MQ_OPEN = 81,    /* u32 O_* flags, u32 mode, u32 maxmsg, u32 msgsize, name with its slash and its NUL -> u32 fd */
@@ -579,6 +596,36 @@ static _Atomic uint64_t sig_caught, sig_pending;
 static _Atomic uint64_t sig_new;
 static __thread uint64_t sig_quiet;
 /*
+ * The program's threads: the first one, and each of wasm_thread()'s until it
+ * is over. The list changes with threads_lock held, which no handler takes;
+ * under it a thread's tid is one of this process.
+ */
+struct thread {
+	struct thread *next;
+	int tid;
+	_Atomic int ev;          /* an eventfd as sig_ev, for one that is not the first (thread_ev()), or -1 */
+	_Atomic int interrupted; /* R_THREAD_INTERRUPT: the next call that would wait is EINTR */
+	/*
+	 * The caught signals that were sent to it and not to the process
+	 * (R_THREAD_KILL), which it alone finds; and, if it is not the first, those
+	 * of these and of sig_pending that are to end a call of its (sig_new is
+	 * the first one's). Both change as sig_pending does.
+	 */
+	_Atomic uint64_t own, fresh;
+	/* The word it waits for (R_THREAD_WAIT; 0: none, or it was woken), and when it began, against the others. */
+	_Atomic uint32_t word;
+	uint64_t since;
+	/* What R_THREAD_SCHED set, if it did. */
+	int told, policy, priority;
+};
+static struct thread first_thread = { .ev = -1 };
+static struct thread *threads = &first_thread;
+static __thread struct thread *me = &first_thread;
+static pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
+/* The signals that the first thread blocks, all once it is over: another one hears of those that the kernel gives it (on_signal()). */
+static _Atomic uint64_t first_blocks;
+static void thread_over(void);
+/*
  * What is known of each signal in sig_pending (R_SIGWAIT), in the order they
  * came: at least one of each, and of a real-time one those after it, up to
  * NOTES_MAX in all. These, sig_pending and sig_new change with notes_busy
@@ -593,8 +640,10 @@ static struct note { /* struct pp_siginfo */
 	uint32_t state, status;
 	int32_t timer;
 	uint32_t overrun;
-} notes[64 + NOTES_MAX];
+} notes[1024];
 static int n_notes;
+/* Which thread each was sent to, 0 for the process; and how many bits there are in all threads' `own`. */
+static int note_for[sizeof(notes) / sizeof(*notes)], n_own;
 static atomic_flag notes_busy = ATOMIC_FLAG_INIT;
 enum { SI_IS_OTHER, SI_IS_USER, SI_IS_QUEUE, SI_IS_TIMER, SI_IS_CHILD, SI_IS_MESGQ }; /* struct pp_siginfo's code */
 enum { CHILD_EXITED = 1, CHILD_KILLED, CHILD_STOPPED, CHILD_CONTINUED }; /* PP_EXITED ... */
@@ -686,6 +735,7 @@ static void lost(int err)
 {
 	/* A wasm thread's connection ends this thread only: the host closes it when that thread returned, and the program's decides the rest. */
 	if (thread_conn) {
+		thread_over();
 		own[sock] = 0;
 		close(sock);
 		free(rx.p);
@@ -738,6 +788,7 @@ static void host_exit(const uint8_t *payload, uint32_t len)
 
 /* The next frame from the host: op and payload length in h, and its payload (valid until the next call). */
 static void idle(void);
+static int high(int fd, int at);
 
 static uint8_t *recv_frame(uint32_t h[2])
 {
@@ -865,12 +916,24 @@ static void on_signal(int sig, siginfo_t *si, void *context)
 
 	(void)context;
 	if (sig_caught & bit) {
+		/* One for this thread alone (R_THREAD_KILL), or for the process: that is the first thread's to hear of, unless it blocks it. */
+		int alone = si->si_code == SI_TKILL, here = thread_conn && (alone || (first_blocks & bit));
+		_Atomic uint64_t *to = alone ? &me->own : &sig_pending;
+
 		notes_lock();
-		if (!(sig_pending & bit) || (sig > SIGSYNCCALL && n_notes - __builtin_popcountll(sig_pending) < NOTES_MAX))
+		if (n_notes < (int)(sizeof(notes) / sizeof(*notes)) &&
+			(!(*to & bit) || (sig > SIGSYNCCALL && n_notes - __builtin_popcountll(sig_pending) - n_own < NOTES_MAX))) {
+			note_for[n_notes] = alone ? me->tid : 0;
 			notes[n_notes++] = note_of(sig, si);
-		sig_pending |= bit;
-		sig_new |= bit;
+			if (alone && !(*to & bit))
+				n_own++;
+			*to |= bit;
+		}
+		if (*to & bit)
+			*(here ? &me->fresh : &sig_new) |= bit;
 		notes_unlock();
+		if (here && me->ev >= 0)
+			(void)!write(me->ev, &one, sizeof(one));
 		if (sig_fd >= 0 && !in_exec)
 			(void)!write(sig_fd, &one, sizeof(one));
 	}
@@ -899,20 +962,46 @@ static void sig_sync(void)
 
 	if (sig_fd < 0)
 		return;
-	if (!sig_pending)
+	if (!sig_pending && !n_own)
 		(void)!syscall(SYS_preadv2, sig_fd, &(struct iovec){ &n, sizeof(n) }, 1, -1L, -1L, RWF_NOWAIT);
 	n = 1;
-	if (sig_pending)
+	if (sig_pending || n_own)
 		(void)!write(sig_fd, &n, sizeof(n));
 }
 
-/* sig_ev was readable: tell the host of signals not taken yet (EV_SIGNAL), as a program that computes makes no request. */
+/* Those of the caught signals that this thread may take, and those that are to end a call of its. */
+static uint64_t sig_mine(void)
+{
+	return sig_pending | me->own;
+}
+
+static _Atomic uint64_t *sig_fresh(void)
+{
+	return thread_conn ? &me->fresh : &sig_new;
+}
+
+/* An eventfd that ends this thread's poll() for a signal, R_THREAD_INTERRUPT or R_THREAD_WAKE. Whoever writes it has said why before, and this thread looks for that once it is there. */
+static int thread_ev(void)
+{
+	if (!thread_conn)
+		return sig_ev;
+	if (me->ev < 0) {
+		int fd = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
+
+		if (fd < OWN_MAX)
+			own[fd] = 1;
+		me->ev = fd;
+	}
+	return me->ev;
+}
+
+/* This thread's eventfd was readable. The first one's (sig_ev): tell the host of signals not taken yet (EV_SIGNAL), as a program that computes makes no request. */
 static void announce(void)
 {
 	uint64_t n;
 
-	(void)!read(sig_ev, &n, sizeof(n));
-	if (sig_pending)
+	(void)!read(thread_ev(), &n, sizeof(n));
+	if (!thread_conn && sig_mine())
 		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
 }
 
@@ -941,28 +1030,28 @@ static int64_t mono_ns(void)
 /*
  * poll() p[0, n) for `ns` (-1: for ever) together with the connection, so
  * that a program whose host went away does not keep this process waiting,
- * and on the program's own thread with sig_ev. p has room for two more.
+ * and this thread's eventfd (thread_ev()). p has room for two more.
  * The host sends nothing while a request is in flight, except EXIT for a
  * program that ended there. Returns how many are ready (0: the time is up),
- * or -errno: -EINTR, once, when a signal the program catches has come, is
- * not taken yet and nothing is ready; -ECANCELED when the host spoke (host_spoke: the
+ * or -errno: -EINTR, once, when a signal that this thread hears of has come, is
+ * not taken yet and nothing is ready, or for R_THREAD_INTERRUPT; -ECANCELED when the host spoke (host_spoke: the
  * request is dropped, no reply).
  */
 static int wait_fds(struct pollfd *p, int n, int64_t ns)
 {
-	int sig = extended && !thread_conn;
+	int sig = extended;
 	int64_t end = ns > 0 ? mono_ns() + ns : 0;
 
 	p[n] = (struct pollfd){ .fd = sock, .events = POLLIN };
 	if (sig)
-		p[n + 1] = (struct pollfd){ .fd = sig_ev, .events = POLLIN };
+		p[n + 1] = (struct pollfd){ .fd = thread_ev(), .events = POLLIN };
 	/* It came with the request (recv_frame() takes what has arrived). */
 	if (rx_pending()) {
 		host_spoke = 1;
 		return -ECANCELED;
 	}
 	for (;;) {
-		int pending = sig && (sig_new & sig_pending & ~sig_quiet), ms = pending || !ns ? 0 : -1, last = !ns, k;
+		int pending = sig && (me->interrupted || (*sig_fresh() & sig_mine() & ~sig_quiet)), ms = pending || !ns ? 0 : -1, last = !ns, k;
 
 		if (!pending && ns > 0) {
 			int64_t left = end - mono_ns();
@@ -997,7 +1086,8 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		if (k > 0)
 			return k;
 		if (pending) {
-			sig_new &= sig_quiet;
+			*sig_fresh() &= sig_quiet;
+			me->interrupted = 0;
 			return -EINTR;
 		}
 	}
@@ -1013,9 +1103,11 @@ static int tty_signal(void)
 {
 	const uint64_t bits = 1ull << (SIGTTIN - 1) | 1ull << (SIGTTOU - 1);
 
-	if (!(sig_new & sig_pending & bits))
+	/* Also one that this thread was given, and the first one is to hear of. */
+	if (!((*sig_fresh() | sig_new) & sig_mine() & bits))
 		return 0;
-	sig_new &= ~bits; /* it has ended this call */
+	sig_new &= ~bits;
+	*sig_fresh() &= ~bits; /* it has ended this call */
 	return 1;
 }
 
@@ -1456,7 +1548,6 @@ static int resolve(int dirfd, const char *path, int creating)
 }
 
 static int spawn_thread(uint32_t arg, int *tid);
-static int high(int fd, int at);
 static int connect_host(void);
 static uint64_t kmask(int how, uint64_t set);
 
@@ -2885,17 +2976,28 @@ static int do_sigmask(uint32_t how, uint64_t set, uint64_t *old)
 		return EINVAL;
 	/* arm64's SIG_BLOCK, SIG_UNBLOCK and SIG_SETMASK are 0, 1 and 2. */
 	*old = kmask(how, how == SIG_UNBLOCK ? set : set & ~LIBC_SIGS);
-	chld_blocked = !!(kmask(SIG_BLOCK, 0) & BIT(SIGCHLD));
+	set = kmask(SIG_BLOCK, 0);
+	chld_blocked = !!(set & BIT(SIGCHLD));
+	if (!thread_conn)
+		first_blocks = set;
 	/* What was held back has come: the host knows before the reply. */
-	if (sig_pending && !thread_conn)
+	if (sig_mine() && !thread_conn)
 		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
 	return 0;
+}
+
+/* With threads_lock and notes_lock: signals of `mask` were taken, and end no call of a thread that has none of them left. */
+static void unhear(uint64_t mask)
+{
+	sig_new &= ~mask | sig_pending | first_thread.own;
+	for (struct thread *t = threads; t; t = t->next)
+		t->fresh &= ~mask | sig_pending | t->own;
 }
 
 /* The caught signals in `mask`, which are taken, with all that is known of them; the others stay, in `left` (R_SIGTAKE). */
 static uint64_t take(uint64_t mask, uint64_t *left)
 {
-	uint64_t old = sig_pending, held;
+	uint64_t old = sig_mine(), held;
 	int n = 0;
 
 	*left = old & ~mask;
@@ -2903,20 +3005,57 @@ static uint64_t take(uint64_t mask, uint64_t *left)
 		return 0;
 	pthread_mutex_lock(&sig_lock);
 	held = kmask(SIG_BLOCK, ~LIBC_SIGS);
+	pthread_mutex_lock(&threads_lock);
 	notes_lock();
-	old = sig_pending;
-	sig_pending = old & ~mask;
-	sig_new &= ~mask;
+	old = sig_mine();
+	sig_pending &= ~mask;
+	n_own -= __builtin_popcountll(me->own & mask);
+	me->own &= ~mask;
+	unhear(mask);
 	for (int i = 0; i < n_notes; i++)
-		if (!(mask & BIT(notes[i].sig)))
+		if (!(mask & BIT(notes[i].sig)) || (note_for[i] && note_for[i] != me->tid)) {
+			note_for[n] = note_for[i];
 			notes[n++] = notes[i];
+		}
 	n_notes = n;
 	notes_unlock();
+	pthread_mutex_unlock(&threads_lock);
 	kmask(SIG_SETMASK, held);
 	sig_sync();
 	pthread_mutex_unlock(&sig_lock);
 	*left = old & ~mask;
 	return old & mask;
+}
+
+/* The caught signals in `mask` that were sent to thread `t` alone, or (NULL) to any one, are gone. */
+static void drop_own(struct thread *t, uint64_t mask)
+{
+	uint64_t held;
+	int n = 0;
+
+	if (!n_own)
+		return;
+	pthread_mutex_lock(&sig_lock);
+	held = kmask(SIG_BLOCK, ~LIBC_SIGS);
+	pthread_mutex_lock(&threads_lock);
+	notes_lock();
+	for (int i = 0; i < n_notes; i++)
+		if (!note_for[i] || (t && note_for[i] != t->tid) || !(mask & BIT(notes[i].sig))) {
+			note_for[n] = note_for[i];
+			notes[n++] = notes[i];
+		}
+	n_notes = n;
+	for (struct thread *u = threads; u; u = u->next)
+		if (!t || t == u) {
+			n_own -= __builtin_popcountll(u->own & mask);
+			u->own &= ~mask;
+		}
+	unhear(mask);
+	notes_unlock();
+	pthread_mutex_unlock(&threads_lock);
+	kmask(SIG_SETMASK, held);
+	sig_sync();
+	pthread_mutex_unlock(&sig_lock);
 }
 
 /* One of them: the lowest signal, the oldest of its number. 0 if there is none. */
@@ -2925,27 +3064,36 @@ static int take_one(uint64_t mask, struct note *out)
 	int at = -1, more = 0;
 	uint64_t held;
 
-	if (!(sig_pending & mask))
+	if (!(sig_mine() & mask))
 		return 0;
 	pthread_mutex_lock(&sig_lock);
 	held = kmask(SIG_BLOCK, ~LIBC_SIGS);
+	pthread_mutex_lock(&threads_lock);
 	notes_lock();
 	for (int i = 0; i < n_notes; i++)
-		if ((mask & BIT(notes[i].sig)) && (at < 0 || notes[i].sig < notes[at].sig)) {
+		if ((mask & BIT(notes[i].sig)) && (!note_for[i] || note_for[i] == me->tid) && (at < 0 || notes[i].sig < notes[at].sig))
 			at = i;
-			more = 0;
-		} else if (at >= 0 && notes[i].sig == notes[at].sig) {
-			more = 1;
-		}
 	if (at >= 0) {
+		int alone = note_for[at];
+
 		*out = notes[at];
-		memmove(notes + at, notes + at + 1, (--n_notes - at) * sizeof(*notes));
+		n_notes--;
+		memmove(notes + at, notes + at + 1, (n_notes - at) * sizeof(*notes));
+		memmove(note_for + at, note_for + at + 1, (n_notes - at) * sizeof(*note_for));
+		for (int i = at; i < n_notes; i++)
+			more |= notes[i].sig == out->sig && note_for[i] == alone;
 		if (!more) {
-			sig_pending &= ~BIT(out->sig);
-			sig_new &= ~BIT(out->sig);
+			if (alone) {
+				me->own &= ~BIT(out->sig);
+				n_own--;
+			} else {
+				sig_pending &= ~BIT(out->sig);
+			}
+			unhear(BIT(out->sig));
 		}
 	}
 	notes_unlock();
+	pthread_mutex_unlock(&threads_lock);
 	kmask(SIG_SETMASK, held);
 	sig_sync();
 	pthread_mutex_unlock(&sig_lock);
@@ -2986,6 +3134,7 @@ static int do_sigaction(uint32_t sig, uint32_t how, uint32_t sa)
 			by_kernel &= ~bit;
 		sig_caught &= ~bit;
 		take(bit, &old);
+		drop_own(NULL, bit);
 	}
 	return 0;
 }
@@ -3004,8 +3153,8 @@ static int do_sigwait(uint64_t mask, int64_t ns, struct note *n)
 	int64_t end = ns > 0 ? mono_ns() + ns : 0, left = ns;
 
 	for (;;) {
-		/* As chld_nap(): sig_ev's event ends the wait, in the program's own thread. */
-		struct pollfd p[3] = { { .fd = sig_ev, .events = POLLIN } };
+		/* As chld_nap(): the event of thread_ev() ends the wait, but in another thread only for a signal that it hears of. */
+		struct pollfd p[3] = { { .fd = thread_ev(), .events = POLLIN } };
 		int k, nap = thread_conn && (left < 0 || left > 20000000);
 
 		if (take_one(mask, n))
@@ -3013,7 +3162,7 @@ static int do_sigwait(uint64_t mask, int64_t ns, struct note *n)
 		if (!left)
 			return ETIMEDOUT;
 		sig_quiet = mask;
-		k = wait_fds(p, !thread_conn, nap ? 20000000 : left);
+		k = wait_fds(p, 1, nap ? 20000000 : left);
 		sig_quiet = 0;
 		if (k < 0)
 			return -k;
@@ -3089,6 +3238,7 @@ static void extend(uint32_t flags)
 		catch(SIGCHLD, SA_RESTART);
 	mask0 = kmask(SIG_UNBLOCK, LIBC_SIGS);
 	chld_blocked = !!(mask0 & BIT(SIGCHLD));
+	first_blocks = mask0 & ~LIBC_SIGS;
 }
 
 /*
@@ -3487,6 +3637,270 @@ static int do_fork(struct buf *out)
 }
 
 /* -------------------------------- threads --------------------------------- */
+
+/* With threads_lock: end the poll() of a thread, which has been given the reason. */
+static void thread_ring(struct thread *t)
+{
+	int fd = t == &first_thread ? sig_ev : t->ev;
+
+	if (fd >= 0)
+		(void)!write(fd, &(uint64_t){ 1 }, 8);
+}
+
+/* This thread is one of the program's. */
+static void thread_begin(void)
+{
+	pthread_mutex_lock(&threads_lock);
+	me->next = threads;
+	threads = me;
+	pthread_mutex_unlock(&threads_lock);
+}
+
+/*
+ * It is one no more (R_THREAD_END, lost()), whose number is ESRCH from now on.
+ * Its pthread stays until the host closes its connection, or the first one's as long as the
+ * process, but blocks every signal: what is sent to the process is another's
+ * to hear of. So is what it has heard of itself and nobody has taken.
+ */
+static void thread_over(void)
+{
+	uint64_t left;
+
+	pthread_mutex_lock(&threads_lock);
+	for (struct thread **t = &threads;; t = &(*t)->next) {
+		if (!*t) {
+			pthread_mutex_unlock(&threads_lock);
+			return;
+		}
+		if (*t == me)
+			break;
+	}
+	pthread_mutex_unlock(&threads_lock);
+	kmask(SIG_BLOCK, ~LIBC_SIGS);
+	if (!thread_conn)
+		first_blocks = ~0ull;
+	drop_own(me, ~0ull);
+	pthread_mutex_lock(&threads_lock);
+	for (struct thread **t = &threads; *t; t = &(*t)->next)
+		if (*t == me) {
+			*t = me->next;
+			break;
+		}
+	left = *sig_fresh() & sig_pending;
+	*sig_fresh() = 0;
+	if (left && threads) {
+		struct thread *heir = threads;
+
+		for (struct thread *t = threads; t; t = t->next)
+			if (t == &first_thread)
+				heir = t;
+		notes_lock();
+		*(heir == &first_thread ? &sig_new : &heir->fresh) |= left;
+		notes_unlock();
+		thread_ring(heir);
+	}
+	pthread_mutex_unlock(&threads_lock);
+	if (me->ev >= 0) {
+		own[me->ev] = 0;
+		close(me->ev);
+		me->ev = -1;
+	}
+}
+
+/* With threads_lock: the thread with that number, or NULL. */
+static struct thread *thread_of(int tid)
+{
+	struct thread *t = threads;
+
+	while (t && t->tid != tid)
+		t = t->next;
+	return t;
+}
+
+/* R_THREAD_KILL: what comes of it is the kernel's to say, which gives it to that thread alone, and on_signal()'s. */
+static int do_thread_kill(int tid, uint32_t sig)
+{
+	int e = 0;
+
+	pthread_mutex_lock(&threads_lock);
+	if (!thread_of(tid))
+		e = ESRCH;
+	else if (sig && syscall(SYS_tgkill, getpid(), tid, sig) < 0)
+		e = errno;
+	pthread_mutex_unlock(&threads_lock);
+	return e;
+}
+
+static int do_thread_interrupt(int tid)
+{
+	struct thread *t;
+
+	pthread_mutex_lock(&threads_lock);
+	t = thread_of(tid);
+	if (t) {
+		t->interrupted = 1;
+		thread_ring(t);
+	}
+	pthread_mutex_unlock(&threads_lock);
+	return t ? 0 : ESRCH;
+}
+
+/* What a thread is told to have (R_THREAD_SCHED), or else its process, whose is the first thread's here. */
+static void sched_of(const struct thread *t, int *policy, int *priority)
+{
+	struct sched_param p = { 0 };
+
+	*policy = t->policy;
+	*priority = t->priority;
+	if (t->told)
+		return;
+	/* Not libc's functions, which are ENOSYS. */
+	*policy = syscall(SYS_sched_getscheduler, getpid());
+	syscall(SYS_sched_getparam, getpid(), &p);
+	*priority = p.sched_priority;
+	/* 0 to 2 are PP_SCHED_*. Those that POSIX does not have are kinds of the first, and a flag above them says what a child has. */
+	*policy &= 0xff;
+	if (*policy > SCHED_RR)
+		*policy = SCHED_OTHER;
+}
+
+/*
+ * R_THREAD_SCHED: kept here, and not the kernel's of the thread that serves
+ * it: that one computes nothing, and the children it makes are to have the
+ * process's. A change is checked as the kernel's, and says who is woken first.
+ */
+static int do_thread_sched(int tid, int set, int *policy, int *priority)
+{
+	int e = 0, had, prio;
+	struct thread *t;
+
+	pthread_mutex_lock(&threads_lock);
+	t = tid ? thread_of(tid) : me;
+	if (!t) {
+		e = ESRCH;
+	} else {
+		sched_of(t, &had, &prio);
+		if (set) {
+			struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
+			struct __user_cap_data_struct cap[2] = { 0 };
+
+			if (*policy != SCHED_OTHER && (*policy != had || *priority > prio) &&
+				(syscall(SYS_capget, &h, cap) < 0 || !(cap[0].effective & 1u << CAP_SYS_NICE))) {
+				e = EPERM;
+			} else {
+				t->policy = *policy;
+				t->priority = *priority;
+				t->told = 1;
+			}
+		} else {
+			*policy = had;
+			*priority = prio;
+		}
+	}
+	pthread_mutex_unlock(&threads_lock);
+	return e;
+}
+
+/* The CPU time of the program's calls: a thread's, whose clock's number is Linux's CPUCLOCK_PERTHREAD | CPUCLOCK_SCHED, or the process's. */
+static int do_thread_cpu(int tid, uint64_t *ns)
+{
+	struct timespec ts = { 0 };
+	int e = 0;
+
+	pthread_mutex_lock(&threads_lock);
+	if (tid && !thread_of(tid))
+		e = ESRCH;
+	else if (clock_gettime(!tid ? CLOCK_PROCESS_CPUTIME_ID : (clockid_t)(~(unsigned int)tid << 3 | 6), &ts) < 0)
+		e = errno;
+	pthread_mutex_unlock(&threads_lock);
+	*ns = ts.tv_sec * 1000000000ull + ts.tv_nsec;
+	return e;
+}
+
+/*
+ * Waiting for a word of the program's memory, which is not here. The waiting
+ * thread's worker looks at the word, and before that at the number of wakes
+ * that there were, which each thread_wake raises after the program has changed the word and before
+ * its request: one after that number that is here already may have been for
+ * this wait, which then ends at once. So none is missed. The numbers are
+ * kept by the word's address, some of which share one.
+ */
+static uint32_t wakes[256];
+static uint64_t wait_began;
+
+static uint32_t *wakes_of(uint32_t word)
+{
+	return &wakes[(word >> 2 ^ word >> 10) & 255];
+}
+
+/* R_THREAD_WAIT: 0, ETIMEDOUT, EINTR, or ECANCELED (wait_fds()). */
+static int do_thread_wait(uint32_t word, uint32_t before, int64_t ns)
+{
+	struct pollfd p[3] = { { .fd = thread_ev(), .events = POLLIN } };
+	int64_t end = ns > 0 ? mono_ns() + ns : 0, left = ns;
+	int k = 0, woken;
+
+	pthread_mutex_lock(&threads_lock);
+	if ((int32_t)(*wakes_of(word) - before) > 0) {
+		pthread_mutex_unlock(&threads_lock);
+		return 0;
+	}
+	me->since = wait_began++;
+	me->word = word;
+	pthread_mutex_unlock(&threads_lock);
+	/* As chld_nap(): the event of the thread's own ends wait_fds(). */
+	while (me->word && (k = wait_fds(p, 1, left)) > 0)
+		if (ns > 0 && (left = end - mono_ns()) < 0)
+			left = 0;
+	pthread_mutex_lock(&threads_lock);
+	woken = !me->word;
+	me->word = 0;
+	pthread_mutex_unlock(&threads_lock);
+	if (woken && k != -ECANCELED) {
+		/* Both: the wake is this call's, and the next one's the end. */
+		if (k == -EINTR)
+			me->interrupted = 1;
+		return 0;
+	}
+	return k ? -k : ETIMEDOUT;
+}
+
+/* R_THREAD_WAKE: the one with the highest real-time priority first, as Linux's futexes, and of those who waited longest. */
+static uint32_t do_thread_wake(uint32_t word, uint32_t count, uint32_t wake)
+{
+	uint32_t woken = 0, *last = wakes_of(word);
+	int process = -1; /* what a thread has that was told nothing, once it matters */
+
+	pthread_mutex_lock(&threads_lock);
+	if ((int32_t)(wake - *last) > 0)
+		*last = wake;
+	for (; woken < count; woken++) {
+		struct thread *next = NULL;
+
+		for (struct thread *t = threads; t; t = t->next) {
+			int more = 0;
+
+			if (t->word != word)
+				continue;
+			if (next && (t->told || next->told)) {
+				int policy;
+
+				if (process < 0)
+					sched_of(&(struct thread){ 0 }, &policy, &process);
+				more = (t->told ? t->priority : process) - (next->told ? next->priority : process);
+			}
+			if (!next || more > 0 || (!more && t->since < next->since))
+				next = t;
+		}
+		if (!next)
+			break;
+		next->word = 0;
+		thread_ring(next);
+	}
+	pthread_mutex_unlock(&threads_lock);
+	return woken;
+}
+
 
 /* ---------------------------------- ipc ----------------------------------- */
 
@@ -4935,6 +5349,56 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		e = do_listeners(out);
 		break;
 	/* Threads. */
+	case R_THREAD_KILL: {
+		int tid = ru32(r);
+		uint32_t sig = ru32(r);
+
+		e = r->bad ? EINVAL : do_thread_kill(tid, sig);
+		break;
+	}
+	case R_THREAD_INTERRUPT: {
+		int tid = ru32(r);
+
+		e = r->bad ? EINVAL : do_thread_interrupt(tid);
+		break;
+	}
+	case R_THREAD_WAIT: {
+		uint32_t word = ru32(r), before = ru32(r);
+		uint64_t ns = ru64(r);
+
+		e = r->bad || !word ? EINVAL : do_thread_wait(word, before, ns >> 62 ? -1 : (int64_t)ns);
+		break;
+	}
+	case R_THREAD_WAKE: {
+		uint32_t word = ru32(r), count = ru32(r), wake = ru32(r);
+
+		if (r->bad)
+			return EINVAL;
+		bu32(out, do_thread_wake(word, count, wake));
+		break;
+	}
+	case R_THREAD_CPU: {
+		int tid = ru32(r);
+		uint64_t ns = 0;
+
+		e = r->bad ? EINVAL : do_thread_cpu(tid, &ns);
+		if (!e)
+			bu64(out, ns);
+		break;
+	}
+	case R_THREAD_SCHED: {
+		int tid = ru32(r), set = ru32(r), policy = ru32(r), priority = ru32(r);
+
+		e = r->bad ? EINVAL : do_thread_sched(tid, set, &policy, &priority);
+		if (!e) {
+			bu32(out, policy);
+			bu32(out, priority);
+		}
+		break;
+	}
+	case R_THREAD_END:
+		thread_over();
+		break;
 	/* Ipc. */
 	case R_IPC_LIMIT: {
 		uint32_t which = ru32(r);
@@ -5433,6 +5897,7 @@ static _Noreturn void serve_requests(void)
 /* R_SPAWN's handover to the new thread: its start argument, then its tid or why it failed. */
 struct spawn {
 	uint32_t arg;
+	int told, policy, priority; /* the spawner's (R_THREAD_SCHED), which it starts with */
 	int tid, err;
 	sem_t done;
 };
@@ -5442,11 +5907,13 @@ static void *wasm_thread(void *p)
 {
 	struct spawn *sp = p;
 	struct buf f = { 0 };
+	struct thread self = { .tid = gettid(), .ev = -1, .told = sp->told, .policy = sp->policy, .priority = sp->priority };
 	int s;
 
 	pthread_mutex_lock(&connect_lock);
 	s = connect_host();
 	pthread_mutex_unlock(&connect_lock);
+	me = &self;
 	thread_conn = 1;
 	if (s < 0) {
 		sp->err = errno;
@@ -5454,7 +5921,8 @@ static void *wasm_thread(void *p)
 		return NULL;
 	}
 	sock = s;
-	sp->tid = gettid();
+	sp->tid = self.tid;
+	thread_begin();
 	bframe(&f);
 	bu32(&f, KWWASI_VERSION);
 	bput(&f, token, TOKEN);
@@ -5469,6 +5937,7 @@ static void *wasm_thread(void *p)
 			continue;
 		if (w <= 0) {
 			sp->err = w < 0 ? errno : EPIPE;
+			thread_over();
 			own[sock] = 0;
 			close(sock);
 			free(f.p);
@@ -5485,7 +5954,7 @@ static void *wasm_thread(void *p)
 /* thread-spawn (R_SPAWN): a pthread for the new wasm thread, once it has connected; its Linux tid is the wasm thread's id. */
 static int spawn_thread(uint32_t arg, int *tid)
 {
-	struct spawn sp = { .arg = arg };
+	struct spawn sp = { .arg = arg, .told = me->told, .policy = me->policy, .priority = me->priority };
 	pthread_attr_t a;
 	pthread_t t;
 	int e;
@@ -5517,6 +5986,7 @@ int main(int argc, char **argv)
 	size_t clocks;
 	char cwd[4096];
 
+	first_thread.tid = getpid();
 	if (argc < 3) {
 		fprintf(stderr, "usage: kwwasi PATH ARGV0 [ARG...] (run by binfmt_misc with flag P)\n");
 		return 2;
