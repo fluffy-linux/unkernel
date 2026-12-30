@@ -1196,6 +1196,7 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	if (label === "spirv") await layered(renderer, label, shaderBytes);
 	if (label === "spirv") await storageAcrossStages(renderer, label, shaderBytes);
 	if (label === "spirv") await viewFormats(renderer, label, shaderBytes);
+	if (label === "spirv") await largePoints(renderer, label, shaderBytes);
 	if (label === "spirv") await attachmentless(renderer, label, shaderBytes);
 	if (label === "spirv") await indirectWritable(renderer, label, shaderBytes);
 	if (label === "spirv") await linearImages(renderer, label);
@@ -2480,6 +2481,60 @@ async function viewFormats(renderer, label, shaderBytes) {
 		check(`${label} a B8G8R8A8 storage image where the shader has rgba8`, Array.isArray(px) && [0, 127.5, 255, 255].every((v, i) => Math.abs(px[i + 28] - v) <= 1) && !cl.lost, `${px}; lost ${cl.lost}`);
 	}
 	cl.conn.close();
+}
+
+// --- points larger than a pixel, drawn as quads (vk-points.ts): sizes per
+// vertex, gl_PointCoord from the upper left, gl_VertexIndex and
+// gl_InstanceIndex with bases, a per-instance vertex buffer, both viewport
+// orientations
+async function largePoints(renderer, label, shaderBytes) {
+	const W = 32, H = 32;
+	for (const flip of [false, true]) {
+		const cl = new Client(renderer);
+		cl.chunky = false;
+		await cl.req({ op: "hello", version: 1, subgroupSize: 0 });
+		cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("points.vert"));
+		cl.post({ op: "vkCreateShaderModule", id: 2 }, shaderBytes("points.frag"));
+		cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [] });
+		cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 });
+		cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateRenderPass", id: 12, attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+		cl.post({ op: "vkCreateFramebuffer", id: 13, renderPass: 12, attachments: [11], width: W, height: H, layers: 1 });
+		const y = (px) => (flip ? -1 : 1) * (px / 16 - 1);
+		cl.post({ op: "vkCreateBuffer", id: 20, size: 36, usage: 0x80 });
+		// vertex 0 is not drawn; 8 pixels around (8, 8), 1 pixel at (24.5, 8.5)
+		cl.post({ op: "writeBuffer", buffer: 20, offset: 0 }, u8(new Float32Array([0, 0, 32, 8 / 16 - 1, y(8), 8, 24.5 / 16 - 1, y(8.5), 0])));
+		cl.post({ op: "vkCreateBuffer", id: 21, size: 12, usage: 0x80 });
+		cl.post({ op: "writeBuffer", buffer: 21, offset: 0 }, u8(new Float32Array([9, 0, flip ? -1 : 1])));
+		cl.post({
+			op: "vkCreateGraphicsPipelines", id: 4, layout: 3, renderPass: 12, subpass: 0,
+			viewportState: { viewports: [flip ? { x: 0, y: H, width: W, height: -H, minDepth: 0, maxDepth: 1 } : { x: 0, y: 0, width: W, height: H, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: W, height: H } }] },
+			stages: [{ stage: 1, module: 1, pName: "main" }, { stage: 0x10, module: 2, pName: "main" }],
+			vertexInputState: { vertexBindingDescriptions: [{ binding: 0, stride: 12, inputRate: 0 }, { binding: 1, stride: 4, inputRate: 1 }], vertexAttributeDescriptions: [{ location: 0, binding: 0, format: 106, offset: 0 }, { location: 1, binding: 1, format: 100, offset: 0 }] },
+			inputAssemblyState: { topology: 0 }, rasterizationState: { cullMode: 3 }, multisampleState: { rasterizationSamples: 1 }, colorBlendState: { attachments: [{ colorWriteMask: 15 }] },
+		});
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 12, framebuffer: 13, clearValues: [{ color: { float32: [0, 0, 0, 1] } }] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 4 },
+			{ c: "vkCmdBindVertexBuffers", firstBinding: 0, buffers: [20, 21], offsets: [0, 0] },
+			{ c: "vkCmdDraw", vertexCount: 2, instanceCount: 2, firstVertex: 1, firstInstance: 1 },
+			{ c: "vkCmdEndRenderPass" },
+		] });
+		let got = "";
+		try {
+			const b = (await cl.req({ op: "present", image: 10, readback: 1 })).bin;
+			const at = (x, yy) => [...b.subarray((yy * W + x) * 4, (yy * W + x) * 4 + 3)];
+			// gl_PointCoord at the centre of pixel (x, y) of the point's 8
+			const want = (x, yy, blue) => [(x + 0.5) * 32, (yy + 0.5) * 32, blue * 32];
+			const checks = [[4, 4, want(0, 0, 5)], [11, 5, want(7, 1, 5)], [3, 8, [0, 0, 0]], [12, 8, [0, 0, 0]], [8, 12, [0, 0, 0]], [24, 8, [128, 128, 6 * 32]], [25, 8, [0, 0, 0]], [4, 27, want(0, 7, 9)], [24, 24, [128, 128, 255]]];
+			const bad = checks.filter(([x, yy, w]) => at(x, yy).some((v, i) => Math.abs(v - Math.min(255, w[i])) > 2)).map(([x, yy, w]) => `${x},${yy}: ${at(x, yy)} not ${w}`);
+			got = bad.join("; ") || "ok";
+		} catch (e) {
+			got = e.message;
+		}
+		check(`${label} points of a size as quads, ${flip ? "negative" : "positive"} viewport height`, got === "ok" && !cl.lost, `${got}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
 }
 
 async function flipHint(renderer, label, shaderBytes) {

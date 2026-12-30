@@ -26,6 +26,10 @@ export interface VkShaderOpts {
 	subgroupSize?: number;
 	/** Vertex: its output at this location is the layer a pass-through geometry stage wrote to gl_Layer; vertices of other layers than the override kwvk_layer are culled (layered render passes draw once per layer). */
 	layerOut?: number;
+	/** Vertex: gl_PointSize leaves as an output at this location (vk-points.ts), instead of being dropped. */
+	pointSize?: number;
+	/** Fragment: gl_PointCoord is the input at this location, instead of (0.5, 0.5). */
+	pointCoord?: number;
 	/** BaseVertex, BaseInstance and DrawIndex are the three words at byte 240 of the push constant block (vk-exec.ts drawParams); false: they read 0 */
 	drawParams?: boolean;
 }
@@ -132,6 +136,8 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 			if (opts.features?.length) text += `features=${opts.features.join(",")}\n`;
 			if (opts.subgroupSize) text += `subgroupSize=${opts.subgroupSize}\n`;
 			if (opts.layerOut !== undefined) text += `layerOut=${opts.layerOut}\n`;
+			if (opts.pointSize !== undefined) text += `pointSize=${opts.pointSize}\n`;
+			if (opts.pointCoord !== undefined) text += `pointCoord=${opts.pointCoord}\n`;
 			for (const v of opts.link ?? []) text += `link.${v.location}=${v.interpolation},${v.sampling}\n`;
 			const o = enc.encode(text);
 			const sp = e.kwvk_alloc(spirv.length);

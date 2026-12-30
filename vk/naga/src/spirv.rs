@@ -1977,6 +1977,21 @@ pub fn strip_google_hlsl(words: Vec<u32>) -> Vec<u32> {
 	out
 }
 
+// gl_PointCoord (BuiltIn PointCoord) as the input at `location`, which the
+// vertex stage of points drawn as quads writes (js/core/vk-points.ts).
+pub fn point_coord_input(mut words: Vec<u32>, location: u32) -> Vec<u32> {
+	const BI_POINT_COORD: u32 = 16;
+	let mut i = 5;
+	while i < words.len() {
+		if words[i] & 0xffff == OP_DECORATE && words[i + 2] == DEC_BUILTIN && words[i + 3] == BI_POINT_COORD {
+			words[i + 2] = DEC_LOCATION;
+			words[i + 3] = location;
+		}
+		i += ((words[i] >> 16) as usize).max(1);
+	}
+	words
+}
+
 // Constructs naga's spv-in rejects that have a WGSL-compatible meaning:
 // - NonSemantic.* extended instructions (DebugPrintf, ...): dropped.
 // - gl_PointCoord (no WGSL builtin; points are 1 px): a private vec2(0.5).

@@ -215,9 +215,10 @@ Doom, Irrlicht and kkrieger on `wow64` use the kernel of `wined3d-jit`
 | `gl`: 11 cubes, probe9 (30), modes | ok, 3 archs | ok (64-bit run) | ok | ok (32-bit: gap 3 in probe11) |
 | `gl`: probe11 | 7 fail (4) | 7 fail (4) | 7 fail (4) | 7 fail (4) |
 | `dxvk-1`: 8 cubes | ok | ok | ok | ok |
-| `dxvk-1`: probe9 | gap 11 | gap 11 | gap 11 | gap 11 |
-| `dxvk-1`: probe11 (56 pass) | gaps 1, 14 | gaps 1, 14 | gaps 1, 14 | gaps 1, 14 |
-| `dxvk-1`: modes | gap 15 | ok | ok | gap 15 |
+| `dxvk-1`: probe9 (30) | ok | ok | ok | ok |
+| `dxvk-1`: probe11 (57 pass) | gap 1 | gap 1 | gap 1 | gap 1 |
+| `dxvk-1`: modes | ok | ok | ok | ok |
+| `dxvk-1`: FTEQW on D3D11, its demo | ok | ok, 42 frames/s | - | - |
 | `vkd3d`: cube12, DXIL, cubevk, probe12 | ok, 3 archs (5) | ok (5) | ok (5) | ok (5) |
 
 (4) `texture_cube`, `sampler_border`, `sample_mask`, the geometry stages and
@@ -248,8 +249,8 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 
 1. **D3D10 and D3D11 on DXVK 1.10.3: the stages WebGPU lacks.** Devices are
    made at feature level 11_0 and draw correctly (2026-12-30: cube10 and
-   cube11 0.00% of pixels off, imgui-dx10 and imgui-dx11 run; probe11 56 of
-   67 tests pass, 6 are skipped).
+   cube11 0.00% of pixels off, imgui-dx10 and imgui-dx11 run; probe11 57 of
+   67 tests pass, 5 are skipped).
    The ICD reports features WebGPU has no equivalent of to DXVK only
    (vk.md); a program that uses one gets a refused pipeline, named on the
    guest's stderr and in the host's log, and those draws are missing. The
@@ -351,30 +352,6 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     machine's Wine 11.23 with RADV, so they are vkd3d's: root constants in
     ExecuteIndirect, bundles, `GetCachedBlob` (E_NOTIMPL) and
     `BeginRenderPass`' clear.
-11. **DXVK 1.10.3 d3d9**: cube9 draws correctly and 29 of probe9's 31 tests
-    pass (2026-12-30; one is skipped). `ff_point_sprite` fails: WebGPU's
-    points are one pixel; needs points drawn as quads, M.
-14. **A Direct3D 11 program on DXVK 1.10.3 that samples a texture slot with
-    nothing bound loses its device.** Real programs do: FTEQW stops at its
-    first frame. `node test/wine/run-set.mjs --gpu --flavour wow64 --arch
-    x86_64 --layer dxvk-1 --only probe11/texture_unbound` (passes on the
-    host; `--suite apps --only fteqw:d3d11` is the program): `kwvk: device
-    lost: vkQueueSubmit: ... None of the supported sample types (Uint) of
-    [Texture "kwvk image 5"] match the expected sample types
-    (UnfilterableFloat)`, at the bind group. DXVK binds an r32float view of
-    an r32uint image there, and `vkCreateImageView` (`js/core/vk-host.ts`)
-    keeps the image's format, with a note (that this image is DXVK's dummy is
-    inferred). Fix: a twin texture of the view's format, zero for the dummy,
-    copied through a buffer for others. S.
-15. **Fullscreen on DXVK in both Protons loses the device**, then the program
-    hangs; Wine 11.0 passes. `node test/wine/run-set.mjs --gpu --flavour
-    proton-arm64 --arch x86_64 --layer dxvk-1 --only modes/dxgi_fullscreen`:
-    `Format (TextureFormat::BGRA8Unorm) of [Texture "kwvk image 69"] expected
-    to be (TextureFormat::RGBA8Unorm)`, a compute bind group's write-only
-    storage texture. Proton scales a fullscreen swapchain with a compute
-    shader that declares rgba8 whatever the image is (inferred). Fix: a
-    pipeline variant with the bound view's format (WebGPU has
-    `bgra8unorm-storage`), in `js/core/vk-host.ts`. S to M.
 16. **DirectDraw programs hang as they exit on `proton-arm64`.**
     `ddraw_test:ddrawmodes` and `:refcount` (`--layer gl --suite winetest`)
     end their tests without a failure, then `RtlpWaitForCriticalSection ...

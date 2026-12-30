@@ -21,6 +21,7 @@
 import { formatTable, formatCaps, attachInfo, CAP_FILTER, CAP_STORAGE, CAP_LINEAR, CAP_ONE_SAMPLE, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, linearFormat, gpuBytes, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
 import { runSubmit, resolveQueries } from "./vk-exec.ts";
 import { patchSamplers, samplerPatch, type SamplerPatch } from "./vk-sampler.ts";
+import { expandPoints, freeLocation, hasBuiltin } from "./vk-points.ts";
 import { layerInputs, passThroughLayer, vertexLayer } from "./vk-layer.ts";
 
 // The translator's interface (js/core/vk-shader.ts), restated so this
@@ -44,6 +45,9 @@ export interface VkShaderOpts {
 	subgroupSize?: number;
 	/** vertex: its output at this location is the layer (a pass-through geometry stage's gl_Layer, vk-layer.ts) */
 	layerOut?: number;
+	/** Vertex: gl_PointSize's output, fragment: gl_PointCoord's input, of points drawn as quads (vk-points.ts). */
+	pointSize?: number;
+	pointCoord?: number;
 	/** BaseVertex, BaseInstance and DrawIndex come after the push constants (vk-exec.ts drawParams) */
 	drawParams?: boolean;
 }
@@ -1106,6 +1110,7 @@ export class Conn implements VkConnection {
 				res = this.r.shaders.translate(m.code, topts);
 				if (relink) res = { ...res, wgsl: relinkVertexOutputs(res.wgsl, relink) };
 				res = pruneDeadBindings(res);
+				if (topts.pointSize !== undefined) res = { ...res, ...expandPoints(res.wgsl, topts.pointSize) };
 				if (samplers) res = { ...res, wgsl: patchSamplers(res.wgsl, new Map(samplers), callArgs, () => this.log("kwvk: a sampler with a border colour, unnormalized coordinates or a level of detail bias is a function's parameter in the shader: ignored there")) };
 				// Compute: read-only storage buffers become read_write. A Vulkan app
 				// may bind one buffer (at other offsets) both read-only and writable
@@ -2754,6 +2759,8 @@ function graphicsPipeline(c: Conn, msg: any): any {
 		variants: new Map<string, any>(),
 		// reads BaseVertex, BaseInstance or DrawIndex (vk-exec.ts drawParams)
 		usesBase: stages.some((st: any) => st.mod.baseBuiltins),
+		// writes gl_PointSize: its points are drawn as quads (vk-exec.ts drawPoints)
+		pointSize: stages.some((st: any) => st.kind === "vertex" && hasBuiltin(st.mod, 1)),
 		// a geometry or vertex stage chose the layer (vk-layer.ts): a layered render pass draws it once per layer
 		// (drawLayers: every triangle to that many layers)
 		layerOut: stages.some((st: any) => st.opts.layerOut !== undefined || st.layers),
@@ -2819,6 +2826,8 @@ export interface VariantDyn {
 	noFlip?: boolean;
 	/** extended dynamic state (VK_EXT_extended_dynamic_state(2), Vulkan 1.3) as set by the vkCmdSet* commands */
 	ext?: Record<string, any>;
+	/** points drawn as quads (vk-points.ts), in a viewport of this size in pixels */
+	points?: [number, number];
 	/** the layer of a layered render pass drawn: the stages' override kwvk_layer (vk-layer.ts) */
 	layer?: number;
 }
@@ -2896,6 +2905,7 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	// triangles drawn as their edges (vk-exec.ts wire: indexed as such) or corners
 	const mode = topoN >= 3 && topoN <= 5 ? p.msg.rasterizationState?.polygonMode : 0;
 	const topo = mode === 1 ? "line-list" : mode === 2 ? "point-list" : TOPOLOGY[topoN];
+	const points = dyn.points && topoN === 0 ? dyn.points : undefined;
 	if (!topo) throw new Error(`primitive topology ${topoN} (adjacency or patch list) is unsupported`);
 	const strip = topo.endsWith("strip") ? stripFormat : undefined;
 	const useBias = p.dynamic.has(3) ? dyn.bias : undefined;
@@ -2903,13 +2913,13 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	const wm = p.dynamic.has(7) ? dyn.writeMask : undefined;
 	const layered = p.stages.some((s: any) => s.res.layered);
 	const layer = layered ? dyn.layer || 0 : 0;
-	const key = `${sp.key}|${strip}|${useBias}|${rm}|${wm}|${refined?.refineKey || ""}|${dyn.noFlip ? 1 : 0}|${JSON.stringify(eff)}${layer ? `|L${layer}` : ""}`;
+	const key = `${sp.key}|${strip}|${useBias}|${rm}|${wm}|${refined?.refineKey || ""}|${dyn.noFlip ? 1 : 0}|${JSON.stringify(eff)}${layer ? `|L${layer}` : ""}${points ? `|P${points}` : ""}`;
 	let v = p.variants.get(key);
 	if (v) return v;
 	c.stats.pipelines++;
 	const m = p.msg;
 	let vs = p.stages.find((s: any) => s.kind === "vertex");
-	const fs = p.stages.find((s: any) => s.kind === "fragment");
+	let fs = p.stages.find((s: any) => s.kind === "fragment");
 	if (!vs) throw new Error("graphics pipeline without a vertex stage");
 	// the stage was translated for one orientation (Conn.noFlip): the other is translated again here
 	if (!dyn.noFlip !== !!vs.opts.flipY) {
@@ -2918,8 +2928,16 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 			c.flipMissLogged = true;
 			c.log(`kwvk: engine ${JSON.stringify(c.engineName)} draws with a ${dyn.noFlip ? "negative" : "positive"} viewport height, its pipelines were made for a ${dyn.noFlip ? "positive" : "negative"} one: a variant per pipeline at its first such draw (logged once)`);
 		}
-		vs = { ...vs, ...c.translate(vs.mod, { ...vs.opts, flipY: !dyn.noFlip }) };
+		const opts = { ...vs.opts, flipY: !dyn.noFlip };
+		vs = { ...vs, opts, ...c.translate(vs.mod, opts) };
 	}
+	if (points) {
+		const at = freeLocation(vs.res.varyings, c.dev.limits?.maxInterStageShaderVariables ?? 16);
+		if (at === undefined) throw new Error("points of a size with no varying left for gl_PointCoord");
+		vs = { ...vs, ...c.translate(vs.mod, { ...vs.opts, pointSize: at }) };
+		if (fs && hasBuiltin(fs.mod, 16)) fs = { ...fs, ...c.translate(fs.mod, { ...fs.opts, pointCoord: at }) };
+	}
+	const constants = { ...(vs.res.layered ? { kwvk_layer: layer } : {}), ...(points ? { kwvk_point_w: points[0], kwvk_point_h: points[1] } : {}) };
 	const rs0 = m.rasterizationState || {};
 	const rs = { ...rs0 };
 	if (eff.cullMode !== undefined) rs.cullMode = eff.cullMode;
@@ -2932,18 +2950,20 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 		if (eff.stencilOp.front) dss.front = { ...(d0.front || {}), ...eff.stencilOp.front };
 		if (eff.stencilOp.back) dss.back = { ...(d0.back || {}), ...eff.stencilOp.back };
 	}
-	const buffers = p.buffers.map((b: any) => (eff.strides?.[b.binding] !== undefined ? { ...b.desc, arrayStride: eff.strides[b.binding] } : b.desc));
+	let buffers = p.buffers.map((b: any) => (eff.strides?.[b.binding] !== undefined ? { ...b.desc, arrayStride: eff.strides[b.binding] } : b.desc));
+	// a point is an instance; what it is an instance of comes with the buffer's offset (vk-exec.ts drawPoints)
+	if (points) buffers = buffers.map((b: any) => ({ ...b, stepMode: "instance", ...(b.stepMode === "instance" ? { arrayStride: 0 } : {}) }));
 	const tri = topo.startsWith("triangle");
 	// cullMode FRONT_AND_BACK culls every triangle (WebGPU has no such mode): no attachment writes
 	const cullAll = tri && rs.cullMode === 3;
 	const desc: any = {
 		label: `kwvk pipeline ${m.id}`,
 		layout: (refined || p.layout).layout,
-		vertex: { module: vs.module, entryPoint: vs.res.entryPoint, buffers, ...(vs.res.layered ? { constants: { kwvk_layer: layer } } : {}) },
+		vertex: { module: vs.module, entryPoint: vs.res.entryPoint, buffers, ...(Object.keys(constants).length ? { constants } : {}) },
 		primitive: {
-			topology: topo,
+			topology: points ? "triangle-strip" : topo,
 			frontFace: (rs.frontFace || 0) === 0 ? "ccw" : "cw",
-			cullMode: rs.cullMode === 1 ? "front" : rs.cullMode === 2 ? "back" : "none",
+			cullMode: points ? "none" : rs.cullMode === 1 ? "front" : rs.cullMode === 2 ? "back" : "none",
 		},
 		multisample: { count: sp.samples },
 	};

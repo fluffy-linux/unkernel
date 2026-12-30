@@ -928,6 +928,45 @@ class Exec {
 		return { buf: c.plainIndex.buf, offset: 0, format: "uint32" };
 	}
 
+	/** An indexed or indirect draw of points: not as quads (drawPoints), so one pixel each. */
+	pointsPixels(): void {
+		const p = this.gfx.pipeline;
+		if (p?.pointSize && (effectiveExt(p, this.ext).topology ?? p.topology) === 0) this.c.log("kwvk: an indexed or indirect draw of points: one pixel each, whatever gl_PointSize is (logged once)");
+	}
+
+	/** the draw flushDraw sets up is of points as quads: the viewport's size, and which instance it draws */
+	pointDraw?: { size: [number, number]; instance: number };
+
+	/**
+	 * A draw of points whose vertex stage writes their size, as quads
+	 * (vk-points.ts): each point an instance of a strip of four vertices,
+	 * the vertex buffers stepped per instance, the draw's own instances one
+	 * draw each with the per-instance buffers at that instance's element.
+	 * False: not such a draw.
+	 */
+	drawPoints(k: any): boolean {
+		const p = this.gfx.pipeline;
+		if (!p?.pointSize || (effectiveExt(p, this.ext).topology ?? p.topology) !== 0) return false;
+		const vp = this.viewport;
+		const size: [number, number] = [Math.max(1, Math.abs(vp?.width ?? this.rp!.width)), Math.max(1, Math.abs(vp?.height ?? this.rp!.height))];
+		const first = k.firstVertex || 0;
+		let n = k.vertexCount;
+		for (const b of p.buffers) if (b.desc.stepMode === "vertex") n = Math.min(n, this.elements(b) - first);
+		if (n < k.vertexCount) this.c.log(`kwvk: ${k.c}: more points than a vertex buffer holds: only those are drawn (logged once)`);
+		if (n <= 0) return true;
+		const instances = this.instances(k);
+		for (let i = 0; i < instances; i++) {
+			const instance = (k.firstInstance || 0) + i;
+			this.pointDraw = { size, instance };
+			try {
+				if (this.flushDraw(false)) this.pass.draw(4, n, 4 * instance, first);
+			} finally {
+				this.pointDraw = undefined;
+			}
+		}
+		return true;
+	}
+
 	flushDraw(indexed: boolean, ibOverride?: { buf: any; offset: number; format: string }): boolean {
 		if (this.passKind !== "render") throw new Error("draw outside a render pass");
 		const p0 = this.gfx.pipeline;
@@ -937,7 +976,7 @@ class Exec {
 		if (nas && (p0.msg.multisampleState?.rasterizationSamples || 1) !== nas) throw new Error(`subpass ${this.rp!.subpass} has no attachments and pipelines of ${nas} and ${p0.msg.multisampleState?.rasterizationSamples || 1} samples draw in it: unsupported`);
 		const ib = ibOverride || this.ib;
 		// back-to-back draws with no other command between them reuse the last variant lookup
-		const memo = `${this.stateVer}|${indexed}|${!!ibOverride}`;
+		const memo = `${this.stateVer}|${indexed}|${!!ibOverride}|${this.pointDraw?.size}`;
 		let v: any;
 		let refined: any;
 		let p = p0;
@@ -951,6 +990,7 @@ class Exec {
 			if (this.viewport && this.viewport.height < 0) dyn.noFlip = true;
 			dyn.ext = this.ext;
 			if (this.rp!.layer) dyn.layer = this.rp!.layer;
+			if (this.pointDraw) dyn.points = this.pointDraw.size;
 			p = this.c.storageVariant(p0, this.gfx.sets);
 			refined = this.c.refine(p.layout, this.gfx.sets);
 			v = pipelineVariant(this.c, p, sp, dyn, indexed ? ib?.format : undefined, refined);
@@ -984,6 +1024,12 @@ class Exec {
 		p.buffers.forEach((b: any, slot: number) => {
 			const vb = this.vbs.get(b.binding);
 			if (!vb) throw new Error(`vertex binding ${b.binding} not bound`);
+			if (this.pointDraw && b.desc.stepMode === "instance") {
+				const stride = (p.dynamic.has(1000267005) ? this.ext.strides?.[b.binding] : undefined) ?? b.desc.arrayStride;
+				this.bound.vbs[slot] = undefined;
+				this.pass.setVertexBuffer(slot, vb.buf, vb.offset + this.pointDraw.instance * stride);
+				return;
+			}
 			if (this.bound.vbs[slot] === vb) return;
 			this.bound.vbs[slot] = vb;
 			this.pass.setVertexBuffer(slot, vb.buf, vb.offset);
@@ -2108,6 +2154,7 @@ class Exec {
 			}
 			case "vkCmdDraw":
 				this.drawParams(k.firstVertex || 0, k.firstInstance || 0);
+				if (this.drawPoints(k)) break;
 				if (this.wire()) {
 					if (!(k.vertexCount >= 0 && k.vertexCount <= 1 << 22)) throw new Error("wireframe vertex count out of range");
 					if (this.flushDraw(true, this.wireIndices(this.wire(), k.vertexCount))) this.pass.drawIndexed(6 * triangles(this.wire(), k.vertexCount), this.instances(k), 0, k.firstVertex || 0, k.firstInstance || 0);
@@ -2124,6 +2171,7 @@ class Exec {
 				break;
 			case "vkCmdDrawIndexed":
 				this.drawParams(k.vertexOffset || 0, k.firstInstance || 0);
+				this.pointsPixels();
 				if (this.fan() || this.wire()) {
 					// rewritten as a list before the pass (prepareFans), for the index buffer bound now
 					const f = this.fanLists.get(this.index);
@@ -2140,6 +2188,7 @@ class Exec {
 			case "vkCmdDrawIndexedIndirect": {
 				const indexed = k.c === "vkCmdDrawIndexedIndirect";
 				this.drawParams(0, 0);
+				this.pointsPixels();
 				if (this.gfx.pipeline?.usesBase) this.c.log("kwvk: indirect draw: the shader reads BaseVertex/BaseInstance/DrawIndex, which read 0 there");
 				this.flushDraw(indexed);
 				const ab = this.buffer(k.buffer);
