@@ -3,7 +3,9 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The launcher's Windows folder (web/src/apps/windows/, .agents/wine.md) in
 // headless Chromium: starts the page's Vite dev server (web/), whose Wine
-// image is the local guest/wine/build.sh's, opens the page (Debian, an empty
+// image is the local guest/wine/build.sh's (KW_WINE=0 in the environment:
+// none, so the first tile makes Wine out of the upstream archives, over the
+// internet), opens the page (Debian, an empty
 // data disk) and clicks the folder's tiles, each installing what it misses
 // (apt over the page's network: this needs the internet). For each:
 //
@@ -20,7 +22,7 @@
 //
 //   node test/wine/page-check.mjs [--gpu] [--port N] [--dport N] [--tiles A,B]
 //        [--defaults] [--cpus N] [--mem MB] [--distro NAME]
-//        [--timedemo ENV,...] [--icd FILE] [--shots DIR] [--timeout S] [--verbose]
+//        [--timedemo ENV,...] [--interrupt] [--again] [--icd FILE] [--shots DIR] [--timeout S] [--verbose]
 //
 // --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (slow). --port: the
 // dev server's, --dport: DevTools' (default --port + 1). --tiles: only
@@ -28,7 +30,10 @@
 // (4 CPUs and the SMP kernel on a desktop), else Debian on one CPU with 2 GiB;
 // --cpus, --mem and --distro set one of them. --timedemo: then windoom's frame
 // rate over the first 1000 tics of Freedoom's demo, once per ENV ("" as the
-// tile runs it, DXVK=1, WINE_D3D_CONFIG=csmt=1, ...); passes nor fails. --icd: an aarch64
+// tile runs it, DXVK=1, WINE_D3D_CONFIG=csmt=1, ...); passes nor fails. --interrupt (KW_WINE=0): the first tile's install is
+// cancelled half way first, which must leave nothing in the guest, then done
+// again. --again: the first tile is started a second time, for the time that
+// takes. --icd: an aarch64
 // libvulkan_kw.so put over the image's. --shots: a PNG per tile. Exit 0 all passed, 1 a check failed, 2 it did not run.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -187,10 +192,8 @@ try {
 	}
 
 	let offered = true; // this distro and boot have the tile
-	/** Click a tile; the first `count` windows of its app ids, with a canvas each. */
-	const launch = async (tile, ids) => {
-		const at = performance.now();
-		const r = await evaluate(`(async () => {
+	/** Click a tile; "" or why not. */
+	const press = (tile) => evaluate(`(async () => {
 			const until = async (f) => { for (let i = 0; i < 100 && !f(); i++) await new Promise((r) => setTimeout(r, 100)); return f(); };
 			await until(() => document.querySelector("#dock-launcher"));
 			if (!document.querySelector("#launcher")) document.querySelector("#dock-launcher").click();
@@ -199,17 +202,27 @@ try {
 			if (!b) return "no tile";
 			if (b.getAttribute("aria-disabled") === "true") return "not available: " + b.title;
 			b.click(); return ""; })()`);
+	const step = () => evaluate(`document.querySelector("[id^=installer-]")?.innerText ?? ""`);
+	/** Click a tile; the first windows of its app ids, with a canvas each. */
+	const launch = async (tile, ids) => {
+		const at = performance.now();
+		const r = await press(tile);
 		if (r) { report(`${tile} tile`, false, r); offered = false; return null; }
+		let was = "";
 		const found = await until(async () => {
+			// The installer's steps, by their first word, and what it logs of its own.
+			const now = await step(), first = /^(Preparing|Downloading|Unpacking|Writing|Install\w*|Updating|Waiting)\b.*/m.exec(now)?.[0] ?? "";
+			if (first.split(" ")[0] !== was) { was = first.split(" ")[0]; if (first) say(`${tile}: +${((performance.now() - at) / 1000).toFixed(1)} s: ${first}`); }
+			if (/^Retry$/m.test(now)) return "failed";
 			const w = await windows();
 			const all = ids.map((i) => w.find((x) => x.appId.toLowerCase() === i));
 			if (!all.every(Boolean)) return null;
 			const rects = await Promise.all(all.map((x) => rectOf(x.key)));
 			return rects.every(Boolean) ? all.map((x, i) => ({ ...x, rect: rects[i] })) : null;
 		}, 420000, 500);
-		if (found) report(`${tile} window`, true, `after ${((performance.now() - at) / 1000).toFixed(0)} s, ${found.map((w) => `${w.appId} ${w.rect.width}x${w.rect.height}`).join(", ")}`);
+		if (found && found !== "failed") report(`${tile} window`, true, `after ${((performance.now() - at) / 1000).toFixed(0)} s, ${found.map((w) => `${w.appId} ${w.rect.width}x${w.rect.height}`).join(", ")}`);
 		else { await shot(`${tile}-failed`); report(`${tile} window`, false, `${JSON.stringify(await windows())}; ${await evaluate(`document.querySelector("[id^=installer-]")?.innerText.slice(-600) ?? ""`)}\n${await terminal(tile)}`); }
-		return found;
+		return found === "failed" ? null : found;
 	};
 	const close = async (tile) => {
 		await guest(`. /opt/wine/bin/kw-wine-env proton-arm64; timeout 20 wineserver -k; pkill -x Xwayland`, 40).catch(() => {});
@@ -217,6 +230,14 @@ try {
 		await evaluate(`(() => { for (const w of KW.windows.list().filter((x) => x.name === ${JSON.stringify(tile)})) KW.windows.close?.(w.n); return 1; })()`);
 	};
 
+	if (flag("--interrupt")) {
+		await press(tiles[0]);
+		const seen = await until(async () => /Downloading Wine: (?:[4-9]\d|1\d\d)/.exec(await step())?.[0], 300000, 50);
+		await evaluate(`(() => { const b = [...document.querySelectorAll("[id^=installer-] button")].find((x) => /cancel/i.test(x.innerText)); b?.click(); return !!b; })()`);
+		await sleep(3000);
+		const left = (await guest("ls -A ~/.local/share/kw-wine 2>/dev/null", 60, "sh")).out.trim();
+		report("a cancelled install leaves nothing", !!seen && left === "", `at "${seen}", left: ${JSON.stringify(left)}`);
+	}
 	for (const tile of tiles) {
 		say(`${tile}`);
 		if (tile === "wine") {
@@ -319,6 +340,12 @@ try {
 		if (!offered) { offered = true; continue; }
 		say(`${tile}: ${(await guest("awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo")).out.trim()} MiB available, ${(await guest("sudo dmesg | grep -ciE 'out of memory|oom-kill'")).out.trim()} OOM lines`);
 		await close(tile);
+		if (tile === tiles[0]) {
+			for (const l of JSON.parse(await evaluate(`JSON.stringify(KW.ui.logView.lines.map((x) => x.line).filter((x) => /^\\[app\\] .*Wine: /.test(x)))`))) say(l);
+			say(`${tile}: ${(await guest("sudo du -sm ~/.local/share/kw-wine ~/.kw-wine; df -m / | tail -1")).out.trim().replace(/\s*\n\s*/g, "; ")}`);
+			const id = { wine: ["notepad.exe"], winarch: ["winarch-arm64.exe"], windoom: ["chocolate-doom.exe"] }[tile] ?? [`${tile}.exe`];
+			if (flag("--again")) { say(`${tile} again`); await launch(tile, id); await close(tile); }
+		}
 	}
 	console.log(fails ? `${fails} FAILED` : "all passed");
 	await cleanup();
