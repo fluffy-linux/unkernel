@@ -73,10 +73,11 @@
 // .agents/kernel/guest.md), once per guest.
 // An app whose `needs` the page cannot meet (?display=0, ?net=0, ?sound=0, a
 // kernel without the Wayland desktop, a browser without Web Serial, fewer
-// CPUs than it needs) is listed
+// CPUs than it needs, too little memory for Wine) is listed
 // but disabled, with why; so is one whose `packages` leave out this boot's
 // distro (?distro=).
 import { createElement } from "react";
+import { WINE_MIN_MIB } from "./apps/wine.ts";
 import { isPageApp, type AppDef, type AppDownload, type AppFiles, type Distro, type TerminalApp } from "./apps/types.ts";
 import { Installer } from "./components/Installer.tsx";
 import { getFile, getFiles, pushFile, pushFiles, type FileSpec } from "./download.ts";
@@ -148,6 +149,8 @@ export function unavailable(d: AppDef): string | null {
 	if (d.needs?.cpus && KW.config.cpus < d.needs.cpus) return `needs ${d.needs.cpus} or more CPUs (Settings, Machine, CPUs; this boot has ${KW.config.cpus})`;
 	if (d.needs?.vk && !KW.config.vk) return `needs guest Vulkan (${KW.config.vkWhy ?? "off in Settings, Display and sound"})`;
 	if (d.needs?.wine && !wineImage) return "needs the Wine image, which this build of the page does not have (guest/wine/build.sh)";
+	const mib = KW.memActualMiB || KW.config.memMiB;
+	if (d.needs?.wine && mib < WINE_MIN_MIB) return `needs ${WINE_MIN_MIB} MiB of memory (Settings, Machine, Memory; this boot has ${mib})`;
 	if (d.needs?.wayland && KW.vm && !ui$().get().wayland.available) return "needs the Wayland desktop: this boot has no kwshm (?shm=0, or a session resumed from before the desktop)";
 	const noSerial = d.needs?.serial ? webSerialBlocker() : undefined;
 	if (noSerial) return `needs serial ports: ${noSerial}`;

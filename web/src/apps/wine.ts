@@ -34,6 +34,9 @@ export const WINE_PACKAGES = [
 /** The same for an app that draws with guest Vulkan. */
 export const WINE_VK_PACKAGES = [...WINE_PACKAGES, "libvulkan1"];
 
+/** The least memory (MiB) the apps start with: at 256 Chocolate Doom is killed for want of it, at 512 all of them have 200 to spare (2026-12-30). */
+export const WINE_MIN_MIB = 512;
+
 export const WINE_DOWNLOADS: AppDownload[] = wineImage && typeof location !== "undefined" ? [{
 	url: new URL(wineImage.url, location.href).href,
 	sha256: wineImage.sha256,
