@@ -34,10 +34,13 @@ i386) export VK_DRIVER_FILES=$k/i386/kw_icd.json ;;
 amd64 | proton-x86_64) export VK_DRIVER_FILES=$k/x86_64/kw_icd.json:$k/i386/kw_icd.json ;;
 esac
 # On virgl over WebGL2 (the page's GL, by vtest or the kernel's DRM device)
-# Mesa offers GL 2.1, where wined3d stops at feature level 9_3 although the
-# host renderer takes GLSL 3.30, and a multisample array texture that the
-# host refuses, which hangs wined3d at its first device (.agents/wine.md).
-if [ "$GALLIUM_DRIVER" = virpipe ] || [ -n "$KW_WINE_VIRGL" ]; then
+# Mesa offers GL 3.1, where wined3d wants a 3.2 core context, and multisample
+# textures that shaders cannot sample (.agents/wine.md, gaps 5 and 6).
+if [ "$GALLIUM_DRIVER" = virpipe ] || [ -n "$KW_WINE_VIRGL" ] ||
+	{ [ -z "$GALLIUM_DRIVER$LIBGL_ALWAYS_SOFTWARE" ] && [ -e /dev/dri/renderD128 ]; }; then
+	# Wine 11's EGL opens a hardware device, which Mesa refuses with this set.
+	# Where there is no DRI3 Mesa takes GALLIUM_DRIVER without it too.
+	unset LIBGL_ALWAYS_SOFTWARE
 	# not 3.3COMPAT: Wine 11 has no alpha test left in a compatibility context
 	export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE-3.3}"
 	export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE-330}"
