@@ -62,7 +62,7 @@ per-module choice. The rest was measured on the riscv64 guest
   1.3-2.4 µs). Without the 200 µs spin the shared path took 68-74 µs
   inline (Atomics.wait's wakeup); spins of 50-200 µs did equally well
   inline, worker mode needed 200.
-- The process and Linux modules' calls beside WASI's (`test/wasi-bench.ts`; aarch64
+- The POSIX and Linux modules' calls beside WASI's (`test/wasi-bench.ts`; aarch64
   guest, x86-64 host of 32 threads with other work on it, load 11-22,
   2026-12-25; us a call, medians of 14 boots, 1 CPU shared / 1 CPU messages
   / 2 CPUs shared / 2 CPUs messages; 15% less with 1 CPU at a load of 8):
@@ -117,9 +117,10 @@ Open:
   calls, loop, trap, clock and linux, from source, by hand (2026-12-25), not
   posix. No test in the tree does it, and other engines were not tried. A small
   request takes 15-24 µs there on the shared path, 25-36 µs as messages.
-- The process, file, terminal and Linux modules (js.md, WASI programs): no real
-  program has been built on them. The Linux one has no sendmmsg, recvmmsg or
-  epoll_pwait2, and a wait for a file lock polls.
+- The POSIX and Linux modules (js.md, WASI programs): no real program has been
+  built on them. The Linux one has no sendmmsg, recvmmsg or epoll_pwait2. The
+  POSIX one has no IPv6 (the kernel has none), a wait for a file lock polls,
+  and a timer by CPU time goes off only at a call.
 - The shared path's spin keeps the program's thread busy up to 200 µs per
   request it waits on; not measured on a phone or a host with few cores.
 - A busy guest stalls every request (2026-11-18, riscv64 guest): one
@@ -158,9 +159,10 @@ Open:
   descriptor 3. poll_oneoff's fd events come from a guest poll(); sockets
   are only those the program inherits or `KWWASI_TCPLISTEN` opens
   (preview 1 has no socket or connect); no `proc_raise`, no signals to the
-  program.
+  program. The POSIX module has sockets, signals and the cwd (js.md).
 - Clocks: a program's realtime and monotonic clocks are the guest's as of
-  its START (js.md, Clocks): a later `date -s`, or a guest monotonic clock
+  its START (js.md, Clocks): a later `date -s` (but for the POSIX module's
+  `clock_settime` and waits), or a guest monotonic clock
   slewed by an NTP daemon, is not followed. Browsers have no thread CPU
   clock: CPU time is the time since the start there. A threaded program's
   process CPU clock read while other threads run is a round trip to the

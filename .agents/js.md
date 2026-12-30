@@ -1057,7 +1057,7 @@ parts that are easy to get wrong.
   the program's file calls in the guest as that process. The program's
   argv[0] is the caller's. Only one that is the file's bare name (a shell's,
   for a program found through $PATH) becomes the file's path (a symlink's own
-  name), and only for a program without the process module, which has
+  name), and only for a program without the POSIX module, which has
   `start_exe` (`runProgram()`): so CPython finds its stdlib from $PATH, and a
   multicall program (uutils) still sees the name it was called by. `serveWasiPrograms(vm.vsock, opts)` (exported
   by `js/node.ts` from `js/node/wasi.ts`, by `js/web.ts` from
@@ -1067,7 +1067,7 @@ parts that are easy to get wrong.
 - The owner (`wasi-exec.ts`) is wherever `vm.vsock`'s VsockHost runs: the
   kernel's thread inline, the owner's thread in worker mode and with
   several CPUs. It parses START, gets the module (below), checks its
-  imports (WASI preview 1 and 0; the process, file, terminal and Linux modules and
+  imports (WASI preview 1 and 0; the POSIX and Linux modules and
   the embedder's, below; for wasi-threads `wasi.thread-spawn` and `env.memory`; any other
   exits 126) and gives each running program (each of its
   threads, below) a worker of its own, started by the owner, not by the
@@ -1130,11 +1130,13 @@ parts that are easy to get wrong.
   is the host's plus an offset that only grows, so the owner keeps the
   largest offset of the last 10 s per machine (`programClock()`); realtime
   is that plus the guest's realtime minus monotonic. A running program
-  does not see a later `date -s`. Its monotonic clock lagged the guest's
+  does not see a later `date -s` (the POSIX module's `clock_settime` it
+  does, below). Its monotonic clock lagged the guest's
   (`clock.wasm lag`: /proc/timer_list's time between two of the program's
   readings, so an upper bound up to 0.3 ms wide, 2026-11-27) by at most
   0.11-0.36 ms for a first start and 0.07-0.26 ms after 20, in every mode;
-  up to 9 ms just after boot. CPU time (2, 3) is the worker
+  up to 9 ms just after boot. CPU time (2, 3; with the POSIX module
+  also kwwasi's, below) is the worker
   thread's since the program or thread started, from
   `process.threadCpuUsage()` where the engine has it (Node; us), else the
   time since the program (2) or the thread (3) started (browsers). A
@@ -1161,7 +1163,9 @@ parts that are easy to get wrong.
   DSYNC, RSYNC or SYNC state other than the descriptor's (Linux cannot
   change them after open; wasi-libc's F_SETFL passes F_GETFL's flags
   back, so `F_GETFL | O_NONBLOCK` works); `fd_advise` does nothing. Linux
-  errors map to WASI's (`wasiErrno()`), EIO where WASI has none. New files
+  errors map to WASI's (`wasiErrno()`), EIO where WASI has none.
+  `fd_fdstat_get` gives what cannot seek no right to seek or tell, by which
+  wasi-libc's isatty() knows a terminal. New files
   and directories are 0666 and 0777 less the caller's umask (kwwasi's).
 - Paths and the cwd (kwwasi.c's top, `resolve()`): a WASI program has no
   cwd. wasi-libc's starts as "/" (no PWD; upstream main and zig 0.16's
@@ -1196,7 +1200,7 @@ parts that are easy to get wrong.
   WAITALL, RECV_DATA_TRUNCATED), sock_send, sock_shutdown, fd_read,
   fd_write, fd_close, poll_oneoff, fd_fdstat_set_flags, and fd_fdstat_get
   (socket_stream or socket_dgram, from SO_TYPE, with socket rights).
-  Preview 1 has no socket, bind, listen or connect (the Linux module has);
+  Preview 1 has no socket, bind, listen or connect (the POSIX and the Linux module have);
   `KWWASI_TCPLISTEN=
   ADDR:PORT[,...]` makes kwwasi open listening TCP sockets at descriptors 4,
   5, ... (as wasmtime's `--tcplisten`; exit 126 when one of those is already
@@ -1237,162 +1241,269 @@ parts that are easy to get wrong.
   message path `_start` runs on a JSPI stack, whose size is V8's own (about
   1 MiB; its flag is the whole process's): a recursion that got to
   1.6 million calls on the shared path ended at 11600 there.
-- The process, file, terminal and Linux modules: what preview 1 lacks, as
-  import modules (`HOST_FUNCTIONS`), of which a program may import any;
-  kwwasi.c's top has the design and its reasons. The names have a
-  version, as preview 1's; `v0` may still change without another name.
-  - The three portable modules (`posix_*_v0`: `HOST_NAMES`) give a program any
-    function it imports: one that is not in `HOST_FUNCTIONS` is a stub, ENOSYS,
-    with a line in the host's log at its first call (in each thread). So is
-    every function of a module that this host lacks but whose name is of their
-    kind (`absentModule()`, `posix_NAME_vN`), unless the embedder's `imports` has
-    it; alone, such a module sends no EXTEND, so the program's paths and "/" are
-    as without a module: the host cannot know what the module says of them.
-    `has` takes a module's name too (`#serves()`): 1 for each that a program can
-    have functions of here, WASI's, the Linux module and the embedder's
-    included, and `wasi` (thread-spawn) on the shared path only. An import that is no function, one of any
-    other module, or a function that the Linux module lacks, exits 126;
-    one that WASI lacks is ENOSYS too, logged at the start. `has` answers from
-    `HOST_FUNCTIONS` and `HOST_NAMES`: every constant of the module's header,
-    and the properties the header names ("exec.isolated") that hold here. Add
-    each new function and constant there; `test/wasi-binfmt.ts` compares both
-    with the headers before it boots.
-  - Growth, one rule for all three (their tops say it alike): a result struct is
-    passed with its size, and `known` gets the host's; fields only go at the
-    end (`#grown()`). `pp_spawn` has no size: a field comes with a flag, and is
-    not looked at without it. No struct has unnamed padding, and a field called
-    `zero` is never reused.
-  - `posix_proc_v0` (`test/wasi/posix-proc.h` is its specification, `Program`'s
-    `#posixCalls()` this side): `has`, `limit` (the host's: `LIMITS`),
-    `start_info` (pid, ppid, uid, euid, gid, egid, the signals blocked and
-    ignored, the preopen's descriptor; new fields go at the end), `start_cwd`
-    and `start_exe`, as they were at START, `chdir`, `fchdir`, `getcwd`
-    (kwwasi's cwd, which is AT_FDCWD and PF_CWD), `getids`, `setuid`, `setgid`,
-    `setresuid`, `setresgid`, `getgroups`, `setgroups`, `uname`, `setsid`,
-    `setpgid`, `getpgid`, `getsid`, `spawn` (argv, environment, cwd, file
-    actions, session, process group, controlling terminal or a terminal's
-    foreground, uid, gid, groups, umask, signal mask,
-    $PATH or the new environment's) and `exec` (below), which take the same
-    struct (`#launch()`), `wait`, `kill`, `sigqueue`, `getrusage` (the worker's
-    CPU time as user, kwwasi's as system), `getrlimit`, `setrlimit` (R_RLIMIT:
-    but for CORE and FSIZE kept in kwwasi and put in force in children and at
-    an exec), `getpriority`, `setpriority`, `sigaction`, `sigmask` (the calling
-    thread's) and `sigtake` (a caught signal is a bit taken, by mask, at a poll
-    point), `sigfd` (a descriptor that is readable while one is not taken),
-    `sigwait` (one signal with its sender and value, kwwasi's `notes[]`, waited
-    for in `do_sigwait()`; the kernel sends a call's own SIGXFSZ and SIGPIPE as
-    kill() would, so `serve_call()` marks them as the system's), `alarm` (kwwasi's ITIMER_REAL), `pipe`, `dup` and
-    `dup2`. Errors have one order: bad pointers (EFAULT), undefined flags and
-    values (EINVAL), then the call's own. The rule for it: a function belongs
-    here only if it can be specified without citing Linux. So it has preview
-    1's conventions (a WASI errno as the result, results through pointers,
-    which are checked before the request), flags and a wait status of its own,
-    wasi-libc's signal numbers (its `<signal.h>`'s, which are arm64 Linux's
-    too, so nothing translates them), and paths that are the new process's, not
-    a preopen's. All but `spawn`, `exec`, the limits and the signal calls are
-    answered in the worker, or are R_SYSCALLs that it makes and whose results
-    it turns into the module's.
-  - A struct of the file and terminal modules that the program fills in has a
-    size too, and what is beyond the known bytes must be 0 (`#given()`). When
-    adding a field to one, keep the first version's size as the least that
-    `#given()` takes.
-  - `posix_fs_v0` (`test/wasi/posix-fs.h` is its specification,
-    `#posixFsCalls()`): `has`, `stat` and `fstat` (mode, owner, birth time), `chmod`,
-    `chown`, `access`, `umask`, `utimens`, `truncate`, `statvfs`, `pathconf`,
-    `mkfifo`, `mkdir`, `open`, `lock` and `getlock` (fcntl's record locks and
-    the open file's), by the same rule, as R_SYSCALLs; and `unlink`, `rename`,
-    `link`, `symlink` and `readlink`, which WASI has only from a descriptor,
-    by the requests of WASI's calls. A path has a
-    dirfd: a descriptor, or PF_CWD (-2, wasi-libc's AT_FDCWD), which becomes
-    Linux's (-100), as does any dirfd of an absolute path. `stat` is statx,
-    whose `dev` is packed as stat() does, so that it equals a filestat's;
-    `rdev` is its major and minor. `statvfs` in a directory opens the path
-    with O_PATH for the call, as statfs() has no dirfd; its close drops none
-    of the process's record locks, as another open's would; so does
-    `truncate`, by the path in /proc/self/fd. Its `type` is a
-    name for f_type (`FS_TYPES`: add one with a file system in the kernel's
-    config). `open` is R_SYSCALL's openat, so with arm64's flags, not
-    R_OPENAT's; its flags are those of `spawn`'s PP_OPEN (`openFlags()`): a new one
-    goes into both headers.
-  - `posix_tty_v0` (`test/wasi/posix-tty.h`, `#posixTtyCalls()`), by the same
-    rule: `has`, `getattr` and `setattr` (termios), `getwinsize`, `setwinsize`,
-    `getpgrp`, `setpgrp`, `getsid`, `setctty`, `drain`, `flush`, `flow`,
-    `sendbreak`, each an ioctl as
-    R_SYSCALL, `ttyname` (`#ttyPath()`: the link in /proc/self/fd, which
-    is kwwasi's, if it still names the same file), and `openpt` and `ptsname`
-    (/dev/ptmx, unlocked at once). The header's flags are
-    POSIX's with the kernel's (asm-generic) numbers, so only masks translate
-    them; the terminal's other bits, and its other `c_cc`, are not shown, and
-    `setattr` reads them (TCGETS) to write them back: two requests, not
-    atomic. A program can put a terminal in raw mode with it, so kwwasi ends a
-    read with VMIN 0 itself (`wait_ready()`: poll() does not tell VTIME's
-    end), and SIGTTIN and SIGTTOU are caught without SA_RESTART and end the
-    call (`tty_signal()`; else a background read, write or ioctl never ends).
-    A pty has no output to drain: the driver's serial port
-    (`FakeSerialBackend`) has, and keeps CS5 to CS8 and parity.
-  - `unkernel_linux_v0` (`test/wasi/unkernel-linux.h`, `#linuxCalls()`; not
-    `unkernel`, the module of the kernel's own host imports): `syscall`
-    (arm64 numbers and structs; each argument a number, or an in, out or
-    inout buffer), `sendmsg` and `recvmsg` (a wasm32 msghdr with iovecs),
-    and `has_syscall` (is a number, for ioctl and fcntl with its command,
-    in `rules[]`). Errors are negative Linux errnos.
-  - Importing any of them sends OP_EXTEND, which turns on their requests in
-    kwwasi, and SIGCHLD's handler for wait4. Its flag EXTEND_PATHS, for any
-    but the terminal module, turns on paths from "/", and "/" at the lowest
-    descriptor from 3 on that was not inherited (START's last word;
-    for those below, `fd_prestat_get` answers tag 1 and `fd_prestat_dir_name`
-    "fd:3" and so on: wasi-libc skips by the tag, zig's std looks only at the
-    names, which it needs to succeed and to differ, and both end at the first
-    EBADF). A program with the
-    terminal module alone keeps its paths as without a module. Only the
-    process module can catch a signal, so only with it is the connection
-    read ahead and a sleep a request (below), and only it gets START's ids
-    and cwd.
-  - kwwasi does the calls of its `rules[]` table only, else ENOSYS: a call is
-    done with real pointers into kwwasi's buffers, so each needs a rule that
-    says what its arguments are and how large. Add a call with a rule there
-    and a check in `test/wasi/linux.c` or `linux-io.c` (`posix.c` has the
-    process module's, `posix-fs.c` the file module's, `posix-tty.c` the
-    terminal module's, and each imports no other; `posix-fs-child.c` and
-    `posix-tty-jobs.c` add the process module); one that may block also needs
-    a case in `do_syscall()` that waits in `wait_fds()`. At most 1 MiB of
-    buffers a call, and no pointers inside a struct: sendmsg and recvmsg are
-    imports of their own (ENOSYS in `syscall`), whose msghdr `Program` turns
-    into R_SYSCALL's name, data and control buffers, the iovecs gathered into
-    one (no sendmmsg or recvmmsg). Control messages are copied by type
-    (`cmsg_ok()`), and a descriptor of kwwasi's in SCM_RIGHTS is EBADF.
-  - A wait for a file lock tries again every 20 ms at most (no poll()
-    reports a free lock), and F_SETLKW reports no deadlock.
-  - A spawned process is a vfork()-like child of kwwasi's (`do_spawn_proc()`)
-    that turns itself into the new program (`become()`: umask, cwd, file
-    actions, terminal, ids, signal mask, the $PATH search and the exec). It shares
+- What preview 1 lacks is in two import modules, `posix_v0` and `linux_v0`,
+  of which a program may import either or both. Importing a function is all it
+  takes. The names have a version, as preview 1's; `v0` may still change
+  without another name.
+- `posix_v0` (`test/wasi/posix.h` is its specification, for any host: a
+  function belongs there only if it can be specified without citing Linux). It
+  has preview 1's conventions: a WASI errno as the result, results through
+  pointers, flags and a wait status of its own, wasi-libc's signal numbers
+  (arm64 Linux's too, so nothing translates them).
+  - One module in seven sections, each with a prefix for its C names and
+    constants. `POSIX_SECTIONS` (wasi-program.ts) has the functions and names
+    of each, and a method of `Program` its functions, joined by
+    `#posixCalls()`:
+
+    | Section | C names | Method | kwwasi's requests |
+    | --- | --- | --- | --- |
+    | processes | `pp_` | `#processCalls()` | 45-61, 112-127 |
+    | files | `pf_` | `#fileCalls()` | WASI's (16-44), R_OPEN |
+    | descriptors | `pd_` | `#descriptorCalls()` | R_FDFLAGS, 128-143 |
+    | terminals | `pt_`, imports `tc*` for most | `#terminalCalls()` | none |
+    | threads | `ph_`, imports `thread_*` | `#threadCalls()` | 64-79 |
+    | ipc | `pi_` | `#ipcCalls()` | 80-95 |
+    | sockets | `ps_` | `#socketCalls()` | 96-111 |
+
+    `has` (`posix_has()`) and POSIX_FOREVER are of no section. A call that is
+    one system call is an R_SYSCALL (`#sys()`) whose result the worker turns
+    into the module's; one that needs kwwasi's state, or waits in a way of its
+    own, has a request. `LOCAL_CALLS` need neither a request nor JSPI.
+  - To add a function: declare it in posix.h (or take its line out of
+    `NOT_YET` in `test/wasi-binfmt.ts`), name it in `POSIX_SECTIONS`
+    (`functions`; constants and properties in `names`), write it in its
+    section's method, on a `rules[]` entry or a request with a free number in the
+    section's range, in both kwwasi.c and wasi-program.ts, and check it in the
+    section's test. One that may block waits in kwwasi's `wait_fds()`. The
+    test compares header and tables before it boots; `NOT_YET` lists what the
+    header has and this host does not (`PS_AF_INET6`, `PS_IPPROTO_IPV6` and
+    the `PS_IPV6_*` options: the kernel has no CONFIG_IPV6).
+  - `has` answers from `HOST_FUNCTIONS` and `HOST_NAMES`: functions by import
+    name, constants, properties (a dot in the name), and modules (`#serves()`:
+    1 for each that a program can have functions of here, WASI's, the Linux
+    module and the embedder's included, `wasi` on the shared path only).
+    Properties that hold: `exec.isolated`, `path.unconfined`, `open.setctty`.
+    Those that do not: `setrlimit.self`, `sigaction.fault`, `lock.deadlock`,
+    `lock.woken`, `open.interrupted`. `fork` and `PP_FORK_SHARED` are 1 only
+    for a program that can be forked, `sigword` only where its memory can be
+    reached (both below).
+  - A function that this host lacks is a stub, ENOSYS, with a line in the
+    host's log at its first call in each thread. So is every function of a
+    module whose name is of the kind (`absentModule()`: `posix_vN`,
+    `posix_NAME_vN`), unless the embedder's `imports` has it; alone, such a
+    module sends no EXTEND. An import that is no function, one of any other
+    module, or a function that the Linux module lacks exits 126; one that WASI
+    lacks is ENOSYS, logged at the start.
+  - Growth: a result struct is passed with its size, and `known` gets the
+    host's (`#grown()`); one that the program fills in, `pp_spawn` too, has a
+    size, no less than its first version's, and what is beyond the known bytes
+    must be 0 (`#given()`). Fields only go at the end. Elements of arrays and
+    structs found through a pointer (`pp_action`, `pd_pollfd`, `pi_sembuf`,
+    `ps_iovec`, `ph_robust`, addresses) never grow. No struct has unnamed
+    padding, and a field called `zero` is never reused.
+  - Errors have one order (posix.h's top): ENOSYS (of fork ENOTSUP), a struct
+    that is too short (EINVAL), pointers (EFAULT), undefined flags and values
+    (EINVAL), then the call's own. Nothing was done before the last. `msgctl`
+    and `semctl` look at their command first; E2BIG and EMSGSIZE need no look
+    at the rest.
+- `linux_v0` (`test/wasi/linux.h`, `#linuxCalls()`; for this host only; not
+  `unkernel`, the module of the kernel's own host imports): `syscall` (arm64
+  numbers and structs; each argument a number, or an in, out or inout buffer),
+  `sendmsg` and `recvmsg` (a wasm32 msghdr with iovecs), `listeners`
+  (/proc/net/tcp's listening sockets and tcp6's) and `has_syscall` (is a number,
+  for ioctl and fcntl with its command, in `rules[]`). Errors are negative Linux
+  errnos. C names are `lx_*`.
+- kwwasi does the system calls of its `rules[]` table only, else ENOSYS: a call
+  is done with real pointers into kwwasi's buffers, so each needs a rule that
+  says what its arguments are and how large. Add a call with a rule there and a
+  check in `test/wasi/linux.c` or `linux-io.c`; one that may block also needs a
+  case in `do_syscall()` that waits in `wait_fds()`. At most 1 MiB of buffers a
+  call, and no pointers inside a struct: sendmsg and recvmsg are imports of
+  their own (ENOSYS in `syscall`), whose msghdr `Program` turns into
+  R_SYSCALL's name, data and control buffers, the iovecs gathered into one (no
+  sendmmsg or recvmmsg). Control messages are copied by type (`cmsg_ok()`), and
+  a descriptor of kwwasi's in SCM_RIGHTS is EBADF. `prlimit64` only reads.
+- Importing a function of either module sends EXTEND, which turns on their
+  requests in kwwasi, and SIGCHLD's handler for `wait` and wait4. Its flag
+  EXTEND_PATHS (`settlesPaths()`: the Linux module, and the functions of the
+  processes' and the files' sections) turns on paths from "/": `KWWASI_CWD`
+  and its guessing do not apply, and "/" is at the lowest descriptor from 3 on
+  that was not inherited (START's last word). For those below,
+  `fd_prestat_get` answers tag 1 and `fd_prestat_dir_name` "fd:3" and so on:
+  wasi-libc skips by the tag, zig's std looks only at the names, which it needs
+  to succeed and to differ, and both end at the first EBADF. A program with
+  functions of the other sections alone keeps its paths as without a module,
+  but has "/" at that descriptor too.
+- Protocol: `WASI_PROTOCOL_VERSION` (wasi-program.ts) and `KWWASI_VERSION`
+  (kwwasi.c) go up together with any incompatible change of frames or
+  requests. A START of another version is exit 126 ("kwwasi: protocol version
+  N, the host speaks M"): a bundle whose base is older than the SDK needs
+  `kernel/build.sh base`.
+- Processes (`pp_`):
+  - `start_info`, `start_cwd` and `start_exe` are as they were at START.
+    `chdir`, `fchdir` and `getcwd` are of kwwasi's cwd, which is AT_FDCWD and
+    PF_CWD; WASI's paths do not follow it (wasi-libc has a cwd of its own).
+    The set*id calls are libc's functions in kwwasi (R_SETIDS), so they hold
+    for all of its threads.
+  - `spawn` and `exec` take one struct (`#launch()`). A child is a vfork()-like
+    child of kwwasi's (`do_spawn_proc()`) that turns itself into the new
+    program: session, process group, schedule and signals, then `become()`
+    (umask, cwd, file actions, terminal, ids, the $PATH search and the exec). It shares
     kwwasi's memory until then, so it makes system calls where libc's function
-    would act on all threads or take a lock.
+    would act on all threads or take a lock. PP_OPEN's flags are `pf_open()`'s
+    (`openFlags()`).
   - `exec` (R_EXEC, `do_exec()`) is kwwasi's own execve(), by the same
     `become()` in a thread whose cwd, umask and descriptors are unshared, so
-    that one that fails changed nothing: there is no REPLY
+    that one that fails changed nothing (`exec.isolated`): there is no REPLY
     when it succeeds, its close-on-exec connections just close, and the owner
     (`Link.execing`) ends the program and terminates its workers as for a
     kill, without the log line. The new program, if it is WASI too, comes as
-    a new START with the same pid. `rules[]` still refuses execve.
-  - Descriptors are WASI's, number for number, in all of them; kwwasi's own are EBADF.
-    With EXTEND_PATHS `KWWASI_CWD` does not apply: the preopen is "/" and paths on it are from
-    "/"; the program makes relative ones absolute (`chdir()` in wasi-libc to
-    start_cwd's first), or in system calls uses AT_FDCWD (-100), the
-    process's cwd. What the program opens is close-on-exec, but for a
-    descriptor that `dup2` or `fd_renumber` puts at 0, 1 or 2.
-  - Signals: kwwasi sends EV_SIGNAL when a caught one comes, also between
-    requests, so the owner reads such a program's connection ahead
-    (`Link.watch()`) and sets CH_SIGNAL in the channel, where `sigtake` sees
-    it without a request; on the message path, in threads, and in a program
-    that imports `sigfd` (readable before CH_SIGNAL is set), `sigtake` is a
-    request each time. One that is not taken ends one call that would
-    wait with EINTR (`sig_new`), `fd_read` and `poll_oneoff` too, not every
-    one: libraries that call again after EINTR would spin; a `poll_oneoff` with clocks
-    alone is therefore a request in such a program, not a wait in the worker.
-    Only the program's own thread is interrupted.
-  - Both paths work, the message path in a page without cross-origin
-    isolation too.
+    a new START with the same pid. `rules[]` refuses execve.
+  - `wait` is waitid() (`do_wait()`); the CPU time it and `getrusage` tell of a
+    child that is a WASI program is kwwasi's part alone.
+  - `setrlimit` holds the program itself only for CORE and FSIZE. The others
+    are kept in kwwasi (`do_rlimit()`), so that it can go on, and put in force
+    in children and at an exec (`exec_limited()`). A WASI child needs about
+    1000 descriptors, as kwwasi's own are from 512 up.
+  - `setscheduler` and `thread_setscheduler` are checked and remembered; the
+    computation is the host's to schedule. A thread's says who
+    `thread_wake` wakes first.
+- `fork` (`pp_fork()`): the program unwinds its own stack, by Binaryen's
+  Asyncify (`wasm-opt --asyncify --pass-arg=asyncify-imports@posix_v0.fork`).
+  It has to export the five `asyncify_*` functions, `__stack_pointer` and every
+  other mutable global that it sets; any other program gets ENOTSUP.
+  - `run()` enters the program in a loop: `#forkCall()` starts the unwind, the
+    entry returns, `#forked()` copies the memory (a shared one into a new
+    shared one) and the exported globals and sends R_FORK, and both halves
+    rewind (`#become()` in the child). A program that never forks pays only
+    Asyncify's code.
+  - kwwasi's side is a real fork() (`do_fork()`): the child connects anew and
+    sends FORKED with the parent's token, its pid and the descriptors that were
+    close-on-fork. The owner joins that with the worker's "forked" message
+    (`Program.#half()`) into a new `Program` with a worker of its own.
+  - The child has one thread, the first, whichever called, the descriptors,
+    named semaphores by the same numbers, cwd, umask, ids, limits, mask and
+    what is made of signals; no timers, alarm, record locks or noted signals,
+    and its function table as at the start. A fork takes every lock of
+    kwwasi's (`do_fork()`'s `locks[]`): add a new one there.
+  - PP_FORK_SHARED makes a copy all the same, and nobody waits. ENOTSUP under
+    an embedder's callback (`#outside`), where the host's frames are on the
+    stack. It works on both paths.
+- Signals: a caught one is noted in kwwasi (`on_signal()`, `notes[]`), and the
+  program takes it: `sigtake` (bits, by mask), `sigwait` (one, with sender and
+  value; `do_sigwait()`), `sigaccept` (also one that the thread blocks, by a
+  signalfd). A fault's signal can be neither caught nor ignored: a fault in
+  kwwasi is not the program's.
+  - A caught signal ends one call that waits, or the next that would, with
+    EINTR (`wait_fds()`; `sig_new`, `fresh`), WASI's calls too, not every one:
+    libraries that call again after EINTR would spin. A `poll_oneoff` with
+    clocks alone is therefore a request (R_POLL) in a program with the POSIX
+    module, not a wait in the worker.
+  - Who hears it: one for the process is the first thread's, and another's only
+    if the first blocks it or has ended (`first_blocks`). One of `thread_kill`
+    is only that thread's (`own`). Any thread may take the process's.
+    `thread_interrupt` ends one call of a thread without a signal. A thread
+    that ends hands on what it heard and nobody took (`thread_over()`).
+  - Each serving thread waits with an eventfd (`thread_ev()`) beside what it
+    waits for. Where the kernel does not tell it (another thread's `sigwait`,
+    and `wait` where SIGCHLD does not come to it), it looks every 20 ms.
+  - kwwasi sends EV_SIGNAL to the thread that hears, also between requests
+    (`idle()`), and EV_NOTED to the first one for another's; so the owner reads
+    the connections of a program with the POSIX module ahead
+    (`Link.watch()`). It sets CH_SIGNAL in the channel, where `sigtake` sees it
+    without a request (`#sigHint`): in the first thread on the shared path, but
+    not in a program that imports `sigfd`, which is readable before that, nor
+    in a threaded one that imports `thread_kill`. Else `sigtake` is a request
+    each time.
+  - `sigword`: the owner sets the program's own word to 1 with CH_SIGNAL, so
+    code that computes can look without a call. It needs a memory that the
+    owner shares: `shareMemory()` (wasi-exec.ts) rewrites a module that
+    imports `sigword` so that the memory it defines is a shared one. On the
+    message path it is ENOSYS, and `has` says 0.
+- Timers and clocks (POSIX module):
+  - `alarm` is kwwasi's ITIMER_REAL. Timers by the wall and the monotonic clock
+    are the kernel's. Those by CPU time are kept in kwwasi (`timers[]`), as the
+    computation is not the guest's: once there is one, R_CPU tells the
+    program's CPU times before each request (`#cpu()`), so such a timer goes
+    off only at a call. The signal of a timer that is not taken yet counts
+    overruns.
+  - `clock_settime` sets the guest's wall clock and tells every program of the
+    owner: through words that all share (WALL_SET, WALL_AHEAD) or by "clock"
+    messages.
+  - A wait for a moment of the wall clock (`poll_oneoff` with an absolute
+    realtime, R_POLL_WALL, `wait_wall()`) follows the clock when anybody sets
+    it, and refreshes the program's own with the answer.
+  - Clocks 2 and 3 are the computation and kwwasi's work for it, asked with
+    R_CPU, and `clock_time_get` and `clock_res_get` take PH_CLOCK() of another
+    thread (H_THREAD_CPU, answered by the owner). `poll_oneoff` takes none of
+    those.
+- Threads (`ph_`), for a program with wasi-threads or without; they
+  are requests of the calling thread's connection:
+  - `thread_wait` and `thread_wake` wait for a word as a futex, but in kwwasi
+    (`do_thread_wait()`), so that a signal, `thread_interrupt` or the end of the
+    program ends the wait. The memory is not in kwwasi: the worker compares the
+    word, and counts of wakes, read before that (WORD_WAKES, `wakes_of()`),
+    close the gap. The highest priority is woken first, then who waited
+    longest. They do not meet `memory.atomic.wait32` and `notify`.
+  - `thread_exit` ends the calling thread from any depth (`unwind()`), the
+    first one too, and the process goes on until its last thread ends (status
+    0). `#threadOver()` tells kwwasi (R_THREAD_END), goes through the robust
+    list (`thread_robust`, at most 2048 entries: PH_OWNER_DIED and a wake), and
+    clears and wakes the word that a join waits for. The list is gone through
+    however a thread ends.
+- Files (`pf_`): a path has a dirfd, a descriptor or PF_CWD (-2, wasi-libc's
+  AT_FDCWD), which becomes Linux's (-100), as does any dirfd of an absolute
+  path.
+  - `stat` is statx, whose `dev` is packed as stat() does, so that it equals a
+    filestat's; `rdev` is its major and minor. `statvfs` in a directory opens
+    the path with O_PATH for the call, as statfs() has no dirfd; its close
+    drops none of the process's record locks, as another open's would; so does
+    `truncate`, by the path in /proc/self/fd. Its `type` is a name for f_type
+    (`FS_TYPES`: add one with a file system in the kernel's config).
+  - `open` is openat with arm64's flags (`open_file()`), not R_OPENAT's.
+    Opening a FIFO blocks in the kernel, where a caught signal does not end it
+    (`open.interrupted` is 0).
+  - A wait for a lock (`lock`, F_SETLKW) tries again every 20 ms at most (no
+    poll() reports a free lock), and reports no deadlock.
+- Descriptors (`pd_`) are WASI's, number for number, in every module; kwwasi's
+  own are EBADF. What WASI and this module open is close-on-exec, at 0, 1 and 2
+  as well (a Linux call says it itself); `dup2` and `fd_renumber` onto one of those three, `setfd`, PP_DUP2 and
+  PP_OPEN clear it. PD_FD_CLOFORK is kept in kwwasi (`clofork[]`). `poll`
+  (R_PPOLL) is ppoll(), with a signal mask for the wait.
+- Terminals (`pt_`), each an ioctl as R_SYSCALL;
+  `ttyname` is the link in /proc/self/fd (`#ttyPath()`), if it still names the
+  same file, and `openpt` /dev/ptmx, unlocked at once.
+  - The header's flags are POSIX's with the kernel's (asm-generic) numbers, so
+    only masks translate them; the terminal's other bits, and its other `c_cc`,
+    are not shown, and `tcsetattr` reads them (TCGETS) to write them back: two
+    requests, not atomic.
+  - A program can put a terminal in raw mode with it, so kwwasi ends a read
+    with VMIN 0 itself (`wait_ready()`: poll() does not tell VTIME's end), and
+    SIGTTIN and SIGTTOU are caught without SA_RESTART and end the call
+    (`tty_signal()`; else a background read, write or ioctl never ends).
+  - A pty has no output to drain: the driver's serial port
+    (`FakeSerialBackend`) has, and keeps CS5 to CS8 and parity.
+- ipc (`pi_`): POSIX's queues and semaphores by name, System V's by key. No
+  shared memory: two programs have two memories.
+  - Queues and System V's calls are the kernel's (CONFIG_POSIX_MQUEUE,
+    CONFIG_SYSVIPC; no mount needed). A named semaphore is a file
+    `/dev/shm/sem.NAME` with a futex in it, laid out as glibc's on 64 bits, so
+    glibc's programs meet it; musl's have another layout. The base's rc mounts
+    /dev/shm; without one `sem_open` is ENOSYS.
+  - A call that cannot be polled for (semaphores, System V) is tried without
+    waiting, and then blocks in a helper thread (`wait_call()`,
+    `waiter_thread()`) while the serving one is in `wait_fds()`; SIG_NUDGE ends
+    it for a signal or the program's end.
+- Sockets (`ps_`): PS_AF_UNIX (paths only, no abstract names) and PS_AF_INET;
+  PS_AF_INET6 is EAFNOSUPPORT. A transfer is split into requests of 1 MiB at
+  most (`#sockSend()`, `#sockRecv()`), and WAITALL, the options' timeouts and
+  whole sends on a stream are kwwasi's loops (`sock_send()`, `sock_recv()`).
+  Messages carry PS_SCM_RIGHTS alone. `sendto` to a stream whose peer went away
+  raises SIGPIPE without PS_MSG_NOSIGNAL, WASI's calls never do. `getsockopt`
+  and `setsockopt` go by a table (`SOCK_OPTIONS`); SO_SNDBUF and SO_RCVBUF are
+  told as they were set, not doubled.
+- The message path has all of this in a page without cross-origin isolation
+  too, but `sigword` and wasi-threads. `sigtake` is a request there each time.
 - `serveWasiPrograms(vsock, { imports: { NAME: URL } })`: import modules of
   the embedder's own. The URL is of an ES module whose default export
   (`WasiImportFactory`) gets the program's name, tid and memory and returns
@@ -1432,7 +1543,7 @@ parts that are easy to get wrong.
   header kept in front of the payload), buffers kept between requests and
   no copies of the program's data (kwwasi.c's top).
 - `test/wasi-binfmt.ts` (`--messages` forces the fallback; state and
-  numbers in status.md). `test/wasi-bench.ts` times the process and Linux modules' calls
+  numbers in status.md). `test/wasi-bench.ts` times the POSIX and Linux modules' calls
   beside the nearest WASI ones, and with `--against DIR` this checkout by
   turns with another.
 
