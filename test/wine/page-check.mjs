@@ -2,12 +2,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The launcher's Windows folder (web/src/apps/windows/, .agents/wine.md) in
-// headless Chromium: starts the page's Vite dev server (web/), whose Wine
-// image is the local guest/wine/build.sh's (KW_WINE=0 in the environment:
-// none, so the first tile makes Wine out of the upstream archives, over the
-// internet), opens the page (Debian, an empty
+// headless Chromium: starts the page's Vite dev server (web/), with
+// guest/wine/programs.sh's programs, opens the page (Debian, an empty
 // data disk) and clicks the folder's tiles, each installing what it misses
-// (apt over the page's network: this needs the internet). For each:
+// (apt over the page's network, and for the first one Wine from the upstream
+// releases: this needs the internet). For each:
 //
 //   wine        Notepad's window; typed text goes in, its File menu opens by
 //               mouse, and Save As writes the text to a file of the guest
@@ -22,7 +21,7 @@
 //
 //   node test/wine/page-check.mjs [--gpu] [--port N] [--dport N] [--tiles A,B]
 //        [--defaults] [--cpus N] [--mem MB] [--distro NAME]
-//        [--timedemo ENV,...] [--interrupt] [--again] [--icd FILE] [--shots DIR] [--timeout S] [--verbose]
+//        [--timedemo ENV,...] [--interrupt] [--again] [--dimmed A,B] [--icd FILE] [--shots DIR] [--timeout S] [--verbose]
 //
 // --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (slow). --port: the
 // dev server's, --dport: DevTools' (default --port + 1). --tiles: only
@@ -30,11 +29,12 @@
 // (4 CPUs and the SMP kernel on a desktop), else Debian on one CPU with 2 GiB;
 // --cpus, --mem and --distro set one of them. --timedemo: then windoom's frame
 // rate over the first 1000 tics of Freedoom's demo, once per ENV ("" as the
-// tile runs it, DXVK=1, WINE_D3D_CONFIG=csmt=1, ...); passes nor fails. --interrupt (KW_WINE=0): the first tile's install is
-// cancelled half way first, which must leave nothing in the guest, then done
-// again. --again: the first tile is started a second time, for the time that
-// takes. --icd: an aarch64
-// libvulkan_kw.so put over the image's. --shots: a PNG per tile. Exit 0 all passed, 1 a check failed, 2 it did not run.
+// tile runs it, DXVK=1, WINE_D3D_CONFIG=csmt=1, ...); passes nor fails.
+// --interrupt: the first tile's install is cancelled part of the way first,
+// which must leave nothing in the guest, then done again. --again: the first
+// tile is started a second time, for the time that takes. --dimmed: these
+// tiles must be dimmed for want of the programs (KW_WINE_PROGRAMS=0 in the
+// environment). --icd: an aarch64 libvulkan_kw.so put over the image's. --shots: a PNG per tile. Exit 0 all passed, 1 a check failed, 2 it did not run.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,7 +53,7 @@ const shots = opt("--shots", ""), verbose = flag("--verbose"), icd = opt("--icd"
 const timeout = Number(opt("--timeout", "1800")) * 1000;
 
 const TILES = ["wine", "winarch", "windoom", "imguidx11", "d3d8cube32", "d3d9cube", "d3d9dxvk", "d3d11cube", "d3d11dxvk", "d3d12cube"];
-/** The cube tiles: the image's program each runs, and its environment. */
+/** The cube tiles: the program each runs, and its environment. */
 const CUBES = { d3d8cube32: ["x86/cube8", ""], d3d9cube: ["x64/cube9", ""], d3d9dxvk: ["x64/cube9", "DXVK=1 "], d3d11cube: ["x64/cube11", ""], d3d11dxvk: ["x64/cube11", "DXVK=1 "], d3d12cube: ["x64/cube12", ""] };
 const tiles = opt("--tiles", TILES.join(",")).split(",");
 
@@ -230,6 +230,10 @@ try {
 		await evaluate(`(() => { for (const w of KW.windows.list().filter((x) => x.name === ${JSON.stringify(tile)})) KW.windows.close?.(w.n); return 1; })()`);
 	};
 
+	for (const tile of opt("--dimmed", "").split(",").filter(Boolean)) {
+		const why = await press(tile);
+		report(`${tile} is dimmed`, /^not available: .*guest\/wine\/programs\.sh/.test(why), why || "it starts");
+	}
 	if (flag("--interrupt")) {
 		await press(tiles[0]);
 		const seen = await until(async () => /Downloading Wine: (?:[4-9]\d|1\d\d)/.exec(await step())?.[0], 300000, 50);

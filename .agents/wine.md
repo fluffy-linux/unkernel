@@ -100,49 +100,56 @@ same run: give a plain `d3d11` before the `@` ones, and one layer per run. Logs 
 
 ## On the page
 
-The launcher's Windows folder (web.md) runs `proton-arm64` from a tree that
-`guest/wine/build.sh` defines: GE-Proton11-20 without its x86-64
-half (its arm64 DLLs are ARM64X, x86-64 programs load them), Gecko, Mono,
-media and DLLs that nothing kept imports, with DXVK 1.10.3, our sanity and
-cube programs, Dear ImGui, and a prefix ready made, against 683 MB for the GE-Proton archive and 2.2 GB
-unpacked. It is mounted at `/opt/wine`; the prefix links into it and is
-copied to `~/.kw-wine/proton-arm64` (6.6 MB, 0.3 s). The page gets the tree
-in one of two ways:
+The launcher's Windows folder (web.md) runs `proton-arm64` in the default
+Debian guest, from a tree that `guest/wine/recipe.sh` defines: GE-Proton11-20
+without its x86-64 half (its arm64 DLLs are ARM64X, x86-64 programs load
+them), Gecko, Mono, media and DLLs that nothing kept imports, with DXVK
+1.10.3 and a prefix ready made, against 683 MB for the GE-Proton archive and
+2.2 GB unpacked. The first app started makes it on the data disk, for all of
+them; `wine.sh` binds it read-only to `/opt/wine`; the prefix links into it
+and is copied to `~/.kw-wine/proton-arm64` (6.6 MB, 0.3 s).
 
-- **From the upstream releases**, what a page without a Wine image does, so
-  nothing has to be hosted: by `web/src/apps/wine/recipe.json` it fetches 196
-  byte ranges (133.3 of 691.6 MB) of the GE-Proton and DXVK archives through
-  the release mirror, takes the files out, puts in the FEX fixes of
-  `pins.sh`, and checks every file (`web/src/picked.ts`, web.md). Our programs
-  come with the page (`programs.bin`, 1.4 MB; of Dear ImGui only the x86-64
-  Direct3D 11 build). `guest/wine/build.sh recipe` makes the three files of
-  `web/src/apps/wine/`, which are in git: run it after a change to a pin, a
-  fix, `DROP`, `kw-wine`, `kw-wine-env`, `kw-dxvk` or the test programs, or
-  those pages keep the old ones.
-- **The Wine image**, one erofs file (`guest/wine/build.sh`; 101,826,560
-  bytes, 97 MiB), when the page's build has one: a local build, or a release
-  with that asset.
+- **Wine and DXVK** come from their own GitHub releases, so nothing of
+  theirs is hosted: by `web/src/apps/wine/recipe.json` the page fetches 196
+  byte ranges (133.3 of 691.6 MB) of the archives through the release mirror,
+  takes the files out, puts in the FEX fixes of `pins.sh`, and checks every
+  file (`web/src/picked.ts`, web.md). `guest/wine/recipe.sh` makes the recipe
+  and `id.ts`, a lock file for the pins, so both are in git (it needs the 692
+  MB of archives): run it after a change to a pin, a fix, `DROP`, `kw-wine`,
+  `kw-wine-env` or `kw-dxvk`, or the page keeps the old ones
+  (`web/test/picked.test.ts` tells for the scripts, not for the rest).
+- **Our programs** (the sanity programs and cubes for three architectures,
+  Dear ImGui's Direct3D 11 example for x86-64) are not in git nor in the
+  recipe: `guest/wine/programs.sh` builds them from source into
+  `vendor/build/wine/wine-programs.bin` (1.4 MB; 18 s with an empty
+  `vendor/`, an 87 MB download included), the page's build takes them from
+  there or from the release (web.md), and the page unpacks them into the tree
+  as `/opt/wine/apps`. A page without them has Wine and Doom, and the eight
+  other apps are dimmed and name the script. The build is reproducible: the
+  same bytes from another directory at another time (no link timestamps, no
+  paths).
 
-| 2026-12-30, 4 CPUs, 2 GiB, host load 0.5 to 2, a fast line | upstream | image |
-| --- | --- | --- |
-| downloaded for Wine | 128 MiB (mirror) | 97 MiB (localhost) |
-| Wine whole on the data disk after the click | 8 s | under 4 s |
-| first window (76 Debian packages are most of the rest) | 36 s | 30 s |
-| a second start | 5 to 6 s | 6 s |
-| data disk: Wine | 434 MiB | 98 MiB |
-| data disk: all, with the packages | 690 MiB | 354 MiB |
+| 2026-12-30, 4 CPUs, 2 GiB, host load 0.5 to 4, a fast line | |
+| --- | --- |
+| downloaded for Wine | 128 MiB |
+| Wine whole on the data disk after the click | 8 s |
+| first window (76 Debian packages are most of the rest) | 36 to 39 s |
+| a second start | 5 to 6 s |
+| data disk: Wine | 434 MiB |
+| data disk: all, with the packages | 690 MiB |
 
-With one CPU and 512 MiB the upstream way took 46 s to the first window. It
+With one CPU and 512 MiB it took 46 s to the first window. The page
 downloads while it unpacks, so on a slower line the download is what counts
 (calculated: 128 MiB is 22 s at 50 Mbit/s, 108 s at 10). The browser's cache
 keeps the ranges (128 MiB more of its storage).
 
 ```sh
-test/wine/apps/build.sh && test/wine/apps/build-apps.sh && guest/wine/build.sh
+guest/wine/programs.sh
 vk/build.sh && kernel/build.sh base && kernel/build.sh distro debian   # the page's Vulkan drivers
 node test/wine/page-check.mjs --gpu --port N --shots DIR   # the real page, every tile
 node test/wine/page-check.mjs --gpu --defaults             # with the CPUs and memory a visitor gets
-KW_WINE=0 node test/wine/page-check.mjs --gpu --defaults --interrupt --again   # Wine from the upstream releases
+node test/wine/page-check.mjs --gpu --defaults --interrupt --again   # and a cancelled install, a second start
+KW_WINE_PROGRAMS=0 node test/wine/page-check.mjs --gpu --defaults --tiles wine,windoom --dimmed winarch,d3d11cube   # without our programs
 ```
 
 - **X is the default** (`winex11.drv`; the relay's Xwayland, `DISPLAY=:1`):
@@ -161,8 +168,6 @@ KW_WINE=0 node test/wine/page-check.mjs --gpu --defaults --interrupt --again   #
   then fails on DXVK's dxgi (`D3D12CreateDevice`: 0x80004002).
 - In shells, source `kw-wine-env` from bash: dash gives a sourced file no
   arguments.
-- An erofs file on the overlay root mounts only through a loop device; the
-  tree is a read-only bind mount.
 - The page takes its Vulkan driver from the base initramfs, `run-set.mjs` and
   `browser-check.mjs` from `vendor/build/vk`: after a change to `vk/icd`
   rebuild the base, or DXVK on the page has the old one's limits (`Requested
@@ -406,7 +411,7 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 
 12. **Startup**: a first prefix takes 8 to 29 s (by load) on Wine 11, a program after
     a cold start 5 to 7 s. Ship prefixes ready made, as `disk.mjs --prefixes`
-    and the page's Wine image do.
+    and the page's tree do.
 13. **Frame rates** of a clear and present loop are 90 to 300 frames/s with
     any backend, DXVK's 90 to 140. These time presentation under Xvfb, not
     drawing. The cubes on DXVK 1.10.3, 300 frames, two runs each
