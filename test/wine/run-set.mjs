@@ -10,6 +10,7 @@
 //        [--layer L,...] [--suite S,...] [--only PROGRAM,...] [--jobs N]
 //        [--timeout S] [--out DIR] [--port N] [--no-sound] [--fresh]
 //        [--env NAME=VALUE]... [--disk FILE] [--kernel FILE] [--tree DIR]
+//        [--profile DELAY,SECONDS --cdp-port N]
 //   node test/wine/run-set.mjs --table [--out DIR]     the table again
 //   node test/wine/run-set.mjs --list                  programs and layers
 //
@@ -23,7 +24,7 @@
 //   dxvk-1   DXVK 1.10.3 (dxvk-2, dxvk-3: 2.7.1, 3.2.1)
 //   vkd3d-proton   Direct3D 12 on vkd3d-proton 3.2
 // Suites: sanity, cubes, probes (the default), winetest, apps. --only takes a
-// program (cube9: all its variants), a variant (cube9:sm3) or
+// program (cube9: all its variants; cube9:, the plain one), a variant (cube9:sm3) or
 // probe11/TEST,... for some tests of a probe.
 //
 // A result is one of
@@ -299,7 +300,7 @@ function wanted(p, cell) {
 	if (!only) return suites.includes(p.suite) && !p.optional ? p : null;
 	const some = only.filter((o) => o.includes("/") && o.split("/")[0] === p.name).map((o) => o.split("/")[1]);
 	if (some.length) return { ...p, tests: some };
-	return only.some((o) => o === p.name || o === p.name.split(":")[0]) ? p : null;
+	return only.some((o) => o === p.name || o === p.name.split(":")[0] || o === `${p.name}:`) ? p : null;
 }
 
 async function runCell(cell, port) {
@@ -323,7 +324,7 @@ wineserver -w; wineserver -p900; wine cmd /c ver`;
 		if (cell.arch === "i686") argv.push("--bits", "32");
 		for (const a of ["--gpu", "--capture-shaders"]) if (args.includes(a)) argv.push(a);
 		if (!args.includes("--no-sound")) argv.push("--sound");
-		for (const a of ["--mem", "--cpus", "--disk", "--kernel", "--tree"]) if (opt(a)) argv.push(a, opt(a));
+		for (const a of ["--mem", "--cpus", "--disk", "--kernel", "--tree", "--profile", "--cdp-port"]) if (opt(a)) argv.push(a, opt(a));
 		for (const e of all("--env")) argv.push("--env", e);
 		await new Promise((r) => {
 			const c = spawn(process.execPath, argv, { stdio: ["ignore", "pipe", "inherit"] });

@@ -41,11 +41,12 @@ try {
 		distro: "/img/debian.erofs",
 		disks: [{ kind: "http", url: "/img/wine-data.img" }, { kind: "http", url: "/img/wine-opt.ext4" }],
 		gl: true, gpu: true, vk: true, sound: cfg.sound,
-		memoryMiB: cfg.mem, cpus: cfg.cpus,
+		memoryMiB: cfg.mem, cpus: cfg.cpus, ...(cfg.profile ? { profile: { insns: 200000 } } : {}),
 		mounts: { "/mnt/wine-test": { fs: tree, readOnly: true } },
 		log,
 	});
 	vm.onOutput((b) => (consoleBuf += new TextDecoder().decode(b)));
+	globalThis.kwvm = vm;
 	const sh = (cmd, user) => vm.exec("bash", ["-c", cmd], { user, encoding: "buffer", maxBuffer: 256 << 20 });
 	const text = (b) => new TextDecoder().decode(b);
 	const setup = await sh(cfg.setup, "root");
@@ -53,6 +54,9 @@ try {
 	for (const s of cfg.steps) {
 		const t = performance.now();
 		const gl0 = { ...vm.gl?.gpu?.stats };
+		// for host-profile.mjs: the step's program is past its start
+		const drawn = () => (vm.gl?.gpu?.stats?.submits ?? 0) + (vm.gl?.stats?.renderer?.submits ?? 0) + (vm.vk?.stats?.renderer?.submits ?? 0), drawn0 = drawn();
+		if (!s.as && s.name !== "prep") globalThis.kwDrawing = () => drawn() - drawn0 > 100;
 		const r = await sh(s.cmd, s.user || "user");
 		const ms = Math.round(performance.now() - t);
 		if (s.as) { // a screenshot or a file, as it is

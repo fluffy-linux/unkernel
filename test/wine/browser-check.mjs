@@ -18,6 +18,7 @@
 //        [--bits 32] [--cmd SHELL] [--env NAME=VALUE]... [--mem MIB] [--cpus N]
 //        [--timeout S] [--out DIR] [--capture-shaders] [--files DIR] [--disk FILE]
 //        [--steps-file JSON] [--sound] [--port N] [--tree DIR]
+//        [--profile DELAY,SECONDS --cdp-port N] [--kernel FILE]
 //
 // --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (test/chromium.ts).
 // --timeout: seconds per step (default 300). --cmd: SHELL (as the user, the
@@ -31,7 +32,8 @@
 // kernel, but this one's scripts and Wine disks). --port: of its HTTP server on 127.0.0.1 (default a free one). Writes a .log and a .png
 // (the X screen, every 20 s while it runs: the last) per step to --out (default
 // vendor/build/wine/browser). The disks are read over HTTP and never
-// written. The ICDs of vendor/build/vk (vk/icd/build.sh, also x86_64 and
+// written. --profile: host-profile.mjs, once the program of the first step
+// (of a steps file: the second) draws, to --out/profile.*. The ICDs of vendor/build/vk (vk/icd/build.sh, also x86_64 and
 // i386) replace the image's. Exit 0 when every step's program passed.
 import { spawn } from "node:child_process";
 import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -40,6 +42,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { dirname, join, normalize, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { playwrightChromium, realGpu, webgpuFlags } from "../chromium.ts";
+import { profile as hostProfile } from "./host-profile.mjs";
 import { decodeXwd, encodePng } from "./xwd.mjs";
 
 process.removeAllListeners("warning"); // stripTypeScriptTypes is experimental
@@ -104,7 +107,7 @@ const steps = given
 			const layer = asked ?? (probes[i - 1]?.includes("@") ? "wined3d" : undefined);
 			return wrap(p, `${useGlx}${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} ${renderer ? `wine reg add 'HKCU\\Software\\Wine\\Direct3D' /v renderer /d ${renderer} /f >/dev/null;` : "wine reg delete 'HKCU\\Software\\Wine\\Direct3D' /v renderer /f >/dev/null 2>&1;"} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
 		});
-const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [s, ...(s.get ?? []).map((f) => ({ name: `${s.name}-get`, as: `${s.name}.${f.split("/").at(-1)}`, cmd: `cat '${f}'; rm -f '${f}'` })), { name: `${s.name}-shot`, as: "shot", cmd: "f=/tmp/early.xwd; [ -s $f ] || { DISPLAY=:9 xwd -root -silent -out $f; }; cat $f; rm -f $f" }]), mem: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), capture: args.includes("--capture-shaders"), sound: args.includes("--sound") };
+const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [s, ...(s.get ?? []).map((f) => ({ name: `${s.name}-get`, as: `${s.name}.${f.split("/").at(-1)}`, cmd: `cat '${f}'; rm -f '${f}'` })), { name: `${s.name}-shot`, as: "shot", cmd: "f=/tmp/early.xwd; [ -s $f ] || { DISPLAY=:9 xwd -root -silent -out $f; }; cat $f; rm -f $f" }]), mem: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), capture: args.includes("--capture-shaders"), sound: args.includes("--sound"), profile: args.includes("--profile") };
 
 const images = {
 	"unkernel.wasm": opt("--kernel", join(build, "bundle/unkernel.wasm")),
@@ -186,12 +189,14 @@ const server = createServer(async (req, res) => {
 	res.end();
 });
 await new Promise((r) => server.listen(Number(opt("--port", "0")), "127.0.0.1", r));
-const profile = join(out, "chromium-profile");
+const userData = join(out, "chromium-profile");
 beat();
 console.log(`== ${flavour} on ${realGpu ? "the host's GPU" : "SwiftShader"}; output in ${out}`);
-const chrome = spawn(playwrightChromium(), [...webgpuFlags(), "--no-first-run", `--user-data-dir=${profile}`, `http://127.0.0.1:${server.address().port}/browser.html`], { stdio: ["ignore", "ignore", "pipe"] });
+const chrome = spawn(playwrightChromium(), [...webgpuFlags(), ...(args.includes("--profile") ? [`--remote-debugging-port=${opt("--cdp-port", "9222")}`] : []), "--no-first-run", `--user-data-dir=${userData}`, `http://127.0.0.1:${server.address().port}/browser.html`], { stdio: ["ignore", "ignore", "pipe"] });
 let chromeErr = "";
 chrome.stderr.on("data", (d) => (chromeErr += d));
+if (args.includes("--profile"))
+	hostProfile(Number(opt("--cdp-port", "9222")), join(out, "profile"), ...opt("--profile").split(",").map(Number)).then((t) => console.log(t), (e) => console.log(`profile: ${e}`));
 const exited = new Promise((r) => chrome.on("exit", () => r(null)));
 const body = await Promise.race([result, exited, new Promise((r) => setTimeout(() => r(null), (steps.reduce((t, s) => t + (s.secs ?? Number(opt("--timeout", "300"))) + 60, 300)) * 1000))]);
 clearTimeout(watch);
@@ -199,7 +204,7 @@ chrome.kill("SIGKILL");
 server.close();
 await exited;
 writeFileSync(join(out, "chromium.log"), chromeErr);
-rmSync(profile, { recursive: true, force: true });
+rmSync(userData, { recursive: true, force: true });
 if (body) writeFileSync(join(out, "result.json"), body);
 const res = body ? JSON.parse(body) : { error: "no result from the page" };
 if (res.error) console.log(`FAIL the page: ${res.error}`), process.exit(2);

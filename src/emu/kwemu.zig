@@ -491,7 +491,11 @@ pub const Gx = struct {
     /// Block-table replacement: stale compiled blocks replaced in a crowded
     /// set (jitcore `crowded`).
     pub const v_stale = grow_icount + 1;
-    pub const end = v_stale + 1;
+    /// `flushAll` calls (address-space switches among them), and the data-TLB
+    /// fills each threw away, summed (a log that overflowed counts its size).
+    pub const flushes = v_stale + 1;
+    pub const flushed = flushes + 1;
+    pub const end = flushed + 1;
 };
 
 pub inline fn gx(cpu: *Cpu, i: usize, n: u64) void {
@@ -744,6 +748,8 @@ pub const Cpu = extern struct {
         self.priv.high_fill = false;
         if (x64_multi_cpu) self.xsFlushAll();
         const d = &self.priv.dlog;
+        gx(self, Gx.flushes, 1);
+        gx(self, Gx.flushed, d.n);
         if (d.n <= dlog_len) {
             // Every valid data-TLB entry was logged at its fill, so clearing
             // the logged ones clears them all, and emptying the reverse-map
