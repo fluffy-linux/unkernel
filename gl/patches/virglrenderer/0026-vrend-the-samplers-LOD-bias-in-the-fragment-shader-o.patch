@@ -1,0 +1,128 @@
+From 8a650816dd43bfea5c2af0837ed53af8df8d1b30 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 30 Dec 2026 01:51:17 +0000
+Subject: [PATCH] vrend: the samplers' LOD bias in the fragment shader on GLES
+
+GLES samplers have no LOD bias. It goes into the shader key in eighths of a
+level and is added to the bias of the texture instructions.
+---
+ src/vrend/vrend_renderer.c | 30 ++++++++++++++++++++++++++----
+ src/vrend/vrend_shader.c   | 24 ++++++++++++++++++++++++
+ src/vrend/vrend_shader.h   |  4 ++++
+ 3 files changed, 54 insertions(+), 4 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 1ac9f6c..f6a5f79 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -2745,10 +2745,7 @@ int vrend_create_sampler_state(struct vrend_context *ctx,
+          glSamplerParameterf(state->ids[i], GL_TEXTURE_MAX_LOD, templ->max_lod);
+          glSamplerParameteri(state->ids[i], GL_TEXTURE_COMPARE_MODE, templ->compare_mode ? GL_COMPARE_R_TO_TEXTURE : GL_NONE);
+          glSamplerParameteri(state->ids[i], GL_TEXTURE_COMPARE_FUNC, GL_NEVER + templ->compare_func);
+-         if (vrend_state.use_gles) {
+-            if (templ->lod_bias)
+-               report_gles_warn(ctx, GLES_WARN_LOD_BIAS);
+-         } else
++         if (!vrend_state.use_gles)
+             glSamplerParameterf(state->ids[i], GL_TEXTURE_LOD_BIAS, templ->lod_bias);
+ 
+          if (vrend_state.use_gles) {
+@@ -4896,6 +4893,23 @@ static inline void vrend_fill_shader_key(struct vrend_sub_context *sub_ctx,
+    key->tcs_present = !!sub_ctx->shaders[PIPE_SHADER_TESS_CTRL] || type == PIPE_SHADER_TESS_CTRL;
+    key->tes_present = !!sub_ctx->shaders[PIPE_SHADER_TESS_EVAL] || type == PIPE_SHADER_TESS_EVAL;
+ 
++   if (vrend_state.use_gles && type == PIPE_SHADER_FRAGMENT) {
++      for (int i = 0; i < VREND_LOD_BIAS_SAMPLERS; i++) {
++         const struct vrend_sampler_state *state = sub_ctx->views[type].samplers[i];
++
++         if (state && state->base.lod_bias != 0.0f &&
++             state->base.min_mip_filter != PIPE_TEX_MIPFILTER_NONE)
++            key->fs.lod_bias[i] = CLAMP(lrintf(state->base.lod_bias * VREND_LOD_BIAS_SCALE),
++                                        INT8_MIN, INT8_MAX);
++      }
++   }
++   if (vrend_state.use_gles && type == PIPE_SHADER_FRAGMENT)
++      key->fs.dual_src = has_feature(feat_dual_src_blend) && sel->sinfo.num_outputs > 1 &&
++                         util_blend_state_is_dual(&sub_ctx->blend_state, 0);
++   if (vrend_state.use_gles && type != PIPE_SHADER_FRAGMENT)
++      key->user_clip_planes = has_feature(feat_cull_distance) &&
++                              sub_ctx->rs_state.clip_plane_enable != 0;
++
+    if (type != PIPE_SHADER_COMPUTE)
+       vrend_sync_shader_io(sub_ctx, sel, key);
+ 
+@@ -7854,6 +7868,14 @@ void vrend_bind_sampler_states(struct vrend_context *ctx,
+ 
+       if (state)
+          state->sub_ctx = ctx->sub;
++      if (vrend_state.use_gles && shader_type == PIPE_SHADER_FRAGMENT) {
++         const struct vrend_sampler_state *old = ctx->sub->views[shader_type].samplers[start_slot + i];
++
++         /* the bias is in the shader (key->fs.lod_bias) */
++         if ((old ? old->base.lod_bias : 0.0f) != (state ? state->base.lod_bias : 0.0f) ||
++             (state && state->base.lod_bias != 0.0f))
++            ctx->sub->shader_dirty = true;
++      }
+       ctx->sub->views[shader_type].samplers[start_slot + i] = state;
+       ctx->sub->views[shader_type].dirty_mask |= (1u << (start_slot + i));
+    }
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index d0b238c..b1695b6 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -3422,6 +3422,30 @@ static void translate_tex(struct dump_ctx *ctx,
+       ;
+    }
+ 
++   /* GLES samplers have no LOD bias */
++   if (ctx->prog_type == TGSI_PROCESSOR_FRAGMENT && !is_shad &&
++       sinfo->sreg_index < VREND_LOD_BIAS_SAMPLERS &&
++       ctx->key->fs.lod_bias[sinfo->sreg_index] &&
++       inst->Texture.Texture != TGSI_TEXTURE_RECT) {
++      float k = ctx->key->fs.lod_bias[sinfo->sreg_index] / (float)VREND_LOD_BIAS_SCALE;
++
++      switch (inst->Instruction.Opcode) {
++      case TGSI_OPCODE_TEX:
++      case TGSI_OPCODE_TEX2:
++      case TGSI_OPCODE_TXP:
++         strbuf_appendf(&bias_buf, ", %.3f", k);
++         break;
++      case TGSI_OPCODE_TXB:
++      case TGSI_OPCODE_TXB2:
++      case TGSI_OPCODE_TXL:
++      case TGSI_OPCODE_TXL2:
++         strbuf_appendf(&bias_buf, " + (%.3f)", k);
++         break;
++      default:
++         break;
++      }
++   }
++
+    bool exchange_bias_offset = false;
+    if (inst->Texture.NumOffsets == 1) {
+       if (unlikely((unsigned) inst->TexOffsets[0].Index >= MAX_IMMEDIATE)) {
+diff --git a/src/vrend/vrend_shader.h b/src/vrend/vrend_shader.h
+index 1c43d53..87ae80b 100644
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -180,6 +180,9 @@ struct vrend_variable_shader_info {
+    int legacy_color_bits;
+ };
+ 
++#define VREND_LOD_BIAS_SAMPLERS 16
++#define VREND_LOD_BIAS_SCALE 8
++
+ struct vrend_shader_key {
+    uint64_t out_generic_expected_mask;
+    uint64_t out_texcoord_expected_mask;
+@@ -196,6 +199,7 @@ struct vrend_shader_key {
+    union {
+       struct {
+          uint8_t surface_component_bits[PIPE_MAX_COLOR_BUFS];
++         int8_t lod_bias[VREND_LOD_BIAS_SAMPLERS]; /* GLES: the samplers', in 1/VREND_LOD_BIAS_SCALE */
+          uint32_t coord_replace;
+          uint8_t swizzle_output_rgb_to_bgr;
+          uint8_t needs_manual_srgb_encode_bitmask;
+-- 
+2.56.1
+

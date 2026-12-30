@@ -39,10 +39,14 @@ Decided, do not reopen without new facts:
   `/workspace/github/pithings/wland`) is a later, separate integration and
   is not a prerequisite.
 
-The guest sees GL 2.1 compatibility (GLSL 1.20) and GLES 3.0 (GLSL ES
-3.00): no compute shaders, no texture buffers, no GL 3.3 core;
-multisampling up to WebGL2's `MAX_SAMPLES` (4 on SwiftShader) through
-renderbuffers, which cannot be sampled (patch 17).
+The guest sees GL 3.1, core and compatibility (GLSL 1.40), and GLES 3.0
+(GLSL ES 3.00): no compute or geometry shaders; texture buffers and
+conditional rendering are emulated (patches 24, 25); multisampling up to
+WebGL2's `MAX_SAMPLES` (4 on SwiftShader) through renderbuffers, which cannot
+be sampled (patch 17). A browser without `OES_draw_buffers_indexed` gets GL
+2.1 (Mesa's GL 3.0 needs `GL_EXT_draw_buffers2`). What GL 3.2 lacks: geometry
+shaders (GLSL 1.50 in the caps would announce them) and sampled multisample
+textures; GL 3.3 further lacks timer queries.
 
 ## What exists (2026-11-21)
 
@@ -158,7 +162,7 @@ In order, each with its reason in the commit message:
     standard sample positions (WebGL cannot tell them). Such resources can
     be rendered to, cleared and resolved (GLES 3.0 multisample
     renderbuffers, multisampled EGL configs, WebGL's antialias in a guest
-    browser), not sampled: the cap also gives a desktop GL 2.1 context
+    browser), not sampled: the cap also gives a desktop GL context
     ARB_texture_multisample, whose `sampler2DMS` does not build on WebGL,
     and the unit stays empty; nor transferred (Mesa resolves first).
     Step m (`test/gpu/msaa.c`, 2026-11-22). The GL blitter's resolve
@@ -246,6 +250,54 @@ In order, each with its reason in the commit message:
     swap cancelled itself out, and an integer texture with a 0 or 1 in its
     swizzle gave a shader that did not compile (`vec4 * uvec4`), which put
     the context in error (by Bruno Wieczorek).
+23. sRGB pairs (`vrend_state.srgb_pairs`, a strict host with one GL context
+    and no texture views, `GL_EXT_sRGB_write_control` or
+    `GL_EXT_texture_sRGB_decode`: WebGL2). There the conversion belongs to
+    the texture's format, so a linear view of an sRGB resource
+    (`GL_FRAMEBUFFER_SRGB` off, `EXT_texture_sRGB_decode`'s skip) was encoded
+    on writes and decoded on reads all the same. wined3d makes every D3D9
+    texture and target sRGB and chooses with those two, so all its D3D9
+    colours were wrong. A resource whose format has both encodings
+    (RGBA8 family) now gets a second texture of the other one when a view
+    first needs it, and the bytes are copied between them through a pixel
+    buffer, unconverted; `gl_id` is always the one written last, and an
+    encoding no view has used is dropped, so a resource used one way keeps
+    one texture and is never copied. Blending and filtering are therefore
+    right in both modes, which converting in the shaders would not give.
+    S3TC textures cannot be read back: an sRGB one has a linear one beside it
+    from the start and every upload goes to both (twice the memory). A
+    multisample renderbuffer changes its storage, and what it held is resolved
+    and drawn back. Copies and equal-size blits take the source's encoding.
+    A resource drawn in one encoding and sampled in the other costs a copy
+    per change (all levels and layers). With it the caps offer
+    `VIRGL_CAP_SRGB_WRITE_CONTROL` (Mesa: `GL_EXT_framebuffer_sRGB`).
+    `vrend_renderer_resource_get_info` (present, video) gives the linear one.
+24. texture buffers as 2D textures (`vrend_state.emulate_tbo`, a strict GLES
+    host without them): each buffer view has a texture of rows of 4096
+    texels, loaded from the buffer through `GL_PIXEL_UNPACK_BUFFER` at the
+    first draw after the buffer was written (`buffer_serial` counts the
+    writes; the whole view is loaded again). The size query goes through the
+    `texlod` uniform. The guest sends a view's offset in elements, so an
+    offset that is no multiple of an element of more than 4 bytes, which the
+    announced alignment of 4 allows, is rounded down. With it the caps say
+    GLSL 1.40.
+25. conditional rendering without the host's
+    (`vrend_state.emulate_cond_render`): draws, clears and blits are dropped
+    here once the query's result is there and zero. The renderer cannot wait
+    for it, so until then everything is drawn, in the wait modes too.
+26. the samplers' LOD bias, which GLES lacks, in the fragment shader: part of
+    the shader key, in steps of 1/8, for the first 16 samplers.
+27. WebGL's extensions and honest caps: dual source blending
+    (`WEBGL_blend_func_extended`, the output indices as layouts in the
+    shader), clip distances and user clip planes
+    (`WEBGL_clip_cull_distance`; the plane code only in shaders drawn with
+    planes on), `WEBGL_polygon_mode`; no `glEnable` of fixed index restart (an
+    error in WebGL, which always restarts); the smooth point and line ranges
+    are the aliased ones (a core profile reads those: points were clamped to
+    one pixel); a query of a type the host lacks counts nothing instead of
+    ending the context (timestamps under a GL version override); a
+    multisample array of one layer is a renderbuffer (wined3d makes one with
+    every device).
 
 ## Single GL context
 
@@ -363,16 +415,13 @@ Formats: BGRA is stored as RGBA with a red/blue swizzle, as on any GLES
 host, which patch 9 makes work in WebGL; frames of BGRA X11 windows and
 Weston's BGRA client buffers come out right.
 
-Extensions WebGL2 has but vrend does not see, all unused by the check
-suite and left off: `EXT_disjoint_timer_query_webgl2` (vrend looks for
+Extensions: `glGetString(GL_EXTENSIONS)` has only those that emscripten
+lists. Of the others, `kw_gl_extension` (`kw_gl.js`, asked by `epoxy.c`)
+reports and turns on `OES_draw_buffers_indexed` and
+`EXT_texture_mirror_clamp_to_edge`. Left off:
+`EXT_disjoint_timer_query_webgl2` (vrend looks for
 `GL_EXT_disjoint_timer_query`; the entry points are aliased already),
-`WEBGL_clip_cull_distance` (the shaders would need
-`GL_ANGLE_clip_cull_distance`), `WEBGL_polygon_mode` (vrend has no GLES
-polygon mode path), `WEBGL_stencil_texturing` (vrend wants GLES 3.1),
-`WEBGL_multi_draw`. `EXT_clip_control`, `EXT_depth_clamp`,
-`EXT_polygon_offset_clamp`, `EXT_texture_mirror_clamp_to_edge`,
-`EXT_conservative_depth`, `NV_shader_noperspective_interpolation` and
-`OES_draw_buffers_indexed` are seen under their GLES names.
+`WEBGL_stencil_texturing` (vrend wants GLES 3.1), `WEBGL_multi_draw`.
 
 Shaders: ANGLE's WebGL validator accepted every shader vrend and its
 blitter wrote in the check suite (glmark2's 32 scenes, neverball, Weston,
@@ -507,7 +556,8 @@ WebGL 2.0 on ANGLE/SwiftShader (`--use-angle=swiftshader
 --enable-unsafe-swiftshader`). Clients: Mesa's virgl driver over vtest
 (`GALLIUM_DRIVER=virpipe`) on Xvfb, unmodified.
 
-- The guest side reports GLES 3.0 and GL 2.1 on both renderers.
+- The guest side reports GLES 3.0 on both renderers, and GL 3.1 on the wasm
+  one, 2.1 on the native one (2026-12-30).
 - **The wasm renderer passes the whole suite** (`bridge-check.sh --wasm`):
   info, es2 and gl (all 16 scenes each), sdl, weston, multi and state, no
   unexpected line in the page's log, frames looked at (every glmark2 scene,

@@ -7,8 +7,8 @@
 // emscripten lists it in GL_EXTENSIONS (WebGL names, also with a "GL_" prefix,
 // with -sGL_EXTENSIONS_IN_PREFIXED_FORMAT; emscripten lists only the
 // extensions it binds, and enables each one when the context is registered).
-// WebGL extension names are not GL extension names: a GL extension that
-// WebGL provides under another name is not reported (work package 3).
+// kw_gl_extension adds a few that it does not list. WebGL extension names are
+// not GL extension names: vrend's feature table has the GL_WEBGL_ names too.
 
 #include <epoxy/gl.h>
 
@@ -40,6 +40,9 @@ int epoxy_glsl_version(void)
 	return major * 100 + minor;
 }
 
+/* kw_gl.js: extensions that emscripten's list leaves out */
+extern int kw_gl_extension(const char *ext);
+
 bool epoxy_has_gl_extension(const char *ext)
 {
 	const char *list = (const char *)glGetString(GL_EXTENSIONS);
@@ -52,5 +55,5 @@ bool epoxy_has_gl_extension(const char *ext)
 		if ((p == list || p[-1] == ' ') && (p[n] == ' ' || p[n] == '\0'))
 			return true;
 	}
-	return false;
+	return kw_gl_extension(ext);
 }

@@ -39,12 +39,15 @@ the disk labelled `kwwine`, or downloads the pins. Then:
   name can still be Debian's arm64 script, which breaks the prefix
   (kernel32, c000007b).
 - A Proton prefix is a copy of its `default_pfx`, as Valve's script makes it.
-- `kw-wine-env` works around virgl gaps 5 and 6 below when
-  `GALLIUM_DRIVER=virpipe` or `KW_WINE_VIRGL=1`: it overrides Mesa's GL
-  version (3.3 compatibility, GLSL 3.30), hides
-  `GL_ARB_texture_multisample` and shows `GL_ARB_framebuffer_sRGB`.
-- With `LIBGL_ALWAYS_SOFTWARE=1` (the vtest link) Wine 11 needs GLX: `wine reg
-  add 'HKCU\Software\Wine\X11 Driver' /v UseEGL /d N /f`; gap 8.
+- `kw-wine-env` works around gaps 5 and 6 below when
+  `GALLIUM_DRIVER=virpipe`, `KW_WINE_VIRGL=1` or, with neither that variable
+  nor `LIBGL_ALWAYS_SOFTWARE` set, `/dev/dri/renderD128`: it overrides Mesa's GL
+  version (3.3, GLSL 3.30; not `3.3COMPAT`, with which wined3d gets a
+  compatibility context, where Wine 11 does no alpha test) and hides
+  `GL_ARB_texture_multisample`.
+- It also unsets `LIBGL_ALWAYS_SOFTWARE` there: Wine 11's EGL opens the
+  hardware device that `/dev/dri` shows, which Mesa refuses with the variable
+  set, and then has no pixel format.
 
 - **Sound**: the guest's card (kwsnd, there when the host plays sound, as
   the page does) takes one stream, and Wine opens one per program and API:
@@ -117,7 +120,6 @@ node test/wine/page-check.mjs --gpu --port N --shots DIR   # the real page, ever
   prefix as `kw-dxvk` does, so the apps share one prefix; without `DXVK` it
   removes them, as Wine loads a program's own DLLs first and its Direct3D 12
   then fails on DXVK's dxgi (`D3D12CreateDevice`: 0x80004002).
-- `KW_WINE_VIRGL=1` is needed: guest GL there is virgl on `/dev/dri`.
 - In shells, source `kw-wine-env` from bash: dash gives a sourced file no
   arguments.
 - An erofs file on the overlay root mounts only through a loop device.
@@ -170,7 +172,7 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | wined3d, llvmpipe (Node): gl, d3d9, d3d11 | ok | ok | ok | ok | ok | ok |
 | GL on virgl | ok | ok | ok | ok | ok | ok, 32-bit ok |
 | wined3d on virgl, d3d11 (FL 10_0) | ok | ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
-| wined3d on virgl, d3d9 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 |
+| wined3d on virgl, d3d9 | - | ok | - | - | - | ok |
 | wined3d Vulkan renderer | - | d3d9 ok, d3d11 gap 9 | - | - | - | - |
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit ok |
@@ -208,8 +210,7 @@ uses the base layer's.
 (RADV), one guest CPU. Load averages were 10 to 90 on this shared machine, so
 frame rates are low, rough and not comparable between columns. "ok": every
 test that this machine's Wine passes; `known` failures (MANIFEST.md) are left
-out. The `gl` rows use the renderer of the branch `wined3d-gl`; without it
-gap 4 fails every cube9, 14 of probe9's tests and 5 more of probe11's.
+out.
 
 | | proton-arm64 | wow64 | amd64 | i386 | proton-x86_64 |
 | --- | --- | --- | --- | --- | --- |
@@ -293,28 +294,29 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
    both modes in one process, so this was probably the same bug (inferred).
    With it fixed (kwemu.md, ISA identity), 52 of 52 fresh `wow64` prefixes
    worked on 2026-12-30.
-4. **wined3d d3d9 colours are sRGB encoded on virgl.** `W wow64 --probes
-   d3d9`: `clear: 124 170 231 (want 51 102 204)`, the encoded value. WebGL2
-   always encodes on writes to an sRGB target; desktop GL does only with
-   `GL_FRAMEBUFFER_SRGB`, which wined3d leaves off (the cause is inferred
-   from the value). All d3d9 programs on wined3d are too bright. Fix in
-   `gl/patches/virglrenderer`: decode in the fragment shader, or a linear
-   twin, when the state is off. M.
-5. **virgl offers GL 2.1**, so wined3d stops at feature level 9_3 and
-   `CreateVertexShader` of a vs_4_0 shader fails (80070057); Proton's own
-   shaders fail too (`GLSL 3.30 is not supported`). The override in
-   `kw-wine-env` gives feature level 10_0 and d3d11 draws, but Mesa then
-   claims texture buffers that are missing (`GL_INVALID_ENUM in
-   glBindBufferARB(target GL_TEXTURE_BUFFER_BINDING)`), so programs using
-   them break (inferred). Fix: the caps in virglrenderer, with texture
-   buffers emulated. M to L.
-6. **virgl offers multisample array textures its host refuses.** Without the
-   override, `W wow64 --env MESA_EXTENSION_OVERRIDE= --probes d3d9` hangs at 100% CPU:
-   `vrend_resource_create, Illegal resource parameters, error: Multisample
-   array textures need multisample textures`, then the vtest client is
-   closed. Worked around in `kw-wine-env`; other GL programs still meet it.
-   Fix in `vrend_renderer.c` (accept the array, or do not offer
-   `GL_ARB_texture_multisample`). S.
+4. **D3D features wined3d cannot get from WebGL2.** `probe9.exe` and
+   `probe11.exe` (`test/wine/apps`) on `proton-arm64`, real GPU, 2026-12-30:
+   all 30 d3d9 tests that ran pass. d3d11 at feature level 10_0 fails
+   `texture_cube` (Direct3D 10 and 11 cube maps are array textures with a
+   cube view, `GL_ARB_texture_view`; d3d9's are plain GL cubes and work),
+   `sampler_border` (no border colour: the edge texel instead),
+   `sample_mask`, `query_pipeline_statistics`, `geometry_shader`,
+   `geometry_layers` and `stream_output` (no geometry shaders).
+   The cubes all draw right there: 600 frames, `proton-arm64` (arm64) and
+   `wow64` (32-bit), frames/s with the machine's load at 45 to 60: cube8 100
+   and 67, cube9 102 and 78, cube10 68 and 66, cube11 69 and 61, cubegl 99
+   and 96.
+5. **virgl offers GL 3.1** (2.1 where WebGL lacks
+   `OES_draw_buffers_indexed`), and wined3d wants a 3.2 core context: in the
+   compatibility context that it falls back to, it does no alpha test. So
+   `kw-wine-env` overrides the version with 3.3, which gives feature level
+   10_0. Beyond the caps that claims geometry shaders, which fail to link, and
+   timer queries, which count nothing. Geometry shaders stop an honest 3.2.
+6. **Multisample textures cannot be sampled.** Mesa derives
+   `GL_ARB_texture_multisample` from the caps bit that multisampling needs,
+   so `kw-wine-env` hides the extension and wined3d resolves renderbuffers.
+   Without the override wined3d runs too, but a shader that reads a
+   multisample texture does not build (inferred).
 7. **DXVK 2 and 3, vkd3d-proton: Vulkan 1.3 and more.**
    `W wow64 --probes d3d11@dxvk-2`: `Skipping: Device does not support Vulkan
    1.3`; `d3d9@dxvk-3`: `A Vulkan 1.3 capable setup is required`, exit 3.
@@ -337,10 +339,6 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 
 ### Blocks one path
 
-8. **Wine 11's EGL with the vtest link**: `libEGL warning: Not allowed to
-   force software rendering when API explicitly selects a hardware device`,
-   then no pixel format. Use GLX as above. The page's DRI3 path does not set
-   the variable and works.
 9. **wined3d's Vulkan renderer.** `W wow64 --probes d3d9:vulkan` passes
    (2026-12-30), but `cube9.exe` lacks its cube: Wine 11.0's vkd3d-shader
    refuses the shaders (`E9000: ... Input mask 0xf reads components not

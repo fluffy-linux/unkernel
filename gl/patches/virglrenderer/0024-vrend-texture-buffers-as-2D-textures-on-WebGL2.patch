@@ -1,0 +1,443 @@
+From cd77ff850a9d5d66735f2eaa71ec837f1c55c720 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 30 Dec 2026 01:51:16 +0000
+Subject: [PATCH] vrend: texture buffers as 2D textures on WebGL2
+
+WebGL2 has no buffer textures, which desktop GL 3.1 and D3D10 class guests
+need. With vrend_state.emulate_tbo (a strict GLES host without them) a
+buffer view gets a 2D texture of rows of 4096 texels, loaded from the buffer
+through GL_PIXEL_UNPACK_BUFFER at the first draw after the buffer was
+written (vrend_resource.buffer_serial counts the writes). The shader fetches
+from sampler2D and takes the size from the texlod uniform. The caps then say
+GLSL 1.40, which has uniform blocks and texture buffers; 1.50 would announce
+geometry shaders.
+---
+ src/vrend/vrend_renderer.c | 142 +++++++++++++++++++++++++++++++++----
+ src/vrend/vrend_renderer.h |   1 +
+ src/vrend/vrend_shader.c   |  57 +++++++++++----
+ src/vrend/vrend_shader.h   |   4 ++
+ 4 files changed, 177 insertions(+), 27 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 5b0d40f..9abaca4 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -429,6 +429,11 @@ struct global_renderer_state {
+     * texture of each (vrend_srgb_can_pair) */
+    bool srgb_pairs : 1;
+    GLuint srgb_fb, srgb_pbo;
++   /* no texture buffers: a buffer view is a 2D texture with its texels */
++   bool emulate_tbo : 1;
++   /* no conditional rendering: draws are dropped here, when the query's
++    * result is there and zero */
++   bool emulate_cond_render : 1;
+    /* the host refuses a draw with a texture unit that GLES leaves
+     * undefined (WebGL 2): a used unit holds no texture rather than one
+     * attached to the draw framebuffer or of another base type than its
+@@ -640,6 +645,13 @@ struct vrend_sampler_view {
+    GLuint srgb_decode;
+    GLuint levels;
+    GLuint bound_id;   /* of srgb.pair: the texture its units have */
++   /* vrend_state.emulate_tbo: the 2D texture with a buffer view's texels, and
++    * the buffer's serial it was loaded at */
++   struct {
++      GLuint id;
++      uint32_t serial;
++      uint32_t texels;
++   } tbo;
+    bool emulated_rect;
+    struct vrend_resource *texture;
+ };
+@@ -1352,6 +1364,8 @@ vrend_surface_reference(struct vrend_surface **ptr, struct vrend_surface *surf)
+ 
+ static void vrend_destroy_sampler_view(struct vrend_sampler_view *samp)
+ {
++   if (samp->tbo.id)
++      glDeleteTextures(1, &samp->tbo.id);
+    if (has_feature(feat_texture_view) && samp->texture->gl_id != samp->gl_id)
+       glDeleteTextures(1, &samp->gl_id);
+    vrend_resource_reference(&samp->texture, NULL);
+@@ -3558,9 +3572,61 @@ static void vrend_srgb_attachments(struct vrend_sub_context *sub_ctx, bool rende
+    }
+ }
+ 
++/* Load a buffer view's texels into its 2D texture when the buffer changed:
++ * rows of VREND_TBO_WIDTH, copied from the buffer on the GPU. */
++static void vrend_tbo_update(struct vrend_sub_context *sub_ctx, struct vrend_sampler_view *view)
++{
++   struct vrend_resource *res = view->texture;
++   const struct vrend_format_table *fmt = &tex_conv_table[view->format];
++   uint32_t blsize = util_format_get_blocksize(view->format);
++   uint64_t offset = (uint64_t)view->u.buf.first_element * blsize;
++   uint32_t rows, rest;
++
++   if (view->tbo.id && view->tbo.serial == res->buffer_serial)
++      return;
++
++   if (!view->tbo.id) {
++      uint64_t avail = offset < res->base.width0 ? (res->base.width0 - offset) / blsize : 0;
++      uint64_t n = view->u.buf.last_element < view->u.buf.first_element ? 0 :
++                   (uint64_t)view->u.buf.last_element - view->u.buf.first_element + 1;
++
++      view->tbo.texels = MIN3(n, avail, vrend_state.max_texture_buffer_size);
++      glGenTextures(1, &view->tbo.id);
++      glBindTexture(GL_TEXTURE_2D, view->tbo.id);
++      if (!fmt->internalformat || !fmt->glformat) {
++         virgl_warn("Texture format %s unsupported for texture buffers\n",
++                    util_format_name(view->format));
++         view->tbo.texels = 0;
++      }
++      glTexStorage2D(GL_TEXTURE_2D, 1, view->tbo.texels ? fmt->internalformat : GL_RGBA8,
++                     VREND_TBO_WIDTH, MAX2(DIV_ROUND_UP(view->tbo.texels, VREND_TBO_WIDTH), 1));
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++      vrend_dirty_views_of_texture(sub_ctx, res);
++   } else
++      glBindTexture(GL_TEXTURE_2D, view->tbo.id);
++   view->tbo.serial = res->buffer_serial;
++
++   rows = view->tbo.texels / VREND_TBO_WIDTH;
++   rest = view->tbo.texels % VREND_TBO_WIDTH;
++   if (!view->tbo.texels)
++      return;
++   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, res->gl_id);
++   if (rows)
++      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, VREND_TBO_WIDTH, rows, fmt->glformat, fmt->gltype,
++                      (void *)(uintptr_t)offset);
++   if (rest)
++      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, rows, rest, 1, fmt->glformat, fmt->gltype,
++                      (void *)(uintptr_t)(offset + (uint64_t)rows * VREND_TBO_WIDTH * blsize));
++   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++}
++
+ /* The views that the program samples: their textures in the encoding of the
+- * view. */
+-static void vrend_srgb_views(struct vrend_sub_context *sub_ctx)
++ * view, and the texels of buffers. */
++static void vrend_prepare_views(struct vrend_sub_context *sub_ctx)
+ {
+    for (int stage = PIPE_SHADER_VERTEX; stage <= sub_ctx->last_shader_idx; stage++) {
+       uint32_t mask = sub_ctx->prog->samplers_used_mask[stage];
+@@ -3573,6 +3639,8 @@ static void vrend_srgb_views(struct vrend_sub_context *sub_ctx)
+          bool srgb, loop;
+          GLuint id, *base, *max;
+ 
++         if (res && vrend_state.emulate_tbo && has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER))
++            vrend_tbo_update(sub_ctx, view);
+          if (!res || !res->srgb.pair)
+             continue;
+          srgb = util_format_is_srgb(view->format);
+@@ -4237,6 +4305,8 @@ void vrend_set_single_sampler_view(struct vrend_context *ctx,
+                }
+             }
+          }
++      } else if (vrend_state.emulate_tbo) {
++         ctx->sub->shader_dirty = true;
+       } else {
+          GLenum internalformat;
+ 
+@@ -4650,6 +4720,15 @@ static bool vrend_get_swizzle(struct vrend_sampler_view *view,
+    static const enum pipe_swizzle RG01[] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_0, PIPE_SWIZZLE_1};
+    static const enum pipe_swizzle R001[] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_0, PIPE_SWIZZLE_0, PIPE_SWIZZLE_1};
+ 
++   /* the buffer's bytes are as the guest wrote them, unlike a texture's */
++   if (vrend_state.emulate_tbo && vrend_format_is_bgra(view->format)) {
++      swizzle[0] = PIPE_SWIZZLE_Z;
++      swizzle[1] = PIPE_SWIZZLE_Y;
++      swizzle[2] = PIPE_SWIZZLE_X;
++      swizzle[3] = util_format_has_alpha(view->format) ? PIPE_SWIZZLE_W : PIPE_SWIZZLE_1;
++      return true;
++   }
++
+    if (tex_conv_table[view->format].flags & VIRGL_TEXTURE_NEED_SWIZZLE) {
+       swizzle[0] = tex_conv_table[view->format].swizzle[0];
+       swizzle[1] = tex_conv_table[view->format].swizzle[1];
+@@ -4825,7 +4904,8 @@ static inline void vrend_fill_shader_key(struct vrend_sub_context *sub_ctx,
+          vrend_shader_sampler_views_mask_set(key->sampler_views_emulated_rect_mask, i);
+       }
+ 
+-      if (view->texture->target == GL_TEXTURE_BUFFER) {
++      if (view->texture->target == GL_TEXTURE_BUFFER ||
++          (vrend_state.emulate_tbo && has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER))) {
+          enum pipe_swizzle swizzle[4];
+          if (vrend_get_swizzle(view, swizzle)) {
+             vrend_shader_sampler_views_mask_set(key->sampler_views_lower_swizzle_mask, i);
+@@ -5901,8 +5981,15 @@ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+             debug_texture(__func__, tview->texture);
+ 
+             if (has_bit(tview->texture->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+-               id = tview->texture->tbo_tex_id;
+-               target = GL_TEXTURE_BUFFER;
++               if (vrend_state.emulate_tbo) {
++                  id = tview->tbo.id;
++                  target = GL_TEXTURE_2D;
++                  /* its own parameters: a filter could make it incomplete */
++                  glBindSampler(next_sampler_id, 0);
++               } else {
++                  id = tview->texture->tbo_tex_id;
++                  target = GL_TEXTURE_BUFFER;
++               }
+             }
+ 
+             if (vrend_state.strict_texture_units && target != GL_TEXTURE_BUFFER &&
+@@ -5920,7 +6007,8 @@ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+             }
+ 
+             if (vrend_state.use_gles) {
+-               const unsigned levels = tview->levels ? tview->levels : tview->texture->base.last_level + 1u;
++               const unsigned levels = tview->tbo.id ? tview->tbo.texels :
++                                       tview->levels ? tview->levels : tview->texture->base.last_level + 1u;
+                shader_view->texture_levels[sampler_index] = levels;
+             }
+          }
+@@ -6617,10 +6705,10 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+       return 0;
+    }
+ 
+-   if (vrend_state.srgb_pairs) {
+-      vrend_srgb_views(sub_ctx);
++   if (vrend_state.srgb_pairs || vrend_state.emulate_tbo)
++      vrend_prepare_views(sub_ctx);
++   if (vrend_state.srgb_pairs)
+       vrend_srgb_attachments(sub_ctx, false, 0);
+-   }
+ 
+    vrend_use_program(sub_ctx->prog);
+ 
+@@ -6832,6 +6920,13 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+       }
+    }
+ 
++   if (sub_ctx->current_so) {
++      for (uint32_t i = 0; i < sub_ctx->current_so->num_targets; i++) {
++         if (sub_ctx->current_so->so_targets[i])
++            sub_ctx->current_so->so_targets[i]->buffer->buffer_serial++;
++      }
++   }
++
+    if (use_advanced_blending)
+       glDisable(GL_BLEND);
+    return 0;
+@@ -8475,6 +8570,17 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+    vrend_state.strict_texture_units = true;
+ #endif
+ 
++   vrend_state.emulate_cond_render = vrend_state.strict_texture_units && vrend_state.use_gles &&
++      !has_feature(feat_gl_conditional_render) && !has_feature(feat_nv_conditional_render);
++   vrend_state.emulate_tbo = vrend_state.strict_texture_units && vrend_state.use_gles &&
++      has_feature(feat_samplers) && !has_feature(feat_arb_or_gles_ext_texture_buffer);
++   if (vrend_state.emulate_tbo) {
++      GLint max_size = 0;
++
++      glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
++      vrend_state.max_texture_buffer_size = MIN2((uint64_t)max_size * VREND_TBO_WIDTH, 1u << 27);
++   }
++
+    vrend_state.srgb_pairs = vrend_state.use_gles && vrend_state.single_gl_context &&
+       vrend_state.strict_texture_units && !has_feature(feat_texture_view) &&
+       !has_feature(feat_srgb_write_control) && !has_feature(feat_texture_srgb_decode);
+@@ -8817,6 +8923,7 @@ struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *de
+    grctx->shader_cfg.has_es31_compat = has_feature(feat_gles31_compatibility);
+    grctx->shader_cfg.has_conservative_depth = has_feature(feat_conservative_depth);
+    grctx->shader_cfg.use_integer = vrend_state.use_integer;
++   grctx->shader_cfg.emulate_texture_buffer = vrend_state.emulate_tbo;
+    grctx->shader_cfg.has_dual_src_blend = has_feature(feat_dual_src_blend);
+    grctx->shader_cfg.has_fbfetch_coherent = has_feature(feat_framebuffer_fetch);
+    grctx->shader_cfg.has_cull_distance = has_feature(feat_cull_distance);
+@@ -10140,6 +10247,7 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+       if (!info->synchronized)
+          map_flags |= GL_MAP_UNSYNCHRONIZED_BIT;
+ 
++      res->buffer_serial++;
+       glBindBufferARB(res->target, res->gl_id);
+       data = glMapBufferRange(res->target, info->box->x, info->box->width, map_flags);
+       if (data == NULL) {
+@@ -11261,6 +11369,7 @@ static void vrend_resource_buffer_copy(UNUSED struct vrend_context *ctx,
+    glBindBuffer(GL_COPY_WRITE_BUFFER, dst_res->gl_id);
+ 
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, srcx, dstx, width);
++   dst_res->buffer_serial++;
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+ }
+@@ -13461,7 +13570,9 @@ static void vrend_fill_caps_glsl_version(int gl_ver, int gles_ver,
+       if (gles_ver >= 31)
+          caps->v1.glsl_level = 310;
+       else if (gles_ver >= 30)
+-         caps->v1.glsl_level = 130;
++         /* GLSL 1.40 adds uniform blocks (in GLES 3.0) and texture buffers.
++          * 1.50 would make the guest offer geometry shaders. */
++         caps->v1.glsl_level = vrend_state.emulate_tbo && has_feature(feat_ubo) ? 140 : 130;
+    }
+ 
+    if (gl_ver > 0) {
+@@ -13677,7 +13788,9 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+       caps->v1.max_dual_source_render_targets = max;
+    }
+ 
+-   if (has_feature(feat_arb_or_gles_ext_texture_buffer)) {
++   if (vrend_state.emulate_tbo)
++      caps->v1.max_tbo_size = vrend_state.max_texture_buffer_size;
++   else if (has_feature(feat_arb_or_gles_ext_texture_buffer)) {
+       glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &max);
+       vrend_state.max_texture_buffer_size = caps->v1.max_tbo_size = max;
+    }
+@@ -13814,7 +13927,12 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
+        glGetIntegerv(GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET, &caps->v2.max_texture_gather_offset);
+    }
+ 
+-   if (has_feature(feat_texture_buffer_range)) {
++   if (vrend_state.emulate_tbo)
++      /* the guest gives a view's offset in elements: one that is no multiple
++       * of an element of more than 4 bytes would be rounded down. D3D needs
++       * the offsets that are. */
++      caps->v2.texture_buffer_offset_alignment = 4;
++   else if (has_feature(feat_texture_buffer_range)) {
+       glGetIntegerv(GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT, (GLint*)&caps->v2.texture_buffer_offset_alignment);
+    }
+ 
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index f98ebb3..c73b15f 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -92,6 +92,7 @@ struct vrend_resource {
+    GLenum target;
+ 
+    GLuint tbo_tex_id;/* tbos have two ids to track */
++   uint32_t buffer_serial; /* counts the writes to a buffer (vrend_state.emulate_tbo) */
+ 
+    /* the texture of the format's other encoding (vrend_srgb_can_pair) */
+    struct {
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 9856a59..d0b238c 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -2744,6 +2744,22 @@ static bool set_texture_reqs(struct dump_ctx *ctx,
+    return true;
+ }
+ 
++/* The element of the PREFIX_texlod uniform of a sampler. */
++static void texlod_index(const struct dump_ctx *ctx, const struct tgsi_full_src_register *src,
++                         char *buf, size_t size)
++{
++   int gles_sampler_index = 0;
++
++   for (int i = 0; i < src->Register.Index; ++i) {
++      if (ctx->samplers_used & (1 << i))
++         ++gles_sampler_index;
++   }
++   if (ctx->info.indirect_files & (1 << TGSI_FILE_SAMPLER) && src->Register.Indirect)
++      snprintf(buf, size, "addr%d+%d", src->Indirect.Index, gles_sampler_index);
++   else
++      snprintf(buf, size, "%d", gles_sampler_index);
++}
++
+ // TODO Consider exposing non-const ctx-> members as args to make *ctx const
+ 
+ /* size queries are pretty much separate */
+@@ -2761,6 +2777,19 @@ static void emit_txq(struct dump_ctx *ctx,
+ 
+    set_texture_reqs(ctx, inst, sreg_index);
+ 
++   /* the renderer puts the number of texels where the levels would be */
++   if (inst->Texture.Texture == TGSI_TEXTURE_BUFFER && ctx->cfg->emulate_texture_buffer) {
++      char sampler_str[64];
++
++      if (!(inst->Dst[0].Register.WriteMask & 0x7))
++         return;
++      texlod_index(ctx, &inst->Src[1], sampler_str, sizeof(sampler_str));
++      emit_buff(&ctx->glsl_strbufs, "%s = %s(%s_texlod[%s]);\n", dst,
++                get_string(dtypeprefix), tgsi_proc_to_prefix(ctx->info.processor), sampler_str);
++      ctx->gles_use_tex_query_level = true;
++      return;
++   }
++
+    /* No LOD for these texture types, but on GLES we emulate RECT by using
+     * a normal 2D texture, so we have to give LOD 0 */
+    switch (inst->Texture.Texture) {
+@@ -2795,21 +2824,9 @@ static void emit_txq(struct dump_ctx *ctx,
+                       get_wm_string(twm), get_string(dtypeprefix),
+                       srcs[sampler_index]);
+          } else {
+-            const struct tgsi_full_src_register *src = &inst->Src[1];
+-
+-            int gles_sampler_index = 0;
+-            for (int i = 0; i < src->Register.Index; ++i) {
+-               if (ctx->samplers_used & (1 << i))
+-                  ++gles_sampler_index;
+-            }
+-
+             char sampler_str[64];
+ 
+-            if (ctx->info.indirect_files & (1 << TGSI_FILE_SAMPLER) && src->Register.Indirect) {
+-               snprintf(sampler_str, sizeof(sampler_str), "addr%d+%d", src->Indirect.Index, gles_sampler_index);
+-            } else {
+-               snprintf(sampler_str, sizeof(sampler_str), "%d", gles_sampler_index);
+-            }
++            texlod_index(ctx, &inst->Src[1], sampler_str, sizeof(sampler_str));
+             emit_buff(&ctx->glsl_strbufs, "%s%s = %s(%s_texlod[%s]);\n", dst, get_wm_string(twm),
+                       get_string(dtypeprefix), tgsi_proc_to_prefix(ctx->info.processor),
+                       sampler_str);
+@@ -3523,6 +3540,12 @@ static void translate_tex(struct dump_ctx *ctx,
+           * }
+           *
+           */
++         if (inst->Texture.Texture == TGSI_TEXTURE_BUFFER && ctx->cfg->emulate_texture_buffer)
++            emit_buff(&ctx->glsl_strbufs, "{\n  int idx = int(%s%s);\n"
++                      "  vec4 val = %s(texelFetch(%s, ivec2(idx & %d, idx >> %d), 0));\n",
++                      srcs[0], src_swizzle, get_string(dtypeprefix), srcs[sampler_index],
++                      VREND_TBO_WIDTH - 1, VREND_TBO_SHIFT);
++         else
+          emit_buff(&ctx->glsl_strbufs, "{\n  vec4 val = %s(texelFetch%s(%s, %s(%s%s)%s%s));\n",
+                    get_string(dtypeprefix),
+                    tex_ext, srcs[sampler_index], get_string(txfi),
+@@ -6296,7 +6319,8 @@ static void emit_header(const struct dump_ctx *ctx, struct vrend_glsl_strbufs *g
+       }
+ 
+       if (ctx->cfg->glsl_version < 320) {
+-         if (ctx->shader_req_bits & SHADER_REQ_SAMPLER_BUF)
++         if ((ctx->shader_req_bits & SHADER_REQ_SAMPLER_BUF) &&
++             !ctx->cfg->emulate_texture_buffer)
+             emit_ext(glsl_strbufs, "EXT_texture_buffer", "require");
+          if (prefer_generic_io_block(ctx, io_in) || prefer_generic_io_block(ctx, io_out)) {
+             emit_ext(glsl_strbufs, "OES_shader_io_blocks", "require");
+@@ -6502,7 +6526,10 @@ static void emit_sampler_decl(const struct dump_ctx *ctx,
+    precision = (ctx->cfg->use_gles) ? "highp" : "";
+ 
+    ptc = vrend_shader_samplerreturnconv(sampler->tgsi_sampler_return);
+-   stc = vrend_shader_samplertypeconv(ctx->cfg->use_gles, sampler->tgsi_sampler_type);
++   stc = vrend_shader_samplertypeconv(ctx->cfg->use_gles,
++                                      sampler->tgsi_sampler_type == TGSI_TEXTURE_BUFFER &&
++                                      ctx->cfg->emulate_texture_buffer ?
++                                      TGSI_TEXTURE_2D : sampler->tgsi_sampler_type);
+    is_shad = samplertype_is_shadow(sampler->tgsi_sampler_type);
+ 
+    if (range)
+diff --git a/src/vrend/vrend_shader.h b/src/vrend/vrend_shader.h
+index abb9aec..1c43d53 100644
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -244,6 +244,9 @@ struct vrend_shader_key {
+    uint8_t use_pervertex_in : 1;
+ };
+ 
++#define VREND_TBO_SHIFT 12
++#define VREND_TBO_WIDTH (1 << VREND_TBO_SHIFT)
++
+ struct vrend_shader_cfg {
+    uint32_t glsl_version : 12;
+    uint32_t max_draw_buffers : 4;
+@@ -256,6 +259,7 @@ struct vrend_shader_cfg {
+    uint32_t has_es31_compat : 1;
+    uint32_t has_conservative_depth : 1;
+    uint32_t use_integer : 1;
++   uint32_t emulate_texture_buffer : 1; /* rows of VREND_TBO_WIDTH texels in a 2D texture */
+    uint32_t has_dual_src_blend : 1;
+    uint32_t has_fbfetch_coherent : 1;
+    uint32_t has_cull_distance : 1;
+-- 
+2.56.1
+

@@ -312,8 +312,7 @@ async function runCell(cell, port) {
 		rmSync(vm, { recursive: true, force: true });
 		mkdirSync(vm, { recursive: true });
 		const id = (p) => p.name.replace(":", "-");
-		const prep = `wine reg add 'HKCU\\Software\\Wine\\X11 Driver' /v UseEGL /d N /f
-${[...DX, "vkd3d-proton"].includes(cell.layer) ? `kw-dxvk ${cell.flavour} ${cell.layer}` : ""}
+		const prep = `${[...DX, "vkd3d-proton"].includes(cell.layer) ? `kw-dxvk ${cell.flavour} ${cell.layer}` : ""}
 wineserver -w; wineserver -p900; wine cmd /c ver`;
 		const secs = (p) => Math.round((Number(opt("--timeout")) || p.secs) + (p.probe ? 45 * 6 : 0));
 		const steps = [{ name: "prep", cmd: prep, timeout: 300, shotAt: 299 },

@@ -81,8 +81,6 @@ for i in $(seq 100); do [ -S /tmp/.X11-unix/X9 ] && break; sleep 0.1; done
 ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
 // Xvfb has no DRI3: Mesa renders on the vtest link (gl.md)
 const env = `. /etc/profile; export DISPLAY=:9 GALLIUM_DRIVER=virpipe LIBGL_ALWAYS_SOFTWARE=1 ${all("--env").map((e) => `'${e.replaceAll("'", "'\\''")}'`).join(" ")}; . kw-wine-env ${flavour}`;
-// Wine 11's EGL asks Mesa for a hardware device, which refuses LIBGL_ALWAYS_SOFTWARE
-const useGlx = "wine reg add 'HKCU\\Software\\Wine\\X11 Driver' /v UseEGL /d N /f >/dev/null 2>&1; ";
 const wrap = (name, cmd, secs = Number(opt("--timeout", "300")), shotAt = 20) => ({
 	name,
 	cmd: `${env}
@@ -102,7 +100,7 @@ const steps = given
 			const [prog, asked] = p.split("@"), [api, renderer] = prog.split(":");
 			// Wine's own DLLs again after a step on a layer, in the same prefix
 			const layer = asked ?? (probes[i - 1]?.includes("@") ? "wined3d" : undefined);
-			return wrap(p, `${useGlx}${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} ${renderer ? `wine reg add 'HKCU\\Software\\Wine\\Direct3D' /v renderer /d ${renderer} /f >/dev/null;` : "wine reg delete 'HKCU\\Software\\Wine\\Direct3D' /v renderer /f >/dev/null 2>&1;"} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
+			return wrap(p, `${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} ${renderer ? `wine reg add 'HKCU\\Software\\Wine\\Direct3D' /v renderer /d ${renderer} /f >/dev/null;` : "wine reg delete 'HKCU\\Software\\Wine\\Direct3D' /v renderer /f >/dev/null 2>&1;"} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
 		});
 const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [s, ...(s.get ?? []).map((f) => ({ name: `${s.name}-get`, as: `${s.name}.${f.split("/").at(-1)}`, cmd: `cat '${f}'; rm -f '${f}'` })), { name: `${s.name}-shot`, as: "shot", cmd: "f=/tmp/early.xwd; [ -s $f ] || { DISPLAY=:9 xwd -root -silent -out $f; }; cat $f; rm -f $f" }]), mem: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), capture: args.includes("--capture-shaders"), sound: args.includes("--sound") };
 
