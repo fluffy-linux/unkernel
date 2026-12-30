@@ -43,13 +43,13 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/current.h      |  29 ++
  arch/wasm/include/asm/entry-common.h |  39 ++
  arch/wasm/include/asm/entry.h        |  24 ++
- arch/wasm/include/asm/processor.h    |  98 +++++
+ arch/wasm/include/asm/processor.h    | 114 ++++++
  arch/wasm/include/asm/stacktrace.h   |  16 +
  arch/wasm/include/asm/thread_info.h  |  54 +++
  arch/wasm/kernel/entry.S             | 174 +++++++++
  arch/wasm/kernel/process.c           | 549 +++++++++++++++++++++++++++
- arch/wasm/kernel/traps.c             | 385 +++++++++++++++++++
- 9 files changed, 1368 insertions(+)
+ arch/wasm/kernel/traps.c             | 391 +++++++++++++++++++
+ 9 files changed, 1390 insertions(+)
  create mode 100644 arch/wasm/include/asm/current.h
  create mode 100644 arch/wasm/include/asm/entry-common.h
  create mode 100644 arch/wasm/include/asm/entry.h
@@ -171,7 +171,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/processor.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,114 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PROCESSOR_H
@@ -221,7 +221,23 @@ new file mode 100644
 +void kw_cond_resched_poll(void);
 +#define arch_cond_resched_poll kw_cond_resched_poll
 +
++/* ESR_EL1 values (arm64's asm/esr.h) that signal frames show. */
++#define KW_ESR_CLASS(ec)	((ec) << 26 | 1UL << 25)	/* a 32-bit instruction */
++#define KW_ESR_IABT_LOW		KW_ESR_CLASS(0x20UL)
++#define KW_ESR_PC_ALIGN		KW_ESR_CLASS(0x22UL)
++#define KW_ESR_DABT_LOW		KW_ESR_CLASS(0x24UL)
++#define KW_ESR_SP_ALIGN		KW_ESR_CLASS(0x26UL)
++#define KW_ESR_WNR		(1UL << 6)
++#define KW_ESR_FSC_FAULT_L3	0x07UL
++#define KW_ESR_FSC_PERM_L3	0x0fUL
++#define KW_ESR_FSC_ALIGN	0x21UL
++
 +struct thread_struct {
++	/*
++	 * The syndrome of the last fault that raised a signal, for the ESR
++	 * record of the signal frame (signal.c); 0 after a trap without one.
++	 */
++	unsigned long fault_code;
 +	int (*fn)(void *);	/* kernel thread entry (until first run) */
 +	void *fn_arg;
 +	/* Parking (kernel/park.c): how the task resumes on a fresh stack. */
@@ -1087,7 +1103,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/traps.c
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,391 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * User mode: the "return to user" path of every user task is a loop around
@@ -1441,6 +1457,7 @@ new file mode 100644
 +		 */
 +		case KW_EV_ILLEGAL:
 +			regs->badaddr = 0;
++			current->thread.fault_code = 0;
 +			do_user_trap(regs, SIGILL, ILL_ILLOPC, regs->user.pc);
 +			break;
 +		case KW_EV_BREAKPOINT:
@@ -1448,6 +1465,10 @@ new file mode 100644
 +			break;
 +		case KW_EV_MISALIGNED:
 +			regs->badaddr = ((regs->user.pc & 3) || cpu->ev.access) ? 0 : cpu->ev.addr;
++			current->thread.fault_code =
++				(regs->user.pc & 3) ? KW_ESR_PC_ALIGN :
++				cpu->ev.access ? KW_ESR_SP_ALIGN :
++				KW_ESR_DABT_LOW | KW_ESR_FSC_ALIGN;
 +			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
 +			break;
 +		case KW_EV_BUDGET:
@@ -1468,6 +1489,7 @@ new file mode 100644
 +		}
 +		default:
 +			regs->badaddr = 0;
++			current->thread.fault_code = 0;
 +			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);
 +			break;
 +		}
