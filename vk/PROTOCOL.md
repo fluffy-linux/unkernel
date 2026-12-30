@@ -415,7 +415,8 @@ sides can (Amendments, "External present").
     {queryPool, firstQuery, queryCount}`, `vkCmdBeginQuery {queryPool,
     query, flags}` / `vkCmdEndQuery {queryPool, query}` (occlusion: inside
     a render pass, of any pools: queries of more than one WebGPU set in a
-    pass are counted in parts),
+    pass are counted in parts; or begun and ended outside render passes,
+    counting every pass between them),
     `vkCmdWriteTimestamp {pipelineStage, queryPool, query}` (one
     inside a render pass is taken when the WebGPU pass ends. WebGPU has timestamps only at pass
     boundaries: each is a pass of its own, written at its start, after
@@ -674,8 +675,8 @@ sides can (Amendments, "External present").
     returns VK_ERROR_INVALID_SHADER_NV, or the reply's `result`, and
     VK_NULL_HANDLE for that pipeline, and sends `destroy` for its id), or
     `{"r":N,"unusable":"why"}` (made but cannot run: resource kinds WebGPU
-    lacks, 1D-array storage images, which vkd3d declares
-    in pipelines it makes at start-up: the ICD returns VK_SUCCESS and a
+    lacks, which a program may declare
+    in pipelines it makes at start-up; none now: the ICD returns VK_SUCCESS and a
     command buffer that binds it makes vkQueueSubmit lose the device). Without
     `r` (older ICDs) the host marks a failed pipeline and binding it fails
     the submit. Pipeline variants made at draw time are checked with their
@@ -704,8 +705,10 @@ sides can (Amendments, "External present").
     hello's maxBufferSize (VK_ERROR_OUT_OF_DEVICE_MEMORY;
     maxMemoryAllocationSize is at most maxBufferSize), vkCreateImage of a
     format the hello does not list (VK_ERROR_FORMAT_NOT_SUPPORTED), push
-    descriptor templates (VK_ERROR_FEATURE_NOT_PRESENT). 1D images report
-    maxArrayLayers and maxMipLevels 1 (WebGPU has neither). A command buffer
+    descriptor templates (VK_ERROR_FEATURE_NOT_PRESENT). A 1D image
+    is a 2D texture of height 1 on the host and in the translated shaders
+    (WebGPU's 1D textures have neither layers nor mips): layers and mips as
+    2D, no block-compressed formats. A command buffer
     recording vkCmdDispatchBase with a non-zero base or
     vkCmdDraw(Indexed)IndirectCount is marked; vkQueueSubmit of it returns
     VK_ERROR_DEVICE_LOST and loses the device. Timeline semaphores:
@@ -1056,8 +1059,7 @@ sides can (Amendments, "External present").
     other storage buffers); the "params" entry binds the view's uniform.
     Each texel buffer takes one of its stages' maxStorageBuffersPerShaderStage
     and one of their maxUniformBuffersPerShaderStage: a pipeline past
-    either is refused, naming the counts. Pipelines are made "unusable"
-    only for 1D-array storage images now.
+    either is refused, naming the counts.
   - Device memory tracking: a texel buffer descriptor counts as its view's
     range of its buffer (VK_WHOLE_SIZE: to the buffer's end): read by a
     draw or dispatch for the submit flush, and, for a storage texel buffer

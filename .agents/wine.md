@@ -77,11 +77,11 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | GL on virgl | ok | ok | ok | ok | ok | ok, 32-bit ok |
 | wined3d on virgl, d3d11 (FL 10_0) | ok | ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | wined3d on virgl, d3d9 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 |
-| wined3d Vulkan renderer | - | gap 9 | - | - | - | - |
+| wined3d Vulkan renderer | - | d3d9 ok, d3d11 gap 9 | - | - | - | - |
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
-| d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit gap 10 |
-| DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit gap 2 | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit gap 2 |
-| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (2) | ok, 32-bit gap 2 | - | ok | - | ok, 32-bit gap 2 |
+| d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit ok |
+| DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit ok |
+| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (2) | ok, 32-bit - | - | ok | - | ok, 32-bit - |
 | DXVK 2.7.1 (3.2.1 on `wow64` only) | n/a (2) | gap 7 | - | gap 7 | - | gap 7 |
 | vkd3d-proton 3.2 | n/a (2) | gap 7 | - | - | - | - |
 
@@ -113,7 +113,15 @@ uses the base layer's.
 ## Gaps
 
 `W` stands for `node test/wine/browser-check.mjs --gpu --flavour`. Sizes: S
-under a day, M days, L more (estimates).
+under a day, M days, L more (estimates). A closed gap's number is not used
+again.
+
+32-bit programs in the new WoW64 (`wow64`, `proton-arm64`) run in 64-bit
+Unix processes, where win32u must map Vulkan memory below 4 GiB. It does so
+with `VK_EXT_map_memory_placed` and `VK_KHR_map_memory2`, which the ICD has
+(vk.md, Device memory); without them it asks for
+`VK_EXT_external_memory_host`, then for a plain `vkMapMemory`, whose pointer
+above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 
 ### Blocks everything on a path
 
@@ -134,17 +142,6 @@ under a day, M days, L more (estimates).
 
    11_1 needs `logicOp`, `variableMultisampleRate` and
    `vertexPipelineStoresAndAtomics`, which are not reported.
-2. **32-bit programs in the new WoW64 cannot map Vulkan memory.**
-   `W wow64 --bits 32 --probes d3d9@dxvk-1` (also `proton-arm64`):
-   `DxvkMemoryAllocator: Mapping memory failed with
-   VK_ERROR_OUT_OF_HOST_MEMORY`. `vkMapMemory` returns the ICD's malloc'd
-   shadow, above 4 GiB. Wine's win32u maps below it with
-   `VK_EXT_map_memory_placed` (`memoryMapPlaced`, `memoryUnmapReserve`) and
-   `VK_KHR_map_memory2`, or `VK_EXT_external_memory_host`. Fix in
-   `vk/icd/icd.c`: put the shadow in page-aligned mmap memory that
-   `vkMapMemory2` can move to the address given. S to M. Until then 32-bit
-   Vulkan works in the classic flavours, `i386`, `amd64` and
-   `proton-x86_64`, with the i386 ICD.
 3. **Random crashes of x86-64 Wine, so far only with the JIT.** Each run a
    new VM, `node test/wine/smoke.mjs --flavour amd64 --steps
    prefix,cmd,pe64,pe32,gl`: 9 of 26 runs failed with the JIT, 0 of 8 with
@@ -207,20 +204,23 @@ under a day, M days, L more (estimates).
    force software rendering when API explicitly selects a hardware device`,
    then no pixel format. Use GLX as above; the page's DRI3 path does not set
    the variable (untested). S, in the launcher's setup.
-9. **wined3d's Vulkan renderer.** `W wow64 --probes d3d9:vulkan`:
-   `vkCreateGraphicsPipelines: vertex stage of shader module 38: validation:
-   Entry point main at Vertex is invalid: Bindings for [5] conflict with other
-   resource`, and nothing is drawn. `d3d11:vulkan` has feature level 9_1 and
+9. **wined3d's Vulkan renderer.** `W wow64 --probes d3d9:vulkan` passes
+   (2026-12-30), but `cube9.exe` lacks its cube: Wine 11.0's vkd3d-shader
+   refuses the shaders (`E9000: ... Input mask 0xf reads components not
+   written in output mask 0x3`; this machine's Wine 11.23 with RADV passes).
+   `d3d11:vulkan` has feature level 9_1 and
    `CreateVertexShader` fails (80070057); above 9_1 it needs
    `occlusionQueryPrecise`, for 10_0 also `geometryShader`,
-   `pipelineStatisticsQuery` and `VK_EXT_vertex_attribute_divisor`. First
-   part in `vk/naga`, S to M. Low value next to DXVK.
-10. **Wine's vkd3d**: two UAV clear pipelines cannot be made, `WGSL 7:10:
-    unresolved type 'texture_storage_1d_array'`, and using them loses the
-    device; WebGPU has no such type, use a 2D array in `vk/naga`. S. In
-    `proton-arm64 --bits 32` the d3d12 probe dies on a null read inside
-    kwd3d.exe after `ID3D12Resource_Map` succeeds: probably a null pointer
-    from gap 2 (inferred).
+   `pipelineStatisticsQuery` and `VK_EXT_vertex_attribute_divisor`. Low
+   value next to DXVK.
+10. **Wine's vkd3d**: `probe12.exe` (test/wine/apps, 64-bit) passes 12 of
+    its tests, skips 4 and fails 6 on `wow64` (2026-12-30, on a GPU);
+    `cube12.exe` draws its DXBC and DXIL cubes right. Two failures are
+    kwvk's, `geometry_shader` (gap 1) and `tessellation` (WebGPU has no
+    hull and domain stages: L). The other four fail the same way on this
+    machine's Wine 11.23 with RADV, so they are vkd3d's: root constants in
+    ExecuteIndirect, bundles, `GetCachedBlob` (E_NOTIMPL) and
+    `BeginRenderPass`' clear.
 11. **DXVK 1.10.3 d3d9**: cube9 draws correctly and 29 of probe9's 31 tests
     pass (2026-12-30; one is skipped). `ff_point_sprite` fails: WebGPU's
     points are one pixel; needs points drawn as quads, M. An r32float view

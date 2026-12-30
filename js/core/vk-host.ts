@@ -243,7 +243,7 @@ export function alignDown(v: number, a: number): number {
 
 const COMPARE = ["never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal", "always"];
 const ADDRESS = ["repeat", "mirror-repeat", "clamp-to-edge", "clamp-to-edge", "mirror-repeat"];
-const VIEW_DIM = ["1d", "2d", "3d", "cube", "2d-array", "2d-array", "cube-array"];
+const VIEW_DIM = ["2d", "2d", "3d", "cube", "2d-array", "2d-array", "cube-array"];
 
 // Vulkan descriptor types
 export const DT = { SAMPLER: 0, COMBINED: 1, SAMPLED_IMAGE: 2, STORAGE_IMAGE: 3, UNIFORM_TEXEL: 4, STORAGE_TEXEL: 5, UNIFORM: 6, STORAGE: 7, UNIFORM_DYN: 8, STORAGE_DYN: 9, INPUT_ATTACHMENT: 10 };
@@ -303,9 +303,10 @@ const CREATE_OPS = new Set([
 
 /**
  * Pipeline failures that make the pipeline unusable rather than refused:
- * resource kinds WebGPU lacks (1D-array storage images), which apps such
- * as vkd3d declare in pipelines they make at start-up and may never run.
- * Binding one in a submit loses the device.
+ * resource kinds WebGPU lacks, which apps such as vkd3d declare in
+ * pipelines they make at start-up and may never run. Binding one in a
+ * submit loses the device. The translator leaves none now (1D arrays,
+ * which this names, become 2D ones: dim1d.rs).
  */
 const UNUSABLE = /_1d_array/;
 
@@ -992,7 +993,7 @@ export class Conn implements VkConnection {
 		const w = Math.max(1, img.width >> mip);
 		const h = Math.max(1, img.height >> mip);
 		const layers = isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - r.baseArrayLayer : r.layerCount;
-		const d = img.is3D ? Math.max(1, img.depth >> mip) : v.viewType === 5 ? layers : 1;
+		const d = img.is3D ? Math.max(1, img.depth >> mip) : v.viewType === 4 || v.viewType === 5 ? layers : 1;
 		const z = img.is3D ? 0 : r.baseArrayLayer;
 		const key = `${mip}:${z}:${d}`;
 		const all: Map<string, any> = (img.words ||= new Map());
@@ -1035,9 +1036,8 @@ export class Conn implements VkConnection {
 			desc.aspect = "all";
 		} else {
 			desc.dimension = dimension || VIEW_DIM[v.viewType] || "2d";
-			if (v.viewType === 4) this.log("kwvk: vkCreateImageView: 1D array views are unsupported");
 			desc.mipLevelCount = use === "storage" ? 1 : levels;
-			desc.arrayLayerCount = desc.dimension === "3d" ? 1 : desc.dimension === "2d" || desc.dimension === "1d" ? 1 : layers;
+			desc.arrayLayerCount = desc.dimension === "3d" ? 1 : desc.dimension === "2d" ? 1 : layers;
 			// swizzles apply to sampled views only (WebGPU requires identity for storage)
 			if (v.swizzle && use === "bind") desc.swizzle = v.swizzle;
 			if (ds || hasDepth(v.tex) || hasStencil(v.tex)) {
@@ -1246,7 +1246,7 @@ export class Conn implements VkConnection {
 		const layers = dim === "cube" || dim === "cube-array" ? 6 : 1;
 		const tex = this.dev.createTexture({
 			size: [1, 1, layers],
-			dimension: dim === "1d" ? "1d" : dim === "3d" ? "3d" : "2d",
+			dimension: dim === "3d" ? "3d" : "2d",
 			format: e.texture ? formats[t.sampleType] || "rgba8unorm" : t.format,
 			sampleCount: e.texture?.multisampled ? 4 : 1,
 			usage: e.texture ? (e.texture.multisampled ? TU.TEXTURE_BINDING | TU.RENDER_ATTACHMENT : TU.TEXTURE_BINDING) : TU.STORAGE_BINDING,
@@ -1958,7 +1958,9 @@ function makeTexture(c: Conn, msg: any, info: VkFormatInfo): any {
 	// WebGPU has 4 samples only, as the ICD reports; Wine's wined3d makes a
 	// null image with 8 whatever the format's counts are
 	const samples = msg.samples > 1 ? 4 : 1;
-	const dim = msg.imageType === 0 ? "1d" : msg.imageType === 2 ? "3d" : "2d";
+	// a 1D image is a 2D one of height 1: WebGPU's 1D textures have one mip
+	// level and one layer and are no render targets (the translator: dim1d.rs)
+	const dim = msg.imageType === 2 ? "3d" : "2d";
 	const tex = info.tex!;
 	let usage = TU.TEXTURE_BINDING;
 	// the caps the hello reply gave the guest (rg11b10ufloat is renderable with
@@ -1970,12 +1972,12 @@ function makeTexture(c: Conn, msg: any, info: VkFormatInfo): any {
 	else {
 		usage |= TU.COPY_SRC | TU.COPY_DST;
 		// a widened format is not offered as an attachment, but cleared as one
-		if (renderable || (info.widen && dim !== "1d")) usage |= TU.RENDER_ATTACHMENT;
+		if (renderable || info.widen) usage |= TU.RENDER_ATTACHMENT;
 		if (msg.usage & 8 && caps & 32) usage |= TU.STORAGE_BINDING;
 	}
 	const desc: any = {
 		label: `kwvk image ${msg.id}`,
-		size: [ext.width, dim === "1d" ? 1 : ext.height, dim === "3d" ? ext.depth : msg.arrayLayers || 1],
+		size: [ext.width, msg.imageType === 0 ? 1 : ext.height, dim === "3d" ? ext.depth : msg.arrayLayers || 1],
 		mipLevelCount: msg.mipLevels || 1,
 		sampleCount: samples,
 		dimension: dim,

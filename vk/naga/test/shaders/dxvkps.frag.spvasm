@@ -1,0 +1,67 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+; What DXVK's D3D9 pixel shaders have: a lone colour output decorated
+; Index 0 (not dual-source blending), and two images at one binding, a
+; colour and a depth one, of which a bit of a specialization constant says
+; which is sampled, and an input decorated Centroid alone.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %uv %oC0
+               OpExecutionMode %main OriginUpperLeft
+               OpName %main "main"
+               OpName %s0_2d "s0_2d"
+               OpName %s0_2d_shadow "s0_2d_shadow"
+               OpDecorate %uv Location 0
+               OpDecorate %uv Centroid
+               OpDecorate %oC0 Location 0
+               OpDecorate %oC0 Index 0
+               OpDecorate %s0_2d DescriptorSet 0
+               OpDecorate %s0_2d Binding 4
+               OpDecorate %s0_2d_shadow DescriptorSet 0
+               OpDecorate %s0_2d_shadow Binding 4
+               OpDecorate %depthSamplers SpecId 1235
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %bool = OpTypeBool
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+     %ptr_in = OpTypePointer Input %v4float
+    %ptr_out = OpTypePointer Output %v4float
+        %img = OpTypeImage %float 2D 0 0 0 1 Unknown
+       %simg = OpTypeSampledImage %img
+     %ptr_si = OpTypePointer UniformConstant %simg
+        %dep = OpTypeImage %float 2D 1 0 0 1 Unknown
+       %sdep = OpTypeSampledImage %dep
+     %ptr_sd = OpTypePointer UniformConstant %sdep
+%depthSamplers = OpSpecConstant %uint 0
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+     %uint_1 = OpConstant %uint 1
+         %uv = OpVariable %ptr_in Input
+        %oC0 = OpVariable %ptr_out Output
+      %s0_2d = OpVariable %ptr_si UniformConstant
+%s0_2d_shadow = OpVariable %ptr_sd UniformConstant
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+          %c = OpLoad %v4float %uv
+        %bit = OpBitFieldUExtract %uint %depthSamplers %int_0 %int_1
+       %cond = OpIEqual %bool %bit %uint_1
+               OpSelectionMerge %done None
+               OpBranchConditional %cond %shadow %colour
+     %colour = OpLabel
+         %s1 = OpLoad %simg %s0_2d
+         %t1 = OpImageSampleImplicitLod %v4float %s1 %c
+               OpStore %oC0 %t1
+               OpBranch %done
+     %shadow = OpLabel
+          %z = OpCompositeExtract %float %c 2
+         %s2 = OpLoad %sdep %s0_2d_shadow
+         %t2 = OpImageSampleDrefImplicitLod %float %s2 %c %z
+         %v2 = OpCompositeConstruct %v4float %t2 %t2 %t2 %t2
+               OpStore %oC0 %v2
+               OpBranch %done
+       %done = OpLabel
+               OpReturn
+               OpFunctionEnd

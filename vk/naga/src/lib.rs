@@ -35,6 +35,7 @@
 
 mod builtins;
 mod depth;
+mod dim1d;
 mod elect;
 mod flow;
 mod imgatom;
@@ -254,6 +255,34 @@ pub fn webgpu_capabilities() -> naga::valid::Capabilities {
 // the uniform_buffer_standard_layout language feature (Chrome).
 static STD_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The second half of spirv.rs array_image_sizes: the sample count of an
+/// arrayed image is its number of layers.
+fn array_layer_queries(module: &mut naga::Module) {
+	let arrayed = |t: naga::Handle<naga::Type>| matches!(module.types[t].inner, TypeInner::Image { arrayed: true, .. });
+	let globals: crate::HashSet<_> = module.global_variables.iter().filter(|(_, g)| arrayed(g.ty)).map(|(h, _)| h).collect();
+	if globals.is_empty() {
+		return;
+	}
+	let fix = |f: &mut naga::Function| {
+		let args: Vec<bool> = f.arguments.iter().map(|a| arrayed(a.ty)).collect();
+		let layered = |e: &naga::Expression| match *e {
+			naga::Expression::GlobalVariable(g) => globals.contains(&g),
+			naga::Expression::FunctionArgument(i) => args[i as usize],
+			_ => false,
+		};
+		let images: crate::HashSet<_> = f.expressions.iter().filter(|(_, e)| layered(e)).map(|(h, _)| h).collect();
+		for (_, e) in f.expressions.iter_mut() {
+			if let naga::Expression::ImageQuery { image, query } = e {
+				if images.contains(image) && matches!(query, naga::ImageQuery::NumSamples) {
+					*query = naga::ImageQuery::NumLayers;
+				}
+			}
+		}
+	};
+	module.functions.iter_mut().for_each(|(_, f)| fix(f));
+	module.entry_points.iter_mut().for_each(|e| fix(&mut e.function));
+}
+
 fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, String> {
 	// Struct layouts are checked as WGSL requires them (uniform blocks
 	// WGSL cannot lay out were repacked: uniform.rs). Uniformity is left
@@ -283,6 +312,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	}
 	let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
 	spirv::check(&words)?;
+	let link = [&o.link[..], &spirv::auxiliary_sampling(&words, o.stage == naga::ShaderStage::Fragment)].concat();
 	let words = spirv::strip_debug_lines(words);
 	let words = spirv::strip_google_hlsl(words);
 	let words = spirv::member_access_to_variables(words);
@@ -294,7 +324,6 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::mark_storage_image_access(words, &o.storage_formats, &keep_rw);
 	let words = spirv::bake_spec_constants(words, &o.spec);
 	let words = spirv::fold_spec_ops(words);
-	let words = spirv::fold_constant_instructions(words);
 	let words = spirv::default_switch_cases(words);
 	let words = if o.draw_params { spirv::draw_parameters(words) } else { words };
 	let words = spirv::misc_fixes(words);
@@ -309,7 +338,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	// Subgroup builtins in a multi-dimensional workgroup: one dimension (wgflat.rs).
 	let words = if o.stage == naga::ShaderStage::Compute { wgflat::flatten_workgroup(words, &o.entry) } else { words };
 	let words = spirv::lower_umul_extended(words);
-	let words = spirv::int_ext_inst_signedness(words);
+	let words = spirv::int_inst_signedness(words);
 	let words = spirv::select_vector_logical_ops(words);
 	let words = spirv::lower_isinf_isnan(words);
 	let words = spirv::output_sample_mask(words);
@@ -318,6 +347,9 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::localize_subgroup_operands(words);
 	// OpGroupNonUniformElect, which naga lacks (elect.rs; the WGSL is patched below)
 	let (words, elects) = elect::lower_elect(words);
+	let words = spirv::fetch_offsets(words);
+	// 1D images are 2D ones of height 1 on the host (dim1d.rs).
+	let words = dim1d::lower_1d_images(words);
 	// Texel buffers: storage buffers of words and a uniform per binding (texel.rs).
 	let (words, texel) = texel::lower_texel_buffers(words, o.stage == naga::ShaderStage::Vertex, &o.storage_formats)?;
 	// Image atomics on R32 storage images of a compute stage: a storage
@@ -325,8 +357,10 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	// image refused, named (imgatom.rs, spirv.rs).
 	let (words, img_words) = imgatom::lower_image_atomics(words, o.stage == naga::ShaderStage::Compute)?;
 	spirv::refuse_image_atomics(&words)?;
+	let words = spirv::array_image_sizes(words);
 	let words = small::lower_small_storage(words, o.features.iter().any(|f| f == "shader-f16"))?;
 	let words = spirv::merge_aliased_buffers(words);
+	let words = spirv::merge_uniform_blocks(words);
 	let words = spirv::storage_image_formats(words, &o.storage_formats);
 	let words = spirv::subpass_inputs(words);
 	let words = spirv::flatten_io_arrays(words)?;
@@ -345,10 +379,6 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 		strict_capabilities: false,
 		block_ctx_dump_prefix: None,
 	};
-	let mut link = o.link.clone();
-	if o.stage == naga::ShaderStage::Fragment {
-		link.extend(spirv::perspective_samplings(&words));
-	}
 	let mut module = naga::front::spv::Frontend::new(words.into_iter(), &popts)
 		.parse()
 		.map_err(|e| format!("SPIR-V parse: {}", err_chain(&e)))?;
@@ -359,6 +389,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 		return Err(format!("no {:?} entry point named {:?} (module has {})", o.stage, o.entry, nep));
 	}
 
+	array_layer_queries(&mut module);
 	drop_point_size(&mut module)?;
 	defuse_zero_division(&mut module);
 	if o.stage == naga::ShaderStage::Compute {
@@ -1256,36 +1287,104 @@ fn derive_workgroup_builtins(wgsl: &mut String, from: usize, sz: [u32; 3], k: [u
 	Ok(())
 }
 
+// The value of an expression made of constants (baked specialization
+// constants among them) by the integer and boolean operations branches use:
+// DXVK's D3D9 shaders take one bit of a constant per sampler, which says
+// which of two images at one binding, a depth or a colour one, is read.
+#[derive(Clone, Copy, PartialEq)]
+enum ConstVal {
+	B(bool),
+	U(u32),
+	I(i32),
+}
+
+fn const_value(h: naga::Handle<naga::Expression>, ex: &naga::Arena<naga::Expression>, consts: &naga::Arena<naga::Constant>, gexp: &naga::Arena<naga::Expression>, depth: u32) -> Option<ConstVal> {
+	use naga::{BinaryOperator as Bin, Expression as E, Literal as L, MathFunction as M, ScalarKind as K, UnaryOperator as Un};
+	use ConstVal::*;
+	if depth > 16 {
+		return None;
+	}
+	let get = |h| const_value(h, ex, consts, gexp, depth + 1);
+	Some(match ex[h] {
+		E::Literal(L::Bool(b)) => B(b),
+		E::Literal(L::U32(u)) => U(u),
+		E::Literal(L::I32(i)) => I(i),
+		E::Constant(c) => match gexp[consts[c].init] {
+			E::Literal(L::Bool(b)) => B(b),
+			E::Literal(L::U32(u)) => U(u),
+			E::Literal(L::I32(i)) => I(i),
+			_ => return None,
+		},
+		E::As { expr, kind, convert: None | Some(4) } => match (get(expr)?, kind) {
+			(U(u), K::Sint) => I(u as i32),
+			(I(i), K::Uint) => U(i as u32),
+			(v @ U(_), K::Uint) | (v @ I(_), K::Sint) => v,
+			_ => return None,
+		},
+		E::Unary { op, expr } => match (op, get(expr)?) {
+			(Un::LogicalNot, B(b)) => B(!b),
+			(Un::BitwiseNot, U(u)) => U(!u),
+			(Un::BitwiseNot, I(i)) => I(!i),
+			(Un::Negate, I(i)) => I(i.wrapping_neg()),
+			_ => return None,
+		},
+		E::Math { fun: M::ExtractBits, arg, arg1: Some(o), arg2: Some(n), .. } => match (get(arg)?, get(o)?, get(n)?) {
+			(v, U(o), U(n)) if o < 32 && n <= 32 - o => {
+				let up = 32 - n - o;
+				match v {
+					_ if n == 0 => match v {
+						U(_) => U(0),
+						I(_) => I(0),
+						B(_) => return None,
+					},
+					U(u) => U(u << up >> (32 - n)),
+					I(i) => I(i << up >> (32 - n)),
+					B(_) => return None,
+				}
+			}
+			_ => return None,
+		},
+		E::Binary { op, left, right } => match (op, get(left)?, get(right)?) {
+			(Bin::Equal, a, b) if std::mem::discriminant(&a) == std::mem::discriminant(&b) => B(a == b),
+			(Bin::NotEqual, a, b) if std::mem::discriminant(&a) == std::mem::discriminant(&b) => B(a != b),
+			(Bin::LogicalAnd | Bin::And, B(a), B(b)) => B(a && b),
+			(Bin::LogicalOr | Bin::InclusiveOr, B(a), B(b)) => B(a || b),
+			(Bin::Less, U(a), U(b)) => B(a < b),
+			(Bin::LessEqual, U(a), U(b)) => B(a <= b),
+			(Bin::Greater, U(a), U(b)) => B(a > b),
+			(Bin::GreaterEqual, U(a), U(b)) => B(a >= b),
+			(Bin::Less, I(a), I(b)) => B(a < b),
+			(Bin::LessEqual, I(a), I(b)) => B(a <= b),
+			(Bin::Greater, I(a), I(b)) => B(a > b),
+			(Bin::GreaterEqual, I(a), I(b)) => B(a >= b),
+			(Bin::And, U(a), U(b)) => U(a & b),
+			(Bin::InclusiveOr, U(a), U(b)) => U(a | b),
+			(Bin::ExclusiveOr, U(a), U(b)) => U(a ^ b),
+			(Bin::And, I(a), I(b)) => I(a & b),
+			(Bin::InclusiveOr, I(a), I(b)) => I(a | b),
+			(Bin::ExclusiveOr, I(a), I(b)) => I(a ^ b),
+			(Bin::ShiftLeft, U(a), U(b)) if b < 32 => U(a << b),
+			(Bin::ShiftRight, U(a), U(b)) if b < 32 => U(a >> b),
+			(Bin::ShiftLeft, I(a), U(b)) if b < 32 => I(a << b),
+			(Bin::ShiftRight, I(a), U(b)) if b < 32 => I(a >> b),
+			_ => return None,
+		},
+		_ => return None,
+	})
+}
+
 fn prune_constant_ifs(block: &mut naga::Block, ex: &naga::Arena<naga::Expression>, consts: &naga::Arena<naga::Constant>, gexp: &naga::Arena<naga::Expression>) {
-	let value = |h: naga::Handle<naga::Expression>| -> Option<bool> {
-		match &ex[h] {
-			naga::Expression::Literal(naga::Literal::Bool(b)) => Some(*b),
-			naga::Expression::Constant(c) => match gexp[consts[*c].init] {
-				naga::Expression::Literal(naga::Literal::Bool(b)) => Some(b),
-				_ => None,
-			},
-			_ => None,
-		}
+	let value = |h: naga::Handle<naga::Expression>| match const_value(h, ex, consts, gexp, 0) {
+		Some(ConstVal::B(b)) => Some(b),
+		_ => None,
 	};
 	// a switch on a constant (DXVK's d3d9 picks a sampler's 2D, 3D or cube
 	// texture, which share a binding, so): only the case it takes, as the
 	// default, its breaks kept
-	let int = |h: naga::Handle<naga::Expression>| -> Option<naga::SwitchValue> {
-		// spv-in switches on a bitcast to i32
-		let (e, signed) = match &ex[h] {
-			naga::Expression::As { expr, kind: ScalarKind::Sint, convert: None } => (&ex[*expr], true),
-			e => (e, false),
-		};
-		let e = match e {
-			naga::Expression::Constant(c) => &gexp[consts[*c].init],
-			e => e,
-		};
-		match e {
-			naga::Expression::Literal(naga::Literal::I32(v)) => Some(naga::SwitchValue::I32(*v)),
-			naga::Expression::Literal(naga::Literal::U32(v)) if signed => Some(naga::SwitchValue::I32(*v as i32)),
-			naga::Expression::Literal(naga::Literal::U32(v)) => Some(naga::SwitchValue::U32(*v)),
-			_ => None,
-		}
+	let int = |h: naga::Handle<naga::Expression>| match const_value(h, ex, consts, gexp, 0) {
+		Some(ConstVal::I(v)) => Some(naga::SwitchValue::I32(v)),
+		Some(ConstVal::U(v)) => Some(naga::SwitchValue::U32(v)),
+		_ => None,
 	};
 	for st in block.iter_mut() {
 		if let naga::Statement::Switch { selector, cases } = st {

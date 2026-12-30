@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -186,6 +187,9 @@ static const VkExtensionProperties dev_exts[] = {
 	 * in the image's format, logged) */
 	{VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME, 1},
 	{VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME, 1},
+	/* Wine maps the memory of 32-bit programs below 4 GiB with these */
+	{VK_KHR_MAP_MEMORY_2_EXTENSION_NAME, 1},
+	{VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME, 1},
 };
 
 static VkResult fill_props(const VkExtensionProperties *src, uint32_t n, uint32_t *count, VkExtensionProperties *out)
@@ -734,6 +738,10 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	    ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(c & 32)) ||
 	    ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) && !(c & 1)))
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	/* a 1D image is a 2D one of height 1 on the host, too low for a
+	   block-compressed format (BC, ETC2, EAC, ASTC) */
+	if (type == VK_IMAGE_TYPE_1D && fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK)
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	const VkPhysicalDeviceLimits *l = &pd->props.limits;
 	uint32_t dim = type == VK_IMAGE_TYPE_1D ? l->maxImageDimension1D : type == VK_IMAGE_TYPE_3D ? l->maxImageDimension3D : l->maxImageDimension2D;
 	out->maxExtent.width = dim;
@@ -743,10 +751,7 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	while ((dim >> mips) > 0)
 		mips++;
 	out->maxMipLevels = mips;
-	/* WebGPU has no 1D arrays (nor 1D mip chains) */
-	out->maxArrayLayers = type == VK_IMAGE_TYPE_3D || type == VK_IMAGE_TYPE_1D ? 1 : l->maxImageArrayLayers;
-	if (type == VK_IMAGE_TYPE_1D)
-		out->maxMipLevels = 1;
+	out->maxArrayLayers = type == VK_IMAGE_TYPE_3D ? 1 : l->maxImageArrayLayers;
 	out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
 	if (type == VK_IMAGE_TYPE_2D && (c & (4 | 16)) && !(c & KW_CAP_ONE_SAMPLE) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
 		out->sampleCounts |= VK_SAMPLE_COUNT_4_BIT;
@@ -765,9 +770,12 @@ static API void CALL kw_vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysica
 
 static API VkResult CALL kw_vkCreateDevice(VkPhysicalDevice pdh, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out)
 {
-	(void)ci, (void)a;
+	(void)a;
 	struct kw_physical_device *pd = PD(pdh);
 	struct kw_device *d = calloc(1, sizeof *d);
+	for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext)
+		if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT)
+			d->map_placed = ((const VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *)s)->memoryMapPlaced;
 	set_loader_magic_value(d);
 	d->pd = pd;
 	d->link = pd->inst->link;
@@ -847,6 +855,61 @@ static API void CALL kw_vkGetDeviceQueue(VkDevice dh, uint32_t fam, uint32_t idx
 
 /* ---- memory ---- */
 
+static size_t kw_page(void) { return (size_t)sysconf(_SC_PAGESIZE); }
+static size_t page_up(uint64_t n) { return (size_t)((n + kw_page() - 1) & ~(uint64_t)(kw_page() - 1)); }
+
+/*
+ * A host-visible allocation's shadow, zeroed and page-aligned (more than
+ * minMemoryMapAlignment, 64, which ggml asserts on), with a word past its
+ * end. A device with memoryMapPlaced gets a shared mapping, whose pages
+ * map_place() can also show at an address of the app's; the ICD keeps
+ * using them at m->shadow.
+ */
+static int shadow_alloc(struct kw_device *d, struct kw_memory *m)
+{
+	size_t n = round4(m->size) + 4;
+	void *p = NULL;
+	if (d->map_placed) {
+		p = mmap(NULL, page_up(n), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		if (p == MAP_FAILED)
+			return 0;
+		m->maplen = page_up(n);
+	} else if (posix_memalign(&p, 4096, n) == 0) {
+		memset(p, 0, n);
+	} else {
+		return 0;
+	}
+	m->shadow = p;
+	return 1;
+}
+
+/* a second mapping of the shadow's pages over [at, at + the allocation's
+ * size in whole pages), replacing what is there: mremap of an old size of 0
+ * duplicates a shared mapping */
+static int map_place(struct kw_memory *m, void *at)
+{
+	if (!m->maplen || ((uintptr_t)at & (kw_page() - 1)))
+		return 0;
+	if (mremap(m->shadow, 0, page_up(m->size), MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED)
+		return 0;
+	m->placed = at;
+	return 1;
+}
+
+/* reserve: the addresses stay taken (VK_MEMORY_UNMAP_RESERVE_BIT_EXT) */
+static int map_unplace(struct kw_memory *m, int reserve)
+{
+	size_t n = page_up(m->size);
+	if (!m->placed)
+		return 1;
+	if (reserve && mmap(m->placed, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+		return 0;
+	if (!reserve)
+		munmap(m->placed, n);
+	m->placed = NULL;
+	return 1;
+}
+
 static API VkResult CALL kw_vkAllocateMemory(VkDevice dh, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out)
 {
 	(void)a;
@@ -862,19 +925,9 @@ static API VkResult CALL kw_vkAllocateMemory(VkDevice dh, const VkMemoryAllocate
 		free(m);
 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	}
-	if (m->type != 0) {
-		/* mapped pointers are aligned to minMemoryMapAlignment (64; ggml
-		 * asserts on it) and more: a page */
-		void *p = NULL;
-		if (posix_memalign(&p, 4096, round4(m->size) + 4) == 0)
-			memset(p, 0, round4(m->size) + 4);
-		else
-			p = NULL;
-		m->shadow = p;
-		if (!m->shadow) {
-			free(m);
-			return VK_ERROR_OUT_OF_HOST_MEMORY;
-		}
+	if (m->type != 0 && !shadow_alloc(d, m)) {
+		free(m);
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
 	}
 	pthread_mutex_lock(&d->mu);
 	m->next = d->mems;
@@ -904,16 +957,18 @@ static API void CALL kw_vkFreeMemory(VkDevice dh, VkDeviceMemory mh, const VkAll
 		if (b->mem == m)
 			b->mem = NULL;
 	pthread_mutex_unlock(&d->mu);
-	free(m->shadow);
+	map_unplace(m, 0);
+	if (m->maplen)
+		munmap(m->shadow, m->maplen);
+	else
+		free(m->shadow);
 	free(m->sent);
 	free(m);
 }
 
-static API VkResult CALL kw_vkMapMemory(VkDevice dh, VkDeviceMemory mh, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags fl, void **pp)
+/* at: where to put the whole of the memory (VK_EXT_map_memory_placed), or NULL */
+static VkResult map_memory(struct kw_device *d, struct kw_memory *m, VkDeviceSize off, void *at, void **pp)
 {
-	(void)size, (void)fl;
-	struct kw_device *d = DEV(dh);
-	struct kw_memory *m = HANDLE(struct kw_memory, mh);
 	if (!m->shadow)
 		return VK_ERROR_MEMORY_MAP_FAILED;
 	kw_readback(d, m);
@@ -937,23 +992,55 @@ static API VkResult CALL kw_vkMapMemory(VkDevice dh, VkDeviceMemory mh, VkDevice
 				b->fresh = 0;
 			}
 	}
+	if (at && !map_place(m, at)) {
+		free(m->sent);
+		m->sent = NULL;
+		pthread_mutex_unlock(&d->mu);
+		return VK_ERROR_MEMORY_MAP_FAILED;
+	}
 	m->mapped = m->touched = 1;
 	pthread_mutex_unlock(&d->mu);
-	*pp = m->shadow + off;
+	*pp = (at ? (uint8_t *)at : m->shadow) + off;
 	return VK_SUCCESS;
 }
 
-static API void CALL kw_vkUnmapMemory(VkDevice dh, VkDeviceMemory mh)
+static API VkResult CALL kw_vkMapMemory(VkDevice dh, VkDeviceMemory mh, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags fl, void **pp)
 {
-	struct kw_device *d = DEV(dh);
-	struct kw_memory *m = HANDLE(struct kw_memory, mh);
+	(void)size, (void)fl;
+	return map_memory(DEV(dh), HANDLE(struct kw_memory, mh), off, NULL, pp);
+}
+
+static API VkResult CALL kw_vkMapMemory2(VkDevice dh, const VkMemoryMapInfo *mi, void **pp)
+{
+	void *at = NULL;
+	if (mi->flags & VK_MEMORY_MAP_PLACED_BIT_EXT)
+		for (const VkBaseInStructure *s = mi->pNext; s; s = s->pNext)
+			if (s->sType == VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT)
+				at = ((const VkMemoryMapPlacedInfoEXT *)s)->pPlacedAddress;
+	return map_memory(DEV(dh), HANDLE(struct kw_memory, mi->memory), mi->offset, at, pp);
+}
+
+static VkResult unmap_memory(struct kw_device *d, struct kw_memory *m, int reserve)
+{
 	kw_flush_writes(d, m);
 	pthread_mutex_lock(&d->mu);
+	if (!map_unplace(m, reserve)) { /* still mapped */
+		pthread_mutex_unlock(&d->mu);
+		return VK_ERROR_MEMORY_MAP_FAILED;
+	}
 	m->mapped = 0;
 	m->touched = 0;
 	free(m->sent); /* rebuilt from the shadow at the next map */
 	m->sent = NULL;
 	pthread_mutex_unlock(&d->mu);
+	return VK_SUCCESS;
+}
+
+static API void CALL kw_vkUnmapMemory(VkDevice dh, VkDeviceMemory mh) { unmap_memory(DEV(dh), HANDLE(struct kw_memory, mh), 0); }
+
+static API VkResult CALL kw_vkUnmapMemory2(VkDevice dh, const VkMemoryUnmapInfo *ui)
+{
+	return unmap_memory(DEV(dh), HANDLE(struct kw_memory, ui->memory), !!(ui->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
 }
 
 static API VkResult CALL kw_vkFlushMappedMemoryRanges(VkDevice dh, uint32_t n, const VkMappedMemoryRange *r)
@@ -4329,6 +4416,12 @@ static API void CALL kw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhys
 			ZBODY(s, VkPhysicalDevice16BitStorageFeatures);
 			((VkPhysicalDevice16BitStorageFeatures *)s)->storageBuffer16BitAccess = VK_TRUE;
 			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT: {
+			VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *x = (void *)s;
+			x->memoryMapPlaced = x->memoryUnmapReserve = VK_TRUE;
+			x->memoryMapRangePlaced = VK_FALSE;
+			break;
+		}
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES:
 			ZBODY(s, VkPhysicalDeviceMultiviewFeatures);
 			break;
@@ -4443,6 +4536,9 @@ static API void CALL kw_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pdh, VkP
 			x->quadOperationsInAllStages = VK_FALSE;
 			break;
 		}
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT:
+			((VkPhysicalDeviceMapMemoryPlacedPropertiesEXT *)s)->minPlacedMemoryMapAlignment = kw_page();
+			break;
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES:
 			((VkPhysicalDevicePointClippingProperties *)s)->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
 			break;
@@ -4983,7 +5079,7 @@ static const struct {
 	E(vkGetPhysicalDeviceFormatProperties2), E(vkGetPhysicalDeviceImageFormatProperties2),
 	E(vkGetPhysicalDeviceQueueFamilyProperties2), E(vkGetPhysicalDeviceSparseImageFormatProperties2),
 	E(vkCreateDevice), E(vkDestroyDevice), E(vkGetDeviceQueue),
-	E(vkAllocateMemory), E(vkFreeMemory), E(vkMapMemory), E(vkUnmapMemory), E(vkFlushMappedMemoryRanges),
+	E(vkAllocateMemory), E(vkFreeMemory), E(vkMapMemory), E(vkUnmapMemory), E(vkMapMemory2), E(vkUnmapMemory2), E(vkFlushMappedMemoryRanges),
 	E(vkInvalidateMappedMemoryRanges), E(vkGetDeviceMemoryCommitment),
 	E(vkCreateBuffer), E(vkDestroyBuffer), E(vkGetBufferMemoryRequirements), E(vkBindBufferMemory),
 	E(vkCreateImage), E(vkDestroyImage), E(vkGetImageMemoryRequirements), E(vkBindImageMemory),
