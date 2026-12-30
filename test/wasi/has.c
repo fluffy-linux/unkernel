@@ -61,10 +61,15 @@ int main(int argc, char **argv)
 		"tcgetattr", "tcgetsid", "openpt", "PT_IXANY", "PT_FLUSH_IN", "PT_FFDLY", "open.setctty",
 		"ipc_limit", "mq_open", "mq_notify", "sem_open", "sem_wait", "msgget", "msgrcv", "semop", "semctl", "PP_SI_MESGQ", "PI_LIMIT_SEMS", "PI_NOTIFY_NONE", "PI_UNDO",
 		"thread_self", "thread_wait", "thread_exit", "thread_robust", "PH_WAITERS", "PH_OWNER_DIED",
+		"socket", "socketpair", "bind", "listen", "accept", "connect", "shutdown", "getsockname", "getpeername", "sendto", "recvfrom", "sendmsg", "recvmsg", "sockatmark",
+		"getsockopt", "setsockopt", "socket_limit", "interfaces", "PS_AF_UNSPEC", "PS_AF_UNIX", "PS_AF_INET", "PS_SOCK_SEQPACKET", "PS_MSG_OOB", "PS_SCM_RIGHTS", "PS_SO_RCVTIMEO",
+		"PS_TCP_NODELAY", "PS_IP_ADD_MEMBERSHIP", "PS_LIMIT_CONTROL",
 		// Every module that has functions for a program; "wasi" is the test's to ask, as it depends on how this host runs.
 		"posix_v0", "linux_v0", "wasi_snapshot_preview1", "wasi_unstable",
 	};
-	static const char *const no[] = { "sigaction.fault", "setrlimit.self", "lock.deadlock", "lock.woken", "open.interrupted", "fork", "PP_FORK_SHARED" };
+	static const char *const no[] = { "sigaction.fault", "setrlimit.self", "lock.deadlock", "lock.woken", "open.interrupted", "fork", "PP_FORK_SHARED",
+		// The guest's kernel has no IPv6.
+		"PS_AF_INET6", "PS_IPPROTO_IPV6", "PS_IPV6_V6ONLY", "PS_IPV6_JOIN_GROUP" };
 	static const char *const none[] = {
 		"", "no_such_function", "toString", "pp_exec", "exec ", "EXEC", "exec.none", "PP_IMPORT", "POSIX_IMPORT", "syscall", "posix_none_v9", "posix_v9", "posix", "posix_v0.exec",
 		"posix_proc_v0", "env", "memory", "thread-spawn", "fd_read", "wasi_snapshot_preview2", "wasi_snapshot_preview1.fd_read",

@@ -173,8 +173,8 @@
  *   takes first): each waits in wait_fds(), a poll() that also
  *   watches the connection, so that a host that ended the program ends the
  *   wait, and a caught signal. Hence a blocking sendto or MSG_WAITALL may
- *   be short, SO_RCVTIMEO and SO_SNDTIMEO are kept here for these calls
- *   (not for WASI's), and wait4 knows WNOHANG, WUNTRACED and WCONTINUED
+ *   be short, SO_RCVTIMEO and SO_SNDTIMEO are kept here (WASI's calls and
+ *   the POSIX module's go by sock_send() and sock_recv(), which are not short), and wait4 knows WNOHANG, WUNTRACED and WCONTINUED
  *   only. Opening a FIFO does block in the kernel, as WASI's path_open does,
  *   and so do the terminal ioctls that wait until its output is sent
  *   (TCSBRK, TCSETSW, TCSETSF): a signal that kills ends them, one that is
@@ -420,6 +420,7 @@
 #include <linux/capability.h>
 #include <linux/futex.h>
 #include <linux/vm_sockets.h>
+#include <net/if.h>
 
 #define KWWASI_PORT 1021
 #define KWWASI_VERSION 12
@@ -537,6 +538,14 @@ enum {
 	R_IPC_CTL = 93,    /* u32 0 a queue, 1 a set, u32 id, u32 PI_RMID, PI_SET or PI_STAT, for PI_SET u32 uid, gid, mode, qbytes -> for PI_STAT struct pi_msqid or pi_semid */
 	R_SEMOP = 94,      /* u32 id, u32 count, u64 timeout (ns, ~0: none), count x (u32 num, i32 op, u32 flags: struct pi_sembuf; fewer if they are too many) */
 	R_SEMVAL = 95,     /* u32 id, u32 num, u32 1 -> struct pi_sem; or 0, u32 count, count x u32 value (fewer if they are too many): set them */
+	/* The sockets' (do_sock_*()); addresses and flags are struct sockaddr's and MSG_*. */
+	R_SOCK_ADDR = 96, /* u32 0 bind, 1 connect, u32 fd, an address */
+	R_SOCK_ACCEPT = 97, /* u32 fd, u32 1: the new one is O_NONBLOCK -> u32 fd, u32 the address's length, the address */
+	R_SOCK_SEND = 98, /* u32 fd, u32 flags, u32 1: goes on after bytes that were sent, u32 how many bytes there are with those of later requests, u32 the address's length (0: none), u32 n, the address, n x i32 fd to pass, bytes -> u32 n */
+	R_SOCK_RECV = 99, /* u32 fd, u32 flags, u32 1: goes on after bytes that came, u32 room, i32 room for descriptors (-1: recvfrom()) -> u32 n, u32 flags, u32 the address's length, u32 descriptors, the address, the descriptors, bytes */
+	R_SOCK_MARK = 100, /* u32 fd -> u32 sockatmark() */
+	R_SOCK_BACKLOG = 101, /* -> u64 the longest that listen() takes */
+	R_INTERFACES = 102, /* -> per interface u32 its number, its name in 16 bytes */
 	R_FORK = 126,     /* -> u32 the child's pid; its FORKED came on a connection of its own */
 	R_PPOLL = 128,    /* u32 n, u64 ns (~0: for ever), u32 1: with u64 mask (else 0), n x struct pollfd -> u32 how many are ready, n x u16 revents */
 	R_LISTENERS = 129, /* -> bytes: "ADDRESS:PORT\n" for each address at which the machine listens for TCP */
@@ -1814,6 +1823,42 @@ static int listening(int fd)
 	return !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &on, &n) && on;
 }
 
+/* A system call's result as the kernel gives it (-errno). */
+static long raw(long r)
+{
+	return r < 0 ? -errno : r;
+}
+
+/*
+ * accept4() that waits in wait_fds(). No flag has the kernel not wait for a
+ * connection that another took since poll() told of it: this process's
+ * threads take turns, and another process may still leave it waiting there.
+ */
+static long do_accept(int fd, struct sockaddr *addr, socklen_t *n, int flags)
+{
+	static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;
+	int64_t end;
+	long r;
+
+	if (!blocking(fd) || !listening(fd))
+		return raw(accept4(fd, addr, n, flags));
+	end = sock_end(fd, SO_RCVTIMEO);
+	for (;;) {
+		int ready;
+
+		r = sock_wait(fd, POLLIN, end, EAGAIN, 0);
+		if (r)
+			return r;
+		pthread_mutex_lock(&turn);
+		ready = poll(&(struct pollfd){ .fd = fd, .events = POLLIN }, 1, 0) != 0;
+		if (ready)
+			r = raw(accept4(fd, addr, n, flags));
+		pthread_mutex_unlock(&turn);
+		if (ready && r != -EINTR)
+			return r;
+	}
+}
+
 static int is_tcp(int fd)
 {
 	int proto = 0;
@@ -1822,10 +1867,11 @@ static int is_tcp(int fd)
 	return !getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &n) && proto == IPPROTO_TCP;
 }
 
-/* A system call's result as the kernel gives it (-errno). */
-static long raw(long r)
+static int has_peer(int fd)
 {
-	return r < 0 ? -errno : r;
+	struct sockaddr_storage a;
+
+	return !getpeername(fd, (struct sockaddr *)&a, &(socklen_t){ sizeof(a) });
 }
 
 /* A blocking connect() that waits in wait_fds(): the connection goes on after an EINTR, as Linux's does. */
@@ -1836,15 +1882,19 @@ static long do_connect(int fd, const void *addr, socklen_t n)
 	int64_t end = 0;
 	long r;
 
-	if (fl < 0 || (fl & O_NONBLOCK))
-		return raw(connect(fd, addr, n));
+	if (fl < 0 || (fl & O_NONBLOCK)) {
+		r = raw(connect(fd, addr, n));
+		return r == -EAGAIN && has_peer(fd) ? -EISCONN : r;
+	}
 	for (int first = 1;; first = 0) {
 		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 		r = raw(connect(fd, addr, n));
 		fcntl(fd, F_SETFL, fl);
 		if (r != -EAGAIN)
 			break;
-		/* A Unix socket whose backlog is full. */
+		/* A Unix socket whose backlog is full, which Linux looks at before it looks if this one is connected. */
+		if (has_peer(fd))
+			return -EISCONN;
 		if (first)
 			end = sock_end(fd, SO_SNDTIMEO);
 		r = sock_wait(fd, 0, end, EAGAIN, 1);
@@ -1862,6 +1912,9 @@ static long do_connect(int fd, const void *addr, socklen_t n)
 	/* A blocking connect() that fails leaves the socket ready for another; this one, begun as a nonblocking one, would fail the next too. */
 	if (err)
 		connect(fd, &(struct sockaddr){ .sa_family = AF_UNSPEC }, sizeof(struct sockaddr));
+	/* ... and one that succeeds is told only once: the next is EISCONN. */
+	else if (is_tcp(fd))
+		return raw(connect(fd, addr, n));
 	return -err;
 }
 
@@ -2263,11 +2316,7 @@ static int do_syscall(struct req *r, struct buf *out)
 		ret = do_connect(fd, p[1], v[2]);
 		break;
 	case SYS_accept4:
-		ret = 0;
-		if (blocking(fd) && listening(fd))
-			ret = sock_wait(fd, POLLIN, sock_end(fd, SO_RCVTIMEO), EAGAIN, 0);
-		if (!ret)
-			ret = raw(syscall(SYS_accept4, fd, v[1], v[2], v[3]));
+		ret = do_accept(fd, (void *)p[1], (void *)p[2], v[3]);
 		break;
 	case SYS_sendto:
 		v[3] |= MSG_NOSIGNAL; /* EPIPE, not SIGPIPE, as for WASI's writes to a socket */
@@ -4856,6 +4905,384 @@ static int do_semset(int id, uint32_t num, uint32_t count, const uint8_t *p, siz
 
 /* -------------------------------- sockets --------------------------------- */
 
+#ifndef POLLRDHUP
+#define POLLRDHUP 0x2000
+#endif
+#ifndef SIOCATMARK
+#define SIOCATMARK 0x8905
+#endif
+/* The most descriptors of one message (the kernel's SCM_MAX_FD; wasi-program.ts SOCK_RIGHTS). */
+#define RIGHTS_MAX 253
+
+/* An option of SOL_SOCKET that is an int, or -errno. */
+static int sock_opt(int fd, int opt)
+{
+	int v = 0;
+	socklen_t n = sizeof(v);
+
+	return getsockopt(fd, SOL_SOCKET, opt, &v, &n) < 0 ? -errno : v;
+}
+
+/* Of sock_send() and sock_recv(), once bytes have moved: has the connection an error or an end, or what else `events` asks for? The next call is to tell it, so it is not tried here. */
+static int sock_over(int fd, short events)
+{
+	return poll(&(struct pollfd){ .fd = fd, .events = events }, 1, 0) > 0;
+}
+
+/*
+ * sendmsg() of `n` bytes, and with them `n_fds` descriptors, that waits as
+ * wait_fds() does: how many went, or -errno. A stream takes all of them, if
+ * no error, signal or timeout ends it before. `whole`: how many
+ * bytes the caller has, where that is more than one request carries. `moved`: some of
+ * them have gone before, so what ends this is no error, and no SIGPIPE.
+ */
+static long sock_send(int fd, const uint8_t *data, size_t n, size_t whole, int flags, int moved, const void *addr, socklen_t addr_n, const int *fds, uint32_t n_fds)
+{
+	_Alignas(struct cmsghdr) uint8_t control[CMSG_SPACE(RIGHTS_MAX * sizeof(int))] = { 0 };
+	int type = 0, naps = 0;
+	int64_t end = 0;
+	size_t at = 0;
+
+	if (((flags & MSG_OOB) || n_fds) && (type = sock_opt(fd, SO_DOMAIN)) < 0)
+		return type;
+	/* Linux has urgent data for a Unix stream too, which is not POSIX's; and descriptors over another socket would be lost. */
+	if ((flags & MSG_OOB) && !is_tcp(fd))
+		return -EOPNOTSUPP;
+	if (n_fds && type != AF_UNIX)
+		return -EINVAL;
+	for (uint32_t i = 0; i < n_fds; i++) {
+		int fl = own_fd(fds[i]) ? -1 : fcntl(fds[i], F_GETFL);
+
+		if (fl < 0 || (fl & O_PATH))
+			return -EBADF;
+	}
+	if (n_fds) {
+		struct cmsghdr *c = (struct cmsghdr *)control;
+
+		c->cmsg_len = CMSG_LEN(n_fds * sizeof(int));
+		c->cmsg_level = SOL_SOCKET;
+		c->cmsg_type = SCM_RIGHTS;
+		memcpy(CMSG_DATA(c), fds, n_fds * sizeof(int));
+	}
+	if (whole > n) {
+		if ((type = sock_opt(fd, SO_TYPE)) < 0)
+			return type;
+		if (type != SOCK_STREAM)
+			return -EMSGSIZE;
+		flags &= ~MSG_OOB; /* the last byte's */
+	}
+	for (;;) {
+		int first = !at && !moved, fl = flags | MSG_DONTWAIT | (first ? 0 : MSG_NOSIGNAL);
+		size_t part = n - at;
+		struct iovec iov;
+		struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1 };
+		long r;
+
+		if (!first && sock_over(fd, 0))
+			return at;
+		/* The mark goes where a call ends, also one that took less: so the urgent byte by itself. */
+		if ((flags & MSG_OOB) && part > 1) {
+			part--;
+			fl &= ~MSG_OOB;
+		}
+		iov = (struct iovec){ (void *)(data + at), part };
+		if (first && addr_n) {
+			m.msg_name = (void *)addr;
+			m.msg_namelen = addr_n;
+		}
+		if (first && n_fds) {
+			m.msg_control = control;
+			m.msg_controllen = CMSG_SPACE(n_fds * sizeof(int));
+		}
+		r = raw(sendmsg(fd, &m, fl));
+		if (r == -EINTR)
+			continue;
+		if (r >= 0) {
+			at += r;
+			if (at >= n)
+				return at;
+			if ((size_t)r == part)
+				continue;
+		} else if (r != -EAGAIN) {
+			return first ? r : (long)at;
+		}
+		if ((flags & MSG_DONTWAIT) || !blocking(fd))
+			return at || moved ? (long)at : -EAGAIN;
+		if (!end)
+			end = sock_end(fd, SO_SNDTIMEO);
+		/* poll() does not tell of a Unix datagram's receiver whose queue is full (sock_wait()). */
+		r = sock_wait(fd, POLLOUT, end, EAGAIN, naps && r < 0 && sock_opt(fd, SO_TYPE) != SOCK_STREAM);
+		naps = 1;
+		if (r)
+			return at || moved ? (long)at : r;
+	}
+}
+
+/* What came beside the bytes. */
+struct came {
+	uint32_t flags, name_n, n_fds;
+	uint8_t name[sizeof(struct sockaddr_storage)];
+	int fds[RIGHTS_MAX];
+};
+
+/* The descriptors in `m`'s control data: the first `room` are the program's. Other kinds, which the Linux module can turn on, are not this one's. */
+static int take_rights(struct msghdr *m, int room, struct came *c)
+{
+	int any = 0;
+
+	for (struct cmsghdr *h = CMSG_FIRSTHDR(m); h; h = CMSG_NXTHDR(m, h)) {
+		size_t n = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+
+		if (h->cmsg_level != SOL_SOCKET || (h->cmsg_type != SCM_RIGHTS && h->cmsg_type != SCM_PIDFD))
+			continue;
+		for (size_t i = 0; i < n; i++) {
+			int fd;
+
+			memcpy(&fd, CMSG_DATA(h) + i * sizeof(int), sizeof(int));
+			if (h->cmsg_type == SCM_RIGHTS)
+				any = 1;
+			if (h->cmsg_type == SCM_RIGHTS && c->n_fds < (uint32_t)room && c->n_fds < RIGHTS_MAX) {
+				forget_kind(fd);
+				c->fds[c->n_fds++] = fd;
+			} else {
+				close(fd);
+				if (h->cmsg_type == SCM_RIGHTS)
+					c->flags |= MSG_CTRUNC;
+			}
+		}
+	}
+	return any;
+}
+
+/*
+ * recvmsg() of at most `room` bytes and `rights` descriptors (-1: it is
+ * recvfrom(), which closes them) that waits as wait_fds() does: how many
+ * bytes came, or -errno. `moved` as sock_send()'s. The kernel is
+ * never asked to wait, so MSG_WAITALL and SO_RCVLOWAT are done here.
+ */
+static long sock_recv(int fd, uint8_t *to, size_t room, int flags, int moved, int rights, struct came *c)
+{
+	int all = flags & MSG_WAITALL, peek = flags & MSG_PEEK, oob = flags & MSG_OOB;
+	int64_t end = 0;
+	size_t at = 0;
+
+	c->flags = c->name_n = c->n_fds = 0;
+	if (moved && sock_opt(fd, SO_TYPE) != SOCK_STREAM)
+		return 0;
+	/* As sock_send(). A receive over UDP takes no notice of it. */
+	if (oob && !is_tcp(fd)) {
+		int domain = sock_opt(fd, SO_DOMAIN);
+
+		if (domain < 0 || domain == AF_UNIX)
+			return domain < 0 ? domain : -EOPNOTSUPP;
+		oob = 0;
+	}
+	for (;;) {
+		_Alignas(struct cmsghdr) uint8_t control[CMSG_SPACE(RIGHTS_MAX * sizeof(int)) + 512];
+		size_t from = peek ? 0 : at, least;
+		struct iovec iov = { to + from, room - from };
+		struct msghdr m = { .msg_name = c->name, .msg_namelen = sizeof(c->name), .msg_iov = &iov, .msg_iovlen = 1,
+			.msg_control = rights < 0 ? NULL : control, .msg_controllen = rights < 0 ? 0 : sizeof(control) };
+		int went = at || moved, last = 0, mark = 0, left = 0, low;
+		long r;
+
+		/* What has moved is the answer, before an error (which the next call tells), and up to the mark of urgent data. */
+		if (went && peek)
+			last = sock_over(fd, POLLRDHUP | POLLPRI); /* a peek sees all that there is: one more, and no other */
+		else if (went && ((is_tcp(fd) && !ioctl(fd, SIOCATMARK, &mark) && mark) || (sock_over(fd, POLLRDHUP) && (ioctl(fd, FIONREAD, &left) < 0 || !left))))
+			return at;
+		r = raw(recvmsg(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT | MSG_CMSG_CLOEXEC));
+		if (r == -EINTR)
+			continue;
+		if (r >= 0) {
+			int any = take_rights(&m, rights, c);
+
+			c->flags |= m.msg_flags & (MSG_TRUNC | MSG_OOB | (rights < 0 ? 0 : MSG_CTRUNC));
+			c->name_n = m.msg_namelen;
+			/* A stream names nobody; Linux tells a Unix one's name. */
+			if (c->name_n >= 2 && *(sa_family_t *)c->name == AF_UNIX && sock_opt(fd, SO_TYPE) == SOCK_STREAM)
+				c->name_n = 0;
+			at = from + r;
+			if (at >= room || !r || oob || any || last || (rights >= 0 && (c->flags & MSG_CTRUNC)))
+				return at;
+			least = room;
+			if (!all) {
+				low = sock_opt(fd, SO_RCVLOWAT);
+				if (low < (int64_t)room)
+					least = low > 0 ? low : 0;
+			}
+			if (at >= least || sock_opt(fd, SO_TYPE) != SOCK_STREAM)
+				return at;
+		} else if (r != -EAGAIN) {
+			return went ? (long)at : r;
+		}
+		if ((flags & MSG_DONTWAIT) || !blocking(fd))
+			return at || moved ? (long)at : -EAGAIN;
+		if (!end)
+			end = sock_end(fd, SO_RCVTIMEO);
+		/* poll() tells of SO_RCVLOWAT bytes, or of any: not of the fewer that are left to come, or beside those that a peek saw. */
+		low = sock_opt(fd, SO_RCVLOWAT);
+		/* Of an urgent byte by itself, at which this ends once something has moved, POLLIN does not tell. */
+		r = sock_wait(fd, oob ? POLLPRI : at || moved ? POLLIN | POLLPRI : POLLIN, end, EAGAIN, (peek && at) || (low > 1 && (at || moved || room < (size_t)low)));
+		if (r)
+			return at || moved ? (long)at : r;
+	}
+}
+
+/* Was it for its family that an address of `family` was EINVAL? A short one of another family is too short for Linux's look at the family. */
+static int other_family(int fd, int family)
+{
+	int domain = sock_opt(fd, SO_DOMAIN);
+
+	return domain > 0 && domain != AF_UNIX && domain != family;
+}
+
+/* bind() and connect(). `a` has room for a struct sockaddr_storage, and zeros after its `n` bytes. */
+static long sock_addr(int fd, int is_connect, struct sockaddr *a, socklen_t n)
+{
+	int family = a->sa_family;
+	long r;
+
+	/* Linux takes AF_UNSPEC for AF_INET's where the address is all zeros. */
+	if (!is_connect && family == AF_UNSPEC)
+		a->sa_family = 0xffff;
+	r = is_connect ? do_connect(fd, a, n) : raw(bind(fd, a, n));
+	/* One that was begun without a wait, and failed, fails the next connect() too, with this if its own error was told. */
+	if (is_connect && r == -ECONNABORTED && is_tcp(fd))
+		r = do_connect(fd, a, n);
+	if (r == -EINVAL && !(is_connect && family == AF_UNSPEC) && other_family(fd, family))
+		r = -EAFNOSUPPORT;
+	return r;
+}
+
+/* sockatmark(): of TCP's alone, as Linux's urgent data of a Unix stream is not POSIX's. */
+static long sock_mark(int fd)
+{
+	int at = 0;
+
+	if (own_fd(fd) || fcntl(fd, F_GETFD) < 0)
+		return -EBADF;
+	if (!is_tcp(fd))
+		return -ENOTTY;
+	return ioctl(fd, SIOCATMARK, &at) < 0 ? -errno : at != 0;
+}
+
+/* R_SOCK_ADDR to R_INTERFACES: an errno. */
+static int do_sock(uint32_t op, struct req *r, struct buf *out)
+{
+	_Alignas(struct sockaddr_storage) uint8_t name[sizeof(struct sockaddr_storage)] = { 0 };
+	int is_connect = op == R_SOCK_ADDR ? ru32(r) : 0, fd = op == R_SOCK_BACKLOG || op == R_INTERFACES ? -1 : (int)ru32(r);
+	long n;
+
+	if (own_fd(fd))
+		return EBADF;
+	switch (op) {
+	case R_SOCK_ADDR: {
+		size_t len = r->end - r->p;
+
+		if (r->bad || len < sizeof(sa_family_t) || len > sizeof(name))
+			return EINVAL;
+		memcpy(name, r->p, len);
+		return -sock_addr(fd, is_connect, (struct sockaddr *)name, len);
+	}
+	case R_SOCK_ACCEPT: {
+		int flags = SOCK_CLOEXEC | (ru32(r) ? SOCK_NONBLOCK : 0);
+		socklen_t len = sizeof(name);
+
+		if (r->bad)
+			return EINVAL;
+		n = do_accept(fd, (struct sockaddr *)name, &len, flags);
+		if (n < 0)
+			return -n;
+		forget_kind(n);
+		bu32(out, n);
+		bu32(out, len);
+		bput(out, name, len < sizeof(name) ? len : sizeof(name));
+		return 0;
+	}
+	case R_SOCK_SEND: {
+		uint32_t flags = ru32(r), moved = ru32(r), whole = ru32(r), len = ru32(r), n_fds = ru32(r);
+		int fds[RIGHTS_MAX];
+
+		if (r->bad || len > sizeof(name) || n_fds > RIGHTS_MAX || (size_t)(r->end - r->p) < len + n_fds * sizeof(int))
+			return EINVAL;
+		memcpy(name, r->p, len);
+		memcpy(fds, r->p + len, n_fds * sizeof(int));
+		r->p += len + n_fds * sizeof(int);
+		/* As sock_addr()'s bind(). */
+		if (len && ((struct sockaddr *)name)->sa_family == AF_UNSPEC)
+			((struct sockaddr *)name)->sa_family = 0xffff;
+		n = sock_send(fd, r->p, r->end - r->p, whole, flags, moved, name, len, fds, n_fds);
+		if (n == -EINVAL && len && other_family(fd, ((struct sockaddr *)name)->sa_family))
+			n = -EAFNOSUPPORT;
+		if (n < 0)
+			return -n;
+		bu32(out, n);
+		return 0;
+	}
+	case R_SOCK_RECV: {
+		uint32_t flags = ru32(r), moved = ru32(r), room = ru32(r);
+		int rights = ru32(r);
+		size_t at = out->len, len;
+		struct came c;
+		uint8_t *to;
+
+		if (r->bad || room > MAX_FRAME / 2)
+			return EINVAL;
+		/* The bytes where they go when nothing comes beside them, as nearly always. */
+		to = (uint8_t *)bspace(out, 16 + room) + 16;
+		n = sock_recv(fd, to, room, flags, moved, rights, &c);
+		if (n < 0)
+			return -n;
+		len = c.name_n < sizeof(c.name) ? c.name_n : sizeof(c.name);
+		out->len = at + 16 + n;
+		bspace(out, len + c.n_fds * sizeof(int));
+		to = out->p + at + 16;
+		if (len + c.n_fds)
+			memmove(to + len + c.n_fds * sizeof(int), to, n);
+		memcpy(to, c.name, len);
+		memcpy(to + len, c.fds, c.n_fds * sizeof(int));
+		memcpy(out->p + at, (uint32_t[4]){ n, c.flags, c.name_n, c.n_fds }, 16);
+		return 0;
+	}
+	case R_SOCK_MARK:
+		n = r->bad ? -EINVAL : sock_mark(fd);
+		if (n < 0)
+			return -n;
+		bu32(out, n);
+		return 0;
+	case R_SOCK_BACKLOG: {
+		FILE *f = fopen("/proc/sys/net/core/somaxconn", "re");
+		unsigned long max;
+
+		bu64(out, f && fscanf(f, "%lu", &max) == 1 ? max : ~0ull);
+		if (f)
+			fclose(f);
+		return 0;
+	}
+	default: { /* R_INTERFACES */
+		struct if_nameindex *all = if_nameindex();
+		size_t at = out->len;
+
+		if (!all)
+			return errno;
+		for (struct if_nameindex *i = all; i->if_index; i++) {
+			struct { uint32_t index; char name[16]; } one = { .index = i->if_index };
+			int twice = 0;
+
+			/* libc tells an address's label, as "eth0:1", as one more of the same number. */
+			for (size_t k = at; k < out->len; k += sizeof(one))
+				twice |= !memcmp(out->p + k, &one.index, 4);
+			strncpy(one.name, i->if_name, sizeof(one.name) - 1);
+			if (!twice)
+				bput(out, &one, sizeof(one));
+		}
+		if_freenameindex(all);
+		return 0;
+	}
+	}
+}
+
 /* ------------------------------ the requests ------------------------------ */
 
 /* Does a WASI request name a descriptor of kwwasi's own? It is the first word of all but some, the second too of those with two. R_POLL has a list (poll_fd()). */
@@ -4889,6 +5316,13 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 			return EINVAL;
 		if (len > MAX_FRAME / 2)
 			len = MAX_FRAME / 2;
+		if (op == R_READ && len && fd_kind(fd) == KIND_SOCK) {
+			struct came c;
+
+			n = sock_recv(fd, bspace(out, len), len, 0, 0, -1, &c);
+			out->len -= len - (n > 0 ? n : 0);
+			return n < 0 ? -n : 0;
+		}
 		if (op == R_READ && may_block(fd) && (e = wait_ready(fd, POLLIN)))
 			return e < 0 ? 0 : e;
 		void *p = bspace(out, len);
@@ -4909,12 +5343,17 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 
 		if (r->bad)
 			return EINVAL;
+		/* A socket whose peer went away: EPIPE, not SIGPIPE (see the top). */
+		if (k == KIND_SOCK) {
+			n = sock_send(fd, r->p, r->end - r->p, 0, MSG_NOSIGNAL, 0, NULL, 0, NULL, 0);
+			if (n >= 0)
+				bu32(out, n);
+			return n < 0 ? -n : 0;
+		}
 		if (k != KIND_NEVER && (e = wait_ready(fd, POLLOUT)))
 			return e;
-		/* A socket whose peer went away: EPIPE, not SIGPIPE (see the top). */
 		do
-			n = op == R_PWRITE ? pwrite(fd, r->p, r->end - r->p, off) :
-				k == KIND_SOCK ? send(fd, r->p, r->end - r->p, MSG_NOSIGNAL) : write(fd, r->p, r->end - r->p);
+			n = op == R_PWRITE ? pwrite(fd, r->p, r->end - r->p, off) : write(fd, r->p, r->end - r->p);
 		while (n < 0 && errno == EINTR && !tty_signal());
 		if (n < 0)
 			e = errno;
@@ -5123,17 +5562,14 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		break;
 	}
 	case R_ACCEPT: {
-		int fd = ru32(r), fl = flags_from_wire(ru32(r)), nfd;
+		int fd = ru32(r), fl = flags_from_wire(ru32(r));
+		long nfd;
 
 		if (r->bad)
 			return EINVAL;
-		if (may_block(fd) && (e = wait_ready(fd, POLLIN)))
-			return e;
-		do
-			nfd = accept4(fd, NULL, NULL, SOCK_CLOEXEC | (fl & O_NONBLOCK ? SOCK_NONBLOCK : 0));
-		while (nfd < 0 && errno == EINTR);
+		nfd = do_accept(fd, NULL, NULL, SOCK_CLOEXEC | (fl & O_NONBLOCK ? SOCK_NONBLOCK : 0));
 		if (nfd < 0) {
-			e = errno;
+			e = -nfd;
 		} else {
 			forget_kind(nfd);
 			bu32(out, nfd);
@@ -5142,57 +5578,32 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	}
 	case R_RECV: {
 		int fd = ru32(r);
-		uint32_t len = ru32(r), fl = ru32(r), ro = 0;
-		size_t at = out->len, got = 0;
+		uint32_t len = ru32(r), fl = ru32(r);
+		size_t at = out->len;
+		struct came c;
+		long n;
 
 		if (r->bad)
 			return EINVAL;
 		if (len > MAX_FRAME / 2)
 			len = MAX_FRAME / 2;
-		bspace(out, 4 + len);
-		/* WAITALL without PEEK goes on until len, the peer's end or an error, waiting as a read does each time. */
-		for (;;) {
-			struct iovec iov = { out->p + at + 4 + got, len - got };
-			struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1 };
-			ssize_t n;
-
-			if (may_block(fd) && (e = wait_ready(fd, POLLIN))) {
-				if (got && e == EINTR)
-					e = 0; /* what came before the signal */
-				break;
-			}
-			n = recvmsg(fd, &m, fl & 1 ? MSG_PEEK | (fl & 2 ? MSG_WAITALL : 0) : 0);
-			if (n < 0 && errno == EINTR)
-				continue;
-			if (n < 0) {
-				if (!got)
-					e = errno;
-				break;
-			}
-			got += n;
-			if (m.msg_flags & MSG_TRUNC)
-				ro |= 1;
-			if (!n || !(fl & 2) || (fl & 1) || got >= len)
-				break;
-		}
-		out->len = at + 4 + got;
-		memcpy(out->p + at, &ro, 4);
+		n = sock_recv(fd, (uint8_t *)bspace(out, 4 + len) + 4, len, (fl & 1 ? MSG_PEEK : 0) | (fl & 2 ? MSG_WAITALL : 0), 0, -1, &c);
+		if (n < 0)
+			return -n;
+		out->len = at + 4 + n;
+		memcpy(out->p + at, &(uint32_t){ (c.flags & MSG_TRUNC) != 0 }, 4);
 		break;
 	}
 	case R_SEND: {
 		int fd = ru32(r);
-		ssize_t n;
+		long n;
 
 		ru32(r); /* siflags: none defined */
 		if (r->bad)
 			return EINVAL;
-		if (may_block(fd) && (e = wait_ready(fd, POLLOUT)))
-			return e;
-		do
-			n = send(fd, r->p, r->end - r->p, MSG_NOSIGNAL);
-		while (n < 0 && errno == EINTR);
+		n = sock_send(fd, r->p, r->end - r->p, 0, MSG_NOSIGNAL, 0, NULL, 0, NULL, 0);
 		if (n < 0)
-			e = errno;
+			e = -n;
 		else
 			bu32(out, n);
 		break;
@@ -5651,6 +6062,15 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		break;
 	}
 	/* Sockets. */
+	case R_SOCK_ADDR:
+	case R_SOCK_ACCEPT:
+	case R_SOCK_SEND:
+	case R_SOCK_RECV:
+	case R_SOCK_MARK:
+	case R_SOCK_BACKLOG:
+	case R_INTERFACES:
+		e = do_sock(op, r, out);
+		break;
 	default:
 		e = ENOSYS;
 	}
@@ -5666,7 +6086,7 @@ static int serve_call(uint32_t op, struct req *r, struct buf *out)
 	uint64_t held = by_kernel, pending = 0;
 	int e;
 
-	if (op != R_WRITE && op != R_PWRITE && op != R_FTRUNCATE && op != R_ALLOCATE && (op != R_SYSCALL || ru32(&(struct req){ r->p, r->end, 0 }) == SYS_kill))
+	if (op != R_WRITE && op != R_PWRITE && op != R_SOCK_SEND && op != R_FTRUNCATE && op != R_ALLOCATE && (op != R_SYSCALL || ru32(&(struct req){ r->p, r->end, 0 }) == SYS_kill))
 		return serve(op, r, out);
 	by_kernel = CALL_SIGS;
 	e = serve(op, r, out);

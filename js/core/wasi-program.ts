@@ -163,6 +163,13 @@ const R_MSGRCV = 92;
 const R_IPC_CTL = 93;
 const R_SEMOP = 94;
 const R_SEMVAL = 95;
+const R_SOCK_ADDR = 96;
+const R_SOCK_ACCEPT = 97;
+const R_SOCK_SEND = 98;
+const R_SOCK_RECV = 99;
+const R_SOCK_MARK = 100;
+const R_SOCK_BACKLOG = 101;
+const R_INTERFACES = 102;
 const R_FORK = 126;
 const R_PPOLL = 128;
 const R_LISTENERS = 129;
@@ -266,8 +273,17 @@ export const POSIX_SECTIONS: Record<"processes" | "files" | "descriptors" | "ter
 			"PI_EXCEPT PI_UNDO",
 	},
 	sockets: {
-		functions: [],
-		names: "",
+		functions: [
+			"socket_limit", "socket", "socketpair", "bind", "listen", "accept", "connect", "shutdown", "getsockname", "getpeername", "sendto", "recvfrom",
+			"sendmsg", "recvmsg", "sockatmark", "getsockopt", "setsockopt", "interfaces",
+		],
+		// Not PS_AF_INET6, PS_IPPROTO_IPV6 and PS_IPV6_*: the guest's kernel has no IPv6 (CONFIG_IPV6).
+		names: "PS_LIMIT_BACKLOG PS_LIMIT_IOV PS_LIMIT_RIGHTS PS_LIMIT_CONTROL PS_AF_UNSPEC PS_AF_UNIX PS_AF_INET PS_SOCK_STREAM PS_SOCK_DGRAM PS_SOCK_SEQPACKET " +
+			"PS_IPPROTO_IP PS_IPPROTO_TCP PS_IPPROTO_UDP PS_SHUT_RD PS_SHUT_WR PS_MSG_OOB PS_MSG_PEEK PS_MSG_DONTROUTE PS_MSG_CTRUNC PS_MSG_TRUNC PS_MSG_DONTWAIT " +
+			"PS_MSG_EOR PS_MSG_WAITALL PS_MSG_NOSIGNAL PS_SCM_RIGHTS PS_SOL_SOCKET PS_SO_DEBUG PS_SO_REUSEADDR PS_SO_TYPE PS_SO_ERROR PS_SO_DONTROUTE PS_SO_BROADCAST " +
+			"PS_SO_SNDBUF PS_SO_RCVBUF PS_SO_KEEPALIVE PS_SO_OOBINLINE PS_SO_LINGER PS_SO_REUSEPORT PS_SO_RCVLOWAT PS_SO_SNDLOWAT PS_SO_RCVTIMEO PS_SO_SNDTIMEO " +
+			"PS_SO_ACCEPTCONN PS_SO_PROTOCOL PS_SO_DOMAIN PS_TCP_NODELAY PS_IP_TTL PS_IP_MULTICAST_IF PS_IP_MULTICAST_TTL PS_IP_MULTICAST_LOOP PS_IP_ADD_MEMBERSHIP " +
+			"PS_IP_DROP_MEMBERSHIP",
 	},
 };
 /**
@@ -358,6 +374,23 @@ const TERMIOS_BITS = [0x1dff, 0xfffd, 0x0ff0, 0x81fb], TERMIOS_CC = [0, 1, 2, 3,
 const CBAUD = 0x100f, BOTHER = 0x1000, SPEED_OTHER = 0xffffffff;
 const SPEEDS = new Map([0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, SPEED_OTHER, 57600, 115200, 230400, 460800, 500000,
 	576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000].map((baud, i) => [baud, i < 16 ? i : BOTHER | (i - 16)]));
+/** The sockets' section: its system calls, and what SOCK_CLOEXEC and SOCK_NONBLOCK are. The section's numbers of families, types, protocols, flags and options are Linux's, and so are its addresses. */
+const SYS_socket = 198, SYS_socketpair = 199, SYS_listen = 201, SYS_getsockname = 204, SYS_getpeername = 205, SYS_setsockopt = 208, SYS_getsockopt = 209;
+const AF_UNIX = 1, AF_INET = 2, AF_INET6 = 10, SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_SEQPACKET = 5, SOL_SOCKET = 1;
+/** The lengths of struct ps_sockaddr_in, of ps_sockaddr_in6 up to its `scope`, and of ps_sockaddr_un; the longest address that Linux tells; struct ps_msg's, ps_cmsg's and ps_interface's. */
+const ADDR_IN = 16, ADDR_IN6 = 24, ADDR_UN = 110, ADDR_MAX = 128, MSG_SIZE = 28, CMSG_SIZE = 12, INTERFACE_SIZE = 20;
+/** ps_limit()'s PS_LIMIT_RIGHTS (kwwasi.c RIGHTS_MAX) and PS_LIMIT_CONTROL. */
+const SOCK_RIGHTS = 253, SOCK_CONTROL = 4096;
+/** PS_MSG_*: those that a call tells of, those to send with (OOB, DONTROUTE, DONTWAIT, EOR, NOSIGNAL) and to receive with (OOB, PEEK, DONTWAIT, WAITALL). */
+const MSG_PEEK = 2, MSG_CTRUNC = 8, MSG_WAITALL = 0x100, MSG_SEND = 1 | 4 | 0x40 | 0x80 | 0x4000, MSG_RECV = 1 | 2 | 0x40 | 0x100;
+const SO_TYPE = 3, SO_ERROR = 4, SO_SNDBUF = 7, SO_RCVBUF = 8, SO_RCVTIMEO = 20, SO_SNDTIMEO = 21, IP_TTL = 2, IP_MULTICAST_LOOP = 34, IP_ADD_MEMBERSHIP = 35, IP_DROP_MEMBERSHIP = 36;
+/** The options, by level: the size of each one's value; those that only tell; those of IPPROTO_IP that are for datagrams. */
+const SOCK_OPTIONS = new Map([
+	[SOL_SOCKET, new Map([1, 2, SO_TYPE, SO_ERROR, 5, 6, SO_SNDBUF, SO_RCVBUF, 9, 10, 13, 15, 18, 19, SO_RCVTIMEO, SO_SNDTIMEO, 30, 38, 39].map((o) => [o, o === 13 || o === SO_RCVTIMEO || o === SO_SNDTIMEO ? 8 : 4]))],
+	[6, new Map([[1, 4]])],
+	[0, new Map([[IP_TTL, 4], [32, 4], [33, 4], [IP_MULTICAST_LOOP, 4], [IP_ADD_MEMBERSHIP, 8], [IP_DROP_MEMBERSHIP, 8]])],
+]);
+const SOCK_TELLS: readonly number[] = [SO_TYPE, SO_ERROR, 19, 30, 38, 39], SOCK_MULTICAST: readonly number[] = [32, 33, 34, 35, 36];
 /** R_SYSCALL's kinds of argument (kwwasi.c KIND_*). */
 const IMM = 0, IN = 1, OUT = 2, INOUT = 3;
 /** The most iovecs one message has (Linux's UIO_MAXIOV), and the size of its longest name (struct sockaddr_storage). */
@@ -392,7 +425,7 @@ const IPC_CREAT = 0o1000, IPC_EXCL = 0o2000, IPC_NOWAIT = 0o4000, MSG_NOERROR = 
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 /** Those that the POSIX module's look at. */
-const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENOMEM = 12, ENODEV = 19, ENOTTY = 25, ENOSPC = 28, ERANGE = 34, ETIMEDOUT = 110;
+const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENOMEM = 12, ENODEV = 19, ENOTTY = 25, ENOSPC = 28, EPIPE = 32, EDOM = 33, ERANGE = 34, ENOPROTOOPT = 92, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95, EAFNOSUPPORT = 97, ENOBUFS = 105, ETIMEDOUT = 110;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -2489,7 +2522,292 @@ class Program {
 
 	/** The sockets' section: ps_*. */
 	#socketCalls(): Record<string, (...a: any[]) => Maybe<number>> {
-		return {};
+		/** Is there a place for an address, `room` bytes at `addr` and its length at `len`? With no room neither need be there. */
+		const place = (addr: number, room: number, len: number) => this.#inside(addr, room) && (len || room ? this.#inside(len, 4) : true);
+		/** An address of `whole` bytes, cut to its place. */
+		const putAddr = (b: Uint8Array, whole: number, addr: number, room: number, len: number) => {
+			this.#u8.set(b.subarray(0, room), addr);
+			if (len) this.#put32(len, whole);
+		};
+		const nonblock = (flags: number) => flags ? O_NONBLOCK : 0;
+		/** (i32 fd, addr, u32 room, u32 *len) */
+		const nameCall = (nr: number) => (fd: number, addr: number, room: number, len: number): Maybe<number> => {
+			addr >>>= 0, room >>>= 0, len >>>= 0;
+			if (!place(addr, room, len)) return E.FAULT;
+			return then(this.#sys(nr, [fd, [OUT, ADDR_MAX], [INOUT, 4]], [new Uint8Array([ADDR_MAX, 0, 0, 0])]), (r) => {
+				if (r.err) return r.err;
+				const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength), n = v.getUint32(8, true);
+				putAddr(r.data.subarray(12, 12 + n), v.getUint32(12 + n + 4, true), addr, room, len);
+				return E.SUCCESS;
+			});
+		};
+		/** (i32 fd, const addr, u32 len): bind() or connect(). */
+		const addrCall = (connect: number) => (fd: number, addr: number, len: number): Maybe<number> => {
+			addr >>>= 0, len >>>= 0;
+			if (!this.#inside(addr, len)) return E.FAULT;
+			const a = this.#sockaddr(addr, len);
+			return typeof a === "number" ? a : this.#simple(R_SOCK_ADDR, new Enc(16 + ADDR_MAX).u32(connect).u32(fd).bytes(a));
+		};
+		/** The type of a family's socket and its protocol, or why there is none. Linux has more of each. */
+		const kind = (family: number, type: number, protocol: number, flags: number): number => {
+			type >>>= 0;
+			if (flags & ~OPEN_NONBLOCK || (type !== SOCK_STREAM && type !== SOCK_DGRAM && type !== SOCK_SEQPACKET)) return E.INVAL;
+			if (family !== AF_UNIX && family !== AF_INET && family !== AF_INET6) return wasiErrno(EAFNOSUPPORT);
+			if (family !== AF_UNIX && type === SOCK_SEQPACKET) return E.NOTSUP;
+			return protocol && (family === AF_UNIX || protocol !== (type === SOCK_STREAM ? 6 : 17)) ? wasiErrno(EPROTONOSUPPORT) : E.SUCCESS;
+		};
+		/** `call`, if the socket has that option: ENOPROTOOPT, unless it is no socket. */
+		const option = (fd: number, level: number, name: number, set: boolean, call: (size: number) => Maybe<number>): Maybe<number> => {
+			const size = SOCK_OPTIONS.get(level)?.get(name), multicast = level === 0 && SOCK_MULTICAST.includes(name);
+			const none = !size || (set ? level === SOL_SOCKET && SOCK_TELLS.includes(name) : level === 0 && (name === IP_ADD_MEMBERSHIP || name === IP_DROP_MEMBERSHIP));
+			if (!none && !multicast) return call(size);
+			return then(this.#sys(SYS_getsockopt, [fd, SOL_SOCKET, SO_TYPE, [OUT, 4], [INOUT, 4]], [new Uint8Array([4, 0, 0, 0])]), (r) => {
+				if (r.err) return r.err;
+				return none || r.data[12] !== SOCK_DGRAM ? wasiErrno(ENOPROTOOPT) : call(size);
+			});
+		};
+		/** Linux has another errno too for an option that a socket does not have. */
+		const optionErr = (r: Reply) => r.linux === EOPNOTSUPP ? wasiErrno(ENOPROTOOPT) : r.err;
+		return {
+			// (u32 which, u64 *value)
+			socket_limit: (which: number, out: number) => {
+				if (!this.#inside(out >>>= 0, 8)) return E.FAULT;
+				which >>>= 0;
+				const known = [0, IOV_MAX, SOCK_RIGHTS, SOCK_CONTROL][which];
+				if (known === undefined) return E.INVAL;
+				if (!which) return this.#scalar(R_SOCK_BACKLOG, new Enc(), out, true);
+				this.#dv.setBigUint64(out, BigInt(known), true);
+				return E.SUCCESS;
+			},
+			// (i32 family, u32 type, i32 protocol, u32 flags: 256 non-blocking, i32 *fd)
+			socket: (family: number, type: number, protocol: number, flags: number, out: number) => this.#result(out >>>= 0, 4,
+				() => kind(family, type, protocol, flags) || this.#sys(SYS_socket, [family, type | O_CLOEXEC | nonblock(flags), protocol]), (r) => this.#put32(out, this.#u32(r))),
+			// (i32 family, u32 type, i32 protocol, u32 flags, i32 fds[2])
+			socketpair: (family: number, type: number, protocol: number, flags: number, out: number) => this.#result(out >>>= 0, 8,
+				() => kind(family, type, protocol, flags) || (family !== AF_UNIX ? E.NOTSUP : this.#sys(SYS_socketpair, [family, type | O_CLOEXEC | nonblock(flags), 0, [OUT, 8]])), (r) => {
+					this.#u8.set(r.data.subarray(12, 20), out);
+					return E.SUCCESS;
+				}),
+			bind: addrCall(0),
+			connect: addrCall(1),
+			// (i32 fd, i32 backlog). To Linux one below 0 is the most.
+			listen: (fd: number, backlog: number) => then(this.#sys(SYS_listen, [fd, Math.max(0, backlog)]), (r) => r.err),
+			// (i32 fd, u32 flags, addr, u32 room, u32 *len, i32 *made)
+			accept: (fd: number, flags: number, addr: number, room: number, len: number, out: number) => {
+				addr >>>= 0, room >>>= 0, len >>>= 0, out >>>= 0;
+				if (!place(addr, room, len) || !this.#inside(out, 4)) return E.FAULT;
+				if (flags & ~OPEN_NONBLOCK) return E.INVAL;
+				return then(this.#call(R_SOCK_ACCEPT, new Enc().u32(fd).u32(flags ? 1 : 0)), (r) => {
+					if (r.err) return r.err;
+					putAddr(r.data.subarray(8), new DataView(r.data.buffer, r.data.byteOffset).getUint32(4, true), addr, room, len);
+					return this.#put32(out, this.#u32(r));
+				});
+			},
+			// (i32 fd, u32 how: 1 no more received, 2 no more sent)
+			shutdown: (fd: number, how: number) => how < 1 || how > 3 ? E.INVAL : this.#simple(R_SHUTDOWN, new Enc().u32(fd).u32(how)),
+			getsockname: nameCall(SYS_getsockname),
+			getpeername: nameCall(SYS_getpeername),
+			// (i32 fd, const data, u32 len, u32 flags, const addr, u32 addr_len, u32 *sent)
+			sendto: (fd: number, data: number, len: number, flags: number, addr: number, addrLen: number, out: number) => {
+				data >>>= 0, len >>>= 0, addr >>>= 0, addrLen >>>= 0, out >>>= 0;
+				if (!this.#inside(data, len) || !this.#inside(addr, addrLen) || !this.#inside(out, 4)) return E.FAULT;
+				if (flags & ~MSG_SEND) return E.INVAL;
+				const a = addr || addrLen ? this.#sockaddr(addr, addrLen) : new Uint8Array();
+				return typeof a === "number" ? a : this.#sockSend(fd, flags, a, [], [[data, len]], out);
+			},
+			// (i32 fd, buf, u32 room, u32 flags, addr, u32 addr_room, u32 *addr_len, u32 *len)
+			recvfrom: (fd: number, buf: number, room: number, flags: number, addr: number, addrRoom: number, addrLen: number, out: number) => {
+				buf >>>= 0, room >>>= 0, addr >>>= 0, addrRoom >>>= 0, addrLen >>>= 0, out >>>= 0;
+				if (!this.#inside(buf, room) || !place(addr, addrRoom, addrLen) || !this.#inside(out, 4)) return E.FAULT;
+				if (flags & ~MSG_RECV) return E.INVAL;
+				return this.#sockRecv(fd, flags, [[buf, room]], -1, out, (_flags, name, whole) => putAddr(name, whole, addr, addrRoom, addrLen));
+			},
+			// (i32 fd, const struct ps_msg *, u32 size, u32 flags, u32 *sent)
+			sendmsg: (fd: number, ptr: number, size: number, flags: number, out: number) => {
+				const m = this.#psMsg(ptr >>>= 0, size, flags, out >>>= 0, true);
+				if (typeof m === "number") return m;
+				const a = m.namelen ? this.#sockaddr(m.name, m.namelen) : new Uint8Array();
+				if (typeof a === "number") return a;
+				if (!m.iovs) return wasiErrno(EMSGSIZE);
+				if (m.controllen > SOCK_CONTROL) return wasiErrno(ENOBUFS);
+				const fds = this.#rights(m.control, m.controllen);
+				return fds ? this.#sockSend(fd, flags, a, fds, m.iovs, out) : E.INVAL;
+			},
+			// (i32 fd, struct ps_msg *, u32 size, u32 flags, u32 *len)
+			recvmsg: (fd: number, ptr: number, size: number, flags: number, out: number) => {
+				const m = this.#psMsg(ptr >>>= 0, size, flags, out >>>= 0, false);
+				if (typeof m === "number") return m;
+				if (!m.iovs) return wasiErrno(EMSGSIZE);
+				const rights = Math.min(SOCK_RIGHTS, Math.max(0, Math.floor((m.controllen - CMSG_SIZE) / 4)));
+				return this.#sockRecv(fd, flags, m.iovs, rights, out, (got, name, whole, fds) => {
+					const dv = this.#dv;
+					if (m.name) {
+						this.#u8.set(name.subarray(0, m.namelen), m.name);
+						dv.setUint32(ptr + 4, whole, true);
+					}
+					if (fds.length) {
+						dv.setUint32(m.control, CMSG_SIZE + fds.length, true);
+						dv.setInt32(m.control + 4, SOL_SOCKET, true);
+						dv.setInt32(m.control + 8, 1, true); // PS_SCM_RIGHTS
+						this.#u8.set(fds, m.control + CMSG_SIZE);
+					}
+					dv.setUint32(ptr + 20, fds.length && CMSG_SIZE + fds.length, true);
+					dv.setUint32(ptr + 24, got, true);
+				});
+			},
+			// (i32 fd, u32 *at)
+			sockatmark: (fd: number, out: number) => this.#result(out >>>= 0, 4, () => this.#call(R_SOCK_MARK, new Enc().u32(fd)), (r) => this.#put32(out, this.#u32(r))),
+			// (i32 fd, i32 level, i32 name, value, u32 room, u32 *len)
+			getsockopt: (fd: number, level: number, name: number, value: number, room: number, len: number) => {
+				value >>>= 0, room >>>= 0, len >>>= 0;
+				if (!this.#inside(value, room) || !this.#inside(len, 4)) return E.FAULT;
+				return option(fd, level, name, false, (size) => {
+					// A timeout is Linux's struct timeval: i64 seconds, microseconds.
+					const own = level === SOL_SOCKET ? name : -1, time = own === SO_RCVTIMEO || own === SO_SNDTIMEO, n = time ? 16 : size;
+					return then(this.#sys(SYS_getsockopt, [fd, level, name, [OUT, n], [INOUT, 4]], [new Uint8Array([n, 0, 0, 0])]), (r) => {
+						if (r.err) return optionErr(r);
+						const b = r.data.slice(12, 12 + n), v = new DataView(b.buffer);
+						if (time) v.setBigInt64(0, v.getBigInt64(0, true) * 1000000000n + v.getBigInt64(8, true) * 1000n, true);
+						else if (own === SO_ERROR) v.setInt32(0, v.getInt32(0, true) && wasiErrno(v.getInt32(0, true)), true);
+						// Linux tells twice what was set, with its own bookkeeping.
+						else if (own === SO_SNDBUF || own === SO_RCVBUF) v.setInt32(0, v.getInt32(0, true) >> 1, true);
+						const cut = Math.min(size, room);
+						this.#u8.set(b.subarray(0, cut), value);
+						return this.#put32(len, cut);
+					});
+				});
+			},
+			// (i32 fd, i32 level, i32 name, const value, u32 len)
+			setsockopt: (fd: number, level: number, name: number, value: number, len: number) => {
+				value >>>= 0, len >>>= 0;
+				if (!this.#inside(value, len)) return E.FAULT;
+				return option(fd, level, name, true, (size) => {
+					if (len < size) return E.INVAL;
+					let b: Uint8Array = this.#u8.slice(value, value + size);
+					const v = new DataView(b.buffer), int = v.getInt32(0, true);
+					if (level === SOL_SOCKET && (name === SO_RCVTIMEO || name === SO_SNDTIMEO)) {
+						const ns = v.getBigInt64(0, true);
+						if (ns < 0n) return wasiErrno(EDOM);
+						// Rounded up: 0 is for ever.
+						const us = (ns + 999n) / 1000n;
+						b = new Uint8Array(new BigInt64Array([us / 1000000n, us % 1000000n]).buffer);
+					}
+					// What Linux takes besides, and a group that is none, also to leave.
+					if (level === 0 && ((name === IP_TTL && int < 1) || (name === IP_MULTICAST_LOOP && int >>> 0 > 1) || (size === 8 && (b[0]! & 0xf0) !== 0xe0))) return E.INVAL;
+					return then(this.#sys(SYS_setsockopt, [fd, level, name, [IN, b.length], b.length], [b]), optionErr);
+				});
+			},
+			// (struct ps_interface *: u32 index, char name[16], u32 room, u32 *count)
+			interfaces: (list: number, room: number, count: number) => {
+				list >>>= 0, room >>>= 0, count >>>= 0;
+				if (!this.#inside(list, room * INTERFACE_SIZE) || !this.#inside(count, 4)) return E.FAULT;
+				return then(this.#call(R_INTERFACES, new Enc()), (r) => {
+					if (r.err) return r.err;
+					const n = r.data.length / INTERFACE_SIZE;
+					this.#put32(count, n);
+					if (n > room) return E.RANGE;
+					this.#u8.set(r.data, list);
+					return E.SUCCESS;
+				});
+			},
+		};
+	}
+	/**
+	 * The address that a program gives, as Linux has it (`len` bytes at `ptr`,
+	 * which are in the memory), or why it is none: too short for its family, not 0
+	 * in `zero`, or a local one that is no file's name (Linux has more of them).
+	 */
+	#sockaddr(ptr: number, len: number): Uint8Array | number {
+		if (len < 2) return E.INVAL;
+		const b = this.#u8.slice(ptr, ptr + Math.min(len, ADDR_MAX)), family = b[0]! | b[1]! << 8;
+		if (family === AF_UNIX) return len > ADDR_UN ? E.NAMETOOLONG : b[2] ? b : wasiErrno(ENOENT);
+		if (family === AF_INET) return len < ADDR_IN || b.subarray(8, ADDR_IN).some((x) => x !== 0) ? E.INVAL : b;
+		return family === AF_INET6 && len < ADDR_IN6 ? E.INVAL : b;
+	}
+	/**
+	 * struct ps_msg at `ptr`, `size` bytes: u32 name, namelen, iov, iovlen, control,
+	 * controllen, flags. The size, each pointer (`out` too, the result's), and
+	 * then the values and `flags`, or their error. Without `iovs`: there are too many.
+	 */
+	#psMsg(ptr: number, size: number, flags: number, out: number, send: boolean): number | { name: number; namelen: number; iovs?: Array<[number, number]>; control: number; controllen: number } {
+		size >>>= 0;
+		if (size < MSG_SIZE) return E.INVAL;
+		if (!this.#inside(ptr, size) || !this.#inside(out, 4)) return E.FAULT;
+		const dv = this.#dv, u32 = (i: number) => dv.getUint32(ptr + i * 4, true);
+		const name = u32(0), namelen = name && u32(1), iov = u32(2), iovlen = u32(3), control = u32(4);
+		const controllen = control || send ? u32(5) : 0;
+		if (!this.#inside(name, namelen) || !this.#inside(iov, iovlen * 8) || !this.#inside(control, controllen)) return E.FAULT;
+		const iovs = iovlen > IOV_MAX ? undefined : this.#iovs(iov, iovlen);
+		if (iovs && !iovs.every(([p, l]) => this.#inside(p, l))) return E.FAULT;
+		if (this.#more(ptr, size, MSG_SIZE) || flags & ~(send ? MSG_SEND : MSG_RECV)) return E.INVAL;
+		return { name, namelen, iovs, control, controllen };
+	}
+	/** The descriptors in `len` bytes of control data (struct ps_cmsg: u32 len, i32 level, type), as Linux's i32s one after the other; undefined for any other kind, a wrong length or too many. */
+	#rights(ptr: number, len: number): number[] | undefined {
+		const dv = this.#dv, fds: number[] = [];
+		for (let at = 0; at < len;) {
+			const p = ptr + at, left = len - at;
+			if (left < CMSG_SIZE) return undefined;
+			const n = dv.getUint32(p, true);
+			if (n < CMSG_SIZE || n > left || n % 4 || dv.getInt32(p + 4, true) !== SOL_SOCKET || dv.getInt32(p + 8, true) !== 1) return undefined;
+			for (let i = CMSG_SIZE; i < n; i += 4) fds.push(dv.getInt32(p + i, true));
+			at += n;
+		}
+		return fds.length > SOCK_RIGHTS ? undefined : fds;
+	}
+	/** The parts of `iovs` that are [from, from + n) of all of it. */
+	#part(iovs: Array<[number, number]>, from: number, n: number): Array<[number, number]> {
+		const part: Array<[number, number]> = [];
+		for (const [p, l] of iovs) {
+			if (!n) break;
+			const skip = Math.min(from, l), take = Math.min(l - skip, n);
+			from -= skip, n -= take;
+			if (take) part.push([p + skip, take]);
+		}
+		return part;
+	}
+	/** ps_sendto() and ps_sendmsg() of what is at `iovs`, in as many requests as a stream's bytes take: kwwasi ends the first with an error, and the others with less than all. */
+	#sockSend(fd: number, flags: number, addr: Uint8Array, fds: number[], iovs: Array<[number, number]>, out: number): Maybe<number> {
+		const total = iovs.reduce((s, [, l]) => s + l, 0);
+		const step = (done: number): Maybe<number> => {
+			const n = Math.min(MAX_IO, total - done), first = !done;
+			const req = new Enc(32 + ADDR_MAX + (first ? fds.length * 4 : 0)).u32(fd).u32(flags).u32(first ? 0 : 1).u32(Math.min(total - done, 0xffffffff)).u32(first ? addr.length : 0).u32(first ? fds.length : 0);
+			if (first) {
+				req.bytes(addr);
+				for (const f of fds) req.u32(f);
+			}
+			const u8 = this.#u8;
+			return then(this.#call(R_SOCK_SEND, req, this.#part(iovs, done, n).map(([p, l]) => u8.subarray(p, p + l))), (r) => {
+				// SIGPIPE may have come with it, whose EV_SIGNAL is still to come: the next #sigtake() asks.
+				if (r.linux === EPIPE && this.#sigHint) Atomics.store(this.#ctl!, CH_SIGNAL, 1);
+				if (r.err) return r.err;
+				const sent = this.#u32(r);
+				return sent === n && done + n < total ? step(done + n) : this.#put32(out, done + sent);
+			});
+		};
+		return step(0);
+	}
+	/** ps_recvfrom() (`rights` -1) and ps_recvmsg() into `iovs`, as #sockSend(). `beside` puts what comes with the bytes: flags, the address and its length, descriptors (i32s). */
+	#sockRecv(fd: number, flags: number, iovs: Array<[number, number]>, rights: number, out: number, beside: (flags: number, name: Uint8Array, whole: number, fds: Uint8Array) => void): Maybe<number> {
+		const total = iovs.reduce((s, [, l]) => s + l, 0), all = (flags & MSG_WAITALL) !== 0 && !(flags & MSG_PEEK);
+		const step = (done: number): Maybe<number> => {
+			const room = Math.min(MAX_IO, total - done);
+			return then(this.#call(R_SOCK_RECV, new Enc().u32(fd).u32(flags).u32(done ? 1 : 0).u32(room).u32(rights)), (r) => {
+				if (r.err) return r.err;
+				const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength), u32 = (i: number) => v.getUint32(i * 4, true);
+				const n = u32(0), got = u32(1), whole = u32(2), nameEnd = 16 + Math.min(whole, ADDR_MAX), fdsEnd = nameEnd + u32(3) * 4;
+				const u8 = this.#u8;
+				let at = fdsEnd;
+				for (const [p, l] of this.#part(iovs, done, n)) {
+					u8.set(r.data.subarray(at, at + l), p);
+					at += l;
+				}
+				if (all && n === room && done + n < total && fdsEnd === nameEnd && !(got & MSG_CTRUNC)) return step(done + n);
+				beside(got, r.data.subarray(16, nameEnd), whole, r.data.subarray(nameEnd, fdsEnd));
+				return this.#put32(out, done + n);
+			});
+		};
+		return step(0);
 	}
 
 	/**

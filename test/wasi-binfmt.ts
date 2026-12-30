@@ -25,7 +25,7 @@
 // descriptors, limits, CPU times, what is refused;
 // posix-threads.zig; preopen.zig: zig's own search for "/"; fork.c, fork-threads.zig and fork-callback.wat, which need Binaryen's wasm-opt), its files (posix-fs.c: modes, owners, paths, the
 // umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), its descriptors (posix-fd.c: poll, owners, what WASI's calls do with them), its ipc (posix-ipc.c, posix-ipc-threads.zig), its terminals (posix-tty.c, posix-tty-jobs.c, on
-// pty.c's terminals, their own and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
+// pty.c's terminals, their own and a serial port, beside stty), its sockets (posix-socket.c), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
 // file locks, urgent data, listeners; linux-alone.c: without the POSIX module) and an embedder's import
 // module (extra.c), what the POSIX module says it has and what a program
@@ -69,7 +69,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-fs-child", "posix-ipc", "posix-tty", "posix-tty-jobs", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-fs-child", "posix-ipc", "posix-tty", "posix-tty-jobs", "posix-socket", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/posix-fd.c"), "posix-fd.wasm");
 for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "linux_v0"], ["no-module", "other_proc_v0"], ["no-version", "posix"], ["no-posix", "posix_none_v9"], ["no-section", "posix_proc_v0"]])
 	cc("wasm32-wasi", path.join(root, "test/wasi/has.c"), `${f}.wasm`, [`-DOTHER="${module}"`]);
@@ -77,6 +77,7 @@ for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "
 const str = (s: string) => [s.length, ...Buffer.from(s)], section = (id: number, ...b: number[]) => [id, b.length, ...b];
 for (const [f, module] of [["no-global", "posix_v0"], ["no-global9", "posix_none_v9"]]) writeFileSync(path.join(dir, `${f}.wasm`), Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...section(1, 1, 0x60, 0, 0), ...section(2, 1, ...str(module!), ...str("spawn"), 3, 0x7f, 0),
 	...section(3, 1, 0), ...section(7, 1, ...str("_start"), 0, 0), ...section(10, 1, 2, 0, 0x0b)]));
+cc("wasm32-wasi", path.join(root, "test/wasi/posix-socket.c"), "posix-socket-linux.wasm", ["-DLINUX"]);
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
 // Two modules of the same size that print different things.
 for (const v of ["A", "B"]) cc("wasm32-wasi", path.join(root, "test/wasi/ver.c"), `ver${v}.wasm`, [`-DVARIANT="${v}"`]);
@@ -99,7 +100,7 @@ for (const t of ["threads", "posix-threads", "posix-ipc-threads"]) execFileSync(
 execFileSync(zig, ["build-exe", path.join(root, "test/wasi/preopen.zig"), "-target", "wasm32-wasi", "-O", "ReleaseSmall", `-femit-bin=${path.join(dir, "preopen.wasm")}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
-for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posix-fs-child", "posix_v0"], ["posix-ipc", "posix_v0"], ["posix-threads", "posix_v0"], ["posix-alone", "posix_v0"], ["posix-thread", "posix_v0"], ["posix-tty", "posix_v0"], ["posix-tty-jobs", "posix_v0"], ["linux", "linux_v0 posix_v0"], ["linux-alone", "linux_v0"]] as const) {
+for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posix-fs-child", "posix_v0"], ["posix-ipc", "posix_v0"], ["posix-threads", "posix_v0"], ["posix-alone", "posix_v0"], ["posix-thread", "posix_v0"], ["posix-tty", "posix_v0"], ["posix-tty-jobs", "posix_v0"], ["posix-socket", "posix_v0"], ["posix-socket-linux", "linux_v0 posix_v0"], ["linux", "linux_v0 posix_v0"], ["linux-alone", "linux_v0"]] as const) {
 	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, `${f}.wasm`)))).map((i) => i.module);
 	assert.equal([...new Set(mods)].filter((m) => /_v0$/.test(m)).sort().join(" "), want, `${f}.wasm's import modules`);
 }
@@ -130,79 +131,9 @@ PP_TIMER_ABSTIME
 PP_SCHED_OTHER
 PP_SCHED_FIFO
 PP_SCHED_RR
-// sockets
-socket_limit
-socket
-socketpair
-bind
-listen
-accept
-connect
-shutdown
-getsockname
-getpeername
-sendto
-recvfrom
-sendmsg
-recvmsg
-sockatmark
-getsockopt
-setsockopt
-interfaces
-PS_LIMIT_BACKLOG
-PS_LIMIT_IOV
-PS_LIMIT_RIGHTS
-PS_LIMIT_CONTROL
-PS_AF_UNSPEC
-PS_AF_UNIX
-PS_AF_INET
+// sockets: the guest's kernel has no IPv6
 PS_AF_INET6
-PS_SOCK_STREAM
-PS_SOCK_DGRAM
-PS_SOCK_SEQPACKET
-PS_IPPROTO_IP
-PS_IPPROTO_TCP
-PS_IPPROTO_UDP
 PS_IPPROTO_IPV6
-PS_SHUT_RD
-PS_SHUT_WR
-PS_MSG_OOB
-PS_MSG_PEEK
-PS_MSG_DONTROUTE
-PS_MSG_CTRUNC
-PS_MSG_TRUNC
-PS_MSG_DONTWAIT
-PS_MSG_EOR
-PS_MSG_WAITALL
-PS_MSG_NOSIGNAL
-PS_SCM_RIGHTS
-PS_SOL_SOCKET
-PS_SO_DEBUG
-PS_SO_REUSEADDR
-PS_SO_TYPE
-PS_SO_ERROR
-PS_SO_DONTROUTE
-PS_SO_BROADCAST
-PS_SO_SNDBUF
-PS_SO_RCVBUF
-PS_SO_KEEPALIVE
-PS_SO_OOBINLINE
-PS_SO_LINGER
-PS_SO_REUSEPORT
-PS_SO_RCVLOWAT
-PS_SO_SNDLOWAT
-PS_SO_RCVTIMEO
-PS_SO_SNDTIMEO
-PS_SO_ACCEPTCONN
-PS_SO_PROTOCOL
-PS_SO_DOMAIN
-PS_TCP_NODELAY
-PS_IP_TTL
-PS_IP_MULTICAST_IF
-PS_IP_MULTICAST_TTL
-PS_IP_MULTICAST_LOOP
-PS_IP_ADD_MEMBERSHIP
-PS_IP_DROP_MEMBERSHIP
 PS_IPV6_UNICAST_HOPS
 PS_IPV6_MULTICAST_IF
 PS_IPV6_MULTICAST_HOPS
@@ -338,6 +269,7 @@ try {
 	await posixFdChecks();
 	await posixIpcChecks();
 	await ttyChecks();
+	await posixSocketChecks();
 	await linuxChecks();
 	await hasChecks();
 	await importChecks();
@@ -1265,6 +1197,32 @@ async function ttyChecks() {
 	await check("tty: SIGTTIN caught ends a read from the background, SIGTTOU a write with tostop", `${pty(`set -m; ${jobs} background; true`)} | tail -n 1`, { stdout: "background ok\n", code: 0 });
 }
 
+/** The POSIX module's sockets (posix-socket.c). */
+async function posixSocketChecks() {
+	const dir = "/tmp/w/psock", prog = "/root/work/posix-socket.wasm";
+	await sh(`mkdir -p ${dir} && cp ${prog} /tmp/w/`);
+	const mode = (what: string, name: string, cmd = `${prog} ${name}`) => check(`socket: ${what}`, `cd ${dir} && timeout -s KILL 60 ${cmd}`, { stdout: `${name} ok\n`, stderr: /^$/, code: 0 });
+	for (const [name, what] of [
+		["make", "their making, pairs, limits, what is refused, and what is no socket"],
+		["addresses", "addresses: cut, too short, of other families, files and names"],
+		["local", "local streams and datagrams, a full backlog"],
+		["tcp", "TCP with another process, by WASI's own calls too, ends and resets"],
+		["connects", "connect without a wait, refused, again, timed out and after a signal"],
+		["udp", "UDP, connected and not, to a broadcast address, and to who is gone"],
+		["messages", "messages with descriptors, control data that is cut or wrong, the errors' order"],
+		["options", "options, their values and lengths, multicast"],
+		["urgent", "urgent data and its mark"],
+		["waits", "what ends a wait: signals, timeouts, the least and all that is to come; more than fits"],
+		["pipes", "SIGPIPE, for whom and from whom"],
+		["processes", "a listener that two children share, connections passed back"],
+		["interfaces", "the network interfaces"],
+	] as const) await mode(what, name);
+	await mode("one set of descriptors with the Linux module, whose credentials are left out", "both", "/root/work/posix-socket-linux.wasm both");
+	await check("socket: another user's: EACCES", `rm -f ${dir}/root && umask 022 && cd ${dir} && ${prog} root && su nobody -s /bin/sh -c "/tmp/w/posix-socket.wasm denied ${dir}/root"`,
+		{ stdout: "root ok\ndenied ok\n", stderr: /^$/, code: 0 });
+	await check("socket: ... and no file is left", `ls ${dir}`, { stdout: "root\n", code: 0 });
+}
+
 /**
  * The Linux module (test/wasi/linux.h, linux.c, linux-io.c, with the
  * POSIX module's children and signals; linux-alone.c without): sockets, the
@@ -1459,6 +1417,24 @@ async function kwwasiLinuxChecks() {
 		await ask("flags that are none", frame(FDFLAGS, 1, 1, 4), 22);
 		await ask("a limit that is the host's to tell", frame(LIMIT, 5), 22);
 		await ask("a signal mask cut short", frame(53, 0, 1), 22);
+		// The sockets' requests: 96 on.
+		const ADDR = 96, ACCEPT = 97, SEND = 98, RECV = 99, MARK = 100;
+		await ask("a bind without an address", frame(ADDR, 0, 1), 22);
+		await ask("... with one longer than any", frame(ADDR, 0, 1, ...Array(33).fill(1)), 22);
+		await ask("... of kwwasi's connection", frame(ADDR, 0, 512, 1), 9);
+		await ask("an accept cut short", frame(ACCEPT, 1), 22);
+		await ask("... at kwwasi's connection", frame(ACCEPT, 512, 0), 9);
+		await ask("a send cut short", frame(SEND, 1, 0, 0, 0), 22);
+		await ask("a send with a name longer than any", frame(SEND, 1, 0, 0, 0, 132, 0, ...Array(40).fill(1)), 22);
+		await ask("... than its bytes", frame(SEND, 1, 0, 0, 0, 16, 0, 1), 22);
+		await ask("a send with 2^30 descriptors", frame(SEND, 1, 0, 0, 0, 0, 0x40000000), 22);
+		await ask("... with more than its bytes", frame(SEND, 1, 0, 0, 0, 0, 2, 1), 22);
+		await ask("a send to kwwasi's connection", frame(SEND, 512, 0, 0, 0, 0, 0, 1), 9);
+		await ask("a receive cut short", frame(RECV, 1, 0, 0), 22);
+		await ask("... of 4 GiB", frame(RECV, 1, 0, 0, 0xffffffff, 0), 22);
+		await ask("... from kwwasi's connection", frame(RECV, 512, 0, 0, 4, 0), 9);
+		await ask("a mark of nothing", frame(MARK), 22);
+		await ask("... of kwwasi's connection", frame(MARK, 512), 9);
 		await ask("getpid after them", frame(SYSCALL, getpid, 0), 0);
 		void w.write(frame(3, 5)); // EXIT
 		const r = await run;
@@ -1468,6 +1444,7 @@ async function kwwasiLinuxChecks() {
 			["epoll_pwait", [frame(SYSCALL, 20, 1, 0, 0, 0, 0)], frame(SYSCALL, 22, 6, 0, 0, 4, 0, OUT, 16, 0, 0, 0, 0, 1, 0, 0, 0, 0xffffffff, 0xffffffff, 0, 0, 0, 0, 0, 0, 8, 0)],
 			["recvmsg", [frame(SYSCALL, 199, 4, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, OUT, 8, 0, 0)],
 				frame(SYSCALL, recvmsg, 6, 0, 0, 4, 0, 0, 0, 0, 0, OUT, 4, 0, 0, 0, 0, 0, 0, OUT, 12, 0, 0, 0, 0, 0, 0)],
+			["the POSIX module's recvfrom", [frame(SYSCALL, 199, 4, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, OUT, 8, 0, 0)], frame(RECV, 4, 0, 0, 16, 0xffffffff)],
 			["flock", [frame(SYSCALL, 32, 2, 0, 0, 0, 0, 0, 0, 2, 0)], frame(SYSCALL, 32, 2, 0, 0, 1, 0, 0, 0, 2, 0)],
 		];
 		for (const [what, setup, call] of blocked) {
