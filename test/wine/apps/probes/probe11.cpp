@@ -245,6 +245,39 @@ TEST(instancing) {
     expect(4, 4, blue, "instance 2");
     expect(28, 4, 0xffffffff, "instance 3");
 }
+// SV_VertexID and SV_InstanceID start at 0 whatever the first vertex and instance are.
+TEST(draw_first_vertex) {
+    constants(0, 1, 0, 1);
+    ctx->VSSetShader(VS(vs_full), nullptr, 0);
+    ctx->PSSetShader(PS(ps_const), nullptr, 0);
+    ctx->DrawInstanced(3, 1, 7, 5);
+    expect(0, 0, green);
+    expect(N - 1, N - 1, green);
+}
+// Vertices past the end of a vertex buffer read as zeros: the draw's others are drawn all the same.
+TEST(draw_past_vertex_buffer) {
+    struct Vx { float x, y, z; uint32_t c; } v[3] = {{-1, -1, 0, green}, {-1, 3, 0, green}, {3, -1, 0, green}};
+    D3D11_INPUT_ELEMENT_DESC el[] = {{"OFFSET", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1}, {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}};
+    ID3D11InputLayout *il;
+    HR(dev->CreateInputLayout(el, 2, p11_vs_inst, sizeof p11_vs_inst, &il));
+    float at[2] = {-1, -1};
+    ID3D11Buffer *vb[2] = {buffer(sizeof at, D3D11_BIND_VERTEX_BUFFER, at), buffer(sizeof v, D3D11_BIND_VERTEX_BUFFER, v)};
+    UINT stride[2] = {8, 16}, off[2] = {0, 0};
+    ctx->IASetInputLayout(il);
+    ctx->IASetVertexBuffers(0, 2, vb, stride, off);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    D3D11_RASTERIZER_DESC rd = {};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    ID3D11RasterizerState *rs;
+    HR(dev->CreateRasterizerState(&rd, &rs));
+    ctx->RSSetState(rs);
+    ctx->VSSetShader(VS(vs_inst), nullptr, 0);
+    ctx->PSSetShader(PS(ps_color), nullptr, 0);
+    ctx->DrawInstanced(4, 1, 0, 0);   // a quad, its last colour past the end
+    uint32_t c = pixel(2, 29);
+    if (!near_color(c, green, 40)) bad("pixel 2,29 is %08x, not %08x (ABGR)", c, green);
+}
 // Two vertical strips of quads in one index buffer, cut by 0xffff.
 TEST(strip_restart_dynamic) {
     ID3D11Buffer *vb = buffer(64 * 12, D3D11_BIND_VERTEX_BUFFER, nullptr, 0, 0, D3D11_USAGE_DYNAMIC);

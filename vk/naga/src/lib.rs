@@ -100,6 +100,7 @@ struct Opts {
 	entry: String,
 	flip_y: bool,
 	push_group: u32,
+	draw_params: bool,
 	spec: Vec<(String, f64)>,
 	arrays: Vec<(u32, u32, u32, u32)>,
 	dump: bool,
@@ -115,7 +116,7 @@ impl Opts {
 	fn parse(s: &str) -> Opts {
 		NO_VALIDATE.store(false, std::sync::atomic::Ordering::Relaxed);
 		STD_LAYOUT.store(false, std::sync::atomic::Ordering::Relaxed);
-		let mut o = Opts { stage: naga::ShaderStage::Vertex, entry: "main".into(), flip_y: false, push_group: 0, spec: Vec::new(), arrays: Vec::new(), dump: false, link: Vec::new(), storage_formats: Vec::new(), features: Vec::new(), limits: None, subgroup_size: None, layer_out: None };
+		let mut o = Opts { stage: naga::ShaderStage::Vertex, entry: "main".into(), flip_y: false, push_group: 0, draw_params: false, spec: Vec::new(), arrays: Vec::new(), dump: false, link: Vec::new(), storage_formats: Vec::new(), features: Vec::new(), limits: None, subgroup_size: None, layer_out: None };
 		for line in s.lines() {
 			let Some((k, v)) = line.split_once('=') else { continue };
 			match k {
@@ -139,6 +140,7 @@ impl Opts {
 				"layerOut" => o.layer_out = v.parse().ok(),
 				"features" => o.features = v.split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
 				"noValidate" => NO_VALIDATE.store(v == "1", std::sync::atomic::Ordering::Relaxed),
+				"drawParams" => o.draw_params = v == "1",
 				"pushGroup" => o.push_group = v.parse().unwrap_or(0),
 				_ => {
 					// format.<set>.<binding>=<SPIR-V ImageFormat>
@@ -322,7 +324,10 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::mark_storage_image_access(words, &o.storage_formats, &keep_rw);
 	let words = spirv::bake_spec_constants(words, &o.spec);
 	let words = spirv::fold_spec_ops(words);
+	let words = spirv::default_switch_cases(words);
+	let words = if o.draw_params { spirv::draw_parameters(words) } else { words };
 	let words = spirv::misc_fixes(words);
+	let words = spirv::nonfinite_constants(spirv::nonfinite_bitcasts(words));
 	let words = spirv::strip_memory_operands(words);
 	// Subgroup builtins without subgroup operations: arithmetic on the local
 	// index for the subgroup size the ICD reports (subgroup.rs).
@@ -976,9 +981,9 @@ fn flat_integer_varyings(module: &mut naga::Module, link: &[(u32, String, String
 			tys.push((arg.ty, link));
 		}
 		if let Some(r) = ep.function.result.as_mut() {
+			// a fragment stage's outputs are colours, not varyings
+			let link = if ep.stage == naga::ShaderStage::Fragment { &[] } else { link };
 			let inner = module.types[r.ty].inner.clone();
-			// a fragment stage's outputs are attachments, not varyings
-			let link = if ep.stage == naga::ShaderStage::Fragment { &[][..] } else { link };
 			fix(&mut r.binding, &inner, link);
 			tys.push((r.ty, link));
 		}
@@ -1373,7 +1378,29 @@ fn prune_constant_ifs(block: &mut naga::Block, ex: &naga::Arena<naga::Expression
 		Some(ConstVal::B(b)) => Some(b),
 		_ => None,
 	};
+	// a switch on a constant (DXVK's d3d9 picks a sampler's 2D, 3D or cube
+	// texture, which share a binding, so): only the case it takes, as the
+	// default, its breaks kept
+	let int = |h: naga::Handle<naga::Expression>| match const_value(h, ex, consts, gexp, 0) {
+		Some(ConstVal::I(v)) => Some(naga::SwitchValue::I32(v)),
+		Some(ConstVal::U(v)) => Some(naga::SwitchValue::U32(v)),
+		_ => None,
+	};
 	for st in block.iter_mut() {
+		if let naga::Statement::Switch { selector, cases } = st {
+			if let Some(v) = int(*selector) {
+				if let Some(at) = cases.iter().position(|c| c.value == v).or(cases.iter().position(|c| c.value == naga::SwitchValue::Default)) {
+					let mut body = naga::Block::new();
+					for c in &mut cases[at..] {
+						body.append(&mut c.body);
+						if !c.fall_through {
+							break;
+						}
+					}
+					*cases = vec![naga::SwitchCase { value: naga::SwitchValue::Default, body, fall_through: false }];
+				}
+			}
+		}
 		if let naga::Statement::If { condition, accept, reject } = st {
 			if let Some(b) = value(*condition) {
 				let mut keep = std::mem::take(if b { accept } else { reject });

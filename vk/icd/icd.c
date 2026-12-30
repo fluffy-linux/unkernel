@@ -217,7 +217,7 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	if (layer)
 		return VK_ERROR_LAYER_NOT_PRESENT;
 	enum { N = sizeof dev_exts / sizeof *dev_exts };
-	VkExtensionProperties all[N + 5];
+	VkExtensionProperties all[N + 7];
 	uint32_t n = N;
 	memcpy(all, dev_exts, sizeof dev_exts);
 	all[n++] = (VkExtensionProperties){VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME, 1};
@@ -227,6 +227,9 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	all[n++] = (VkExtensionProperties){VK_KHR_8BIT_STORAGE_EXTENSION_NAME, 1};
 	if (PD(pd)->vertex_layer)
 		all[n++] = (VkExtensionProperties){VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, 1};
+	all[n++] = (VkExtensionProperties){VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, 12};
+	if (PD(pd)->dxvk)
+		all[n++] = (VkExtensionProperties){VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, 1};
 	return fill_props(all, n, count, out);
 }
 
@@ -265,7 +268,7 @@ static uint32_t kw_subgroup_request(void)
 }
 
 /* wgpu: the app's engine is wgpu-hal (VkApplicationInfo's pEngineName) */
-static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgpu)
+static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgpu, int dxvk)
 {
 	const char *L = js_get(rep->json, "limits");
 	VkPhysicalDeviceProperties *p = &pd->props;
@@ -406,7 +409,7 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	 * one by one (js/core/vk-exec.ts), so any count works; 2^16 - 1 is the
 	 * least the spec allows with the feature */
 	l->maxDrawIndirectCount = 65535;
-	l->maxSamplerLodBias = 0;
+	l->maxSamplerLodBias = 15; /* in the shader (js/core/vk-sampler.ts), as border colours are */
 	l->maxSamplerAnisotropy = 16;
 	l->maxViewports = 1;
 	l->maxViewportDimensions[0] = l->maxViewportDimensions[1] = t2;
@@ -483,11 +486,45 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	f->shaderSampledImageArrayDynamicIndexing = 1;
 	f->shaderUniformBufferArrayDynamicIndexing = 1;
 	f->shaderStorageBufferArrayDynamicIndexing = 1;
+	/* the host narrows vertex buffers and WGSL's accesses are in bounds */
+	f->robustBufferAccess = 1;
+	/* a pipeline variant per format of the bound view (Conn.storageVariant) */
+	f->shaderStorageImageWriteWithoutFormat = 1;
+	f->fillModeNonSolid = 1;
+	f->shaderImageGatherExtended = 1;
+	/* DXVK makes no Direct3D 10 or 11 device without these, which most
+	 * programs never use: it is told they are there, and their use is
+	 * refused or approximated where it happens (vk/PROTOCOL.md, Amendments,
+	 * "Features for DXVK") */
+	pd->dxvk = dxvk;
+	if (dxvk) {
+		f->geometryShader = 1;
+		f->tessellationShader = 1;
+		f->multiViewport = 1;
+		f->shaderCullDistance = 1;
+		f->occlusionQueryPrecise = 1;
+		l->maxViewports = 16;
+		l->maxTessellationGenerationLevel = 64;
+		l->maxTessellationPatchSize = 32;
+		l->maxTessellationControlPerVertexInputComponents = 128;
+		l->maxTessellationControlPerVertexOutputComponents = 128;
+		l->maxTessellationControlPerPatchOutputComponents = 120;
+		l->maxTessellationControlTotalOutputComponents = 4096;
+		l->maxTessellationEvaluationInputComponents = 128;
+		l->maxTessellationEvaluationOutputComponents = 128;
+		l->maxGeometryShaderInvocations = 32;
+		l->maxGeometryInputComponents = 128;
+		l->maxGeometryOutputComponents = 128;
+		l->maxGeometryOutputVertices = 1024;
+		l->maxGeometryTotalOutputComponents = 4096;
+	}
 #undef HAS
 	if (f->dualSrcBlend)
 		l->maxFragmentDualSrcAttachments = 1;
 	if (f->shaderClipDistance)
 		l->maxClipDistances = l->maxCombinedClipAndCullDistances = 8;
+	if (f->shaderCullDistance)
+		l->maxCullDistances = 8;
 
 	const char *fm = js_get(rep->json, "formats"), *k, *v, *q = fm;
 	size_t kl;
@@ -568,7 +605,9 @@ static API VkResult CALL kw_vkCreateInstance(const VkInstanceCreateInfo *ci, con
 	set_loader_magic_value(&inst->pd);
 	inst->link = l;
 	inst->pd.inst = inst;
-	pd_init(&inst->pd, rep, ai && ai->pEngineName && !strcmp(ai->pEngineName, "wgpu-hal"));
+	/* KWVK_DXVK_FEATURES=0 or 1: whatever the engine is */
+	const char *en = ai && ai->pEngineName ? ai->pEngineName : "", *dx = getenv("KWVK_DXVK_FEATURES");
+	pd_init(&inst->pd, rep, !strcmp(en, "wgpu-hal"), dx && *dx ? *dx != '0' : !strcmp(en, "DXVK"));
 	reply_free(rep);
 	*out = (VkInstance)inst;
 	return VK_SUCCESS;
@@ -1647,7 +1686,13 @@ static API VkResult CALL kw_vkCreateSampler(VkDevice dh, const VkSamplerCreateIn
 	jb_float(&j, ci->minLod);
 	JS(&j, ",\"maxLod\":");
 	jb_float(&j, ci->maxLod);
-	jb_printf(&j, ",\"borderColor\":%u,\"unnormalizedCoordinates\":%u}", ci->borderColor, ci->unnormalizedCoordinates);
+	jb_printf(&j, ",\"borderColor\":%u,\"unnormalizedCoordinates\":%u", ci->borderColor, ci->unnormalizedCoordinates);
+	for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext)
+		if (s->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT && ci->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
+			JS(&j, ",\"customBorderColor\":");
+			j_floats(&j, ((const VkSamplerCustomBorderColorCreateInfoEXT *)s)->customBorderColor.float32, 4);
+		}
+	JS(&j, "}");
 	send_msg(d, &j, NULL, 0);
 	*out = (VkSampler)(uintptr_t)o;
 	return VK_SUCCESS;
@@ -1663,7 +1708,6 @@ static API VkResult CALL kw_vkCreateShaderModule(VkDevice dh, const VkShaderModu
 	struct kw_shader *o = calloc(1, sizeof *o + (nw > 0 ? nw : 0) * sizeof(uint32_t));
 	o->id = link_id(d->link);
 	o->nw = nw;
-	o->base = kw_spirv_base(ci->pCode, ci->codeSize / 4);
 	if (nw > 0)
 		memcpy(o->w, tmp, nw * sizeof(uint32_t));
 	struct jb j = {0};
@@ -1698,11 +1742,6 @@ static struct kw_pipe *new_pipe(struct kw_device *d, const VkPipelineShaderStage
 	struct kw_pipe *p = calloc(1, sizeof *p + (total > 0 ? total : 0) * sizeof(uint32_t));
 	p->id = link_id(d->link);
 	p->nw = total;
-	for (uint32_t i = 0; i < n; i++) {
-		struct kw_shader *m = HANDLE(struct kw_shader, st[i].module);
-		if (m && m->base)
-			p->base = 1;
-	}
 	if (total > 0) {
 		int k = 0;
 		for (uint32_t i = 0; i < n; i++) {
@@ -3037,7 +3076,8 @@ static API VkResult CALL kw_vkGetQueryPoolResults(VkDevice dh, VkQueryPool qh, u
 		return VK_ERROR_DEVICE_LOST;
 	}
 	/* statistics queries have one value per enabled statistic */
-	uint32_t nvals = q->type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? (uint32_t)__builtin_popcount(q->stats) : 1;
+	uint32_t nvals = q->type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? (uint32_t)__builtin_popcount(q->stats)
+		: q->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 2 : 1; /* primitives written, needed */
 	size_t vsize = (fl & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
 	const char *av = js_get(rep->json, "available");
 	VkResult res = VK_SUCCESS;
@@ -3478,25 +3518,13 @@ static API void CALL kw_vkCmdSetStencilReference(VkCommandBuffer c, VkStencilFac
 	jb_printf(cmd(c, "vkCmdSetStencilReference"), ",\"faceMask\":%u,\"reference\":%u}", f, r);
 }
 
-/* BaseVertex/BaseInstance read 0 on WebGPU: rendering approximations are
- * kept (vkd3d needs VK_KHR_shader_draw_parameters), with this warning */
-static void base_warn(VkCommandBuffer c, const char *call, int nonzero)
-{
-	struct kw_pipe *p = CB(c)->pipe[0];
-	if (nonzero && p && p->base)
-		kw_err("%s: the pipeline's shaders read BaseVertex/BaseInstance, which read 0 on WebGPU: wrong values with a non-zero "
-		       "first vertex, vertex offset or first instance", call);
-}
-
 static API void CALL kw_vkCmdDraw(VkCommandBuffer c, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi)
 {
-	base_warn(c, "vkCmdDraw", fv || fi);
 	mark_written(c, 0);
 	jb_printf(cmd(c, "vkCmdDraw"), ",\"vertexCount\":%u,\"instanceCount\":%u,\"firstVertex\":%u,\"firstInstance\":%u}", vc, ic, fv, fi);
 }
 static API void CALL kw_vkCmdDrawIndexed(VkCommandBuffer c, uint32_t n, uint32_t ic, uint32_t fi, int32_t vo, uint32_t finst)
 {
-	base_warn(c, "vkCmdDrawIndexed", vo || finst);
 	mark_written(c, 0);
 	jb_printf(cmd(c, "vkCmdDrawIndexed"), ",\"indexCount\":%u,\"instanceCount\":%u,\"firstIndex\":%u,\"vertexOffset\":%d,\"firstInstance\":%u}",
 		  n, ic, fi, vo, finst);
@@ -3790,13 +3818,48 @@ static API void CALL kw_vkCmdWaitEvents(VkCommandBuffer c, uint32_t n, const VkE
 	(void)c, (void)n, (void)e, (void)s, (void)d, (void)a, (void)b, (void)bc, (void)bb, (void)ic, (void)ib;
 }
 #define QID(h) (HANDLE(struct kw_qpool, h) ? HANDLE(struct kw_qpool, h)->id : 0)
+/* Transform feedback (a DXVK device's stream output, kw_physical_device's
+ * dxvk): a pipeline whose shaders capture is refused by the host, so these
+ * record nothing; a draw of the captured vertices draws none. */
+static API void CALL kw_vkCmdBindTransformFeedbackBuffersEXT(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *b,
+	const VkDeviceSize *off, const VkDeviceSize *sz)
+{
+	(void)c, (void)first, (void)n, (void)b, (void)off, (void)sz;
+}
+static API void CALL kw_vkCmdBeginTransformFeedbackEXT(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off)
+{
+	(void)c, (void)first, (void)n, (void)b, (void)off;
+}
+static API void CALL kw_vkCmdEndTransformFeedbackEXT(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off)
+{
+	(void)c, (void)first, (void)n, (void)b, (void)off;
+}
+static API void CALL kw_vkCmdDrawIndirectByteCountEXT(VkCommandBuffer c, uint32_t inst, uint32_t first, VkBuffer b, VkDeviceSize off,
+	uint32_t counter, uint32_t stride)
+{
+	(void)c, (void)inst, (void)first, (void)b, (void)off, (void)counter, (void)stride;
+	static int said;
+	if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+		kw_err("vkCmdDrawIndirectByteCountEXT: transform feedback is not supported: the draw is skipped (logged once)");
+}
+
 static API void CALL kw_vkCmdBeginQuery(VkCommandBuffer c, VkQueryPool q, uint32_t i, VkQueryControlFlags f)
 {
 	jb_printf(cmd(c, "vkCmdBeginQuery"), ",\"queryPool\":%u,\"query\":%u,\"flags\":%u}", QID(q), i, f);
 }
+static API void CALL kw_vkCmdBeginQueryIndexedEXT(VkCommandBuffer c, VkQueryPool q, uint32_t i, VkQueryControlFlags f, uint32_t index)
+{
+	(void)index;
+	kw_vkCmdBeginQuery(c, q, i, f);
+}
 static API void CALL kw_vkCmdEndQuery(VkCommandBuffer c, VkQueryPool q, uint32_t i)
 {
 	jb_printf(cmd(c, "vkCmdEndQuery"), ",\"queryPool\":%u,\"query\":%u}", QID(q), i);
+}
+static API void CALL kw_vkCmdEndQueryIndexedEXT(VkCommandBuffer c, VkQueryPool q, uint32_t i, uint32_t index)
+{
+	(void)index;
+	kw_vkCmdEndQuery(c, q, i);
 }
 static API void CALL kw_vkCmdResetQueryPool(VkCommandBuffer c, VkQueryPool q, uint32_t f, uint32_t n)
 {
@@ -4372,9 +4435,17 @@ static API void CALL kw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhys
 			ZBODY(s, VkPhysicalDeviceSamplerYcbcrConversionFeatures);
 			break;
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
-			/* the capability is accepted (vkd3d requires it); BaseVertex and
-			 * BaseInstance read 0 (a draw with non-zero bases warns) */
+			/* the capability is accepted (vkd3d requires it); the host
+			 * writes the bases per draw, 0 for an indirect one) */
 			((VkPhysicalDeviceShaderDrawParametersFeatures *)s)->shaderDrawParameters = VK_TRUE;
+			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT:
+			((VkPhysicalDeviceCustomBorderColorFeaturesEXT *)s)->customBorderColors = VK_TRUE;
+			((VkPhysicalDeviceCustomBorderColorFeaturesEXT *)s)->customBorderColorWithoutFormat = VK_TRUE;
+			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT:
+			ZBODY(s, VkPhysicalDeviceTransformFeedbackFeaturesEXT);
+			((VkPhysicalDeviceTransformFeedbackFeaturesEXT *)s)->transformFeedback = PD(pd)->dxvk;
 			break;
 		default:
 			break;
@@ -4397,6 +4468,23 @@ static API void CALL kw_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pdh, VkP
 	p->properties = pd->props;
 	for (VkBaseOutStructure *s = (VkBaseOutStructure *)p->pNext; s; s = s->pNext) {
 		switch (s->sType) {
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT:
+			((VkPhysicalDeviceCustomBorderColorPropertiesEXT *)s)->maxCustomBorderColorSamplers = pd->props.limits.maxSamplerAllocationCount;
+			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT: {
+			VkPhysicalDeviceTransformFeedbackPropertiesEXT *x = (void *)s;
+			ZBODY(x, VkPhysicalDeviceTransformFeedbackPropertiesEXT);
+			if (!pd->dxvk)
+				break;
+			x->maxTransformFeedbackStreams = 1;
+			x->maxTransformFeedbackBuffers = 4;
+			x->maxTransformFeedbackBufferSize = pd->max_alloc;
+			x->maxTransformFeedbackStreamDataSize = 512;
+			x->maxTransformFeedbackBufferDataSize = 512;
+			x->maxTransformFeedbackBufferDataStride = 2048;
+			x->transformFeedbackQueries = VK_TRUE;
+			break;
+		}
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
 			VkPhysicalDeviceIDProperties *x = (void *)s;
 			ZBODY(x, VkPhysicalDeviceIDProperties);
@@ -5022,6 +5110,8 @@ static const struct {
 	E(vkCmdUpdateBuffer), E(vkCmdFillBuffer), E(vkCmdClearColorImage), E(vkCmdClearDepthStencilImage),
 	E(vkCmdClearAttachments), E(vkCmdResolveImage), E(vkCmdPushConstants), E(vkCmdExecuteCommands),
 	E(vkCmdPipelineBarrier), E(vkCmdSetEvent), E(vkCmdResetEvent), E(vkCmdWaitEvents),
+	E(vkCmdBindTransformFeedbackBuffersEXT), E(vkCmdBeginTransformFeedbackEXT), E(vkCmdEndTransformFeedbackEXT),
+	E(vkCmdDrawIndirectByteCountEXT), E(vkCmdBeginQueryIndexedEXT), E(vkCmdEndQueryIndexedEXT),
 	E(vkCmdBeginQuery), E(vkCmdEndQuery), E(vkCmdResetQueryPool), E(vkCmdWriteTimestamp), E(vkCmdCopyQueryPoolResults),
 	E(vkQueueSubmit), E(vkQueueWaitIdle), E(vkDeviceWaitIdle), E(vkQueueBindSparse),
 	E(vkGetBufferMemoryRequirements2), E(vkGetImageMemoryRequirements2), E(vkGetImageSparseMemoryRequirements2),

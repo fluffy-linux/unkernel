@@ -26,6 +26,8 @@ export interface VkShaderOpts {
 	subgroupSize?: number;
 	/** Vertex: its output at this location is the layer a pass-through geometry stage wrote to gl_Layer; vertices of other layers than the override kwvk_layer are culled (layered render passes draw once per layer). */
 	layerOut?: number;
+	/** BaseVertex, BaseInstance and DrawIndex are the three words at byte 240 of the push constant block (vk-exec.ts drawParams); false: they read 0 */
+	drawParams?: boolean;
 }
 
 export interface VkShaderVarying {
@@ -117,6 +119,7 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 			}
 			const e = ex;
 			let text = `stage=${opts.stage}\nentry=${opts.entryPoint}\nflipY=${opts.flipY ? 1 : 0}\npushGroup=${opts.pushGroup ?? 0}\n`;
+			if (opts.drawParams) text += "drawParams=1\n";
 			for (const [id, v] of Object.entries(opts.spec ?? {})) text += `spec.${id}=${typeof v === "boolean" ? (v ? 1 : 0) : v}\n`;
 			for (const [sb, a] of Object.entries(opts.arrays ?? {})) text += `array.${sb}=${a.base},${a.count}\n`;
 			for (const [sb, f] of Object.entries(opts.storageFormats ?? {})) {

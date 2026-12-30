@@ -102,6 +102,7 @@ struct kw_physical_device {
 	uint32_t timestamp_bits;
 	int f16;
 	int vertex_layer; /* the hello's vertexLayer: vertex stages may write gl_Layer */
+	int dxvk; /* DXVK's device: reports the features it requires that WebGPU lacks (pd_init) */
 	uint64_t max_alloc;
 	char adapter[128]; /* the WebGPU adapter, for driverInfo */
 	uint64_t max_buffer; /* WebGPU's maxBufferSize */
@@ -233,13 +234,11 @@ struct kw_fence {
 };
 struct kw_shader {
 	uint32_t id;
-	int base; /* decorates BuiltIn BaseVertex, BaseInstance or DrawIndex */
 	int nw; /* writable storage bindings (set << 16 | binding), -1 unknown */
 	uint32_t w[];
 };
 struct kw_pipe {
 	uint32_t id;
-	int base; /* a stage reads BaseVertex, BaseInstance or DrawIndex (0 on WebGPU) */
 	char *bad; /* created but cannot run on WebGPU ("unusable" reply): why */
 	int nw;
 	uint32_t w[];
