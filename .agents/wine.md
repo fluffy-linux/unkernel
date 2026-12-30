@@ -204,7 +204,7 @@ uses the base layer's.
 
 `run-set.mjs --gpu`, 2026-12-30, headless Chromium on an AMD RX 9070 XT
 (RADV), one guest CPU. Load averages were 10 to 90 on this shared machine, so
-frame rates are low, rough and not comparable between columns. "ok": every
+frame rates are low, rough and not comparable between cells. "ok": every
 test that this machine's Wine passes; `known` failures (MANIFEST.md) are left
 out.
 
@@ -240,7 +240,7 @@ Programs, frames/s, x86-64 unless said:
 | Chocolate Doom, DXVK, d3d9 / 11 | 10 / 6 (before FEX's settings), 32-bit 21 / 22 | 48 / 16 to 52, 32-bit 44 / 46 | d3d11 25 |
 | Chocolate Doom, `gl`, d3d9 / 11 | 20 / 17 | 10 / 10 | - |
 | FTEQW, `gl`, d3d9 / d3d11 / OpenGL | 25 / 15 / 66 | under 11 / under 11 / 66 | - |
-| FTEQW, DXVK, d3d9 / d3d11 | 12 / 43 | 16 / 42, 32-bit - / 36 | 38 / - |
+| FTEQW, DXVK, d3d9 / d3d11 | 12 / 47 | 16 / 53 | 38 / - |
 
 Irrlicht's map, terrain, occlusion and shader examples (32-bit, Direct3D 9 on
 DXVK) draw on `wow64` and `proton-arm64`; under load the first two can take
@@ -388,8 +388,8 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     tables 500,000 times a second, since a switch between processes
     flushes the TLB.
 
-18. **Games on DXVK are slow under Xvfb**, `proton-arm64` more than `wow64`
-    (rough, by load). Each frame is read back from the GPU there (FTEQW: 3.3
+18. **Games on DXVK under Xvfb** depend on the machine's load more than on
+    the flavour (Results): measure again on a quiet one. Each frame is read back from the GPU there (FTEQW: 3.3
     GB in 2664 frames), which the page's Xwayland should not need
     (inferred): measure there first.
 

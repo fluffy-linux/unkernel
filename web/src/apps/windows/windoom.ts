@@ -30,8 +30,8 @@ OpenGL, and that is this browser's WebGL2 (guest GL, Options).
   Alt     strafe      Shift  run       Tab    map
   Esc     menu        Enter  select    F10    quit
 
-run.sh's last line starts it; SDL_RENDER_DRIVER is direct3d (9), opengl or
-software there (direct3d11 crashes). Doom's own Linux version is in the Games folder.
+run.sh's last line starts it; SDL_RENDER_DRIVER is direct3d (9), direct3d11,
+opengl or software there. Doom's own Linux version is in the Games folder.
 `,
 	},
 	downloads: [
