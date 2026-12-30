@@ -15,15 +15,15 @@
 //               middle is not blank and changes; then the same program as
 //               --frames 60, which compares its last frame with a software
 //               renderer's (PASS)
-//   imguidx11   many colours, and a click changes the picture
+//   windoom     the same, and its picture changes on the arrow keys
+//   imguidx11   many colours, most of them off the background
 //
 //   node test/wine/page-check.mjs [--gpu] [--port N] [--dport N] [--tiles A,B]
-//        [--all] [--icd FILE] [--mem MB] [--shots DIR] [--timeout S] [--verbose]
+//        [--icd FILE] [--mem MB] [--shots DIR] [--timeout S] [--verbose]
 //
 // --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (slow). --port: the
 // dev server's, --dport: DevTools' (default --port + 1). --tiles: only
-// these. --all: also those the launcher hides (they fail unless their app
-// files are shown). --icd: an aarch64 libvulkan_kw.so put over the image's. --shots:
+// these. --icd: an aarch64 libvulkan_kw.so put over the image's. --shots:
 // a PNG per tile. Exit 0 all passed, 1 a check failed, 2 it did not run.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -42,11 +42,10 @@ const port = Number(opt("--port", "9390")), dport = Number(opt("--dport", String
 const shots = opt("--shots", ""), verbose = flag("--verbose"), icd = opt("--icd", "");
 const timeout = Number(opt("--timeout", "1800")) * 1000;
 
-const HIDDEN = ["d3d9dxvk", "d3d11dxvk"]; // the launcher does not list them
-const TILES = ["wine", "winarch", "imguidx11", "d3d8cube32", "d3d9cube", "d3d9dxvk", "d3d11cube", "d3d11dxvk", "d3d12cube"];
+const TILES = ["wine", "winarch", "windoom", "imguidx11", "d3d8cube32", "d3d9cube", "d3d9dxvk", "d3d11cube", "d3d11dxvk", "d3d12cube"];
 /** The cube tiles: the image's program each runs, and its environment. */
 const CUBES = { d3d8cube32: ["x86/cube8", ""], d3d9cube: ["x64/cube9", ""], d3d9dxvk: ["x64/cube9", "DXVK=1 "], d3d11cube: ["x64/cube11", ""], d3d11dxvk: ["x64/cube11", "DXVK=1 "], d3d12cube: ["x64/cube12", ""] };
-const tiles = opt("--tiles", "") ? opt("--tiles", "").split(",") : TILES.filter((t) => flag("--all") || !HIDDEN.includes(t));
+const tiles = opt("--tiles", TILES.join(",")).split(",");
 
 const t0 = performance.now();
 const secs = () => ((performance.now() - t0) / 1000).toFixed(1);
@@ -221,10 +220,10 @@ try {
 				await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Control", code: "ControlLeft", windowsVirtualKeyCode: 17 });
 				const dialog = await until(async () => (await windows()).some((x) => /save as/i.test(x.title)), 20000);
 				await sleep(3000);
-				await type("/tmp/kwtest\n"); // Notepad adds .txt
-				const saved = await until(async () => { const o = (await guest("cat /tmp/kwtest.txt 2>/dev/null")).out; return o.includes(text) ? o : ""; }, 20000, 1000);
+				await type("kwtest\n"); // in the folder it opens on; Notepad adds .txt
+				const saved = await until(async () => { const o = (await guest("cat $(find ~ -name kwtest.txt 2>/dev/null | head -1) </dev/null 2>/dev/null")).out; return o.includes(text) ? o : ""; }, 20000, 1000);
 				await shot("wine-saved");
-				report("wine Save As", !!saved, `dialog ${dialog ? "opened" : "not seen"}, file ${JSON.stringify(saved || (await guest("ls /tmp")).out)}`);
+				report("wine Save As", !!saved, `dialog ${dialog ? "opened" : "not seen"}, file ${JSON.stringify(saved)}`);
 			}
 		} else if (tile === "winarch") {
 			const ws = await launch(tile, ["winarch-arm64.exe", "winarch-x64.exe", "winarch-x86.exe"]);
@@ -250,13 +249,22 @@ try {
 				await shot(`${tile}-input`);
 				report(`${top.appId} counts input`, still === 0 && !!n, `its counters' line: ${still} pixels changed before, ${n} after a click and 3 keys`);
 			}
-		} else if (tile === "imguidx11") {
-			const w = (await launch(tile, ["imguidx11.exe"]))?.[0];
+		} else if (tile === "imguidx11" || tile === "windoom") {
+			const w = (await launch(tile, [tile === "windoom" ? "chocolate-doom.exe" : "imguidx11.exe"]))?.[0];
 			if (w) {
 				const c = await until(async () => { const p = await picture(await rectOf(w.key)), x = colours(p); return x.n > 40 && x.off > p.width * p.height / 20 ? { p, ...x } : null; }, 120000, 1000);
-				report("imguidx11 pixels", !!c, c ? `${c.n} colours, ${c.off} pixels off the most common` : "blank");
+				report(`${tile} pixels`, !!c, c ? `${c.n} colours, ${c.off} pixels off the most common` : "blank");
 				await shot(tile);
 				if (!c) console.log(await terminal(tile));
+				else if (tile === "windoom") {
+					await sleep(3000);
+					const a = await picture(await rectOf(w.key));
+					for (let i = 0; i < 20; i++) await key("ArrowRight", "ArrowRight", 39);
+					await sleep(1000);
+					const n = changed(a, await picture(await rectOf(w.key)));
+					report("windoom turns on the right arrow", n > a.width * a.height / 4, `${n} pixels changed`);
+					await shot(`${tile}-turned`);
+				}
 			}
 		} else {
 			const [program, env] = CUBES[tile];

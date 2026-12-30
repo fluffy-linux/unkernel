@@ -141,7 +141,8 @@ deploying the page needs no kernel toolchain.
      that base bundle and the images in that directory (`<name>.erofs`, or
      `<name>.ext4` where there is no `.erofs`; `distros.json` there gives
      image ids), the other part from the local build, whatever `KW_LOCAL`
-     says.
+     says. `KW_WINE=<file>` is the Wine image (below), `KW_WINE=0` none,
+     with any source.
   2. A local build, when one may be used: `KW_LOCAL=1` forces it,
      `KW_LOCAL=0` forbids it, and by default it is used unless `CI` or
      `VERCEL` is set (a deploy or CI build has no `vendor/` and must ship
@@ -181,6 +182,15 @@ deploying the page needs no kernel toolchain.
   then (CI, Vercel, `KW_LOCAL=0`) fails (or give `KW_KERNEL` and
   `KW_DISTROS`, `KW_LOCAL=1` or a matching `KW_KERNEL_RELEASE`). A
   release changes a deployed page only once the page is rebuilt.
+- The Wine image (the Windows folder's apps; `virtual:unkernel-kernel`'s
+  `wineImage`, `{url, size, sha256}` or null): `vendor/build/wine/wine-arm64.erofs`
+  of a local build (`guest/wine/build.sh`, about two minutes; it needs
+  `test/wine/apps/build.sh` and `build-apps.sh` before it), at
+  `/distros/wine.erofs` on the dev server and `/distros/wine-<sha256
+  prefix>.erofs` in a build; of a release, `page.json`'s `wine`, which
+  `page-assets.ts` writes when `wine-arm64.erofs` is among the assets. The
+  release workflow does not build it: with none the apps are dimmed and say
+  that this page's build has no Wine image (`needs.wine`).
 - The kernel's URLs (`virtual:unkernel-kernel`'s `kernelUrl` and
   `kernelSmpUrl`, which `src/sdk.ts` exports): `baseSplit()` takes the
   SMP patch section off the bundle: the UP kernel is the bundle without it
@@ -1296,6 +1306,17 @@ external buffer), else as wl_shm windows (frames read back).
   within seconds of its click (it presents a few frames, then waits for
   events: no frame rate in the row); both pictures as on lavapipe, no
   device lost.
+- The Windows folder (`apps/windows/`, Debian; `needs.wine`, `wayland`,
+  `net`, and `vk` for those on guest Vulkan): Windows programs in Wine, on
+  `apps/wine.ts`, which has the packages (72 on a fresh disk), the Wine
+  image as a download shared by the apps (`~/.local/share/kw-wine`) and
+  `wine.sh`, which mounts it at `/opt/wine`, makes the prefix and starts the
+  program on the relay's Xwayland (or `WSI=wayland`). Wine (a shell, Notepad
+  open), one program as arm64, x86-64 and i386 at once, Chocolate Doom's
+  Windows build with Freedoom (both fetched from their GitHub releases
+  through the mirror), Dear ImGui, and a cube each on Direct3D 8 (32-bit), 9, 11 and 12, the last on guest Vulkan,
+  the others on guest GL, 9 and 11 also with DXVK on guest Vulkan. What works, and the numbers: wine.md, On the page.
+  `test/wine/page-check.mjs` clicks them all.
 - The llama.cpp app (`apps/agents/llama.ts`, in the AI folder, described at its top; a Terminal
   window of its own): a language model with every layer on kwvk. The
   installer puts in `libvulkan1 vulkan-tools libgomp1 libssl3t64 curl

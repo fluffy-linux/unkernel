@@ -14,9 +14,9 @@
 //
 // Windows come through X (the winex11 driver) by default: the relay's own
 // Xwayland, which has DRI3 (guest GL without a copy), or, where a relay has
-// none, xwl.sh's. WSI=wayland takes Wine's Wayland driver instead: windows
-// open and take input, but it draws a window's contents at a smaller size
-// than the window (2026-12-30).
+// none, xwl.sh's. WSI=wayland takes Wine's Wayland driver instead, which is
+// faster for DXVK and Vulkan but draws GDI windows too small and has no GL
+// for wined3d (2026-12-30; .agents/wine.md).
 import { wineImage } from "../sdk.ts";
 import type { AppDownload, AppFiles } from "./types.ts";
 import { XWL_PACKAGES, XWL_SH } from "./xwl.ts";
@@ -53,7 +53,9 @@ const WINE_SH = String.raw`#!/bin/bash
 #                          DLLs are put beside the program (else Wine's own
 #                          wined3d on guest GL)
 #   WINEDEBUG=err+all      Wine's errors, Direct3D's too (left out else)
-#   WSI=wayland            Wine's Wayland driver instead of X
+#   WSI=wayland            Wine's Wayland driver instead of X: faster for DXVK
+#                          and Vulkan, not for the rest; close every program
+#                          of X's first (wineserver -k)
 # The prefix (drive C:) is ~/.kw-wine/proton-arm64; WINEPREFIX=DIR another.
 set -e
 die() { echo "$*" >&2; exit 1; }
@@ -104,6 +106,12 @@ if [ -n "$DXVK" ]; then
 	esac
 	cp -f /opt/wine/dxvk-1/$x/*.dll "$(dirname "$1")/"
 	export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d9,d3d10core,d3d11,dxgi=n,b" DXVK_LOG_PATH=none
+	[ -n "$DXVK_LOG_LEVEL" ] || export DXVK_LOG_LEVEL=error
+elif [ -f "$1" ]; then # DXVK's left by such a run would be loaded before Wine's own
+	for d in /opt/wine/dxvk-1/x*/*.dll; do
+		f=$(dirname "$1")/$(basename "$d")
+		if cmp -s "$f" "$d"; then rm -f "$f"; fi
+	done
 fi
 if [ -n "$shell" ]; then
 	[ $# = 0 ] || set -- sh -c 'wine "$@" >/dev/null 2>&1 & exec bash' sh "$@"

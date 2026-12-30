@@ -8,7 +8,6 @@ import { WINE_CUBE_README, WINE_DOWNLOADS, WINE_FILES, WINE_VK_PACKAGES } from "
 export default {
 	id: "d3d9dxvk",
 	title: "Direct3D 9 (DXVK)",
-	hidden: true,
 	desc: "An x86-64 Windows program drawing with Direct3D 9 in Wine, through DXVK on this browser's WebGPU (guest Vulkan)",
 	// A cube and the version (crafted).
 	icon: { svg: '<path opacity=".6" transform="translate(-1.5 -1.5) scale(.88)" fill-rule="evenodd" d="M12 2.5 20.5 7v10L12 21.5 3.5 17V7Zm0 2.3L6.2 7.9 12 11l5.8-3.1Zm-6.5 4.8v6.2l5.5 3V12.6Zm13 0-5.5 3v6.2l5.5-3Z"/><text x="23" y="22.5" font-size="11" font-weight="800" text-anchor="end" font-family="sans-serif">9</text>' },

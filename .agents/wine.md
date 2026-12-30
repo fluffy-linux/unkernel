@@ -3,8 +3,7 @@
 Wine runs Windows programs in the Debian guest, in six flavours. Direct3D
 goes through wined3d on guest GL (gl.md), or DXVK, vkd3d and vkd3d-proton on
 guest Vulkan (vk.md). State as of 2026-12-30. Everything here was run unless
-it says "inferred". Not tried: the page's own desktop (wland, Xwayland with
-DRI3, Wine's Wayland driver), audio, SMP, Wine on Alpine, SwiftShader.
+it says "inferred". Not tried: audio, SMP, Wine on Alpine, SwiftShader.
 
 ## Setup
 
@@ -60,6 +59,59 @@ and Vulkan; `--gpu` uses the host's GPU, without it SwiftShader. Probes are
 `API@LAYER` (`d3d11@dxvk-1`), `API:vulkan` (wined3d's Vulkan renderer) and
 `vulkaninfo`. The layer of one probe stays in the prefix for the next in the
 same run: give a plain `d3d11` before the `@` ones, and one layer per run. Logs and screenshots go to `vendor/build/wine/out*` (`--out`).
+
+## On the page
+
+The launcher's Windows folder (web.md) runs `proton-arm64` from one file,
+the Wine image (`guest/wine/build.sh`): GE-Proton11-20 without its x86-64
+half (its arm64 DLLs are ARM64X, x86-64 programs load them), Gecko, Mono,
+media and DLLs that nothing kept imports, with DXVK 1.10.3, our sanity and
+cube programs, Dear ImGui, and a prefix ready made: 101,761,024 bytes (97
+MiB; erofs, zstd), against 683 MB for the GE-Proton archive and about 1.7 GB
+unpacked. It is mounted, not unpacked; the prefix links into it and is
+copied to `~/.kw-wine/proton-arm64` (6.6 MB, 0.3 s).
+
+```sh
+test/wine/apps/build.sh && test/wine/apps/build-apps.sh && guest/wine/build.sh
+node test/wine/page-check.mjs --gpu --port N --shots DIR   # the real page, every tile
+```
+
+- **X is the default** (`winex11.drv`; the relay's Xwayland, `DISPLAY=:1`):
+  pixels, typing, menus and dialogs are right, and Direct3D gets DRI3.
+  `winewayland.drv` (`WSI=wayland ./wine.sh`) maps windows and takes keys,
+  but draws Notepad at about 510x311 in its 571x400 window, the rest blank,
+  and has no GL for wined3d (`D3D11CreateDevice` and `CreateDXGIFactory1`
+  fail with 0x887a0004, `Direct3DCreate9` too, and so Direct3D 12). Vulkan
+  works there and is faster: x86-64, frames/s on X and on Wayland: `cubevk`
+  28 to 32 and 91 to 134, `cube9` on DXVK 20 and 35 (a loaded host). One
+  Wine session has one driver: with a program of the other running, a new
+  one ends in `no driver could be loaded` (`wineserver -k` first).
+- `wine.sh` puts DXVK beside the program (`DXVK=1`) rather than in the
+  prefix as `kw-dxvk` does, so the apps share one prefix; without `DXVK` it
+  removes them, as Wine loads a program's own DLLs first and its Direct3D 12
+  then fails on DXVK's dxgi (`D3D12CreateDevice`: 0x80004002).
+- `KW_WINE_VIRGL=1` is needed: guest GL there is virgl on `/dev/dri`.
+- In shells, source `kw-wine-env` from bash: dash gives a sourced file no
+  arguments.
+- An erofs file on the overlay root mounts only through a loop device.
+
+`page-check.mjs` clicks each app of the folder, compares the window's pixels
+and runs its program again with `--frames 60` (compared with a software
+renderer). 2026-12-30, headless Chromium, the host's GPU, one guest CPU, on a
+host with three to four times more work than CPUs, so the frame rates are
+low and vary; "alone" is the program without a tile on a quieter host:
+
+| App | Program | Path | Result | Title, frames/s | `--frames 60` | alone |
+| --- | --- | --- | --- | --- | --- | --- |
+| Direct3D 8 (32-bit) | i386 | wined3d, GL | ok | 39 to 60 | 14 to 17 | 35 |
+| Direct3D 9 | x86-64 | wined3d, GL | ok | 45 to 61 | 22 | - |
+| Direct3D 9 (DXVK) | x86-64 | DXVK 1.10.3, kwvk | ok | 16 | 8 | - |
+| Direct3D 11 | x86-64 | wined3d, GL, level 10_0 | ok | 54 to 60 | 56 to 79 | 267 |
+| Direct3D 11 (DXVK) | x86-64 | DXVK 1.10.3, kwvk | ok | 30 | 15 | - |
+| Direct3D 12 | x86-64 | Wine's vkd3d, kwvk | ok | 13 to 30 | 17 to 28 | 116 |
+
+Wine's first window came 46 to 166 s after the click (load again), about 35 s
+of it apt; an app after that takes 11 to 50 s.
 
 ## Matrix
 
@@ -208,8 +260,8 @@ under a day, M days, L more (estimates).
 
 8. **Wine 11's EGL with the vtest link**: `libEGL warning: Not allowed to
    force software rendering when API explicitly selects a hardware device`,
-   then no pixel format. Use GLX as above; the page's DRI3 path does not set
-   the variable (untested). S, in the launcher's setup.
+   then no pixel format. Use GLX as above. The page's DRI3 path does not set
+   the variable and works.
 9. **wined3d's Vulkan renderer.** `W wow64 --probes d3d9:vulkan`:
    `vkCreateGraphicsPipelines: vertex stage of shader module 38: validation:
    Entry point main at Vertex is invalid: Bindings for [5] conflict with other
@@ -233,7 +285,7 @@ under a day, M days, L more (estimates).
 
 12. **Startup**: a first prefix takes 8 to 29 s (by load) on Wine 11, a program after
     a cold start 5 to 7 s. Ship prefixes ready made, as `disk.mjs --prefixes`
-    does.
+    and the page's Wine image do.
 13. **Frame rates** of a clear and present loop are 90 to 300 frames/s with
     any backend, DXVK's 90 to 140. These time presentation under Xvfb, not
     drawing; no real program was measured.
