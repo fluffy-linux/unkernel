@@ -99,6 +99,7 @@ copied to `~/.kw-wine/proton-arm64` (6.6 MB, 0.3 s).
 
 ```sh
 test/wine/apps/build.sh && test/wine/apps/build-apps.sh && guest/wine/build.sh
+vk/build.sh && kernel/build.sh base && kernel/build.sh distro debian   # the page's Vulkan drivers
 node test/wine/page-check.mjs --gpu --port N --shots DIR   # the real page, every tile
 ```
 
@@ -120,6 +121,10 @@ node test/wine/page-check.mjs --gpu --port N --shots DIR   # the real page, ever
 - In shells, source `kw-wine-env` from bash: dash gives a sourced file no
   arguments.
 - An erofs file on the overlay root mounts only through a loop device.
+- The page takes its Vulkan driver from the base initramfs, `run-set.mjs` and
+  `browser-check.mjs` from `vendor/build/vk`: after a change to `vk/icd`
+  rebuild the base, or DXVK on the page has the old one's limits (`Requested
+  feature level not supported`, 0x80070057, a black window).
 
 `page-check.mjs` clicks each app of the folder, compares the window's pixels
 and runs its program again with `--frames 60` (compared with a software
@@ -143,8 +148,9 @@ Chocolate Doom 3.1.1 (x86-64) plays on SDL's `direct3d` (wined3d) and starts
 with `opengl` and `software`. With `direct3d11` it dies as its first frame
 is drawn: `Unhandled page fault on read access to 0000000005C60C70 at address
 00006FFFF94CBC70`, wined3d.dll + 0x21BC70 (three of three runs; the cause is
-not known, `cube11` and Dear ImGui are fine there). With DXVK's it runs on. That was before `wine_fix` and FEX's
-settings; under Xvfb with them it plays the demo on both (Results).
+not known, `cube11` and Dear ImGui are fine there). With DXVK's it runs on.
+That was before `wine_fix` and FEX's settings; under Xvfb with them it plays
+the demo on wined3d too (Results). Not tried again on the page.
 
 Wine's first window came 46 to 166 s after the click (load again), about 35 s
 of it apt; an app after that takes 11 to 50 s.
@@ -199,36 +205,51 @@ uses the base layer's.
 ## Results
 
 `run-set.mjs --gpu`, 2026-12-30, headless Chromium on an AMD RX 9070 XT
-(RADV), one guest CPU, load averages of 10 to 90 on a shared 32-core
-machine: frame rates are low and rough. "ok" is every test that this
-machine's Wine passes; `known` failures (MANIFEST.md) are left out. The
-`gl` rows use the renderer of the branch `wined3d-gl`; without it gap 4
-fails every cube9, 14 of probe9's tests and 5 more of probe11's. 32-bit
-Doom, Irrlicht and kkrieger on `wow64` use the kernel of `wined3d-jit`
-(gap 3).
+(RADV), one guest CPU. Load averages were 10 to 90 on this shared machine, so
+frame rates are low, rough and not comparable between columns. "ok": every
+test that this machine's Wine passes; `known` failures (MANIFEST.md) are left
+out. The `gl` rows use the renderer of the branch `wined3d-gl`; without it
+gap 4 fails every cube9, 14 of probe9's tests and 5 more of probe11's.
 
-| | proton-arm64 | wow64 | i386 | proton-x86_64 |
-| --- | --- | --- | --- | --- |
-| sanity (6 programs; `x87.exe` on the first two) | ok, x86 without gap 17 | ok | ok | ok |
-| `gl`: 11 cubes, probe9 (30), modes | ok, 3 archs | ok (64-bit run) | ok | ok (32-bit: gap 3 in probe11) |
-| `gl`: probe11 | 7 fail (4) | 7 fail (4) | 7 fail (4) | 7 fail (4) |
-| `dxvk-1`: 8 cubes | ok | ok | ok | ok |
-| `dxvk-1`: probe9 (30) | ok | ok | ok | ok |
-| `dxvk-1`: probe11 (57 pass) | gap 1 | gap 1 | gap 1 | gap 1 |
-| `dxvk-1`: modes | ok | ok | ok | ok |
-| `dxvk-1`: FTEQW on D3D11, its demo (frames/s) | ok, 43 | ok, 42 (32-bit 36) | ok, 26 | - |
-| `vkd3d`: cube12, DXIL, cubevk, probe12 | ok, 3 archs (5) | ok (5) | ok (5) | ok (5) |
+| | proton-arm64 | wow64 | amd64 | i386 | proton-x86_64 |
+| --- | --- | --- | --- | --- | --- |
+| sanity | ok, x86 but for gap 17 | ok | ok | ok | ok |
+| `gl`: 11 cubes, probe9, modes | ok, 3 archs | ok | ok | ok | ok |
+| `gl`: probe11 | 7 fail (a) | 7 fail (a) | 7 fail (a) | 7 fail (a) | 7 fail (a) |
+| `dxvk-1`: 8 cubes | ok | ok | ok | ok | ok |
+| `dxvk-1`: probe9 | ok | ok | ok | ok | ok |
+| `dxvk-1`: probe11 (57 pass) | gap 1 | gap 1 | gap 1 | gap 1 | gap 1 |
+| `dxvk-1`: modes | ok | ok | ok | ok | ok |
+| `vkd3d`: cube12, DXIL, cubevk, probe12 | ok (b) | ok (b) | ok (b) | ok (b) | ok (b) |
 
-(4) `texture_cube`, `sampler_border`, `sample_mask`, the geometry stages and
-stream output, `query_pipeline_statistics`; WebGL2's limits, or Wine 11.0's
-(`sample_mask`).
-(5) Without the geometry and tessellation stages (gaps 1 and 10).
+x86-64 and i386 programs both, but `gl` on `wow64` x86-64 only.
+(a) `texture_cube`, `sampler_border`, `sample_mask`, `geometry_shader`,
+`geometry_layers`, `stream_output`, `query_pipeline_statistics`.
+(b) Without geometry and tessellation (gaps 1, 10) and what the host's Wine
+fails too.
 
-`sanity` passes on `amd64` and `debian-arm64` too. Wine's own tests (x86-64;
-`d3d8`, `d3d9`, `d3d12`, `ddraw` and `d3dcompiler` units that are clean on
-the host) all pass on `wow64`, with the host's counts but for the two that
-loop over display modes, of which Xvfb has one; on the Protons `d3d9ex`
-fails three checks (0x8760878; both, so Proton's), and gap 16.
+`sanity` passes on `debian-arm64` too. Wine's own tests (x86-64 `d3d8`,
+`d3d9`, `d3d12`, `ddraw`, `d3dcompiler` units that are clean on the host) all
+pass on `wow64`; two that loop over display modes make fewer checks, as
+Xvfb has one mode (inferred). On both Protons `d3d9ex` fails three checks
+(0x8760878), so that is Proton's; and see gap 16.
+
+Programs, frames/s, x86-64 unless said:
+
+| | proton-arm64 | wow64 | proton-x86_64 |
+| --- | --- | --- | --- |
+| Dear ImGui, DXVK, d3d9 / 10 / 11 | 20 / 26 / 20 | 63 / 72 / 26 to 73 | d3d11 53 |
+| Dear ImGui, vkd3d, d3d12 | 12 | 72 | - |
+| Chocolate Doom, DXVK, d3d9 / 11 | 10 / 6 (before FEX's settings), 32-bit 21 / 22 | 48 / 16 to 52, 32-bit 44 / 46 | d3d11 25 |
+| Chocolate Doom, `gl`, d3d9 / 11 | 20 / 17 | 10 / 10 | - |
+| FTEQW, `gl`, d3d9 / d3d11 / OpenGL | 25 / 15 / 66 | under 11 / under 11 / 66 | - |
+| FTEQW, DXVK, d3d9 / d3d11 | 12 / 43 | 16 / 42, 32-bit - / 36 | 38 / - |
+
+Irrlicht's map, terrain, occlusion and shader examples (32-bit, Direct3D 9 on
+DXVK) draw on `wow64` and `proton-arm64`; under load the first two can take
+more than 55 s to show anything on the latter.
+fr08 (32-bit) draws on `proton-arm64` and stays blank on `wow64`; kkrieger
+was at its loading bar after 166 s.
 
 ## Gaps
 
