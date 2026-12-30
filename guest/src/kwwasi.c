@@ -290,11 +290,11 @@
  *   and no call here is made by the host. What a guest process can reach on
  *   the host (its vsock ports, its network), this one can.
  *
- * Protocol (version 11): frames both ways, u32 op, u32 payload length, then
+ * Protocol (version 12): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (11), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (12), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
  *                             just before START is sent), u32 pid, ppid,
@@ -422,7 +422,7 @@
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 11
+#define KWWASI_VERSION 12
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
@@ -1027,6 +1027,15 @@ static int64_t mono_ns(void)
 	return ts.tv_sec * 1000000000ll + ts.tv_nsec;
 }
 
+/* What wait_fds()'s last -EINTR was for, on this thread; and that for a call which was done all the same: the next one that would wait ends. */
+static __thread struct { uint64_t fresh; int interrupted; } ended;
+
+static void not_ended(void)
+{
+	*sig_fresh() |= ended.fresh & sig_mine();
+	me->interrupted |= ended.interrupted;
+}
+
 /*
  * poll() p[0, n) for `ns` (-1: for ever) together with the connection, so
  * that a program whose host went away does not keep this process waiting,
@@ -1086,8 +1095,8 @@ static int wait_fds(struct pollfd *p, int n, int64_t ns)
 		if (k > 0)
 			return k;
 		if (pending) {
-			*sig_fresh() &= sig_quiet;
-			me->interrupted = 0;
+			ended.fresh = atomic_fetch_and(sig_fresh(), sig_quiet) & ~sig_quiet;
+			ended.interrupted = atomic_exchange(&me->interrupted, 0);
 			return -EINTR;
 		}
 	}
@@ -3382,16 +3391,16 @@ static int do_ppoll(struct req *r, struct buf *out)
 	if (masked && !k) {
 		syscall(SYS_rt_sigpending, &held, sizeof(held));
 		old = kmask(SIG_SETMASK, mask & ~LIBC_SIGS);
-		held &= ~mask & sig_caught & sig_pending;
+		held &= ~mask & sig_caught & sig_mine();
 		if (held) {
-			sig_new &= ~held;
+			*sig_fresh() &= ~held;
 			k = -EINTR;
 		} else if (ns) {
 			k = wait_list(p, n, ns >> 62 ? -1 : (int64_t)ns);
 		}
 		kmask(SIG_SETMASK, old);
 		/* The host knows of what came before the reply. */
-		if (sig_pending && !thread_conn)
+		if (sig_mine() && !thread_conn)
 			send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
 	}
 	if (k >= 0) {
@@ -3459,7 +3468,7 @@ static int do_listeners(struct buf *out)
 static pthread_mutex_t connect_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Of the semaphores by name (sems[]). */
 static pthread_mutex_t sems_lock = PTHREAD_MUTEX_INITIALIZER;
-static void ipc_forked(void);
+static void ipc_forked(void), threads_forked(uint64_t blocked);
 
 /* Which eventfd is open at fd (the kernel's number of it), or -1 for no eventfd. */
 static long eventfd_id(int fd)
@@ -3499,10 +3508,10 @@ static int renew_eventfd(int fd)
 
 /*
  * In a child of do_fork(), whose one thread this is, with every signal
- * blocked: what is still the parent's is dropped, and the child gets a
- * connection of its own. An errno.
+ * blocked (which `blocked` will be again): what is still the parent's is
+ * dropped, and the child gets a connection of its own. An errno.
  */
-static int forked(void)
+static int forked(uint64_t blocked)
 {
 	struct buf f = { 0 };
 	uint32_t n = 0;
@@ -3516,6 +3525,7 @@ static int forked(void)
 	sig_pending = sig_new = 0;
 	sig_quiet = by_kernel = 0;
 	n_notes = 0;
+	threads_forked(blocked);
 	ipc_forked();
 	/* The parent's connections, which are not to outlive it here, and what its threads wait with. */
 	for (int fd = 0; fd < OWN_MAX; fd++)
@@ -3587,7 +3597,7 @@ static int forked(void)
  */
 static int do_fork(struct buf *out)
 {
-	pthread_mutex_t *const locks[] = { &exec_lock, &lim_lock, &sig_lock, &connect_lock, &sems_lock };
+	pthread_mutex_t *const locks[] = { &exec_lock, &lim_lock, &sig_lock, &connect_lock, &sems_lock, &threads_lock };
 	const int n_locks = sizeof(locks) / sizeof(*locks);
 	int p[2], e = 0;
 	uint64_t held;
@@ -3607,7 +3617,7 @@ static int do_fork(struct buf *out)
 		notes_unlock();
 		if (!pid) {
 			close(p[0]);
-			e = forked();
+			e = forked(held);
 			send(p[1], &e, sizeof(e), MSG_NOSIGNAL); /* no signal if the parent was killed meanwhile */
 			if (e)
 				_exit(127);
@@ -3637,6 +3647,9 @@ static int do_fork(struct buf *out)
 }
 
 /* -------------------------------- threads --------------------------------- */
+
+/* How many wakes there were for a word (do_thread_wait()). */
+static uint32_t wakes[256];
 
 /* With threads_lock: end the poll() of a thread, which has been given the reason. */
 static void thread_ring(struct thread *t)
@@ -3705,6 +3718,16 @@ static void thread_over(void)
 		close(me->ev);
 		me->ev = -1;
 	}
+}
+
+/* In do_fork()'s child: its one thread is the first, with the schedule of the one that forked, and nobody has waited for a word, or waked who does. */
+static void threads_forked(uint64_t blocked)
+{
+	first_thread = (struct thread){ .tid = getpid(), .ev = -1, .told = me->told, .policy = me->policy, .priority = me->priority };
+	me = threads = &first_thread;
+	n_own = 0;
+	first_blocks = blocked;
+	memset(wakes, 0, sizeof(wakes));
 }
 
 /* With threads_lock: the thread with that number, or NULL. */
@@ -3825,7 +3848,6 @@ static int do_thread_cpu(int tid, uint64_t *ns)
  * this wait, which then ends at once. So none is missed. The numbers are
  * kept by the word's address, some of which share one.
  */
-static uint32_t wakes[256];
 static uint64_t wait_began;
 
 static uint32_t *wakes_of(uint32_t word)
@@ -3859,7 +3881,7 @@ static int do_thread_wait(uint32_t word, uint32_t before, int64_t ns)
 	if (woken && k != -ECANCELED) {
 		/* Both: the wake is this call's, and the next one's the end. */
 		if (k == -EINTR)
-			me->interrupted = 1;
+			not_ended();
 		return 0;
 	}
 	return k ? -k : ETIMEDOUT;
@@ -4052,7 +4074,7 @@ static long wait_call(long (*call)(void *), void *arg)
 		return k;
 	/* It was done as the signal came, which is to end the next one then. */
 	if (k == -EINTR)
-		sig_new |= sig_pending;
+		not_ended();
 	return w->result;
 }
 

@@ -6,7 +6,8 @@
 // C library, as zig's has no threads (and so it is this file that
 // makes a thread's stack). Built twice by test/wasi-binfmt.ts, which runs and
 // judges it by the part that argv[1] names: with ALONE for a program that has
-// no threads, on both ways to pass requests, and else for wasi-threads.
+// no threads, on both ways to pass requests, and else for wasi-threads. A third
+// time with FORK, for Binaryen's Asyncify, which takes no exceptions.
 #include <stddef.h>
 #include <stdint.h>
 #include "posix.h"
@@ -143,6 +144,10 @@ static int32_t sigwait(uint64_t set, uint64_t ns)
 	return pp_sigwait(set, ns, &si, sizeof(si), &known);
 }
 
+#ifdef FORK
+#define guarded down
+__attribute__((noinline)) void down(uint32_t *word, int depth);
+#else
 /* A call inside of what catches every exception, as a destructor's: thread_exit is none that it sees. */
 __asm__(
 	".functype down (i32, i32) -> ()\n"
@@ -153,6 +158,7 @@ __asm__(
 	"try\nlocal.get 0\nlocal.get 1\ncall down\ncatch_all\ncall handled\nend_try\nend_function\n");
 void guarded(uint32_t *word, int depth);
 void handled(void) { WANT(1, 0); }
+#endif
 /* Ends this thread from below `depth` calls. */
 __attribute__((noinline)) void down(uint32_t *word, int depth)
 {
@@ -170,6 +176,7 @@ __attribute__((noinline)) void down(uint32_t *word, int depth)
 }
 
 static uint32_t word;
+static int32_t the_pid;
 
 #ifdef ALONE
 static void burn(uint64_t ns)
@@ -767,7 +774,6 @@ static void odd(void)
 		say("lists ok\n");
 }
 /* The first thread's own locks, and what is still the process's when it is over. */
-static int32_t the_pid;
 static void after_first(struct start *s)
 {
 	(void)s;
@@ -832,6 +838,78 @@ static void clocks(void)
 	if (!failures)
 		say("clocks ok\n");
 }
+/* The ipc's calls that wait, and pd_poll() with a mask: in any thread a signal for it ends one, and thread_interrupt. */
+static int32_t sem, queue, full, set, messages;
+static int32_t blocks(int which)
+{
+	static char b[16];
+	uint32_t len, priority;
+	const uint64_t usr2 = PP_SIG_ALL & ~PP_SIGBIT(USR1) & ~PP_SIGBIT(USR2);
+
+	switch (which) {
+	case 0: return pi_sem_wait(sem, 0, POSIX_FOREVER);
+	case 1: return pi_mq_receive(queue, b, sizeof(b), POSIX_FOREVER, &len, &priority);
+	case 2: return pi_mq_send(full, "x", 1, 0, POSIX_FOREVER);
+	case 3: return pi_semop(set, &(struct pi_sembuf){ .op = -1 }, 1, POSIX_FOREVER);
+	case 4: return pi_msgrcv(messages, 0, b, sizeof(b), 0, &len, (int32_t *)&priority);
+	case 5: return pd_poll(&(struct pd_pollfd){ .fd = queue, .events = PD_POLLIN }, 1, POSIX_FOREVER, 0, &len);
+	case 6: return pd_poll(&(struct pd_pollfd){ .fd = queue, .events = PD_POLLIN }, 1, POSIX_FOREVER, &usr2, &len);
+	}
+	return -1;
+}
+static void ended_twice(struct start *s)
+{
+	uint32_t at = 0;
+
+	/* pd_poll()'s mask lets it through, this one does not. */
+	mask(PP_SIG_BLOCK, PP_SIGBIT(USR2));
+	for (int i = 0; i < 7; i++) {
+		step(s, ++at);
+		WANT(blocks(i) * 100 + i, EINTR * 100 + i);
+		WANT(taken(PP_SIG_ALL), PP_SIGBIT(i == 6 ? USR2 : USR1));
+		step(s, ++at);
+		WANT(blocks(i) * 100 + i, EINTR * 100 + i);
+		WANT(taken(PP_SIG_ALL), 0);
+	}
+	/* From before: held back until pd_poll() lets it through. */
+	step(s, ++at);
+	reach(s, at + 1);
+	WANT(blocks(6), EINTR);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR2));
+	/* One for the process, that the first thread blocks. */
+	step(s, at + 2);
+	WANT(blocks(6), EINTR);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR2));
+	WANT(nap(MS), 0);
+}
+static void ipc(void)
+{
+	WANT(pp_sigaction(USR1, PP_SIG_CATCH, 0) | pp_sigaction(USR2, PP_SIG_CATCH, 0), 0);
+	pi_sem_unlink("/pt"), pi_mq_unlink("/pt"), pi_mq_unlink("/ptf");
+	WANT(pi_sem_open("/pt", PF_CREATE, 0600, 0, &sem) || pi_mq_open("/pt", PF_READ | PF_CREATE, 0600, 1, 16, &queue) || pi_mq_open("/ptf", PF_WRITE | PF_CREATE, 0600, 1, 16, &full), 0);
+	WANT(pi_mq_send(full, "x", 1, 0, 0) || pi_semget(0, 1, 0, 0600, &set) || pi_msgget(0, 0, 0600, &messages), 0);
+	mask(PP_SIG_BLOCK, PP_SIGBIT(USR2));
+	struct start *s = start(0, ended_twice, 0);
+	for (uint32_t i = 0; i < 7; i++) {
+		waits(s, i * 2 + 1);
+		WANT(ph_kill(s->tid, i == 6 ? USR2 : USR1), 0);
+		waits(s, i * 2 + 2);
+		WANT(ph_interrupt(s->tid), 0);
+		/* Not this thread's. */
+		WANT(nap(MS), 0);
+	}
+	reach(s, 15);
+	WANT(ph_kill(s->tid, USR2), 0);
+	step(s, 16);
+	waits(s, 17);
+	WANT(pp_kill(the_pid, USR2), 0);
+	join(s, 0);
+	WANT(taken(PP_SIG_ALL), 0);
+	WANT(pi_sem_unlink("/pt") || pi_mq_unlink("/pt") || pi_mq_unlink("/ptf") || pi_semctl(set, PI_RMID, 0, 0, 0) || pi_msgctl(messages, PI_RMID, 0, 0, 0), 0);
+	if (!failures)
+		say("ipc ok\n");
+}
+
 static void has_its(struct start *s)
 {
 	s->got = schedule(0);
@@ -869,6 +947,129 @@ static void scheduled(void)
 	if (!failures)
 		say("scheduled ok\n");
 }
+
+#ifdef FORK
+/* A thread that is not the first forks, when that one is over: the child's one thread is its first, and none of what came for the parent's is there. */
+static char stack[64 << 10] __attribute__((aligned(16)));
+static int32_t forked(void)
+{
+	int32_t pid = -1;
+
+	WANT(pp_fork(0, stack, sizeof(stack), &pid), 0);
+	if (pid < 0)
+		proc_exit(9);
+	return pid;
+}
+static uint32_t joined(int32_t pid)
+{
+	struct pp_status st = { 0 };
+	int32_t e;
+
+	while ((e = pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &known)) == EINTR)
+		;
+	return e || st.state != PP_EXITED ? 1000 + e : st.value;
+}
+static void takes_a_word(struct start *s)
+{
+	step(s, 1);
+	WANT(ph_wait(&word, 0, 20000 * MS), 0);
+}
+/* In the child, of whose first thread are the locks. */
+static void second(struct start *s)
+{
+	s->got = schedule(0);
+	step(s, 1);
+	WANT(inherits(), 0);
+	marked();
+	for (int i = 0; i < 200 && !ph_kill(the_pid, 0); i++)
+		nap(5 * MS);
+	WANT(ph_kill(the_pid, 0), ESRCH);
+	WANT(pp_kill(the_pid, USR1), 0);
+	WANT(nap(10000 * MS), EINTR);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
+	proc_exit(failures ? 1 : 7);
+}
+static void outlives(struct start *s)
+{
+	step(s, 1);
+	nap(200 * MS);
+	say("the child's last\n");
+}
+static void forks(struct start *s)
+{
+	const int32_t parent = the_pid, me = self();
+	struct pp_start_info info;
+	int32_t pid;
+
+	while (!ph_kill(the_pid, 0))
+		nap(5 * MS);
+	WANT(ph_setscheduler(0, PP_SCHED_FIFO, 5), 0);
+	/* Wakes that the child's words know nothing of. */
+	for (int i = 0; i < 5; i++) {
+		waits(start(1, takes_a_word, 0), 1);
+		WANT(ph_wake(&word, 1, &known) || known != 1, 0);
+		join(&starts[1], 1);
+	}
+	hold(12345);
+	mask(PP_SIG_BLOCK, PP_SIGBIT(USR2));
+	WANT(ph_kill(me, USR1) | ph_kill(me, USR2) | ph_interrupt(me), 0);
+	pid = forked();
+	if (!pid) {
+		WANT(pp_start_info(&info, sizeof(info), &known), 0);
+		the_pid = info.pid;
+		WANT(self(), the_pid);
+		WANT(the_pid != parent && the_pid != me, 1);
+		WANT(ph_kill(the_pid, 0), 0);
+		WANT(ph_kill(me, 0), ESRCH);
+		WANT(ph_kill(parent, 0), ESRCH);
+		WANT(schedule(0), 105);
+		WANT(schedule(the_pid), 105);
+		WANT(nap(20 * MS), 0);
+		WANT(taken(PP_SIG_ALL), 0);
+		WANT(ph_wait(&word, 0, 30 * MS), ETIMEDOUT);
+		WANT(now(3) < 5000 * MS && now(2) < 5000 * MS && now(PH_CLOCK(the_pid)) > 0, 1);
+		/* What it blocks is not noted, what is sent to it ends its calls. */
+		WANT(mask(PP_SIG_BLOCK, 0), PP_SIGBIT(USR2));
+		WANT(ph_kill(the_pid, USR2) | nap(20 * MS), 0);
+		mask(PP_SIG_UNBLOCK, PP_SIGBIT(USR2));
+		WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR2));
+		WANT(ph_kill(the_pid, USR1), 0);
+		WANT(nap(10000 * MS), EINTR);
+		WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
+		/* The list is the parent's until it gives its own. */
+		STORE(&holding, 0);
+		memset(held, 0, sizeof(held));
+		struct start *t = start(2, second, 0);
+		reach(t, 1);
+		WANT(t->got, 105);
+		hold(12345);
+		ph_exit(0);
+	}
+	WANT(nap(10000 * MS), EINTR);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
+	WANT(nap(MS), 0);
+	mask(PP_SIG_UNBLOCK, PP_SIGBIT(USR2));
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR2));
+	WANT(joined(pid), 7);
+	WANT(self(), me);
+	/* One whose first thread returns, from the frames of this one's, and goes on in its other. */
+	pid = forked();
+	if (!pid) {
+		s->leaves = -1;
+		reach(start(2, outlives, 0), 1);
+		return;
+	}
+	WANT(joined(pid), 0);
+	/* ... and that leaves with no other, with this one's list, which it has not. */
+	pid = forked();
+	if (!pid)
+		ph_exit(0);
+	WANT(joined(pid), 0);
+	if (!failures)
+		say("forks ok\n");
+	proc_exit(failures ? 1 : 0);
+}
+#endif
 #endif
 
 void _start(void)
@@ -913,6 +1114,16 @@ void _start(void)
 	case 'c':
 		clocks();
 		break;
+	case 'i':
+		ipc();
+		break;
+#ifdef FORK
+	case 'f': /* forks */
+		WANT(pp_sigaction(USR1, PP_SIG_CATCH, 0) | pp_sigaction(USR2, PP_SIG_CATCH, 0), 0);
+		start(0, forks, 0);
+		ph_exit(0);
+		break;
+#else
 	case 'l': /* last returns, or leaves */
 		start(0, last, argv[1][4] == 'r' ? -1 : 10);
 		say("the first\n");
@@ -925,6 +1136,7 @@ void _start(void)
 		WANT(pp_kill(the_pid, USR2), 0);
 		ph_exit(0);
 		break;
+#endif
 	case 't': /* term: a default is the whole program's */
 		waits(start(0, idles, 0), 1);
 		ph_kill(starts[0].tid, TERM);

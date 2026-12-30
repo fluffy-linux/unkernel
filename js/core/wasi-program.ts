@@ -78,7 +78,7 @@
 // Universal: no node: imports, no DOM.
 
 /** @internal kwwasi.c's protocol version and the frames the owner handles. */
-export const WASI_PROTOCOL_VERSION = 11;
+export const WASI_PROTOCOL_VERSION = 12;
 export const OP_START = 1;
 export const OP_REPLY = 2;
 export const OP_EXIT = 3;
@@ -1007,7 +1007,8 @@ class Program {
 				const again = this.#forked(this.#fork);
 				if (again) await again;
 			}
-			if (thread) return this.#threadOver(0);
+			// Of a thread's frames the last returned, also in a forked child, which may have threads of its own by now.
+			if (of) return this.#threadOver(0);
 			this.#exit(0);
 		} catch (e) {
 			if (this.#leaving !== undefined) return this.#threadOver(this.#leaving);

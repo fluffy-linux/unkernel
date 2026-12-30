@@ -989,6 +989,8 @@ async function forkChecks() {
 		"--max-memory=67108864", "--export=wasi_thread_start", "--export=__stack_pointer", "--export=__tls_base", `-femit-bin=${at("plain/threads.wasm")}`], { cwd: dir });
 	asyncify(at("plain/fork.wasm"), "fork/fork.wasm");
 	asyncify(at("plain/threads.wasm"), "fork/threads.wasm");
+	cc("wasm32-wasi", src("posix-thread.c"), "plain/thread.wasm", ["-nostdlib", "-fno-builtin", "-mcpu=generic+bulk_memory", "-matomics", "-DFORK", "-Wl,--import-memory,--shared-memory,--max-memory=67108864,--export=__stack_pointer"]);
+	asyncify(at("plain/thread.wasm"), "fork/thread.wasm");
 	asyncify(src("fork-callback.wat"), "fork/callback.wasm");
 	await sh("install -m 755 /mnt/kw/fork/*.wasm /tmp/w/fork/");
 	const run = (name: string, mode: string) => check(`posix: fork: ${name}`, `timeout -s KILL 60 ${fork} ${mode}`, { stdout: `${mode} ok\n`, stderr: /^$/, code: 0 });
@@ -1004,6 +1006,7 @@ async function forkChecks() {
 	await check("posix: fork: too little room for the stack is a trap", `${fork} small`, { stdout: "", stderr: /wasm trap: unreachable/, code: 134 });
 	await check("posix: fork: beyond the limit of processes", `chmod 755 /tmp/w /tmp/w/fork; su nobody -s /bin/sh -c 'ulimit -u 1; exec ${fork} limit'`, { stdout: "limit ok\n", stderr: /^$/, code: 0 });
 	if (!messages) await check("posix: fork: from a thread, while others run", `sleep 60 | timeout -s KILL 50 ${threads} & p=$!; wait $p`, { stdout: `has fork 1\n${"child 7, true\n".repeat(3)}child 8\n`, stderr: /^$/, code: 0 });
+	if (!messages) await check("posix: fork: from a thread when the first is over: numbers, signals, words, schedules, locks and ends of the child's threads", "timeout -s KILL 60 /tmp/w/fork/thread.wasm forks", { stdout: "the child's last\nforks ok\n", stderr: /^$/, code: 0 });
 	await reserve({ imports: { test_host: new URL(`file://${at("host.mjs")}`) } });
 	await check("posix: fork: under a frame of the embedder's", back, { stdout: "", stderr: /^$/, code: 58 });
 	await reserve();
@@ -1028,6 +1031,7 @@ async function posixThreadChecks() {
 	await check("posix: threads: the locks of one that ends, however it does", `${many} robust && ${many} odd`, { stdout: "robust ok\nlists ok\n", code: 0 });
 	await check("posix: threads: the first one's locks, signals once it is over, and an exec then",
 		`/root/work/posix-thread.wasm first & echo $! > /tmp/w/first.pid; wait $!`, { stdout: "first ok\n", code: 4 });
+	await check("posix: threads: calls of the ipc's and pd_poll with a mask, which a signal for one ends, or thread_interrupt", `${many} ipc`, { stdout: "ipc ok\n", code: 0 });
 	await check("posix: threads: the clock of each", `${many} clocks`, { stdout: "clocks ok\n", code: 0 });
 	await check("posix: threads: how each is scheduled, and who is woken first", `${many} plan`, { stdout: "scheduled ok\n", code: 0 });
 	await until(quiet, 2000, "no program and no thread");
