@@ -1676,6 +1676,10 @@ const page_closed: u64 = 1 << 63;
 // separate from its page: A64 and x86 code may occupy the same virtual page.
 const page_x86: u64 = 1 << 62;
 
+/// Bit 63 of an x86 block's key tells i386 code from x86-64 (kwemu.zig
+/// `keyVa`); in a virtual page number it is this one.
+const page_i386: u64 = 1 << 51;
+
 /// `st` of member m of the region in pool entry i (without ref_bit).
 inline fn memberSt(i: usize, m: usize) u32 {
     return compiled | (@as(u32, @intCast(m)) << member_shift) | @as(u32, @intCast(i));
@@ -3022,7 +3026,7 @@ pub fn Jit(comptime I: type) type {
             const limit = @min(st.region_max, max_members);
             var rg: Region = .{ .cpu = cpu };
             for (pool(cpu)[s].members) |m| {
-                if (m != 0 and usable(cpu, &cpu.blocks()[m - 1])) addMember(&rg, m - 1);
+                if (m != 0 and stays(cpu, m - 1, pool(cpu)[s].page)) addMember(&rg, m - 1);
             }
             if (rg.n == 0 or rg.n >= limit) {
                 pool(cpu)[s].page |= page_closed; // full: stop counting its exits
@@ -3126,7 +3130,7 @@ pub fn Jit(comptime I: type) type {
             for (p.members, p.member_op) |m, o| {
                 if (m == 0) continue;
                 const b = &cpu.blocks()[m - 1];
-                if (@as(u16, @truncate(b.op)) != o or !usable(cpu, b)) continue; // another block now
+                if (@as(u16, @truncate(b.op)) != o or !stays(cpu, m - 1, p.page)) continue; // another block now
                 level = fpCapped(cpu, b.pc, level, &hold);
                 addMember(&rg, m - 1);
             }
@@ -3160,6 +3164,16 @@ pub fn Jit(comptime I: type) type {
                 cpu.blockSetFor(x86_blocks, b.pc) == (@as(usize, blockIndex(cpu, b)) & ~@as(usize, kwemu.block_ways - 1)) and
                 I.supported(I.ops(cpu, b)[0]) and
                 (b.jx.st >= compiled or !selfLoop(cpu, b));
+        }
+
+        /// Whether the block in block-table entry `i`, which a member of the
+        /// region of `page` (PoolEntry.page) had, may be a member of the module
+        /// that replaces it. The entry may hold another block by now, which does
+        /// no harm unless it is code of the other mode: an i386 member's exits
+        /// store a 32-bit RIP, and a module has one epilogue for all.
+        fn stays(cpu: *Cpu, i: u32, page: u64) bool {
+            const b = &cpu.blocks()[i];
+            return usable(cpu, b) and (!x86_blocks or ((b.pc >> 12) ^ page) & page_i386 == 0);
         }
 
         /// What an interpreted instruction counts towards the threshold: an
@@ -3667,7 +3681,7 @@ pub fn Jit(comptime I: type) type {
             if (limit <= 1 or selfLoop(cpu, b)) return;
             if (findRegion(x86_blocks, cpu, b, limit)) |i| {
                 for (pool(cpu)[i].members) |m| {
-                    if (m != 0 and usable(cpu, &cpu.blocks()[m - 1])) addMember(rg, m - 1);
+                    if (m != 0 and stays(cpu, m - 1, pool(cpu)[i].page)) addMember(rg, m - 1);
                 }
                 freeSlot(cpu, i, .grow);
                 st.grows += 1;

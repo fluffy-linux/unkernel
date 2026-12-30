@@ -391,7 +391,9 @@ region left from.
   page number. Page joins and exit growth require that identity. A guest's
   block-table slot may be reused by the other front end without freeing
   the region containing its copy: rebuilding must check the slot's ISA
-  through `blockSetFor` before interpreting its ops. The generated member's
+  through `blockSetFor` before interpreting its ops, and of two x86 blocks
+  that both are i386 or neither is (`stays`): a module has one epilogue,
+  which truncates RIP for an i386 member. The generated member's
   existing op-index check still rejects an obsolete copy at execution time.
 - **Growth along exits** (`noteExit`/`noteHot`). After compiled code
   leaves an open region (not a hand-back), `run` checks the block it
