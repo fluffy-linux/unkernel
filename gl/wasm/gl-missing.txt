@@ -71,7 +71,6 @@ glPixelTransferf
 glPixelZoom
 glPointParameteri
 glPointSize
-glPolygonMode
 glPolygonStipple
 glPrimitiveRestartIndex
 glPrimitiveRestartIndexNV
