@@ -7,7 +7,7 @@
 # whichever is there.
 set -e
 f=$1 what=$2
-. /usr/local/bin/kw-wine-env "$f"
+. "$(dirname "$(realpath "$0")")/kw-wine-env" "$f"
 sys=$WINEPREFIX/drive_c/windows
 key='HKCU\Software\Wine\DllOverrides'
 put() { # put DIR64 DIR32
