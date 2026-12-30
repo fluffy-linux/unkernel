@@ -352,7 +352,7 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   RX 9070 XT (RADV, adapter "amd" "rdna-4"): `texture-formats-tier2`,
   `shader-f16`, `subgroups`, 1024 invocations per workgroup, 48 sampled
   textures and 16 storage buffers per stage, no ASTC; transferToImageBitmap
-  keeps the device. host/check.mjs passes 278 of 278 there (246 of 246 on
+  keeps the device. host/check.mjs passes 287 of 287 there (255 of 255 on
   SwiftShader: the 256-invocation refusals and the ASTC copies apply only
   there, the 16-bit UNORM images only on the GPU), vk/naga/test/run.ts 512 of 512 there, 503 of 503 on SwiftShader.
 
@@ -654,7 +654,7 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   2D ones of one level and layer, sampled or copied (vk/PROTOCOL.md,
   Amendments, "Linear-tiling images"),
   logicOp, wide
-  lines, large points, shaderInt16/Int64/Float64, pipeline statistics
+  lines, shaderInt16/Int64/Float64, pipeline statistics
   queries, sparse resources; subgroup clustered reductions and
   ballot counts in shaders (naga lacks them).
 - vkQuake 1.34 (2026-11-28, its 51 shaders compiled with glslang 16.2,
@@ -778,8 +778,7 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   as lines between pairs of vertices, instances and indices past the end of their buffers
   not drawn (robustBufferAccess wants zeros; vertices past it are zeros:
   `Exec.shortVertices`), every viewport but the first ignored, logic ops, component swizzles without the feature,
-  view formats other than the image's (or its sRGB twin; formats kept in a
-  wider one are refused, below), indirect draws
+  indexed and indirect draws of points of one pixel (Points below), indirect draws
   of triangle fans drawn as lists (indexed fans are rewritten as lists
   before their render pass), timestamps inside render passes taken
   at the WebGPU pass's end,
@@ -791,9 +790,35 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   (`Conn.storageVariant`), the texture builtin's result blended with the
   border by the weight a linear filter would give it (of level 0 when the
   shader does not name the level), the comparison made with the border for
-  a comparison sampler. Not for textureGather, cube maps (Vulkan has no
+  a comparison sampler; a gather's texels past the edge are the border's (or
+  compared with it). Not for cube maps (Vulkan has no
   border there with seamless filtering) and samplers that are a function's
   parameters (logged once).
+- Views of another format than the image's (2026-12-30, `Conn.aliasTexture`,
+  `Exec.aliasIn` and `aliasOut`): WebGPU has only the sRGB twin's, so such a
+  view (uncompressed colour, one sample, texels of the same size) is of a
+  second texture, which the levels and layers that changed are copied into
+  before a dispatch or subpass that uses it, and out of after one that may
+  have written it (`stats.renderer.viewFormatCopies`). The image's own
+  texture is the current one between commands. A write costs two copies of the
+  view's levels. DXVK 1.10.3 needs it for every empty texture slot: R32_SFLOAT
+  views of an R32_UINT image (`dxvk_unbound.cpp`). Where the view bound is
+  not of the shader's kind at all (that float image in an integer, depth or
+  multisampled slot) a texture of zeros is bound, logged. Not made for
+  multisampled, block-compressed, depth and widened images (the image's
+  format is used, logged, or the view refused). A B8G8R8A8 view bound where
+  the shader has an rgba8 storage image it only writes gives a pipeline
+  variant with `bgra8unorm` (js/core/vk-shader.ts; Proton scales a
+  fullscreen swapchain so); one it reads is refused, named.
+- Points (2026-12-30, `js/core/vk-points.ts`, `Exec.drawPoints`): WebGPU's are
+  one pixel. A draw of points whose vertex stage declares gl_PointSize draws a
+  strip of four vertices per point, the point an instance: the vertex buffers
+  step per instance, the stage runs at each corner and moves it by the size
+  (1 to 8192 pixels; the viewport's size is a pipeline constant, so a
+  variant per size), and the fragment stage's gl_PointCoord is a varying. An
+  instanced draw is a draw per instance. Points past the end of a vertex
+  buffer are not drawn; indexed and indirect draws of points stay one pixel,
+  logged (Direct3D 9 has no such draws).
 - Subpasses without attachments (2026-12-15; draws that only write
   storage, and UE 5.0's empty render passes): WebGPU wants an attachment,
   so such a subpass (or vkCmdBeginRendering without one, the render

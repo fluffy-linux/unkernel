@@ -26,6 +26,10 @@ export interface VkShaderOpts {
 	subgroupSize?: number;
 	/** Vertex: its output at this location is the layer a pass-through geometry stage wrote to gl_Layer; vertices of other layers than the override kwvk_layer are culled (layered render passes draw once per layer). */
 	layerOut?: number;
+	/** Vertex: gl_PointSize leaves as an output at this location (vk-points.ts), instead of being dropped. */
+	pointSize?: number;
+	/** Fragment: gl_PointCoord is the input at this location, instead of (0.5, 0.5). */
+	pointCoord?: number;
 	/** BaseVertex, BaseInstance and DrawIndex are the three words at byte 240 of the push constant block (vk-exec.ts drawParams); false: they read 0 */
 	drawParams?: boolean;
 }
@@ -123,7 +127,8 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 			for (const [id, v] of Object.entries(opts.spec ?? {})) text += `spec.${id}=${typeof v === "boolean" ? (v ? 1 : 0) : v}\n`;
 			for (const [sb, a] of Object.entries(opts.arrays ?? {})) text += `array.${sb}=${a.base},${a.count}\n`;
 			for (const [sb, f] of Object.entries(opts.storageFormats ?? {})) {
-				const n = SPIRV_FORMATS.indexOf(f);
+				// SPIR-V has no BGRA8: translated as rgba8unorm, renamed below
+				const n = SPIRV_FORMATS.indexOf(f === "bgra8unorm" ? "rgba8unorm" : f);
 				if (n > 0) text += `format.${sb}=${n}\n`;
 			}
 			const l = opts.limits;
@@ -131,6 +136,8 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 			if (opts.features?.length) text += `features=${opts.features.join(",")}\n`;
 			if (opts.subgroupSize) text += `subgroupSize=${opts.subgroupSize}\n`;
 			if (opts.layerOut !== undefined) text += `layerOut=${opts.layerOut}\n`;
+			if (opts.pointSize !== undefined) text += `pointSize=${opts.pointSize}\n`;
+			if (opts.pointCoord !== undefined) text += `pointCoord=${opts.pointCoord}\n`;
 			for (const v of opts.link ?? []) text += `link.${v.location}=${v.interpolation},${v.sampling}\n`;
 			const o = enc.encode(text);
 			const sp = e.kwvk_alloc(spirv.length);
@@ -151,6 +158,12 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 			}
 			const r = JSON.parse(json) as VkShaderResult & { error?: string };
 			if (r.error !== undefined) throw new Error(r.error);
+			for (const b of r.bindings) {
+				if (b.kind !== "storage-texture" || b.format !== "rgba8unorm" || opts.storageFormats?.[`${b.set}.${b.binding}`] !== "bgra8unorm") continue;
+				if (b.access !== "write-only") throw new Error(`the storage image at set ${b.set} binding ${b.binding} is read and a bgra8unorm view is bound: WebGPU's storage textures of that format are write-only`);
+				r.wgsl = r.wgsl.replace(new RegExp(`(@group\\(${b.group}\\)\\s*@binding\\(${b.wgslBinding}\\)\\s*var\\s+\\w+\\s*:\\s*texture_storage_\\w+<)rgba8unorm`), "$1bgra8unorm");
+				b.format = "bgra8unorm";
+			}
 			return r;
 		},
 	};

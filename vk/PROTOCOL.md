@@ -289,7 +289,8 @@ sides can (Amendments, "External present").
   baked, also into array sizes and the workgroup size). Shaders writing
   `gl_ClipDistance` come out with `enable clip_distances;`: create the
   device with the `clip-distances` feature where the adapter has it.
-  `gl_PointSize` writes are dropped (WebGPU points are 1 px).
+  `gl_PointSize` writes are dropped (WebGPU points are 1 px), but in the
+  variant that draws points as quads (js/core/vk-points.ts).
 - Host API: `vkDeviceDescriptor(adapter)` gives the device descriptor the
   SDK should create the renderer's GPUDevice with (optional features such
   as `float32-filterable`, `depth32float-stencil8`, `texture-compression-*`
@@ -1177,8 +1178,9 @@ sides can (Amendments, "External present").
   corners as points; without culling and depth bias, logged once).
   BaseVertex and BaseInstance: the vertex stage is translated with
   `drawParams`, and reads them from bytes 240 to 251 of the push constant
-  block, which the host writes per draw; pipelines whose layout has as many
-  sets as WebGPU has bind groups, and indirect draws, read 0 (logged once).
+  block, which the host writes per draw (an indirect draw's from a copy of
+  its record made before the render pass); pipelines whose layout has as many
+  sets as WebGPU has bind groups read 0 (logged once).
 - 16-bit packed formats (2026-12-30, host): R4G4B4A4, B4G4R4A4, R5G6B5,
   B5G6R5, R5G5B5A1, B5G5R5A1 and A1R5G5B5 (2 to 8) are listed as sampled,
   filterable, blendable attachments, kept as RGBA8 like the formats of

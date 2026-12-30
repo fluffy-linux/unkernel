@@ -443,7 +443,9 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	l->timestampComputeAndGraphics = VK_FALSE; /* set below with timestamp-query */
 	l->timestampPeriod = 1;
 	l->discreteQueuePriorities = 2;
-	l->pointSizeRange[0] = l->pointSizeRange[1] = 1;
+	l->pointSizeRange[0] = 1;
+	l->pointSizeRange[1] = 8192; /* drawn as quads by the host: js/core/vk-points.ts */
+	l->pointSizeGranularity = 0.125f;
 	l->lineWidthRange[0] = l->lineWidthRange[1] = 1;
 	l->strictLines = VK_FALSE;
 	l->standardSampleLocations = VK_TRUE;
@@ -461,6 +463,7 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	f->sampleRateShading = 1;
 	f->depthClamp = HAS("depth-clip-control");
 	f->depthBiasClamp = 1;
+	f->largePoints = 1;
 	f->samplerAnisotropy = 1;
 	f->textureCompressionBC = HAS("texture-compression-bc");
 	f->textureCompressionETC2 = HAS("texture-compression-etc2");
