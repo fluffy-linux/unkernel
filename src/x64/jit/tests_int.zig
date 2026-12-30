@@ -335,6 +335,45 @@ test "x64 jit int: string instructions between compiled ops keep registers and f
     }
 }
 
+test "x64 jit int: rep stos of a value whose bytes differ" {
+    defer freePool();
+    // back: mov ecx, r8d/esi; rep stos; add eax, edx; add edi, 5; inc esi;
+    // dec ebp; jnz back; int3: counts from 0, unaligned, across pages
+    for ([_]bool{ false, true }) |compat| for (0..3) |size| {
+        if (compat and size == 2) continue;
+        var buf: [32]u8 = undefined;
+        var n: usize = 0;
+        const add = struct {
+            fn bytes(to: []u8, at: *usize, b: []const u8) void {
+                @memcpy(to[at.*..][0..b.len], b);
+                at.* += b.len;
+            }
+        }.bytes;
+        add(&buf, &n, &.{ 0x89, 0xf1, 0xf3 });
+        add(&buf, &n, ([_][]const u8{ &.{ 0x66, 0xab }, &.{0xab}, &.{ 0x48, 0xab } })[size]);
+        add(&buf, &n, &.{ 0x01, 0xd0, 0x83, 0xc7, 0x05, 0x83, 0xc6, 0x01, 0x83, 0xed, 0x01, 0x75 });
+        buf[n] = @bitCast(-@as(i8, @intCast(n + 1)));
+        n += 1;
+        add(&buf, &n, &.{0xcc});
+        const ms = try pair(compat, true, true);
+        for (ms) |*m| {
+            setup(m, buf[0..n], 0x20010, true, true, 11, 0, 0);
+            m.regs.gpr[state.RAX] = 0x1122_3344;
+            m.regs.gpr[state.RDX] = 0x0103_0507;
+            m.regs.gpr[state.RSI] = 0;
+            m.regs.gpr[state.RDI] = 0x20103;
+            m.regs.gpr[state.RBP] = 40;
+        }
+        ms[0].cpu.budget = 100_000;
+        const a = xrun.run(ms[0].cpu, &ms[0].regs);
+        ms[1].cpu.budget = 100_000;
+        const b = xrun.runRef(ms[1].cpu, &ms[1].regs);
+        try expectSame(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+    };
+}
+
 /// BMI1, BMI2, POPCNT, LZCNT and TZCNT: EAX (EDX: VEX.vvvv) from ESI or
 /// [rbx+8], 32 and 64 bits (VEX.W also in compatibility mode).
 const bmi_forms = [_]Form{
