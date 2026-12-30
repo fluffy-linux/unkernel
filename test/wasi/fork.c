@@ -366,6 +366,101 @@ static int sockets(void)
 	return 0;
 }
 
+static uint64_t mono(void)
+{
+	__wasi_timestamp_t t = 0;
+
+	__wasi_clock_time_get(1, 1, &t);
+	return t;
+}
+
+/* Two processes wait for one listener's connections: who comes too late for one waits on, until the time is up or a signal comes. */
+static int accepts(void)
+{
+	struct ps_sockaddr_in at = { .family = PS_AF_INET, .addr = { 127, 0, 0, 1 } };
+	uint64_t limit = 400 * (uint64_t)MS;
+	int32_t listener, c, pid, killer;
+	uint32_t len;
+
+	want("a listener", ps_socket(PS_AF_INET, PS_SOCK_STREAM, 0, 0, &listener) || ps_bind(listener, &at, sizeof(at)) || ps_listen(listener, 4) || ps_getsockname(listener, &at, sizeof(at), &len), 0);
+	want("a time limit", ps_setsockopt(listener, PS_SOL_SOCKET, PS_SO_RCVTIMEO, &limit, sizeof(limit)), 0);
+	for (int i = 0; i < 12; i++) {
+		int32_t client = do_fork(0);
+		if (!client) {
+			usleep(100000);
+			want("connect", ps_socket(PS_AF_INET, PS_SOCK_STREAM, 0, 0, &c) || ps_connect(c, &at, sizeof(at)), 0);
+			usleep(500000);
+			done();
+		}
+		pid = do_fork(0);
+		uint64_t t = mono();
+		int e = ps_accept(listener, 0, 0, 0, 0, &c);
+		want("got it, or the time was up", e == 0 || e == EAGAIN, 1);
+		want("in time", mono() - t < 3000 * (uint64_t)MS, 1);
+		if (!pid)
+			_Exit(fails ? 1 : e ? 20 : 10);
+		uint32_t other = wait_for(pid).value;
+		want("one of the two", (e ? 20 : 10) + other, 30);
+		if (!e)
+			close(c);
+		joined("the client", client, PP_EXITED, 0);
+	}
+	/* And a signal. */
+	limit = 0;
+	want("no time limit", ps_setsockopt(listener, PS_SOL_SOCKET, PS_SO_RCVTIMEO, &limit, sizeof(limit)), 0);
+	want("catch", pp_sigaction(SIG_USR1, PP_SIG_CATCH, 0), 0);
+	const int32_t me = who().pid;
+	killer = do_fork(0);
+	if (!killer) {
+		usleep(200000);
+		want("kill", pp_kill(me, SIG_USR1), 0);
+		done();
+	}
+	want("a signal ends it", ps_accept(listener, 0, 0, 0, 0, &c), EINTR);
+	joined("who sent it", killer, PP_EXITED, 0);
+	return 0;
+}
+
+/* The wall clock was set before the fork: the child has it as it is. */
+static int clocks(void)
+{
+	__wasi_timestamp_t was = 0, t = 0;
+	const uint64_t hour = 3600000 * (uint64_t)MS, from = mono();
+	int32_t pid;
+
+	__wasi_clock_time_get(0, 1, &was);
+	want("an hour on", pp_clock_settime(0, was + hour), 0);
+	pid = do_fork(0);
+	if (!pid) {
+		__wasi_clock_time_get(0, 1, &t);
+		want("the child's clock", t >= was + hour && t < was + hour + 60000 * (uint64_t)MS, 1);
+		done();
+	}
+	joined("the child", pid, PP_EXITED, 0);
+	want("back", pp_clock_settime(0, was + (mono() - from)), 0);
+	return 0;
+}
+
+/* Close-on-fork of a descriptor with a high number (run with a limit above it). */
+static int high(void)
+{
+	uint32_t flags = 0;
+	int32_t pid;
+
+	want("dup2", pd_dup2(1, 70000) | pd_dup2(1, 70001), 0);
+	want("close-on-fork", pd_setfd(70000, PD_FD_CLOFORK) || pd_getfd(70000, &flags) || flags != PD_FD_CLOFORK, 0);
+	want("not that one", pd_setfd(70001, 0), 0);
+	pid = do_fork(0);
+	if (!pid) {
+		want("closed", pd_getfd(70000, &flags), EBADF);
+		want("there", pd_getfd(70001, &flags), 0);
+		done();
+	}
+	joined("the child", pid, PP_EXITED, 0);
+	want("the parent's", pd_getfd(70000, &flags), 0);
+	return 0;
+}
+
 /* Whose timer the next `sig` is of; another signal may end the wait. */
 static int32_t timer_of(uint32_t sig)
 {
@@ -594,6 +689,12 @@ int main(int argc, char **argv)
 		r = ipc();
 	else if (!strcmp(mode, "sockets"))
 		r = sockets();
+	else if (!strcmp(mode, "accepts"))
+		r = accepts();
+	else if (!strcmp(mode, "clocks"))
+		r = clocks();
+	else if (!strcmp(mode, "high"))
+		r = high();
 	else if (!strcmp(mode, "timers"))
 		r = timers();
 #ifdef WORD

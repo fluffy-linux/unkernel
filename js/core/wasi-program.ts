@@ -185,6 +185,7 @@ const R_SIGHEARD = 121;
 const R_FORK = 126;
 const R_PPOLL = 128;
 const R_LISTENERS = 129;
+const R_READ_ON = 130, R_WRITE_ON = 131;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -1059,6 +1060,7 @@ class Program {
 		this.#wall = start.clock.wall;
 		this.#wallWords = this.#wall && new Int32Array(this.#wall, 0, 1);
 		this.#wallSeen = start.clock.set ?? 0;
+		if (start.cpu) this.#sigHint = false; // a program with threads
 		this.#runStart = hostClockNs();
 		this.#cpu0 = Math.round(threadCpuUs?.() ?? 0);
 		if (start.cpu) {
@@ -1363,15 +1365,14 @@ class Program {
 		return new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength).getBigUint64(0, true);
 	}
 
-	/** The bytes the iovecs at `iovs` take, at most MAX_IO. */
-	#room(iovs: number, n: number): number {
-		return Math.min(MAX_IO, this.#iovs(iovs, n).reduce((s, [, l]) => s + l, 0));
-	}
 	/** Spread `data` over the iovecs at `iovs`; the bytes placed. */
 	#scatter(iovs: number, n: number, data: Uint8Array): number {
+		return this.#spread(this.#iovs(iovs, n), data);
+	}
+	#spread(iovs: Array<[number, number]>, data: Uint8Array): number {
 		const u8 = this.#u8;
 		let at = 0;
-		for (const [p, l] of this.#iovs(iovs, n)) {
+		for (const [p, l] of iovs) {
 			if (at >= data.length) break;
 			const take = Math.min(l, data.length - at);
 			u8.set(data.subarray(at, at + take), p);
@@ -1379,43 +1380,49 @@ class Program {
 		}
 		return at;
 	}
+	/**
+	 * fd_read and fd_pread (`offset`). One request has at most MAX_IO bytes; for a program with a
+	 * module of the host's others follow, so that a call is as long as Linux's.
+	 */
 	#read(fd: number, iovs: number, n: number, nread: number, offset?: bigint): Maybe<number> {
-		const req = new Enc().u32(fd).u32(this.#room(iovs, n));
+		const list = this.#iovs(iovs, n), total = list.reduce((s, [, l]) => s + l, 0);
+		const req = new Enc().u32(fd).u32(Math.min(MAX_IO, total));
 		if (offset !== undefined) req.u64(offset);
-		return then(this.#call(offset === undefined ? R_READ : R_PREAD, req), (r) => {
-			if (r.err) return r.err;
-			this.#dv.setUint32(nread, this.#scatter(iovs, n, r.data), true);
-			return E.SUCCESS;
-		});
+		const got = (done: number, r: Reply): Maybe<number> => {
+			this.#spread(this.#part(list, done, r.data.length), r.data);
+			done += r.data.length;
+			if (!this.#posix || r.data.length < MAX_IO || done >= total) return this.#put32(nread, done);
+			return then(this.#call(R_READ_ON, new Enc().u32(fd).u32(Math.min(MAX_IO, total - done)).u64(offset === undefined ? -1n : offset + BigInt(done))), (r) => got(done, r.err ? { ...r, data: new Uint8Array() } : r));
+		};
+		return then(this.#call(offset === undefined ? R_READ : R_PREAD, req), (r) => r.err || got(0, r));
 	}
 	/** sock_recv: riflags 1 RECV_PEEK, 2 RECV_WAITALL; roflags 1 RECV_DATA_TRUNCATED. */
 	#recv(fd: number, iovs: number, n: number, riflags: number, nread: number, roflags: number): Maybe<number> {
 		if (riflags & ~3) return E.INVAL;
-		return then(this.#call(R_RECV, new Enc().u32(fd).u32(this.#room(iovs, n)).u32(riflags)), (r) => {
+		return then(this.#call(R_RECV, new Enc().u32(fd).u32(Math.min(MAX_IO, this.#iovs(iovs, n).reduce((s, [, l]) => s + l, 0))).u32(riflags)), (r) => {
 			if (r.err) return r.err;
 			this.#dv.setUint32(nread, this.#scatter(iovs, n, r.data.subarray(4)), true);
 			this.#dv.setUint16(roflags, this.#u32(r) & 1, true);
 			return E.SUCCESS;
 		});
 	}
-	/** fd_write, fd_pwrite (`offset`) and sock_send (`op` R_SEND, siflags 0). */
+	/** fd_write, fd_pwrite (`offset`) and sock_send (`op` R_SEND, siflags 0); more than MAX_IO as #read(). */
 	#write(fd: number, iovs: number, n: number, nwritten: number, offset?: bigint, op?: number): Maybe<number> {
 		const req = new Enc().u32(fd);
 		if (offset !== undefined) req.u64(offset);
 		if (op === R_SEND) req.u32(0);
-		let total = 0;
-		const u8 = this.#u8, data: Uint8Array[] = [];
-		for (const [p, l] of this.#iovs(iovs, n)) {
-			const take = Math.min(l, MAX_IO - total);
-			data.push(u8.subarray(p, p + take));
-			total += take;
-			if (total >= MAX_IO) break;
-		}
-		return then(this.#call(op ?? (offset === undefined ? R_WRITE : R_PWRITE), req, data), (r) => {
-			if (r.err) return r.err;
-			this.#dv.setUint32(nwritten, this.#u32(r), true);
-			return E.SUCCESS;
-		});
+		const list = this.#iovs(iovs, n), total = list.reduce((s, [, l]) => s + l, 0);
+		const data = (from: number) => {
+			const u8 = this.#u8;
+			return this.#part(list, from, MAX_IO).map(([p, l]) => u8.subarray(p, p + l));
+		};
+		const sent = (done: number, r: Reply): Maybe<number> => {
+			const some = r.err ? 0 : this.#u32(r);
+			done += some;
+			if (!this.#posix || op !== undefined || some < MAX_IO || done >= total) return this.#put32(nwritten, done);
+			return then(this.#call(R_WRITE_ON, new Enc().u32(fd).u64(offset === undefined ? -1n : offset + BigInt(done)), data(done)), (r) => sent(done, r));
+		};
+		return then(this.#call(op ?? (offset === undefined ? R_WRITE : R_PWRITE), req, data(0)), (r) => r.err || sent(0, r));
 	}
 	#stat(op: number, req: Enc, out: number, p0: boolean): Maybe<number> {
 		return then(this.#call(op, req), (r) => {
@@ -2018,7 +2025,8 @@ class Program {
 			// (u32 clock: 0, u64 ns). The other programs' clocks are set with it (ProgramClock).
 			clock_settime: (clock: number, ns: bigint) => clock ? E.INVAL : then(this.#call(R_CLOCK_SET, new Enc().u64(ns)), (r) => {
 				if (r.err) return r.err;
-				const ahead = BigInt.asIntN(64, this.#u64(r));
+				// The monotonic clock here is behind the guest's by what START took to come: the wall clock is not to be before what it was set to.
+				const told = BigInt.asIntN(64, this.#u64(r)), least = ns - this.#now(1)! + 1n, ahead = told > least ? told : least;
 				this.wallSet(ahead);
 				if (!this.#wall) this.#port.post({ t: "clock", ahead });
 				else {
@@ -2073,10 +2081,9 @@ class Program {
 		if (ptr && !this.#inside(ptr, 4)) return E.FAULT;
 		if (ptr & 3) return E.INVAL;
 		this.#setWord(ptr);
-		if (!ptr) return E.SUCCESS;
-		// One that came before.
+		// One that came before. And for NULL, the owner sets the old one no more once this is answered.
 		return then(this.#call(R_SIGHEARD, new Enc()), (r) => {
-			if (!r.err && this.#u32(r)) Atomics.store(this.#i32, ptr >>> 2, 1);
+			if (!r.err && ptr && this.#u32(r)) Atomics.store(this.#i32, ptr >>> 2, 1);
 			return r.err;
 		});
 	}
@@ -2836,7 +2843,7 @@ class Program {
 			sendmsg: (fd: number, ptr: number, size: number, flags: number, out: number) => {
 				const m = this.#psMsg(ptr >>>= 0, size, flags, out >>>= 0, true);
 				if (typeof m === "number") return m;
-				const a = m.namelen ? this.#sockaddr(m.name, m.namelen) : new Uint8Array();
+				const a = m.name || m.namelen ? this.#sockaddr(m.name, m.namelen) : new Uint8Array();
 				if (typeof a === "number") return a;
 				if (!m.iovs) return wasiErrno(EMSGSIZE);
 				if (m.controllen > SOCK_CONTROL) return wasiErrno(ENOBUFS);
@@ -3234,7 +3241,8 @@ class Program {
 	 * request. CH_SIGNAL is cleared first: a signal after kwwasi's answer sets
 	 * it again, and one before it that sets it late only costs a request; so
 	 * do signals outside of `mask`, which stay. Not in a program with `sigfd`:
-	 * that can be seen readable, by any thread, before the owner has told.
+	 * that can be seen readable, by any thread, before the owner has told. Nor in one with
+	 * threads: another one that sent a signal, or saw what came of it, can say so before the owner has.
 	 */
 	#sigtake(mask: bigint, out: number): Maybe<number> {
 		if (!this.#inside(out, 8)) return E.FAULT;
@@ -3473,8 +3481,7 @@ class Program {
 			const ns = (out[imp.module] ??= {});
 			if (ours) {
 				const f = !absent && HOST_FUNCTIONS.get(imp.module)!.includes(imp.name) && host[imp.module]![imp.name];
-				// Nor in a threaded program with `thread_kill`: the thread that sent a signal can say so before the owner has.
-				if (f && (imp.name === "sigfd" || (imp.name === "thread_kill" && this.#cpuLive))) this.#sigHint = false;
+				if (f && imp.name === "sigfd") this.#sigHint = false;
 				if (!f && (absent || HOST_NAMES.has(imp.module))) {
 					// The module's header promises it: a program may be newer than its host. Said once, as it may not expect that.
 					let said = false;

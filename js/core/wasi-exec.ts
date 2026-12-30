@@ -1224,7 +1224,10 @@ class Program {
 					link.words(m.memory);
 				} else if (m.t === "clock") {
 					// The message path's programs; the shared path's look at ProgramClock's `wall`.
-					for (const p of ctx.programs.values()) if (p !== this) p.#main?.worker.ep.post(m);
+					for (const p of ctx.programs.values()) {
+						if (p !== this) p.#main?.worker.ep.post(m);
+						p.#wallSet(m.ahead);
+					}
 				} else if (m.t === "log") {
 					ctx.log(m.msg);
 				}
@@ -1251,6 +1254,11 @@ class Program {
 		};
 		if (thread) this.#hold(thread.tid, go);
 		else go();
+	}
+
+	/** The guest's wall clock is `ahead` of its monotonic one now, also for a child that this program forks later. */
+	#wallSet(ahead: bigint): void {
+		this.#start.clock = { ...this.#start.clock, real: this.#start.clock.mono + ahead };
 	}
 
 	/** One of the two things that thread `tid` starts on (#held) is there: start it if the other one is too. */

@@ -21,6 +21,7 @@ const posix = struct {
     extern "posix_v0" fn timer_gettime(timer: i32, left: *[2]u64) i32;
     extern "posix_v0" fn getscheduler(pid: i32, policy: *u32, priority: *i32) i32;
     extern "posix_v0" fn cputime(pid: i32, ns: *u64) i32;
+    extern "posix_v0" fn poll(fds: ?*anyopaque, count: u32, timeout: u64, mask: ?*const u64, ready: *u32) i32;
     extern "posix_v0" fn start_info(info: *[12]u32, size: u32, known: *u32) i32;
 };
 const wasi = std.os.wasi;
@@ -80,8 +81,49 @@ fn sender() void {
     _ = posix.kill(pid, usr1);
 }
 
+/// A signal for the process, which the first thread's poll holds back: this one's to take.
+fn other() void {
+    var taken: u64 = 0;
+    const start = cpu();
+    while (cpu() - start < 50 * ms) work(100000);
+    want("kill", posix.kill(pid, usr1) == 0);
+    var tries: u32 = 0;
+    while (posix.sigtake(~@as(u64, 0), &taken) == 0 and taken == 0) : (tries += 1) want("not taken here", tries < 100000);
+    want("which", taken == 1 << (usr1 - 1));
+}
+fn waits() void {
+    while (stop.load(.acquire) == 0) {
+        var ready: u32 = 0;
+        _ = posix.poll(null, 0, 20 * ms, null, &ready);
+    }
+}
+/// With room for few descriptors: as many threads as get theirs, then an error, and all of it again.
+fn few() void {
+    var threads: [300]std.Thread = undefined;
+    for (0..2) |_| {
+        var fba: std.heap.FixedBufferAllocator = .init(&heap);
+        var n: usize = 0;
+        stop.store(0, .release);
+        while (n < threads.len) : (n += 1) {
+            threads[n] = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 16 << 10 }, waits, .{}) catch |e| {
+                want("not for want of memory", e != error.OutOfMemory);
+                break;
+            };
+        }
+        want("some", n > 3);
+        want("not all", n < threads.len);
+        stop.store(1, .release);
+        for (threads[0..n]) |t| t.join();
+    }
+    write("few ok\n");
+}
+
 pub fn main() void {
     var known: u32 = 0;
+    var argc: usize = 0;
+    var size: usize = 0;
+    _ = wasi.args_sizes_get(&argc, &size);
+    if (argc > 1) return few();
     var fba: std.heap.FixedBufferAllocator = .init(&heap);
     const cfg: std.Thread.SpawnConfig = .{ .allocator = fba.allocator(), .stack_size = 64 << 10 };
     var info: [12]u32 = undefined;
@@ -127,9 +169,13 @@ pub fn main() void {
     var taken: u64 = 0;
     want("its signal", posix.sigtake(~@as(u64, 0), &taken) == 0 and taken == 1 << (usr1 - 1));
     s.join();
+
+    const o = std.Thread.spawn(cfg, other, .{}) catch return write("no thread\n");
+    want("a poll that holds it back goes on", posix.poll(null, 0, 1000 * ms, &@as(u64, 1 << (usr1 - 1)), &known) == 0 and known == 0);
+    o.join();
     var process: u64 = 0;
     want("cputime", posix.cputime(0, &process) == 0 and process > cpu() + 50 * ms);
     write("posix more threads ok\n");
 }
 var known_timer: i32 = -1;
-var heap: [512 << 10]u8 = undefined;
+var heap: [40 << 20]u8 = undefined;

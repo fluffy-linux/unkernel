@@ -169,8 +169,7 @@
  * - A call that blocks (accept4, connect, recvfrom, sendto, recvmsg, sendmsg,
  *   ppoll, epoll_pwait, wait4, R_WAIT's waitid, flock, fcntl's F_SETLKW and F_OFD_SETLKW)
  *   holds up its connection, so its thread, as a WASI read does. It does
- *   not block in the kernel (but an accept4 whose connection another process
- *   takes first): each waits in wait_fds(), a poll() that also
+ *   not block in the kernel: each waits in wait_fds(), a poll() that also
  *   watches the connection, so that a host that ended the program ends the
  *   wait, and a caught signal. Hence a blocking sendto or MSG_WAITALL may
  *   be short, SO_RCVTIMEO and SO_SNDTIMEO are kept here (WASI's calls and
@@ -572,6 +571,8 @@ enum {
 	R_FORK = 126,     /* -> u32 the child's pid; its FORKED came on a connection of its own */
 	R_PPOLL = 128,    /* u32 n, u64 ns (~0: for ever), u32 1: with u64 mask (else 0), n x struct pollfd -> u32 how many are ready, n x u16 revents */
 	R_LISTENERS = 129, /* -> bytes: "ADDRESS:PORT\n" for each address at which the machine listens for TCP */
+	R_READ_ON = 130,  /* u32 fd, u32 len, u64 offset (~0: where the file is) -> bytes: a read goes on whose request got all that it had room for, but not where it would wait */
+	R_WRITE_ON = 131, /* u32 fd, u64 offset as above, bytes -> u32 count: a write goes on after a request that wrote all of its bytes. What ends it is no error, nor SIGXFSZ */
 };
 
 /*
@@ -1136,16 +1137,20 @@ static _Atomic uint64_t *sig_fresh(void)
 /* An eventfd that ends this thread's poll() for a signal, R_THREAD_INTERRUPT or R_THREAD_WAKE. Whoever writes it has said why before, and this thread looks for that once it is there. */
 static int thread_ev(void)
 {
-	if (!thread_conn)
-		return sig_ev;
-	if (me->ev < 0) {
-		int fd = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
+	return thread_conn ? me->ev : sig_ev;
+}
 
-		if (fd < OWN_MAX)
-			own[fd] = 1;
-		me->ev = fd;
-	}
-	return me->ev;
+/* Make that of a new thread: 0 if there is no descriptor for it. */
+static int thread_ev_made(void)
+{
+	int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), hi = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 540);
+
+	if (fd >= 0)
+		close(fd);
+	if (hi >= 0 && hi < OWN_MAX)
+		own[hi] = 1;
+	me->ev = hi;
+	return hi >= 0;
 }
 
 /*
@@ -1332,15 +1337,17 @@ static int wait_ready(int fd, short events)
 enum { KIND_UNKNOWN, KIND_NEVER, KIND_MAY, KIND_SOCK };
 #define KINDS 512 /* kwwasi's own descriptors are at 512 and above */
 static uint8_t kind[KINDS];
-/* The descriptors that are close-on-fork (R_FDFLAGS): the flag is kept here alone. One above these has it not. */
-static _Atomic uint8_t clofork[OWN_MAX];
+/* The descriptors that are close-on-fork (R_FDFLAGS): the flag is kept here alone. As many as fs.nr_open is, unless it was raised, and none that has the flag is at clofork_end or above. */
+#define CLOFORK_MAX (1 << 20)
+static _Atomic uint8_t clofork[CLOFORK_MAX];
+static _Atomic int clofork_end;
 
 /* The descriptor was closed, or is another file's now. */
 static void forget_kind(int fd)
 {
 	if (fd >= 0 && fd < KINDS)
 		kind[fd] = KIND_UNKNOWN;
-	if (fd >= 0 && fd < OWN_MAX && clofork[fd])
+	if (fd >= 0 && fd < CLOFORK_MAX && clofork[fd])
 		clofork[fd] = 0;
 }
 
@@ -1990,35 +1997,44 @@ static long raw(long r)
 	return r < 0 ? -errno : r;
 }
 
-static pthread_mutex_t accept_lock = PTHREAD_MUTEX_INITIALIZER;
+static long wait_call(long (*call)(void *), void *arg, int64_t ns);
+
+struct accept_call {
+	int fd, flags;
+	struct sockaddr *addr;
+	socklen_t *n;
+};
+
+static long accept_now(void *p)
+{
+	struct accept_call *c = p;
+
+	return raw(accept4(c->fd, c->addr, c->n, c->flags));
+}
 
 /*
- * accept4() that waits in wait_fds(). No flag has the kernel not wait for a
- * connection that another took since poll() told of it: this process's
- * threads take turns (accept_lock), and another process may still leave it waiting there.
+ * accept4() that waits in wait_fds(). Another thread or process may take the
+ * connection that poll() told of, and no flag of the call's has the kernel not
+ * wait for the next one then (O_NONBLOCK is the open file's, so everybody's who has the
+ * listener): so a second thread makes it (wait_call()), and that wait ends as any.
  */
 static long do_accept(int fd, struct sockaddr *addr, socklen_t *n, int flags)
 {
+	struct accept_call c = { fd, flags, addr, n };
 	int64_t end;
 	long r;
 
 	if (!blocking(fd) || !listening(fd))
 		return raw(accept4(fd, addr, n, flags));
 	end = sock_end(fd, SO_RCVTIMEO);
-	for (;;) {
-		int ready;
-
-		r = sock_wait(fd, POLLIN, end, EAGAIN, 0);
-		if (r)
-			return r;
-		pthread_mutex_lock(&accept_lock);
-		ready = poll(&(struct pollfd){ .fd = fd, .events = POLLIN }, 1, 0) != 0;
-		if (ready)
-			r = raw(accept4(fd, addr, n, flags));
-		pthread_mutex_unlock(&accept_lock);
-		if (ready && r != -EINTR)
-			return r;
-	}
+	/* First here, as most waits are over without a signal or a timeout to look at, and those that are not need no second thread. */
+	r = sock_wait(fd, POLLIN, end, EAGAIN, 0);
+	if (r)
+		return r;
+	if (end && (end -= mono_ns()) <= 0)
+		end = 1;
+	r = wait_call(accept_now, &c, end ? end : -1);
+	return r == -ETIMEDOUT ? -EAGAIN : r;
 }
 
 static int is_tcp(int fd)
@@ -2098,15 +2114,19 @@ static long do_wait4(pid_t pid, int *status, int options, void *usage)
 {
 	if (options & ~(WNOHANG | WUNTRACED | WCONTINUED))
 		return -EINVAL;
-	for (;;) {
+	for (int nap = 0;;) {
 		long r = raw(syscall(SYS_wait4, pid, status, options | WNOHANG, usage));
-		int k;
 
+		if (r && nap == -EINTR)
+			not_ended();
 		if (r || (options & WNOHANG))
 			return r;
-		k = chld_nap(options & (WUNTRACED | WCONTINUED));
-		if (k < 0)
-			return k;
+		if (nap)
+			return nap;
+		/* As do_wait(). */
+		nap = chld_nap(options & (WUNTRACED | WCONTINUED));
+		if (nap > 0)
+			nap = 0;
 	}
 }
 
@@ -2128,16 +2148,20 @@ static int do_wait(uint32_t which, int32_t id, uint32_t flags, struct status *st
 	enum { NOHANG = 1, STOPPED = 2, CONTINUED = 4, EXITED = 8, NOWAIT = 16 };
 	int options = WNOHANG | (flags & STOPPED ? WSTOPPED : 0) | (flags & CONTINUED ? WCONTINUED : 0) | (flags & EXITED ? WEXITED : 0) | (flags & NOWAIT ? WNOWAIT : 0);
 
+	int nap = 0;
+
 	*st = (struct status){ 0 };
 	if (which > P_PGID || (flags & ~31u) || !(flags & (STOPPED | CONTINUED | EXITED)) || (which == P_PID && id <= 0) || (which == P_PGID && id < 0))
 		return EINVAL;
 	for (;;) {
 		siginfo_t si = { 0 };
 		struct rusage ru = { 0 };
-		int k;
+		int e = syscall(SYS_waitid, which, which == P_ALL ? 0 : id, &si, options, &ru) < 0 ? errno : 0;
 
-		if (syscall(SYS_waitid, which, which == P_ALL ? 0 : id, &si, options, &ru) < 0)
-			return errno;
+		if (nap == -EINTR && (e || si.si_pid))
+			not_ended();
+		if (e)
+			return e;
 		if (si.si_pid) {
 			st->pid = si.si_pid;
 			st->state = child_state(si.si_code);
@@ -2148,9 +2172,12 @@ static int do_wait(uint32_t which, int32_t id, uint32_t flags, struct status *st
 		}
 		if (si.si_pid || (flags & NOHANG))
 			return 0;
-		k = chld_nap(flags & (STOPPED | CONTINUED));
-		if (k < 0)
-			return -k;
+		if (nap)
+			return -nap;
+		nap = chld_nap(flags & (STOPPED | CONTINUED));
+		/* The signal that ends it may be that of the child, which is told then all the same, as by Linux: once more. */
+		if (nap > 0)
+			nap = 0;
 	}
 }
 
@@ -2537,10 +2564,10 @@ static int do_syscall(struct req *r, struct buf *out)
 	default:
 		ret = raw(syscall(nr, v[0], v[1], v[2], v[3], v[4], v[5]));
 	}
-	if (nr == SYS_close || nr == SYS_dup3)
-		forget_kind((int)v[nr == SYS_dup3]);
 	if (ret < 0)
 		return -ret;
+	if (nr == SYS_close || nr == SYS_dup3)
+		forget_kind((int)v[nr == SYS_dup3]);
 
 	/* What was written, one buffer after the other. */
 	memcpy(out->p + base, &(int64_t){ ret }, 8);
@@ -2622,6 +2649,7 @@ struct plan {
 	struct rlimit lim[RLIM_NLIMITS]; /* those in `lims`, to put in force (do_rlimit()) */
 	uint32_t lims;
 	char link[40], real[4096]; /* by_descriptor()'s */
+	char **nameless;  /* exec_nameless()'s argv, if the path is a descriptor's */
 	int err;          /* why it failed */
 };
 
@@ -2652,10 +2680,17 @@ static int find_dirs(struct plan *p)
 {
 	size_t n = 0;
 
-	if (!(p->flags & (SP_PATH | SP_ENVPATH)))
-		return 0;
 	while (p->vec[0][n])
 		n++;
+	if (!strncmp(p->path, "/proc/self/fd/", 14)) {
+		p->nameless = calloc(n + 4, sizeof(char *));
+		if (!p->nameless)
+			return ENOMEM;
+		p->nameless[2] = "";
+		memcpy(p->nameless + 2, p->vec[0], n * sizeof(char *));
+	}
+	if (!(p->flags & (SP_PATH | SP_ENVPATH)))
+		return 0;
 	p->shell = calloc(n + 3, sizeof(char *));
 	if (!p->shell)
 		return ENOMEM;
@@ -2791,13 +2826,53 @@ static const char *by_descriptor(struct plan *p, const char *path)
 	return !stat(p->link, &a) && !stat(p->real, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino ? p->real : p->link;
 }
 
+/* How this process was started, and what it is told in place of the path of a module that has none any more: with the number of a descriptor which it was given for that alone. */
+static char *own_name = "kwwasi";
+#define NAMELESS "/proc/self/fd/./"
+
+/*
+ * A wasm program at a descriptor (p->link) whose file has no name any more: binfmt_misc
+ * gives kwwasi a path that is gone by then, as the descriptor is close-on-exec. So this
+ * runs it as the kernel would, with one that stays. Returns, with errno, if it could not, and with ENOEXEC for any other file.
+ */
+static void exec_nameless(struct plan *p)
+{
+	char magic[8], path[40];
+	int fd = open(p->link, O_RDONLY | O_CLOEXEC), hi, e = ENOEXEC;
+
+	if (fd >= 0 && pread(fd, magic, 8, 0) == 8 && !memcmp(magic, "\0asm\1\0\0", 8)) {
+		hi = fcntl(fd, F_DUPFD, 530);
+		if (hi < 0 || syscall(SYS_faccessat2, fd, "", X_OK, AT_EMPTY_PATH | AT_EACCESS) < 0) {
+			e = errno;
+		} else {
+			snprintf(path, sizeof(path), NAMELESS "%d", hi);
+			p->nameless[0] = own_name;
+			p->nameless[1] = path;
+			exec_limited(p, "/proc/self/exe", p->nameless);
+			e = errno;
+		}
+		if (hi >= 0)
+			close(hi);
+	}
+	if (fd >= 0)
+		close(fd);
+	errno = e;
+}
+
 /* exec_file() of the program, the first in p->dirs if there are any (an empty one is the cwd): why it failed. */
 static int exec_found(struct plan *p)
 {
 	int denied = 0;
 
 	if (!p->dirs) {
-		exec_file(p, by_descriptor(p, p->path));
+		const char *file = by_descriptor(p, p->path);
+
+		if (file == p->link && p->nameless) {
+			exec_nameless(p);
+			if (errno != ENOEXEC)
+				return errno;
+		}
+		exec_file(p, file);
 		return errno;
 	}
 	for (const char *d = p->dirs;; d++) {
@@ -3021,6 +3096,7 @@ static void free_plan(struct plan *p)
 	free(p->actions);
 	free(p->file);
 	free(p->shell);
+	free(p->nameless);
 }
 
 /*
@@ -3591,12 +3667,16 @@ static int do_fdflags(int fd, int set, uint32_t *flags)
 	if (set) {
 		if (*flags > 3)
 			return EINVAL;
+		if (*flags > 1 && fd >= CLOFORK_MAX)
+			return ENOMEM;
 		if (fcntl(fd, F_SETFD, *flags & 1 ? FD_CLOEXEC : 0) < 0)
 			return errno;
-		if (fd < OWN_MAX)
+		if (fd < CLOFORK_MAX)
 			clofork[fd] = *flags >> 1;
+		for (int end = clofork_end; *flags > 1 && end <= fd && !atomic_compare_exchange_weak(&clofork_end, &end, fd + 1);)
+			;
 	} else {
-		*flags = (now & FD_CLOEXEC ? 1 : 0) | (fd < OWN_MAX && clofork[fd] ? 2 : 0);
+		*flags = (now & FD_CLOEXEC ? 1 : 0) | (fd < CLOFORK_MAX && clofork[fd] ? 2 : 0);
 	}
 	return 0;
 }
@@ -3718,6 +3798,9 @@ static int do_ppoll(struct req *r, struct buf *out)
 	k = wait_list(p, n, masked || !ns ? 0 : ns >> 62 ? -1 : (int64_t)ns);
 	if (masked && !k) {
 		syscall(SYS_rt_sigpending, &held, sizeof(held));
+		/* One for the process that this mask holds back is another thread's to hear of (on_signal()). */
+		if (!thread_conn)
+			first_blocks = mask & ~LIBC_SIGS;
 		old = kmask(SIG_SETMASK, mask & ~LIBC_SIGS);
 		held &= ~mask & sig_caught & sig_mine();
 		if (held) {
@@ -3727,6 +3810,8 @@ static int do_ppoll(struct req *r, struct buf *out)
 			k = wait_list(p, n, ns >> 62 ? -1 : (int64_t)ns);
 		}
 		kmask(SIG_SETMASK, old);
+		if (!thread_conn)
+			first_blocks = old;
 	}
 	if (k >= 0) {
 		bu32(out, k);
@@ -3735,6 +3820,52 @@ static int do_ppoll(struct req *r, struct buf *out)
 	}
 	free(p);
 	return k < 0 ? -k : 0;
+}
+
+static long sock_send(int fd, const uint8_t *data, size_t n, size_t whole, int flags, int moved, const void *addr, socklen_t addr_n, const int *fds, uint32_t n_fds);
+
+/* R_READ_ON. */
+static int read_on(struct req *r, struct buf *out)
+{
+	int fd = ru32(r);
+	uint32_t len = ru32(r);
+	uint64_t off = ru64(r);
+	ssize_t n = 0;
+	void *p;
+
+	if (r->bad || own_fd(fd))
+		return EBADF;
+	if (len > MAX_FRAME / 2)
+		len = MAX_FRAME / 2;
+	p = bspace(out, len);
+	if (!may_block(fd))
+		n = off == ~0ull ? read(fd, p, len) : pread(fd, p, len, off);
+	out->len -= len - (n > 0 ? n : 0);
+	return 0;
+}
+
+/* R_WRITE_ON. */
+static int write_on(struct req *r, struct buf *out)
+{
+	int fd = ru32(r), fl = fcntl(fd, F_GETFL);
+	uint64_t off = ru64(r);
+	size_t len = r->end - r->p;
+	struct rlimit l;
+	struct stat st;
+	ssize_t n = 0;
+
+	if (r->bad || own_fd(fd))
+		return EBADF;
+	if (off == ~0ull && fd_kind(fd) == KIND_SOCK) {
+		n = sock_send(fd, r->p, len, 0, MSG_NOSIGNAL, 1, NULL, 0, NULL, 0);
+	} else if (!fstat(fd, &st) && S_ISREG(st.st_mode) && !getrlimit(RLIMIT_FSIZE, &l) &&
+		(uint64_t)(fl & O_APPEND ? st.st_size : off == ~0ull ? lseek(fd, 0, SEEK_CUR) : (off_t)off) >= l.rlim_cur) {
+		/* All in one, the write would have ended at the limit, short. */
+	} else if (!may_block(fd) || !wait_ready(fd, POLLOUT)) {
+		n = off == ~0ull ? write(fd, r->p, len) : pwrite(fd, r->p, len, off);
+	}
+	bu32(out, n > 0 ? n : 0);
+	return 0;
 }
 
 /*
@@ -3895,13 +4026,14 @@ static int forked(uint64_t blocked)
 	bu32(&f, getppid());
 	count = f.len;
 	bu32(&f, 0);
-	for (int fd = 0; fd < OWN_MAX; fd++)
+	for (int fd = 0; fd < clofork_end; fd++)
 		if (clofork[fd]) {
 			close(fd);
 			forget_kind(fd);
 			bu32(&f, fd);
 			n++;
 		}
+	clofork_end = 0;
 	memcpy(f.p + count, &n, 4);
 	memcpy(f.p, (uint32_t[2]){ OP_FORKED, f.len - HDR }, HDR);
 	sock = connect_host();
@@ -3928,7 +4060,7 @@ static int forked(uint64_t blocked)
  */
 static int do_fork(struct buf *out)
 {
-	pthread_mutex_t *const locks[] = { &exec_lock, &lim_lock, &sig_lock, &connect_lock, &sems_lock, &accept_lock, &threads_lock };
+	pthread_mutex_t *const locks[] = { &exec_lock, &lim_lock, &sig_lock, &connect_lock, &sems_lock, &threads_lock };
 	const int n_locks = sizeof(locks) / sizeof(*locks);
 	int p[2], e = 0;
 	uint64_t held;
@@ -4629,8 +4761,8 @@ static struct waiter *new_waiter(void)
 	return waiter = w;
 }
 
-/* call(arg), which may block: its result (-errno), or wait_fds()'s -EINTR or -ECANCELED, and then it did nothing. */
-static long wait_call(long (*call)(void *), void *arg)
+/* call(arg), which may block, for at most `ns` (-1: for ever): its result (-errno), or wait_fds()'s -EINTR or -ECANCELED, or -ETIMEDOUT, and then it did nothing. */
+static long wait_call(long (*call)(void *), void *arg, int64_t ns)
 {
 	struct waiter *w = waiter ? waiter : new_waiter();
 	struct pollfd p[3];
@@ -4644,8 +4776,8 @@ static long wait_call(long (*call)(void *), void *arg)
 	w->stop = 0;
 	sem_post(&w->go);
 	p[0] = (struct pollfd){ .fd = w->ev, .events = POLLIN };
-	k = wait_fds(p, 1, -1);
-	if (k < 0) {
+	k = wait_fds(p, 1, ns);
+	if (k <= 0) {
 		struct pollfd done = { .fd = w->ev, .events = POLLIN };
 
 		do
@@ -4653,10 +4785,10 @@ static long wait_call(long (*call)(void *), void *arg)
 		while (poll(&done, 1, 1) <= 0);
 	}
 	(void)!read(w->ev, &n, sizeof(n));
-	if (k >= 0)
+	if (k > 0)
 		return w->result;
 	if (w->result == -EINTR || k == -ECANCELED)
-		return k;
+		return k ? k : -ETIMEDOUT;
 	/* It was done as the signal came, which is to end the next one then. */
 	if (k == -EINTR)
 		not_ended();
@@ -4807,7 +4939,7 @@ static long do_mq_io(struct mq_io *c, uint64_t deadline)
 			return -ENOMEM;
 		c->p = memcpy(copy, c->p, c->n);
 	}
-	r = wait_call(mq_io, c);
+	r = wait_call(mq_io, c, -1);
 	free(copy);
 	return r;
 }
@@ -5113,7 +5245,7 @@ static int do_sem_wait(uint32_t id, int nowait, uint64_t deadline)
 	if (!s)
 		return EINVAL;
 	if (!sem_down(s, 0))
-		e = nowait ? EAGAIN : until(deadline, &ts, &n.until) ? ETIMEDOUT : -wait_call(sem_nap, &n);
+		e = nowait ? EAGAIN : until(deadline, &ts, &n.until) ? ETIMEDOUT : -wait_call(sem_nap, &n, -1);
 	sem_put(s);
 	return e;
 }
@@ -5225,7 +5357,7 @@ static int do_ipc_stat(int set, int id, struct buf *out)
 /* wait_call() for something with an id that was there a moment ago: that it is not now is EIDRM, as for one that is removed later. */
 static long wait_id(long (*call)(void *), void *arg)
 {
-	long r = wait_call(call, arg);
+	long r = wait_call(call, arg, -1);
 
 	return r == -EINVAL ? -EIDRM : r;
 }
@@ -6315,6 +6447,10 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	case R_PPOLL:
 		e = do_ppoll(r, out);
 		break;
+	case R_READ_ON:
+		return read_on(r, out);
+	case R_WRITE_ON:
+		return write_on(r, out);
 	case R_LISTENERS:
 		e = do_listeners(out);
 		break;
@@ -6350,10 +6486,15 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	}
 	case R_TIMER_OVERRUN: {
 		uint32_t id = ru32(r);
+		int n;
 
 		if (r->bad || id >= TIMERS_MAX || !timers[id].used)
 			return EINVAL;
-		bu32(out, timers[id].last);
+		n = timers[id].last;
+		/* One that is not caught goes past on_signal(): dropped as it was let through, it was taken as far as the kernel counts. */
+		if (timers[id].kid >= 0 && timers[id].sig && !(sig_caught & BIT(timers[id].sig)))
+			n = syscall(SYS_timer_getoverrun, timers[id].kid);
+		bu32(out, n < 0 ? 0 : n);
 		break;
 	}
 	case R_CPU: {
@@ -6706,7 +6847,7 @@ static int serve_call(uint32_t op, struct req *r, struct buf *out)
 	uint64_t held = by_kernel, pending = 0;
 	int e;
 
-	if (op != R_WRITE && op != R_PWRITE && op != R_SOCK_SEND && op != R_FTRUNCATE && op != R_ALLOCATE && (op != R_SYSCALL || ru32(&(struct req){ r->p, r->end, 0 }) == SYS_kill))
+	if (op != R_WRITE && op != R_PWRITE && op != R_WRITE_ON && op != R_SOCK_SEND && op != R_FTRUNCATE && op != R_ALLOCATE && (op != R_SYSCALL || ru32(&(struct req){ r->p, r->end, 0 }) == SYS_kill))
 		return serve(op, r, out);
 	by_kernel = CALL_SIGS;
 	e = serve(op, r, out);
@@ -6962,13 +7103,14 @@ static _Noreturn void serve_requests(void)
 /* R_SPAWN's handover to the new thread: its start argument, then its tid or why it failed. */
 struct spawn {
 	uint32_t arg;
+	uint64_t mask; /* its signal mask, the spawner's */
 	int told, policy, priority; /* the spawner's (R_THREAD_SCHED), which it starts with */
 	int tid, err;
 	sem_t done;
 };
 
 /* A wasm thread's pthread: its own connection (THREAD), then that thread's requests. */
-static void *wasm_thread(void *p)
+static void *wasm_thread(void *p) /* with every signal blocked, until it is one of the program's: before, one would be the first thread's (on_signal()) */
 {
 	struct spawn *sp = p;
 	struct buf f = { 0 };
@@ -6986,8 +7128,16 @@ static void *wasm_thread(void *p)
 		return NULL;
 	}
 	sock = s;
+	if (extended && !thread_ev_made()) {
+		sp->err = EAGAIN; /* no descriptor for it */
+		own[sock] = 0;
+		close(sock);
+		sem_post(&sp->done);
+		return NULL;
+	}
 	sp->tid = self.tid;
 	thread_begin();
+	kmask(SIG_SETMASK, sp->mask);
 	bframe(&f);
 	bu32(&f, KWWASI_VERSION);
 	bput(&f, token, TOKEN);
@@ -7026,10 +7176,12 @@ static int spawn_thread(uint32_t arg, int *tid)
 
 	if (sem_init(&sp.done, 0, 0))
 		return errno;
+	sp.mask = kmask(SIG_BLOCK, ~LIBC_SIGS);
 	pthread_attr_init(&a);
 	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
 	pthread_attr_setstacksize(&a, 256 << 10);
 	e = pthread_create(&t, &a, wasm_thread, &sp);
+	kmask(SIG_SETMASK, sp.mask);
 	pthread_attr_destroy(&a);
 	if (!e) {
 		while (sem_wait(&sp.done) && errno == EINTR)
@@ -7056,7 +7208,11 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: kwwasi PATH ARGV0 [ARG...] (run by binfmt_misc with flag P)\n");
 		return 2;
 	}
-	fd = open(argv[1], O_RDONLY | O_CLOEXEC);
+	own_name = argv[0];
+	if (!strncmp(argv[1], NAMELESS, sizeof(NAMELESS) - 1))
+		fd = atoi(argv[1] + sizeof(NAMELESS) - 1);
+	else
+		fd = open(argv[1], O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || fstat(fd, &st) < 0)
 		die(argv[1]);
 	mod_fd = high(fd, 530);
@@ -7105,7 +7261,7 @@ int main(int argc, char **argv)
 				;
 		if (*exe == '/')
 			cwd[0] = 0, slash = "";
-		if (*exe != '/' && !cwd[0])
+		if (!strncmp(exe, NAMELESS, sizeof(NAMELESS) - 1) || (*exe != '/' && !cwd[0]))
 			exe = slash = ""; /* it cannot be told */
 		bu32(&start, strlen(cwd) + strlen(slash) + strlen(exe));
 		bput(&start, cwd, strlen(cwd));

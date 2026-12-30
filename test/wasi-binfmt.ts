@@ -23,7 +23,7 @@
 // thread, deep recursion, kills; on --messages a clean refusal), the POSIX module's processes (posix.c:
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, inherited
 // descriptors, limits, CPU times, what is refused;
-// posix-threads.zig; preopen.zig: zig's own search for "/"; fork.c, fork-threads.zig and fork-callback.wat, which need Binaryen's wasm-opt), its files (posix-fs.c: modes, owners, paths, the
+// posix-threads.zig; preopen.zig: zig's own search for "/"; fork.c, fork-threads.zig and fork-callback.wat, which need Binaryen's wasm-opt), what two of its rules say together (posix-edge.c), its files (posix-fs.c: modes, owners, paths, the
 // umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), its descriptors (posix-fd.c: poll, owners, what WASI's calls do with them), its ipc (posix-ipc.c, posix-ipc-threads.zig), its terminals (posix-tty.c, posix-tty-jobs.c, on
 // pty.c's terminals, their own and a serial port, beside stty), its sockets (posix-socket.c), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
@@ -69,7 +69,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-more", "posix-fs", "posix-fs-child", "posix-ipc", "posix-tty", "posix-tty-jobs", "posix-socket", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-more", "posix-edge", "posix-fs", "posix-fs-child", "posix-ipc", "posix-tty", "posix-tty-jobs", "posix-socket", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/posix-fd.c"), "posix-fd.wasm");
 for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "linux_v0"], ["no-module", "other_proc_v0"], ["no-version", "posix"], ["no-posix", "posix_none_v9"], ["no-section", "posix_proc_v0"]])
 	cc("wasm32-wasi", path.join(root, "test/wasi/has.c"), `${f}.wasm`, [`-DOTHER="${module}"`]);
@@ -921,6 +921,9 @@ async function forkChecks() {
 	await run("semaphores, queues, and what is asked of one or to be undone", "ipc");
 	await run("sockets: a pair, a listener, a descriptor in a message", "sockets");
 	await run("timers", "timers");
+	await run("two that wait for one listener's connections", "accepts");
+	await run("the wall clock, set before", "clocks");
+	await check("posix: fork: a high descriptor that is close-on-fork", `ulimit -n 100000 && timeout -s KILL 60 ${fork} high`, { stdout: "high ok\n", stderr: /^$/, code: 0 });
 	if (!messages) for (const mode of ["word", "copy", "shared"]) await check(`posix: fork: a program with a word for signals: ${mode}`, `timeout -s KILL 60 /tmp/w/fork/word.wasm ${mode}`, { stdout: `${mode} ok\n`, stderr: /^$/, code: 0 });
 	await check("posix: fork: children that exec, trap, are killed, or outlive their parent", `timeout -s KILL 60 ${fork} ends > /tmp/w/fork.out; for i in $(seq 100); do grep -q orphan /tmp/w/fork.out && break; sleep 0.1; done; sort /tmp/w/fork.out`,
 		{ stdout: "ends ok\norphan ok\n", stderr: /^kwwasi: [^\n]*wasm trap: unreachable\n$/, code: 0 });
@@ -1031,6 +1034,15 @@ async function posixMoreChecks() {
 	await check("posix-more: ... by root: a program that waits for a moment of it, one that starts then", `${more} wall > /tmp/w/wall & p=$!; for i in $(seq 200); do grep -q ready /tmp/w/wall && break; sleep 0.05; done; sleep 0.3; timeout -s KILL 60 ${more} setclock root; rc=$?
 		( sleep 20; kill -9 $p 2>/dev/null ) & k=$!; wait $p; echo $? $rc; kill $k; cat /tmp/w/wall`, { stdout: "setclock ok\n0 0\nready\nwall ok\n", code: 0 });
 	if (!messages) await check("posix-more: timers by a thread's CPU time, the word in a program with threads", "timeout -s KILL 60 /root/work/posix-more-threads.wasm", { stdout: "posix more threads ok\n", code: 0 });
+	if (!messages) await check("posix-more: threads with no descriptors left for them", "(ulimit -n 700; timeout -s KILL 60 /root/work/posix-more-threads.wasm few)", { stdout: "few ok\n", code: 0 });
+	const edge = "/root/work/posix-edge.wasm";
+	for (const [mode, what] of [
+		["wait", "a wait for a child that leaves nothing, whose signal is caught"],
+		["overrun", "what a timer's dropped signal stood for"],
+		["whole", "reads and writes of more than one request, and where they end"],
+		["refused", "failed calls change nothing"],
+	] as const) await check(`posix-edge: ${what}`, `timeout -s KILL 60 ${edge} ${mode}`, { stdout: `${mode} ok\n`, stderr: /^$/, code: 0 });
+	await check("posix-edge: a program whose file has no name any more", `cp ${edge} /tmp/w/nameless.wasm && timeout -s KILL 60 /tmp/w/nameless.wasm nameless`, { stdout: "again: a b\nnameless ok\n", stderr: /^$/, code: 0 });
 	if (messages) await check("posix-more: no word that a signal sets", `${more} word`, { stdout: "word ok\n", code: 0 });
 	else await check("posix-more: a word that a signal sets while the program computes", `${more} word shared > /tmp/w/word & p=$!; for l in ready 0 1; do for i in $(seq 200); do grep -q "^$l" /tmp/w/word && break; sleep 0.05; done; sleep 0.1; kill -USR1 $p; done; wait $p; rc=$?; cat /tmp/w/word; exit $rc`, { stdout: "ready\n0\n1\nword ok\n", code: 0 });
 }

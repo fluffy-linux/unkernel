@@ -1359,6 +1359,8 @@ parts that are easy to get wrong.
     (`Link.execing`) ends the program and terminates its workers as for a
     kill, without the log line. The new program, if it is WASI too, comes as
     a new START with the same pid. `rules[]` refuses execve.
+  - A wasm module at a descriptor whose file has no name any more is run by
+    `exec_nameless()`: binfmt_misc has only a path to give, and that is gone.
   - `wait` is waitid() (`do_wait()`); the CPU time it and `getrusage` tell of a
     child that is a WASI program is kwwasi's part alone.
   - `setrlimit` holds the program itself only for CORE and FSIZE. The others
@@ -1413,8 +1415,8 @@ parts that are easy to get wrong.
     (`Link.watch()`). It sets CH_SIGNAL in the channel, where `sigtake` sees it
     without a request (`#sigHint`): in the first thread on the shared path, but
     not in a program that imports `sigfd`, which is readable before that, nor
-    in a threaded one that imports `thread_kill`. Else `sigtake` is a request
-    each time.
+    in a threaded one, where another thread can tell of a signal before that.
+    Else `sigtake` is a request each time.
   - `sigword`: the owner sets the program's own word to 1 with CH_SIGNAL, so
     code that computes can look without a call. It needs a memory that the
     owner shares: `shareMemory()` (wasi-exec.ts) rewrites a module that
@@ -1469,7 +1471,10 @@ parts that are easy to get wrong.
   own are EBADF. What WASI and this module open is close-on-exec, at 0, 1 and 2
   as well (a Linux call says it itself); `dup2` and `fd_renumber` onto one of those three, `setfd`, PP_DUP2 and
   PP_OPEN clear it. PD_FD_CLOFORK is kept in kwwasi (`clofork[]`). `poll`
-  (R_PPOLL) is ppoll(), with a signal mask for the wait.
+  (R_PPOLL) is ppoll(), with a signal mask for the wait. WASI's reads and
+  writes of more than 1 MiB go on with R_READ_ON and R_WRITE_ON in a program
+  with the POSIX module, so that they are as long as Linux's; in
+  another program they are short.
 - Terminals (`pt_`), each an ioctl as R_SYSCALL;
   `ttyname` is the link in /proc/self/fd (`#ttyPath()`), if it still names the
   same file, and `openpt` /dev/ptmx, unlocked at once.
@@ -1490,7 +1495,8 @@ parts that are easy to get wrong.
     `/dev/shm/sem.NAME` with a futex in it, laid out as glibc's on 64 bits, so
     glibc's programs meet it; musl's have another layout. The base's rc mounts
     /dev/shm; without one `sem_open` is ENOSYS.
-  - A call that cannot be polled for (semaphores, System V) is tried without
+  - A call that cannot be polled for (semaphores, System V, an accept4 whose
+    connection another process may take first) is tried without
     waiting, and then blocks in a helper thread (`wait_call()`,
     `waiter_thread()`) while the serving one is in `wait_fds()`; SIG_NUDGE ends
     it for a signal or the program's end.
