@@ -5,9 +5,10 @@
 # Downloads the third-party programs of MANIFEST.md, pinned by sha256, and
 # unpacks each into its own directory, vendor/wine-tests/apps/NAME:
 #   fetch.sh [NAME...]
-# They are other people's programs: run them under Wine only (host.sh keeps
-# them off the network and away from the home directory), and do not publish
-# the demos marked "no licence text" in the manifest from here.
+# They are other people's programs: run them under Wine only, with
+# OTHER=1 host.sh (as another user, who cannot write to your files; the network
+# stays reachable), and do not publish the demos marked "no licence text" in
+# the manifest.
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$(cd ../../.. && pwd)

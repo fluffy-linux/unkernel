@@ -7,7 +7,8 @@
 #   host.sh RENDERER program.exe [args...]
 # RENDERER: gl (wined3d on OpenGL), vk (wined3d on Vulkan), dxvk (DXVK and
 # vkd3d-proton). Environment:
-#   KW_GPU        a pattern of the Vulkan driver to use: radeon (default), lvp
+#   KW_GPU        a pattern of the Vulkan driver to use: radeon (default), lvp;
+#                 VK_DRIVER_FILES, when set, wins
 #   DISPLAY_KIND  gpu: a rootful Xwayland in a headless weston, with the DRI3
 #                 that RADV and radeonsi need (default); xvfb: software only
 #   SHOT=f.png    take a picture of the screen after SHOT_AT (8) seconds
@@ -50,7 +51,7 @@ prefix=$prefixes/$mode
 exec {lock}> "$base/${OTHER:+other-}$mode.lock"   # one at a time per prefix
 flock "$lock"
 
-icds=$(ls /usr/share/vulkan/icd.d/*"${KW_GPU:-radeon}"*.json | paste -sd:)
+icds=${VK_DRIVER_FILES:-$(ls /usr/share/vulkan/icd.d/*"${KW_GPU:-radeon}"*.json | paste -sd:)}
 w() {   # a command in the prefix, as the right user
     "${as[@]}" env HOME="$prefixes" XDG_RUNTIME_DIR="$prefixes" WINEPREFIX="$prefix" WINEDEBUG="${WINEDEBUG:--all}" \
         WINEDLLOVERRIDES='mscoree,mshtml=;winemenubuilder.exe=d' VK_DRIVER_FILES="$icds" DISPLAY="${DISPLAY-}" \
