@@ -216,7 +216,7 @@ Doom, Irrlicht and kkrieger on `wow64` use the kernel of `wined3d-jit`
 | `dxvk-1`: probe9 (30) | ok | ok | ok | ok |
 | `dxvk-1`: probe11 (57 pass) | gap 1 | gap 1 | gap 1 | gap 1 |
 | `dxvk-1`: modes | ok | ok | ok | ok |
-| `dxvk-1`: FTEQW on D3D11, its demo | ok | ok, 42 frames/s | - | - |
+| `dxvk-1`: FTEQW on D3D11, its demo (frames/s) | ok, 43 | ok, 42 (32-bit 36) | ok, 26 | - |
 | `vkd3d`: cube12, DXIL, cubevk, probe12 | ok, 3 archs (5) | ok (5) | ok (5) | ok (5) |
 
 (4) `texture_cube`, `sampler_border`, `sample_mask`, the geometry stages and

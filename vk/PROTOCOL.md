@@ -289,7 +289,8 @@ sides can (Amendments, "External present").
   baked, also into array sizes and the workgroup size). Shaders writing
   `gl_ClipDistance` come out with `enable clip_distances;`: create the
   device with the `clip-distances` feature where the adapter has it.
-  `gl_PointSize` writes are dropped (WebGPU points are 1 px).
+  `gl_PointSize` writes are dropped (WebGPU points are 1 px), but in the
+  variant that draws points as quads (js/core/vk-points.ts).
 - Host API: `vkDeviceDescriptor(adapter)` gives the device descriptor the
   SDK should create the renderer's GPUDevice with (optional features such
   as `float32-filterable`, `depth32float-stencil8`, `texture-compression-*`

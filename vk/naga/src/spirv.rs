@@ -1994,7 +1994,8 @@ pub fn point_coord_input(mut words: Vec<u32>, location: u32) -> Vec<u32> {
 
 // Constructs naga's spv-in rejects that have a WGSL-compatible meaning:
 // - NonSemantic.* extended instructions (DebugPrintf, ...): dropped.
-// - gl_PointCoord (no WGSL builtin; points are 1 px): a private vec2(0.5).
+// - gl_PointCoord (no WGSL builtin), where point_coord_input did not take
+//   it: a private vec2(0.5).
 // - BaseVertex, BaseInstance, DrawIndex (shader draw parameters), where
 //   draw_parameters did not take them: 0.
 // - OpDemoteToHelperInvocation: OpKill (WGSL's discard demotes), followed

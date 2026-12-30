@@ -352,7 +352,7 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   RX 9070 XT (RADV, adapter "amd" "rdna-4"): `texture-formats-tier2`,
   `shader-f16`, `subgroups`, 1024 invocations per workgroup, 48 sampled
   textures and 16 storage buffers per stage, no ASTC; transferToImageBitmap
-  keeps the device. host/check.mjs passes 278 of 278 there (246 of 246 on
+  keeps the device. host/check.mjs passes 287 of 287 there (255 of 255 on
   SwiftShader: the 256-invocation refusals and the ASTC copies apply only
   there, the 16-bit UNORM images only on the GPU), vk/naga/test/run.ts 512 of 512 there, 503 of 503 on SwiftShader.
 
