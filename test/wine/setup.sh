@@ -56,6 +56,15 @@ say "apt-get install"
 apt-get install -y -q --no-install-recommends $want </dev/null
 apt-get clean
 
+# Fontconfig parses every file of conf.avail in each process that loads fonts,
+# then the ones conf.d links to again: conf.d gets the files themselves and
+# conf.avail none (a third of the instructions of a warm `wine cmd`).
+fc=/usr/share/fontconfig/conf.avail
+for f in /etc/fonts/conf.d/*.conf; do
+	case $(readlink -f "$f") in "$fc"/*) cp --remove-destination "$(readlink -f "$f")" "$f" ;; esac
+done
+rm -f "$fc"/*.conf
+
 mkdir -p /opt/wine
 if ! mountpoint -q /opt/wine && dev=$(blkid -L kwwine 2>/dev/null); then
 	mount -o ro "$dev" /opt/wine
