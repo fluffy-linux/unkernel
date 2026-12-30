@@ -486,9 +486,12 @@ MTE, PAC, BTI, GCS or POE.
   alignment fault that raised a signal, set to 0 by an undefined
   instruction or a misaligned pc or SP, and left as it is by handled page
   faults, BRK, single-step and signals that no fault raised)
-  with an fpsimd_context record (FPSR, FPCR, V0..V31) and the null
-  terminator in `__reserved`, and a frame record {x29, x30} above it that
-  x29 points to; no ESR record. x30 is `sa_restorer` when SA_RESTORER is
+  with an fpsimd_context record (FPSR, FPCR, V0..V31), an esr_context
+  record as arm64 has it (`thread.fault_code`: set with fault_address by a
+  page or alignment fault that raised a signal, no record after an
+  undefined instruction; Wine and FEX take "was it a store" from its WnR
+  bit) and the null terminator in `__reserved`, and a frame record
+  {x29, x30} above it that x29 points to. x30 is `sa_restorer` when SA_RESTORER is
   set (musl always sets it), else the `[sigpage]` page (`mov x8, #139;
   svc #0`), which is where glibc's handlers return: its `sigaction()`
   sets no restorer of its own. A debugger's breakpoint in `[sigpage]` goes

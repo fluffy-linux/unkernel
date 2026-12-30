@@ -17,8 +17,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/futex.h   |  70 ++++++
  arch/wasm/include/asm/uaccess.h | 108 +++++++++
- arch/wasm/mm/fault.c            | 379 ++++++++++++++++++++++++++++++++
- 3 files changed, 557 insertions(+)
+ arch/wasm/mm/fault.c            | 394 ++++++++++++++++++++++++++++++++
+ 3 files changed, 572 insertions(+)
  create mode 100644 arch/wasm/include/asm/futex.h
  create mode 100644 arch/wasm/include/asm/uaccess.h
  create mode 100644 arch/wasm/mm/fault.c
@@ -215,7 +215,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/fault.c
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,394 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Page faults and user memory access.
@@ -413,14 +413,29 @@ new file mode 100644
 +}
 +
 +/*
-+ * A user fault that raises a signal. Only these set badaddr, the signal
-+ * frame's fault_address (as arm64's set_thread_esr()): a fault that is
++ * ESR_EL1 as arm64 has it for a fault at EL0: the exception class, WnR of a
++ * data abort, and a level 3 translation or permission fault.
++ */
++static unsigned long kw_fault_esr(unsigned long addr, unsigned int access)
++{
++	pte_t *ptep = addr < TASK_SIZE ? kw_walk(current->mm, addr) : NULL;
++	bool present = ptep && (pte_val(READ_ONCE(*ptep)) & _PAGE_PRESENT);
++
++	return (access == KW_ACCESS_EXEC ? KW_ESR_IABT_LOW : KW_ESR_DABT_LOW) |
++	       (access == KW_ACCESS_WRITE ? KW_ESR_WNR : 0) |
++	       (present ? KW_ESR_FSC_PERM_L3 : KW_ESR_FSC_FAULT_L3);
++}
++
++/*
++ * A user fault that raises a signal. Only these set badaddr and
++ * thread.fault_code, the signal frame's fault_address and ESR record (as arm64's set_thread_esr()): a fault that is
 + * handled must not show in a later signal's frame.
 + */
 +static void kw_fault_signal(struct pt_regs *regs, int signo, int code,
-+			    unsigned long addr)
++			    unsigned long addr, unsigned int access)
 +{
 +	regs->badaddr = addr;
++	current->thread.fault_code = kw_fault_esr(addr, access);
 +	force_sig_fault(signo, code, (void __user *)addr);
 +}
 +
@@ -436,7 +451,7 @@ new file mode 100644
 +
 +	if (addr >= TASK_SIZE) {
 +		kw_show_segv(regs, "fault above TASK_SIZE", addr, access);
-+		kw_fault_signal(regs, SIGSEGV, SEGV_MAPERR, addr);
++		kw_fault_signal(regs, SIGSEGV, SEGV_MAPERR, addr, access);
 +		return;
 +	}
 +
@@ -448,10 +463,10 @@ new file mode 100644
 +		pagefault_out_of_memory();
 +	else if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
 +			  VM_FAULT_HWPOISON_LARGE))
-+		kw_fault_signal(regs, SIGBUS, BUS_ADRERR, addr);
++		kw_fault_signal(regs, SIGBUS, BUS_ADRERR, addr, access);
 +	else {
 +		kw_show_segv(regs, "segfault", addr, access);
-+		kw_fault_signal(regs, SIGSEGV, code, addr);
++		kw_fault_signal(regs, SIGSEGV, code, addr, access);
 +	}
 +}
 +

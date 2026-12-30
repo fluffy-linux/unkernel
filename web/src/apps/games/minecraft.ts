@@ -16,7 +16,7 @@ import type { TerminalApp } from "../types.ts";
 import { X_KMS_PACKAGES, X_KMS_SH } from "../xkms.ts";
 
 const README = `Minecraft: Java Edition through portablemc, on X in the Display window.
-It runs Minecraft 1.16.5: guest GL is OpenGL 2.1 and 1.17 and later need 3.2.
+It runs Minecraft 1.16.5: guest GL is OpenGL 3.1 and 1.17 and later need 3.2.
 Turn guest GL on first (Options); without it X has no DRM device to start on.
 
 The first start downloads the game from Mojang (a few hundred MiB, ~/.minecraft)

@@ -9,7 +9,7 @@
 // fails the whole submit (VkDeviceLost: the guest's device is lost) rather
 // than being skipped.
 
-import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, linearCopy, type Conn, type LinearTexels } from "./vk-host.ts";
+import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, querySetOf, MAX_QUERIES, VkDeviceLost, linearCopy, type Conn, type LinearTexels } from "./vk-host.ts";
 import { encodeClear, formatCaps, gpuBytes, hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
 
 const ALIGN = 256;
@@ -215,7 +215,10 @@ class Exec {
 		this.pushBG = c.dev.createBindGroup({ layout: c.pushBGL, entries: [{ binding: 0, resource: { buffer: this.up.buf, offset: 0, size: 256 } }] });
 	}
 
-	occlusionPool?: any;
+	/** the query set of the render pass's occlusion queries, when they are all in one */
+	occlusionSet?: any;
+	/** the render pass counts its occlusion queries in parts (queryPart): a layered one, or one with queries of several sets */
+	parted = false;
 
 	endPass(): void {
 		if (this.activeQuery !== undefined) {
@@ -223,11 +226,26 @@ class Exec {
 			this.activeQuery = undefined;
 			this.partOf = undefined;
 		}
-		this.occlusionPool = undefined;
+		this.occlusionSet = undefined;
+		this.parted = false;
 		if (this.pass) this.pass.end();
 		this.pass = null;
 		this.passKind = "";
 		this.bound = { groups: [], vbs: [] };
+		for (const { p, q } of this.lateStamps.splice(0)) this.timestamp(p, q);
+	}
+
+	/** timestamps written inside the current render pass, taken when it ends */
+	lateStamps: { p: any; q: number }[] = [];
+
+	timestamp(p: any, q: number): void {
+		// a pass of its own, written at its start (after the work before it), with one
+		// no-op dispatch: backends that sample at stage boundaries may not sample an empty pass
+		const tp = this.enc.beginComputePass({ label: "kwvk timestamp", timestampWrites: { querySet: querySetOf(this.c, p, q), beginningOfPassWriteIndex: q % MAX_QUERIES } });
+		tp.setPipeline(nopPipeline(this.c));
+		tp.dispatchWorkgroups(1);
+		tp.end();
+		this.touch(p, q);
 	}
 
 	buffer(id: number): any {
@@ -324,25 +342,24 @@ class Exec {
 		}
 		// occlusion queries inside this pass: WebGPU wants their query set at the pass's start
 		let queries = 0;
+		const sets = new Set<any>();
 		for (let i = this.index + 1; i < this.cmds.length; i++) {
 			const k = this.cmds[i];
 			const kc = k?.c;
 			if (kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
 			if (kc === "vkCmdBeginQuery") {
 				const p = this.c.objs.get(k.queryPool);
-				if (layered) {
-					if (p?.t === "queryPool" && p.type === 0) queries++;
-					continue;
-				}
-				if (p?.t === "queryPool" && p.type === 0 && p.set) {
-					desc.occlusionQuerySet = p.set;
-					this.occlusionPool = p;
-				}
-				break;
+				if (p?.t !== "queryPool" || p.type !== 0) continue;
+				queries++;
+				if (!layered) sets.add(querySetOf(this.c, p, k.query | 0));
 			}
 		}
+		this.parted = layered || sets.size > 1;
+		if (sets.size === 1) desc.occlusionQuerySet = this.occlusionSet = [...sets][0];
 		// a layered pass counts them in parts (queryPart): the one toLayer goes on with, and those that begin
-		if (layered && (resume || !rp.layer) && queries + (cont ? 1 : 0)) desc.occlusionQuerySet = this.querySet(queries + (cont ? 1 : 0));
+		if (this.parted && (resume || !rp.layer) && queries + (cont ? 1 : 0)) desc.occlusionQuerySet = this.querySet(queries + (cont ? 1 : 0));
+		// and so does a query begun outside the render pass: a part per WebGPU pass
+		if (this.openQuery) desc.occlusionQuerySet = this.querySet(1);
 		if (!resume && !rp.layer) {
 			this.prepareFans();
 			this.argsAside();
@@ -352,6 +369,7 @@ class Exec {
 		this.bound = { groups: [], vbs: [] };
 		if (clears.length) this.clearAttachments({ attachments: clears, rects: [{ rect: ar }] }, !rp.layer);
 		else this.applyDynamic();
+		if (this.openQuery) this.queryPart(this.openQuery);
 	}
 
 	/** vkCmdBeginRendering (dynamic rendering): a one-subpass render pass made from the attachments. */
@@ -452,7 +470,7 @@ class Exec {
 		});
 		if (layout.pushGroup >= 0) {
 			if (this.pushOffVer !== this.pushVer) {
-				this.pushOff = this.up.alloc(this.push.subarray(0, Math.min(256, (layout.pushSize + 15) & ~15)), ALIGN, 256);
+				this.pushOff = this.up.alloc(this.push, ALIGN);
 				this.pushOffVer = this.pushVer;
 			}
 			if (this.bound.push !== this.pushOff || this.bound.groups[layout.pushGroup] !== "push") {
@@ -471,13 +489,32 @@ class Exec {
 		return id;
 	}
 
-	baseWarn(): void {
-		this.c.log("kwvk: draw: the shader reads BaseVertex/BaseInstance/DrawIndex, which read 0 on WebGPU (non-zero firstVertex/vertexOffset/firstInstance)");
+	/** The draw's BaseVertex and BaseInstance (and DrawIndex, 0) for a shader that reads them: after the push constants (vk/naga/src/spirv.rs, draw_parameters). */
+	drawParams(vertex: number, instance: number): void {
+		const p = this.gfx.pipeline;
+		if (!p?.usesBase) return;
+		if (p.layout.pushGroup < 0 && (vertex || instance)) this.c.log("kwvk: draw: the shader reads BaseVertex/BaseInstance, which read 0: no bind group is left for them");
+		const v = new DataView(this.push.buffer);
+		if (v.getInt32(240, true) === vertex && v.getUint32(244, true) === instance) return;
+		v.setInt32(240, vertex, true);
+		v.setUint32(244, instance, true);
+		this.pushVer++;
 	}
 
 	fan(): boolean {
 		const p = this.gfx.pipeline;
 		return !!p && (effectiveExt(p, this.ext).topology ?? p.topology) === 5;
+	}
+
+	/**
+	 * The topology of triangles drawn as their edges (VK_POLYGON_MODE_LINE;
+	 * WebGPU has none, the pipeline draws a line list: pipelineVariant):
+	 * their vertices are indexed in pairs. 0: not so.
+	 */
+	wire(p = this.gfx.pipeline, ext = this.ext): number {
+		if (p?.msg?.rasterizationState?.polygonMode !== 1) return 0;
+		const topo = effectiveExt(p, ext).topology ?? p.topology;
+		return topo >= 3 && topo <= 5 ? topo : 0;
 	}
 
 	activeQuery?: number;
@@ -568,7 +605,8 @@ class Exec {
 	 * primitive restart (when the pipeline enables it) starting a new fan
 	 * and the triangles it saves left degenerate. The draw then reads those
 	 * (vkCmdDrawIndexed); the index data is what the draw sees, as no
-	 * transfer runs inside a render pass.
+	 * transfer runs inside a render pass. Indexed triangles drawn as lines
+	 * (wire) become a list of their edges the same way (wirePipeline).
 	 */
 	/** indirect draws of the current subpass whose records are read from copies (argsAside), by command index */
 	drawArgs = new Map<number, { buf: any; off: number }>();
@@ -617,7 +655,7 @@ class Exec {
 		let p = this.gfx.pipeline;
 		let ext = this.ext;
 		let ib = this.ib;
-		const jobs: { i: number; ib: any; first: number; count: number; restart: boolean }[] = [];
+		const jobs: { i: number; ib: any; first: number; count: number; restart: boolean; wire: number; out: number }[] = [];
 		for (let i = this.index + 1; i < this.cmds.length; i++) {
 			const k = this.cmds[i];
 			const kc = k?.c;
@@ -629,44 +667,46 @@ class Exec {
 			else if (kc === "vkCmdBindIndexBuffer") {
 				const b = this.c.objs.get(k.buffer);
 				ib = b?.t === "buffer" && (k.indexType === 0 || k.indexType === 1) ? { buf: b.buf, offset: k.offset || 0, format: k.indexType === 0 ? "uint16" : "uint32" } : undefined;
-			} else if (kc === "vkCmdDrawIndexed" && p && ib && (effectiveExt(p, ext).topology ?? p.topology) === 5) {
+			} else if (kc === "vkCmdDrawIndexed" && p && ib && ((effectiveExt(p, ext).topology ?? p.topology) === 5 || this.wire(p, ext))) {
+				const wire = this.wire(p, ext);
 				const count = k.indexCount;
 				const first = k.firstIndex || 0;
 				if (!(Number.isInteger(count) && count >= 3 && count <= 1 << 24 && Number.isInteger(first) && first >= 0)) continue;
-				jobs.push({ i, ib, first, count, restart: !!p.msg?.inputAssemblyState?.primitiveRestartEnable });
+				jobs.push({ i, ib, first, count, restart: !!p.msg?.inputAssemblyState?.primitiveRestartEnable, wire, out: wire ? 6 * triangles(wire, count) : 3 * (count - 2) });
 			}
 		}
 		if (!jobs.length) return;
 		let total = 0;
 		const at = jobs.map((j) => {
 			const o = total;
-			total += alignUp(3 * (j.count - 2) * 4, ALIGN);
+			total += alignUp(j.out * 4, ALIGN);
 			return o;
 		});
 		const out = this.dev.createBuffer({ size: total, usage: BU.INDEX | BU.STORAGE, label: "kwvk fan lists" });
 		this.scratch.push(out);
-		const h = fanPipeline(this.c);
 		const pass = this.enc.beginComputePass({ label: "kwvk fan lists" });
-		pass.setPipeline(h.pipeline);
 		jobs.forEach((j, n) => {
+			const h = j.wire ? wirePipeline(this.c) : fanPipeline(this.c);
+			pass.setPipeline(h.pipeline);
 			const isz = j.ib.format === "uint16" ? 2 : 4;
 			const start = j.ib.offset + j.first * isz;
 			// the indices as a storage binding at a 256-byte aligned offset, clamped to the buffer (indices past it read 0)
 			const base = alignDown(start, ALIGN);
 			const size = Math.min(alignUp(start - base + j.count * isz, 4), j.ib.buf.size - base);
 			if (!(size > 0)) return;
-			const pb = this.params(new Uint32Array([start - base, j.count, isz, j.restart ? 1 : 0, size >> 2, 0, 0, 0]), false);
+			const pb = this.params(new Uint32Array([start - base, j.count, isz, j.restart ? 1 : 0, size >> 2, j.wire, j.out / 6, 0]), false);
 			const bg = this.dev.createBindGroup({
 				layout: h.bgl,
 				entries: [
 					{ binding: 0, resource: { buffer: j.ib.buf, offset: base, size } },
-					{ binding: 1, resource: { buffer: out, offset: at[n], size: 3 * (j.count - 2) * 4 } },
+					{ binding: 1, resource: { buffer: out, offset: at[n], size: j.out * 4 } },
 					{ binding: 2, resource: { buffer: pb.buf, offset: pb.offset, size: pb.size } },
 				],
 			});
 			pass.setBindGroup(0, bg);
-			pass.dispatchWorkgroups(1);
-			this.fanLists.set(j.i, { ib: j.ib, buf: out, offset: at[n]!, count: 3 * (j.count - 2) });
+			const groups = j.wire ? Math.ceil(j.out / 6 / 64) : 1;
+			pass.dispatchWorkgroups(Math.min(groups, 1024), Math.ceil(groups / 1024));
+			this.fanLists.set(j.i, { ib: j.ib, buf: out, offset: at[n]!, count: j.out });
 		});
 		pass.end();
 	}
@@ -684,6 +724,81 @@ class Exec {
 			c.fanIndex = { buf, count };
 		}
 		return { buf: c.fanIndex.buf, offset: 0, format: "uint32" };
+	}
+
+	/** An index buffer of the edges of n vertices' triangles, for the topology `wire`. */
+	wireIndices(wire: number, n: number): { buf: any; offset: number; format: string } {
+		const m: Map<number, { buf: any; count: number }> = (this.c.r.wireIndex ||= new Map());
+		const tris = triangles(wire, n);
+		let h = m.get(wire);
+		if (!h || h.count < tris) {
+			const count = Math.max(1024, 1 << Math.ceil(Math.log2(tris || 1)));
+			const buf = this.dev.createBuffer({ size: count * 24, usage: BU.INDEX, mappedAtCreation: true, label: "kwvk wireframe indices" });
+			const a = new Uint32Array(buf.getMappedRange());
+			for (let i = 0; i < count; i++) {
+				const [x, y, z] = wire === 3 ? [3 * i, 3 * i + 1, 3 * i + 2] : wire === 4 ? [i, i + 1, i + 2] : [0, i + 1, i + 2];
+				a.set([x!, y!, y!, z!, z!, x!], 6 * i);
+			}
+			buf.unmap();
+			m.set(wire, (h = { buf, count }));
+		}
+		return { buf: h.buf, offset: 0, format: "uint32" };
+	}
+
+	/** How many elements of a vertex binding its buffer holds (Infinity: a stride of 0, or no attributes). */
+	elements(b: any): number {
+		const vb = this.vbs.get(b.binding);
+		if (!vb || !b.last) return Infinity;
+		const stride = (this.gfx.pipeline.dynamic.has(1000267005) ? this.ext.strides?.[b.binding] : undefined) ?? b.desc.arrayStride;
+		const room = vb.buf.size - vb.offset - b.last;
+		return room < 0 ? 0 : stride ? Math.floor(room / stride) + 1 : Infinity;
+	}
+
+	/**
+	 * Whether a draw of n vertices from `first` reads past the end of a vertex
+	 * buffer: robustBufferAccess, which D3D11 programs count on, reads zeros
+	 * there, but WebGPU refuses the draw. It has no such check on an indexed
+	 * draw's vertices, whose reads the device bounds: drawn as one.
+	 */
+	shortVertices(n: number, first: number): boolean {
+		for (const b of this.gfx.pipeline?.buffers || []) if (b.desc.stepMode === "vertex" && first + n > this.elements(b)) return true;
+		return false;
+	}
+
+	/** A draw's instance count, without the instances past the end of an instance buffer (WebGPU refuses such a draw). */
+	instances(k: any): number {
+		let n = k.instanceCount ?? 1;
+		for (const b of this.gfx.pipeline?.buffers || []) {
+			if (b.desc.stepMode !== "instance") continue;
+			const have = Math.max(0, this.elements(b) - (k.firstInstance || 0));
+			if (n <= have) continue;
+			this.c.log(`kwvk: ${k.c}: more instances than an instance buffer holds: only those are drawn (logged once)`);
+			n = have;
+		}
+		return n;
+	}
+
+	/** An indexed draw's index count, without the indices past the end of the buffer (index 0 for robustBufferAccess; WebGPU refuses the draw). */
+	indices(k: any): number {
+		const ib = this.ib!;
+		const have = Math.max(0, Math.floor((ib.buf.size - ib.offset) / (ib.format === "uint16" ? 2 : 4)) - (k.firstIndex || 0));
+		if (k.indexCount <= have) return k.indexCount;
+		this.c.log(`kwvk: ${k.c}: more indices than the index buffer holds: only those are drawn (logged once)`);
+		return have;
+	}
+
+	/** An index buffer of 0, 1, 2, ... n - 1 at least. */
+	plainIndices(n: number): { buf: any; offset: number; format: string } {
+		const c = this.c;
+		if (!c.plainIndex || c.plainIndex.count < n) {
+			const count = Math.max(1024, 1 << Math.ceil(Math.log2(n || 1)));
+			const buf = this.dev.createBuffer({ size: count * 4, usage: BU.INDEX, mappedAtCreation: true, label: "kwvk plain indices" });
+			const a = new Uint32Array(buf.getMappedRange());
+			for (let i = 0; i < count; i++) a[i] = i;
+			buf.unmap();
+			c.plainIndex = { buf, count };
+		}
+		return { buf: c.plainIndex.buf, offset: 0, format: "uint32" };
 	}
 
 	flushDraw(indexed: boolean, ibOverride?: { buf: any; offset: number; format: string }): boolean {
@@ -805,7 +920,7 @@ class Exec {
 						this.fbCopies.set(a, f);
 					}
 					if (f.dirty) {
-						if (this.activeQuery !== undefined) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, inside an occlusion query: unsupported`);
+						if (this.activeQuery !== undefined && !this.openQuery) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, inside an occlusion query: unsupported`);
 						if (this.passKind === "render") this.endPass();
 						this.enc.copyTextureToTexture({ texture: f.img.tex, mipLevel: f.mip, origin: { x: 0, y: 0, z: f.layer } }, { texture: f.tex }, [f.w, f.h, 1]);
 						f.dirty = false;
@@ -1105,7 +1220,7 @@ class Exec {
 	/**
 	 * A copy between a buffer and an image of a widened format (vk-formats.ts
 	 * widen: R8_SRGB and R8G8_SRGB kept as RGBA8, 16-bit UNORM as 32-bit
-	 * floats): the texels go through a scratch buffer of the wider rows, a
+	 * floats, 16-bit packed ones as RGBA8): the texels go through a scratch buffer of the wider rows, a
 	 * compute pass converting between it and a copy of the app's range (bytes between the rows keep their value).
 	 */
 	widenCopy(toImage: boolean, buf: any, base: number, bytesPerRow: number, rowsPerImage: number, img: any, mip: number, origin: number[], w: number, h: number, d: number): void {
@@ -1254,23 +1369,26 @@ class Exec {
 		rp.layer = l;
 		this.stateVer++;
 		this.beginSubpass(true, !!q);
-		if (q) this.queryPart(q);
+		if (q && !this.openQuery) this.queryPart(q);
 	}
 
-	/** the query the active occlusion query of a layered render pass is a part of */
+	/** the occlusion query begun outside a render pass and not ended yet, which counts in every pass begun meanwhile (beginSubpass) */
+	openQuery?: { p: any; q: number };
+	/** the query the active occlusion query of a layered render pass, or of one begun in openQuery, is a part of */
 	partOf?: { p: any; q: number };
 	/** the scratch query set those parts are counted in, and how many it has taken */
 	partSet?: { set: any; used: number };
-	/** the subpass's parts, to add up at its end (sumParts) */
+	/** the subpass's or openQuery's parts, to add up at its end (sumParts) */
 	parts: { set: any; i: number; p: any; q: number }[] = [];
 
 	/**
 	 * The scratch query set of a WebGPU pass of a layered render pass that
-	 * begins at most n queries: a query may count over several passes (one
-	 * per layer drawn), where a WebGPU query holds the last pass's count only.
+	 * begins at most n queries, or of one inside openQuery: a query may count
+	 * over several passes (one per layer drawn), where a WebGPU query holds
+	 * the last pass's count only.
 	 */
 	querySet(n: number): any {
-		const max = 4096; // WebGPU's largest query set
+		const max = MAX_QUERIES;
 		if (n > max) throw new Error(`subpass ${this.rp!.subpass}: ${n} occlusion queries in a layered render pass (${max} supported)`);
 		if (!this.partSet || this.partSet.used + n > max) {
 			this.partSet = { set: this.dev.createQuerySet({ type: "occlusion", count: max, label: "kwvk layered queries" }), used: 0 };
@@ -1279,7 +1397,7 @@ class Exec {
 		return this.partSet.set;
 	}
 
-	/** Begins the next part of a query in the current pass of a layered render pass. */
+	/** Begins the next part of a query in the current pass (of a layered render pass, or inside openQuery). */
 	queryPart(of: { p: any; q: number }): void {
 		const s = this.partSet!;
 		this.parts.push({ set: s.set, i: s.used, ...of });
@@ -1288,8 +1406,9 @@ class Exec {
 		this.partOf = of;
 	}
 
-	/** At the end of a layered subpass: each query's result, the sum of its parts. */
+	/** At the end of a layered subpass or of openQuery: each query's result, the sum of its parts. */
 	sumParts(): void {
+		if (this.openQuery) return;
 		const parts = this.parts.splice(0);
 		if (!parts.length) return;
 		const slots = new Map<any, Map<number, number>>(); // pool -> query -> slot of `sums`
@@ -1347,15 +1466,15 @@ class Exec {
 	clearImage(imgId: number, ranges: any[], color: any, ds: any): void {
 		const img = this.c.get(imgId, "image");
 		// an image WebGPU cannot render to (a format without RENDER_ATTACHMENT on
-		// this device, a 1D image): the value encoded and copied in
+		// this device): the value encoded and copied in
 		if (!ds && img.info.widen) {
 			// what the narrow format would hold (vk-formats.ts widen): the
 			// channels it lacks stay 0, 0, 1, a 16-bit one is clamped and rounded
 			const v = clearColorOf(color, img.format);
 			const q = (x: number) => Math.round(Math.min(1, Math.max(0, x)) * 65535) / 65535;
-			color = { float32: img.info.widen === "srgb8" ? [v.r, img.info.bpb > 1 ? v.g : 0, 0, 1] : [q(v.r), q(v.g), q(v.b), q(v.a)] };
+			if (!img.info.widen.startsWith("pack:")) color = { float32: img.info.widen === "srgb8" ? [v.r, img.info.bpb > 1 ? v.g : 0, 0, 1] : [q(v.r), q(v.g), q(v.b), q(v.a)] };
 		}
-		if (!ds && (!(img.tex.usage & TU.RENDER_ATTACHMENT) || img.tex.dimension === "1d")) return this.clearByCopy(img, ranges, color);
+		if (!ds && !(img.tex.usage & TU.RENDER_ATTACHMENT)) return this.clearByCopy(img, ranges, color);
 		for (const r of ranges || [{}]) {
 			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
 			const layers = Math.min(isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - (r.baseArrayLayer || 0) : r.layerCount ?? 1, img.layers);
@@ -1401,7 +1520,7 @@ class Exec {
 				const mip = (r.baseMipLevel || 0) + m;
 				if (mip >= img.mipLevels) break;
 				const w = Math.max(1, img.width >> mip);
-				const h = img.tex.dimension === "1d" ? 1 : Math.max(1, img.height >> mip);
+				const h = Math.max(1, img.height >> mip);
 				subs.push(img.is3D ? [mip, 0, Math.max(1, img.depth >> mip), w, h] : [mip, r.baseArrayLayer || 0, layers, w, h]);
 				rowBytes = Math.max(rowBytes, alignUp(w * texel.length, 256));
 				rows = Math.max(rows, h);
@@ -1765,7 +1884,9 @@ class Exec {
 					this.touchAvail(p, q);
 					break;
 				}
-				if (this.passKind === "render" && this.rp!.layers > 1) {
+				if (k.flags & 1) (p.precise ||= new Uint8Array(p.count))[q] = 1;
+				else if (p.precise) p.precise[q] = 0;
+				if (this.passKind === "render" && this.parted) {
 					if (this.activeQuery !== undefined) this.pass.endOcclusionQuery();
 					// its result is made at the subpass's end (sumParts), not in the pool's query set
 					this.touchAvail(p, q);
@@ -1773,15 +1894,27 @@ class Exec {
 					this.queryPart({ p, q });
 					break;
 				}
-				if (this.passKind !== "render" || this.occlusionPool !== p) throw new Error("occlusion queries must begin inside a render pass (one pool per pass)");
+				if (this.passKind !== "render") {
+					// vkd3d (D3D12 queries know no render pass): counted in parts as well
+					this.outside();
+					this.touchAvail(p, q);
+					p.written[q] = 0;
+					this.openQuery = { p, q };
+					break;
+				}
+				if (this.occlusionSet !== querySetOf(this.c, p, q)) throw new Error("an occlusion query of a pool the render pass was not begun with");
 				if (this.activeQuery !== undefined) this.pass.endOcclusionQuery();
-				this.pass.beginOcclusionQuery(q);
+				this.pass.beginOcclusionQuery(q % MAX_QUERIES);
 				this.activeQuery = q;
 				this.touch(p, q);
 				break;
 			}
 			case "vkCmdEndQuery":
-				if (this.activeQuery !== undefined && this.passKind === "render") {
+				if (this.openQuery) {
+					this.outside();
+					this.openQuery = undefined;
+					this.sumParts();
+				} else if (this.activeQuery !== undefined && this.passKind === "render") {
 					this.pass.endOcclusionQuery();
 					this.activeQuery = undefined;
 					this.partOf = undefined;
@@ -1790,23 +1923,17 @@ class Exec {
 			case "vkCmdWriteTimestamp":
 			case "vkCmdWriteTimestamp2": {
 				const { p, q } = this.queryPool(k);
-				if (!p.set || p.type !== 2) {
+				if (!p.kind || p.type !== 2) {
 					this.touchAvail(p, q);
 					break;
 				}
 				if (this.passKind === "render") {
-					this.c.log("kwvk: vkCmdWriteTimestamp: inside a render pass reads as zero");
-					this.touchAvail(p, q);
+					// WebGPU has timestamps at a pass's boundaries only: the end of this one's
+					this.lateStamps.push({ p, q });
 					break;
 				}
 				if (this.passKind === "compute") this.endPass();
-				// a pass of its own, written at its start (after the work before it), with one
-				// no-op dispatch: backends that sample at stage boundaries may not sample an empty pass
-				const tp = this.enc.beginComputePass({ label: "kwvk timestamp", timestampWrites: { querySet: p.set, beginningOfPassWriteIndex: q } });
-				tp.setPipeline(nopPipeline(this.c));
-				tp.dispatchWorkgroups(1);
-				tp.end();
-				this.touch(p, q);
+				this.timestamp(p, q);
 				break;
 			}
 			case "vkCmdCopyQueryPoolResults": {
@@ -1820,7 +1947,7 @@ class Exec {
 				const w = wide ? 8 : 4;
 				const stride = k.stride || w * (avail ? 2 : 1);
 				if (stride & 3 || (k.dstOffset || 0) & 3) throw new Error("unaligned query copy");
-				resolveQueries(this.dev, this.enc, p, first, n, this.scratch);
+				resolveQueries(this.c, this.enc, p, first, n, this.scratch);
 				const one = this.up.alloc(new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), 4);
 				for (let i = 0; i < n; i++) {
 					const at = (k.dstOffset || 0) + i * stride;
@@ -1842,31 +1969,40 @@ class Exec {
 				break;
 			}
 			case "vkCmdDraw":
-				if ((k.firstVertex || k.firstInstance) && this.gfx.pipeline?.usesBase) this.baseWarn();
-				if (this.fan()) {
+				this.drawParams(k.firstVertex || 0, k.firstInstance || 0);
+				if (this.wire()) {
+					if (!(k.vertexCount >= 0 && k.vertexCount <= 1 << 22)) throw new Error("wireframe vertex count out of range");
+					if (this.flushDraw(true, this.wireIndices(this.wire(), k.vertexCount))) this.pass.drawIndexed(6 * triangles(this.wire(), k.vertexCount), this.instances(k), 0, k.firstVertex || 0, k.firstInstance || 0);
+				} else if (this.fan()) {
 					if (!(k.vertexCount >= 0 && k.vertexCount <= 1 << 22)) throw new Error("fan vertex count out of range");
 					if (this.flushDraw(true, this.fanIndices(k.vertexCount))) {
-						this.pass.drawIndexed(3 * Math.max(0, k.vertexCount - 2), k.instanceCount ?? 1, 0, k.firstVertex || 0, k.firstInstance || 0);
+						this.pass.drawIndexed(3 * Math.max(0, k.vertexCount - 2), this.instances(k), 0, k.firstVertex || 0, k.firstInstance || 0);
 					}
-				} else if (this.flushDraw(false)) this.pass.draw(k.vertexCount, k.instanceCount ?? 1, k.firstVertex || 0, k.firstInstance || 0);
+				} else if (this.shortVertices(k.vertexCount, k.firstVertex || 0)) {
+					const n = k.vertexCount;
+					if (!(n >= 0 && n <= 1 << 24)) throw new Error(`vertex count ${n} past the end of a vertex buffer: out of range`);
+					if (this.flushDraw(true, this.plainIndices(n))) this.pass.drawIndexed(n, this.instances(k), 0, k.firstVertex || 0, k.firstInstance || 0);
+				} else if (this.flushDraw(false)) this.pass.draw(k.vertexCount, this.instances(k), k.firstVertex || 0, k.firstInstance || 0);
 				break;
 			case "vkCmdDrawIndexed":
-				if ((k.vertexOffset || k.firstInstance) && this.gfx.pipeline?.usesBase) this.baseWarn();
-				if (this.fan()) {
+				this.drawParams(k.vertexOffset || 0, k.firstInstance || 0);
+				if (this.fan() || this.wire()) {
 					// rewritten as a list before the pass (prepareFans), for the index buffer bound now
 					const f = this.fanLists.get(this.index);
 					const ib = this.ib;
 					if (f && ib && f.ib.buf === ib.buf && f.ib.offset === ib.offset && f.ib.format === ib.format) {
-						if (this.flushDraw(true, { buf: f.buf, offset: f.offset, format: "uint32" })) this.pass.drawIndexed(f.count, k.instanceCount ?? 1, 0, k.vertexOffset || 0, k.firstInstance || 0);
+						if (this.flushDraw(true, { buf: f.buf, offset: f.offset, format: "uint32" })) this.pass.drawIndexed(f.count, this.instances(k), 0, k.vertexOffset || 0, k.firstInstance || 0);
 						break;
 					}
-					if (k.indexCount >= 3) this.c.log("kwvk: vkCmdDrawIndexed: an indexed triangle fan not rewritten before its render pass (drawn as a list)");
+					if (k.indexCount >= 3) this.c.log("kwvk: vkCmdDrawIndexed: an indexed triangle fan or wireframe not rewritten before its render pass (drawn as a list)");
 				}
-				if (this.flushDraw(true)) this.pass.drawIndexed(k.indexCount, k.instanceCount ?? 1, k.firstIndex || 0, k.vertexOffset || 0, k.firstInstance || 0);
+				if (this.flushDraw(true)) this.pass.drawIndexed(this.indices(k), this.instances(k), k.firstIndex || 0, k.vertexOffset || 0, k.firstInstance || 0);
 				break;
 			case "vkCmdDrawIndirect":
 			case "vkCmdDrawIndexedIndirect": {
 				const indexed = k.c === "vkCmdDrawIndexedIndirect";
+				this.drawParams(0, 0);
+				if (this.gfx.pipeline?.usesBase) this.c.log("kwvk: indirect draw: the shader reads BaseVertex/BaseInstance/DrawIndex, which read 0 there");
 				this.flushDraw(indexed);
 				const ab = this.buffer(k.buffer);
 				const { n, stride } = indirectRecords(k, ab.size);
@@ -1875,6 +2011,7 @@ class Exec {
 				const b = aside ? aside.buf : ab.buf;
 				const base = aside ? aside.off : k.offset || 0;
 				if (this.fan()) this.c.log("kwvk: indirect draws of triangle fans are unsupported (drawn as lists)");
+				if (this.wire()) this.c.log("kwvk: indirect draws of wireframes are unsupported (drawn as lines between pairs of vertices)");
 				for (let i = 0; i < n; i++) {
 					if (indexed) this.pass.drawIndexedIndirect(b, base + i * stride);
 					else this.pass.drawIndirect(b, base + i * stride);
@@ -2055,7 +2192,7 @@ export function runSubmit(c: Conn, cmds: any[]): Promise<void> {
 
 /**
  * Resolve the queries of pool p in [first, first + n) that the query set
- * holds values of into p.results, with one resolveQuerySet. Queries are
+ * holds values of into p.results, with a resolveQuerySet per set. Queries are
  * resolved when they are read (getQueryPoolResults, vkCmdCopyQueryPoolResults),
  * not by the submits that wrote them: WebGPU converts timestamps to
  * nanoseconds at the resolve, and a backend's conversion may change between
@@ -2063,28 +2200,33 @@ export function runSubmit(c: Conn, cmds: any[]): Promise<void> {
  * timestamps of one read, whichever submits wrote them, take one conversion.
  * The resolve buffer goes to `scratch` (destroyed by the caller).
  */
-export function resolveQueries(dev: any, enc: any, p: any, first: number, n: number, scratch: any[]): void {
-	if (!p.set || first < 0) return;
-	let lo = -1, hi = -1;
-	for (let i = first; i < first + n; i++) {
-		if (!p.written[i]) continue;
-		if (lo < 0) lo = i;
-		hi = i;
-	}
-	if (lo < 0) return;
-	const buf = dev.createBuffer({ size: (hi - lo + 1) * 8, usage: BU.QUERY_RESOLVE | BU.COPY_SRC, label: "kwvk query resolve" });
-	scratch.push(buf);
-	enc.resolveQuerySet(p.set, lo, hi - lo + 1, buf, 0);
-	// only the written runs: the others between them may hold values from before a reset
-	for (let i = lo; i <= hi; ) {
-		if (!p.written[i]) {
-			i++;
-			continue;
+export function resolveQueries(c: Conn, enc: any, p: any, first: number, n: number, scratch: any[]): void {
+	if (!p.kind || first < 0) return;
+	// a resolve per query set (querySetOf)
+	for (let from = first; from < first + n; ) {
+		const end = Math.min(first + n, (Math.floor(from / MAX_QUERIES) + 1) * MAX_QUERIES);
+		let lo = -1, hi = -1;
+		for (let i = from; i < end; i++) {
+			if (!p.written[i]) continue;
+			if (lo < 0) lo = i;
+			hi = i;
 		}
-		let j = i;
-		while (j + 1 <= hi && p.written[j + 1]) j++;
-		enc.copyBufferToBuffer(buf, (i - lo) * 8, p.results, i * 8, (j - i + 1) * 8);
-		i = j + 1;
+		from = end;
+		if (lo < 0) continue;
+		const buf = c.dev.createBuffer({ size: (hi - lo + 1) * 8, usage: BU.QUERY_RESOLVE | BU.COPY_SRC, label: "kwvk query resolve" });
+		scratch.push(buf);
+		enc.resolveQuerySet(querySetOf(c, p, lo), lo % MAX_QUERIES, hi - lo + 1, buf, 0);
+		// only the written runs: the others between them may hold values from before a reset
+		for (let i = lo; i <= hi; ) {
+			if (!p.written[i]) {
+				i++;
+				continue;
+			}
+			let j = i;
+			while (j + 1 <= hi && p.written[j + 1]) j++;
+			enc.copyBufferToBuffer(buf, (i - lo) * 8, p.results, i * 8, (j - i + 1) * 8);
+			i = j + 1;
+		}
 	}
 }
 
@@ -2159,6 +2301,53 @@ fn index(k: u32) -> u32 {
 	return h;
 }
 
+/** The triangles n vertices or indices make: a list (3), a strip (4) or a fan (5). */
+function triangles(topology: number, n: number): number {
+	return topology === 3 ? Math.floor(n / 3) : Math.max(0, n - 2);
+}
+
+/** The compute pass that writes the edges of indexed triangles as a line list (Exec.prepareFans); a restart index leaves the triangles it is in degenerate. */
+function wirePipeline(c: Conn): any {
+	let h = c.r.helpers.get("wire");
+	if (h) return h;
+	const bgl = fanPipeline(c).bgl;
+	const module = c.dev.createShaderModule({
+		code: `
+struct P { start: u32, count: u32, isz: u32, restart: u32, words: u32, topology: u32, tris: u32, pad: u32 }
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> p: P;
+fn index(k: u32) -> u32 {
+	let b = p.start + k * p.isz;
+	let w = b >> 2u;
+	if (w >= p.words) { return 0u; }
+	if (p.isz == 2u) { return (src[w] >> ((b & 2u) * 8u)) & 0xffffu; }
+	return src[w];
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+	let t = id.y * 65536u + id.x;
+	if (t >= p.tris) { return; }
+	let at = select(t, 3u * t, p.topology == 3u);
+	var a = index(select(at, 0u, p.topology == 5u));
+	var b = index(at + 1u);
+	var c = index(at + 2u);
+	let rv = select(0xffffffffu, 0xffffu, p.isz == 2u);
+	if (p.restart != 0u && (a == rv || b == rv || c == rv)) { a = 0u; b = 0u; c = 0u; }
+	let o = 6u * t;
+	dst[o] = a;
+	dst[o + 1u] = b;
+	dst[o + 2u] = b;
+	dst[o + 3u] = c;
+	dst[o + 4u] = c;
+	dst[o + 5u] = a;
+}`,
+		label: "kwvk wireframe",
+	});
+	h = { bgl, pipeline: c.dev.createComputePipeline({ layout: c.dev.createPipelineLayout({ bindGroupLayouts: [bgl] }), compute: { module, entryPoint: "main" } }) };
+	c.r.helpers.set("wire", h);
+	return h;
+}
+
 function byteCopyPipeline(c: Conn): any {
 	let h = c.r.helpers.get("bytecopy");
 	if (h) return h;
@@ -2230,14 +2419,17 @@ function widenPipeline(c: Conn, toImage: boolean, widen: string): any {
 	if (h) return h;
 	const dev = c.dev;
 	const srgb8 = widen === "srgb8";
+	// "pack:": [first bit, bits] of each channel
+	const pack = widen.startsWith("pack:") ? widen.slice(5).split(",").map((f) => f.split(".").map(Number) as [number, number]) : undefined;
 	// the wide texel from the packed one at byte b, and the packed byte k of the texel at word i
-	const store = srgb8 ? `var v = 0xff000000u | byte(b);
+	const store = pack ? `let v = byte(b) | (byte(b + 1u) << 8u);
+	wide[row + id.x] = pack4x8unorm(vec4f(${pack.map(([at, n]) => `f32((v >> ${at}u) & ${2 ** n - 1}u) / ${2 ** n - 1}.0`).join(", ")}${pack.length < 4 ? ", 1.0" : ""}));` : srgb8 ? `var v = 0xff000000u | byte(b);
 	if (p.n > 1u) { v |= byte(b + 1u) << 8u; }
 	wide[row + id.x] = v;` : `for (var k = 0u; k < p.n / 2u; k++) {
 		let v = byte(b + k * 2u) | (byte(b + k * 2u + 1u) << 8u);
 		wide[row + id.x * (p.n / 2u) + k] = bitcast<u32>(f32(v) / 65535.0);
 	}`;
-	const load = srgb8 ? "wide[row + x] >> (k * 8u)" : "u32(round(clamp(bitcast<f32>(wide[row + x * (p.n / 2u) + k / 2u]), 0.0, 1.0) * 65535.0)) >> ((k & 1u) * 8u)";
+	const load = pack ? `(${pack.map(([at, n], i) => `(u32(round(unpack4x8unorm(wide[row + x])[${i}] * ${2 ** n - 1}.0)) << ${at}u)`).join(" | ")}) >> (k * 8u)` : srgb8 ? "wide[row + x] >> (k * 8u)" : "u32(round(clamp(bitcast<f32>(wide[row + x * (p.n / 2u) + k / 2u]), 0.0, 1.0) * 65535.0)) >> ((k & 1u) * 8u)";
 	const module = dev.createShaderModule({
 		code: `
 struct P { off: u32, bpr: u32, rows: u32, n: u32, w: u32, h: u32, d: u32, pitch: u32 }
@@ -2289,7 +2481,7 @@ function blitPipeline(c: Conn, format: string, linear: boolean, widen?: string):
 	let h = c.r.helpers.get(key);
 	if (h) return h;
 	const dev = c.dev;
-	const store = !widen ? "c" : widen.startsWith("unorm16") ? "round(clamp(c, vec4f(0.0), vec4f(1.0)) * 65535.0) / 65535.0" : `vec4f(c.r, ${widen === "srgb8:1" ? "0.0" : "c.g"}, 0.0, 1.0)`;
+	const store = !widen ? "c" : widen.startsWith("pack:") ? (widen.split(",").length < 4 ? "vec4f(c.rgb, 1.0)" : "c") : widen.startsWith("unorm16") ? "round(clamp(c, vec4f(0.0), vec4f(1.0)) * 65535.0) / 65535.0" : `vec4f(c.r, ${widen === "srgb8:1" ? "0.0" : "c.g"}, 0.0, 1.0)`;
 	const module = dev.createShaderModule({
 		code: `
 @group(0) @binding(0) var t: texture_2d<f32>;

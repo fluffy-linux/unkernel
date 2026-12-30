@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # Pinned upstream builds of Wine and its Direct3D layers (.agents/wine.md),
-# sourced by opt-disk.sh (host) and setup.sh (guest). A line is
+# sourced by opt-disk.sh and guest/wine/build.sh (host) and setup.sh (guest). A line is
 # NAME SHA256 URL: the archive's one top directory becomes /opt/wine/NAME.
 # wow64: one 64-bit Wine that runs 32-bit PE in the new WoW64 mode; amd64:
 # the classic pair of a 64-bit and a 32-bit Wine; i386: 32-bit only.
@@ -22,3 +22,22 @@ vkd3d-proton 48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b ht
 # What no program needs at run time (headers, manuals, FEX's and Wine's
 # debug files, Steam's own helpers), left out of the disk.
 WINE_EXCLUDES='*/include */share/man */share/applications *.debug *.a'
+
+# wine_fix NAME DIR: repairs what is wrong in the unpacked build NAME.
+# FEX's libarm64ecfex.dll in GE-Proton11-20 is miscompiled: the x87 handlers
+# of fsin, fcos, fptan, fpatan, fyl2x and f2xm1 keep a pointer in the stack
+# slot where they saved x27, the guest's RBX, so x86-64 programs lose RBX
+# (.agents/wine.md). Each `str x1, [sp, #0x10]` and `ldr x8, [sp, #0x10]`
+# gets the free slot at 0x58 instead: the second byte 0x0b becomes 0x2f.
+wine_fix() {
+	[ "$1" = proton-arm64 ] || return 0
+	local f="$2/files/lib/wine/aarch64-windows/libarm64ecfex.dll" o
+	if ! echo "a244a0ab965ac606a02372d4d6faaa315323fb158a3f7203bdee7b0ff28a36ed  $f" | sha256sum -c --quiet; then
+		echo "wine_fix: not the FEX of GE-Proton11-20: is it still miscompiled?" >&2
+		return 1
+	fi
+	chmod u+w "$f"
+	for o in 855549 855645 855877 855977 856373 856473 856709 856809 859413 859585 859825 859929; do
+		printf '\057' | dd of="$f" bs=1 seek="$o" conv=notrunc status=none
+	done
+}

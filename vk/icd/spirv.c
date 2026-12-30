@@ -246,24 +246,3 @@ int kw_spirv_writable(const uint32_t *w, size_t nw, uint32_t *out, int cap)
 	scan_free(&s);
 	return bad ? -1 : n;
 }
-
-int kw_spirv_base(const uint32_t *w, size_t nw)
-{
-	if (nw < 5 || w[0] != 0x07230203)
-		return 0;
-	for (size_t i = 5; i < nw;) {
-		uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
-		if (!len || i + len > nw)
-			return 0;
-		if (op == OP_DECORATE && len >= 4 && w[i + 2] == DEC_BUILTIN &&
-		    w[i + 3] >= 4424 && w[i + 3] <= 4426)
-			return 1;
-		if (op == OP_MEMBER_DECORATE && len >= 5 && w[i + 3] == DEC_BUILTIN &&
-		    w[i + 4] >= 4424 && w[i + 4] <= 4426)
-			return 1;
-		if (op == OP_FUNCTION)
-			return 0;
-		i += len;
-	}
-	return 0;
-}

@@ -1,0 +1,20 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Uniform blocks with members of their own at one binding, as vkd3d-shader
+// declares a block per parameter it reads from one buffer: one variable in
+// WGSL (spirv.rs merge_uniform_blocks). One member is in two of them.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 3, std140) uniform A { layout(offset = 84) float a; layout(offset = 96) vec4 a2; };
+layout(set = 0, binding = 3, std140) uniform B { layout(offset = 16) vec4 b; layout(offset = 112) mat4 m; };
+layout(set = 0, binding = 3, std140) uniform C { layout(offset = 84) float c; };
+layout(set = 0, binding = 4, std140) uniform D { vec4 d; };
+layout(set = 0, binding = 5, std430) buffer O { float v[]; } o;
+void main() {
+	o.v[0] = a;
+	o.v[1] = a2.y;
+	o.v[2] = b.z;
+	o.v[3] = m[1].x;
+	o.v[4] = c;
+	o.v[5] = d.w;
+}

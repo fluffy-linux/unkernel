@@ -39,9 +39,10 @@ export interface VkFormatInfo {
 	 * WebGPU has none of its own that filters: every copy between a buffer
 	 * and such an image converts them (vk-exec.ts widenCopy). "srgb8": 1 or
 	 * 2 channels of a byte kept as RGBA8, the missing ones 0, 0, 1;
-	 * "unorm16": 1, 2 or 4 channels of 16 bits kept as 32-bit floats
+	 * "unorm16": 1, 2 or 4 channels of 16 bits kept as 32-bit floats;
+	 * "pack:R,G,B[,A]", each channel as first bit.bits: 16 bits kept as RGBA8
 	 */
-	widen?: "srgb8" | "unorm16";
+	widen?: "srgb8" | "unorm16" | `pack:${string}`;
 	/**
 	 * What a widened format's images made as an attachment or a storage
 	 * image are instead (attachInfo): WebGPU's own format, which clamps and
@@ -53,7 +54,7 @@ export interface VkFormatInfo {
 
 /** Bytes of a texel (or block) of the format's GPU texture, as copies lay it out: bpb, but for a widened format. */
 export function gpuBytes(info: VkFormatInfo): number {
-	return info.widen === "srgb8" ? 4 : info.widen === "unorm16" ? info.bpb * 2 : info.bpb;
+	return info.widen === "srgb8" || info.widen?.startsWith("pack:") ? 4 : info.widen === "unorm16" ? info.bpb * 2 : info.bpb;
 }
 
 /** The entry an image of this format and VkImageUsageFlags is made with. */
@@ -107,6 +108,19 @@ def(52, "rgba8snorm", "snorm8x4", 4, SF | CAP_STORAGE);
 def(55, "rgba8uint", "uint8x4", 4, SR | CAP_STORAGE, "uint");
 def(56, "rgba8sint", "sint8x4", 4, SR | CAP_STORAGE, "sint");
 def(57, "rgba8unorm-srgb", undefined, 4, SFRB);
+// 16-bit packed, which WebGPU has none of (Direct3D 9's R5G6B5, A1R5G5B5 and
+// A4R4G4B4): RGBA8, whose channels are the packed ones' to 1/510. What is
+// drawn there keeps 8 bits until it is copied out, and B5G6R5's missing
+// alpha reads 1 (vk-host.ts, vkCreateImageView).
+for (const [vk, pack] of [
+	[2, "12.4,8.4,4.4,0.4"], [3, "4.4,8.4,12.4,0.4"], // R4G4B4A4, B4G4R4A4
+	[4, "11.5,5.6,0.5"], [5, "0.5,5.6,11.5"], // R5G6B5, B5G6R5
+	[6, "11.5,6.5,1.5,0.1"], [7, "1.5,6.5,11.5,0.1"], [8, "10.5,5.5,0.5,15.1"], // R5G5B5A1, B5G5R5A1, A1R5G5B5
+] as const) {
+	def(vk, "rgba8unorm", undefined, 2, SFRB);
+	table.get(vk)!.widen = `pack:${pack}`;
+}
+byTex.set("rgba8unorm", table.get(37)!); // not the widened formats above
 // 10-bit packed
 def(64, "rgb10a2unorm", "unorm10-10-10-2", 4, SFRB);
 def(68, "rgb10a2uint", undefined, 4, SR, "uint");

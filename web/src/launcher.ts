@@ -86,7 +86,7 @@ import { keyFor, PREFIX } from "./keys.ts";
 import { KW } from "./kw.ts";
 import { isHeld, isRunning, ui$ } from "./store.ts";
 import { selectTerminal } from "./terminals.ts";
-import { webBluetoothBlocker, webSerialBlocker, type KernelHandle } from "./sdk.ts";
+import { webBluetoothBlocker, webSerialBlocker, wineImage, type KernelHandle } from "./sdk.ts";
 import { SUDO_SH } from "./sudo.ts";
 import { termWindow } from "./termtabs.ts";
 import { startTransfer } from "./transfers.ts";
@@ -147,6 +147,7 @@ export function unavailable(d: AppDef): string | null {
 	if (d.needs?.camera && !KW.config.cam) return "needs the camera (off with ?cam=0)";
 	if (d.needs?.cpus && KW.config.cpus < d.needs.cpus) return `needs ${d.needs.cpus} or more CPUs (Settings, Machine, CPUs; this boot has ${KW.config.cpus})`;
 	if (d.needs?.vk && !KW.config.vk) return `needs guest Vulkan (${KW.config.vkWhy ?? "off in Settings, Display and sound"})`;
+	if (d.needs?.wine && !wineImage) return "needs the Wine image, which this build of the page does not have (guest/wine/build.sh)";
 	if (d.needs?.wayland && KW.vm && !ui$().get().wayland.available) return "needs the Wayland desktop: this boot has no kwshm (?shm=0, or a session resumed from before the desktop)";
 	const noSerial = d.needs?.serial ? webSerialBlocker() : undefined;
 	if (noSerial) return `needs serial ports: ${noSerial}`;
