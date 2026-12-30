@@ -16,6 +16,8 @@
 #                            $build/vk/x86_64/libvulkan_kw.so and kw_icd.json
 #                            (library_path /usr/lib/kw/x86_64/libvulkan_kw.so);
 #                            no test programs
+#   vk/icd/build.sh i386     the same for i386 programs (32-bit Wine):
+#                            $build/vk/i386/, /usr/lib/kw/i386/
 #
 # Native tests against the page's renderer in headless Chrome (KWVK_DEBUG=1
 # logs the ICD's errors, KWVK_DUMP=FILE writes each presented frame):
@@ -54,7 +56,12 @@ x86_64)
 	cc=("$zig" cc -target x86_64-linux-gnu.2.36 "-ffile-prefix-map=$root/=")
 	libpath=/usr/lib/kw/x86_64/libvulkan_kw.so
 	;;
-*) echo "usage: $0 [guest|native|x86_64]" >&2; exit 2 ;;
+i386)
+	out="$build/vk/i386"
+	cc=("$zig" cc -target x86-linux-gnu.2.36 "-ffile-prefix-map=$root/=")
+	libpath=/usr/lib/kw/i386/libvulkan_kw.so
+	;;
+*) echo "usage: $0 [guest|native|x86_64|i386]" >&2; exit 2 ;;
 esac
 mkdir -p "$out"
 flags=(-O2 -g0 -Wall -Wextra -Wno-unused-parameter -fPIC -fvisibility=hidden -I "$work/inc" -D_GNU_SOURCE)
@@ -71,7 +78,7 @@ cat >"$out/kw_icd.json" <<EOF
     }
 }
 EOF
-if [ "$mode" = x86_64 ]; then
+if [ "$mode" = x86_64 ] || [ "$mode" = i386 ]; then
 	ls -l "$out"
 	exit 0
 fi

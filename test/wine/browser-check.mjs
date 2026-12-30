@@ -1,0 +1,182 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Direct3D in Wine on guest GL (virgl on WebGL2) and guest Vulkan (kwvk on
+// WebGPU), in headless Chromium (.agents/wine.md): the prepared disks
+// (disk.mjs --prefixes), the SDK from its sources. For a flavour it runs
+// kwd3d.exe (pe/) under Xvfb:
+//
+//   vk             the Vulkan device a Windows program sees
+//   gl             the GL renderer it sees
+//   d3d9 d3d11 d3d12          Wine's own wined3d (GL) and vkd3d
+//   d3d9@dxvk-1 d3d11@dxvk-2 d3d12@vkd3d-proton ...   the same program on
+//                  that layer (kw-dxvk), in the same prefix
+//   vulkaninfo     the native one of the flavour's architecture
+//
+//   node test/wine/browser-check.mjs --flavour NAME [--probes A,B,...] [--gpu]
+//        [--bits 32] [--cmd SHELL] [--env NAME=VALUE]... [--mem MIB] [--cpus N]
+//        [--timeout S] [--out DIR] [--capture-shaders] [--files DIR] [--disk FILE]
+//
+// --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (test/chromium.ts).
+// --timeout: seconds per step (default 300). --cmd: SHELL (as the user, the
+// flavour's kw-wine-env sourced, DISPLAY set) instead of the probes. --files
+// DIR: also at /mnt/wine-test/files in the guest. Writes a .log and a .png
+// (the X screen at the end or after 20 s) per step to --out (default
+// vendor/build/wine/browser). The disks are read over HTTP and never
+// written. The ICDs of vendor/build/vk (vk/icd/build.sh, also x86_64 and
+// i386) replace the image's. Exit 0 when every step's program passed.
+import { spawn } from "node:child_process";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { stripTypeScriptTypes } from "node:module";
+import { dirname, join, normalize, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { playwrightChromium, realGpu, webgpuFlags } from "../chromium.ts";
+import { decodeXwd, encodePng } from "./xwd.mjs";
+
+process.removeAllListeners("warning"); // stripTypeScriptTypes is experimental
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, "../..");
+const build = process.env.KW_BUILD ? resolve(process.env.KW_BUILD) : join(root, "vendor/build");
+const args = process.argv.slice(2);
+const opt = (name, dflt) => (args.includes(name) ? args[args.indexOf(name) + 1] : dflt);
+const all = (name) => args.flatMap((a, i) => (a === name ? [args[i + 1]] : []));
+const flavour = opt("--flavour", "wow64");
+const probes = opt("--probes", "vk,gl,d3d9,d3d11,d3d12").split(",");
+const secs = Number(opt("--timeout", "300"));
+const out = resolve(opt("--out", join(build, "wine/browser")));
+mkdirSync(out, { recursive: true });
+const arch = { "debian-arm64": "aarch64", i386: "i386" }[flavour] ?? (opt("--bits") === "32" ? "i386" : "x86_64");
+
+const files = {};
+const add = (as, path) => {
+	if (statSync(path).isDirectory()) for (const f of readdirSync(path)) add(`${as}/${f}`, join(path, f));
+	else files[as] = path;
+};
+for (const f of ["kw-wine", "kw-wine-env", "kw-dxvk"]) add(f, join(here, f));
+add("pe", join(build, `wine/pe/${arch}`));
+if (opt("--files")) add("files", resolve(opt("--files")));
+for (const [a, d] of [["arm64", ""], ["x86_64", "x86_64/"], ["i386", "i386/"]])
+	for (const f of ["libvulkan_kw.so", "kw_icd.json"]) if (existsSync(join(build, "vk", d, f))) add(`icd/${a}/${f}`, join(build, "vk", d, f));
+
+const setup = `set -e
+install -m 755 /mnt/wine-test/kw-* /usr/local/bin/
+cd /mnt/wine-test/icd
+cp arm64/libvulkan_kw.so /usr/lib/kw/libvulkan_kw.so
+for a in x86_64 i386; do [ ! -d $a ] || { mkdir -p /usr/lib/kw/$a; cp $a/* /usr/lib/kw/$a/; }; done
+mkdir -p /opt/wine; mountpoint -q /opt/wine || mount -o ro "$(blkid -L kwwine)" /opt/wine
+mkdir -p /tmp/.X11-unix; chmod 1777 /tmp/.X11-unix
+setsid runuser -u user -- Xvfb :9 -screen 0 1024x768x24 -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
+for i in $(seq 100); do [ -S /tmp/.X11-unix/X9 ] && break; sleep 0.1; done
+ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
+// Xvfb has no DRI3: Mesa renders on the vtest link (gl.md)
+const env = `. /etc/profile; export DISPLAY=:9 GALLIUM_DRIVER=virpipe LIBGL_ALWAYS_SOFTWARE=1 ${all("--env").map((e) => `'${e.replaceAll("'", "'\\''")}'`).join(" ")}; . kw-wine-env ${flavour}`;
+const wrap = (name, cmd) => ({
+	name,
+	cmd: `${env}
+{ ${cmd}
+} & p=$!
+( sleep 20; DISPLAY=:9 xwd -root -silent -out /tmp/early.xwd ) & s=$!
+i=0; while kill -0 $p 2>/dev/null && [ $i -lt ${secs * 5} ]; do sleep 0.2; i=$((i+1)); done
+if kill -0 $p 2>/dev/null; then echo "TIMEOUT after ${secs} s"; ps ax -o pid,stat,time,args | grep -i '\\.exe\\|wine' | head -n 30; wineserver -k; kill -9 $p; r=124; else wait $p; r=$?; fi
+kill $s 2>/dev/null; exit $r`,
+});
+const steps = args.includes("--cmd")
+	? [wrap("cmd", opt("--cmd"))]
+	: probes.map((p) => {
+			if (p === "vulkaninfo") return wrap(p, `VK_LOADER_DEBUG=error,warn ${arch === "aarch64" || flavour === "proton-arm64" ? "" : `/mnt/wine-test/files/vulkaninfo-${arch} || `}vulkaninfo`);
+			const [api, layer] = p.split("@");
+			return wrap(p, `${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
+		});
+const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [s, { name: `${s.name}-shot`, cmd: "f=/tmp/early.xwd; [ -s $f ] || { DISPLAY=:9 xwd -root -silent -out $f; }; cat $f; rm -f $f" }]), mem: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), capture: args.includes("--capture-shaders") };
+
+const images = {
+	"unkernel.wasm": opt("--kernel", join(build, "bundle/unkernel.wasm")),
+	"debian.erofs": join(build, "distro/debian.erofs"),
+	"wine-data.img": opt("--disk", join(build, "wine/wine-data.img")),
+	"wine-opt.ext4": join(build, "wine/wine-opt.ext4"),
+};
+for (const f of Object.values(images)) if (!existsSync(f)) console.error(`no ${f} (node test/wine/disk.mjs --prefixes)`), process.exit(2);
+const pageLog = join(out, "page.log"), consoleLog = join(out, "console.log");
+writeFileSync(pageLog, "");
+writeFileSync(consoleLog, "");
+const isolated = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp" };
+function sendFile(req, res, file, type) {
+	const st = statSync(file);
+	const h = { "content-type": type, "accept-ranges": "bytes", "cache-control": "no-cache", ...isolated };
+	const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || "");
+	let start = 0, end = st.size - 1, status = 200;
+	if (m) {
+		start = Number(m[1]);
+		if (m[2]) end = Math.min(Number(m[2]), st.size - 1);
+		status = 206;
+		h["content-range"] = `bytes ${start}-${end}/${st.size}`;
+	}
+	h["content-length"] = String(end - start + 1);
+	res.writeHead(status, h);
+	if (req.method === "HEAD" || !st.size) res.end();
+	else createReadStream(file, { start, end }).pipe(res);
+}
+let resolveResult, failed = 0;
+const result = new Promise((r) => (resolveResult = r));
+const server = createServer(async (req, res) => {
+	const url = new URL(req.url, "http://x"), p = decodeURIComponent(url.pathname);
+	if (req.method === "POST") {
+		const chunks = [];
+		for await (const c of req) chunks.push(c);
+		const body = Buffer.concat(chunks);
+		res.end("ok");
+		if (p === "/log") {
+			appendFileSync(pageLog, `${body}\n`);
+			if (args.includes("--verbose") || /adapter|setup exit|error/i.test(body)) console.log(`page: ${body}`);
+		} else if (p === "/console") appendFileSync(consoleLog, body);
+		else if (p.startsWith("/file/") && /^[\w.-]+$/.test(p.slice(6))) writeFileSync(join(out, p.slice(6)), body);
+		else if (p.startsWith("/step/") && /^[\w.@+-]+$/.test(p.slice(6))) {
+			const name = p.slice(6);
+			if (name.endsWith("-shot")) {
+				try {
+					writeFileSync(join(out, `${name.slice(0, -5)}.png`), encodePng(decodeXwd(body)));
+				} catch {}
+				return;
+			}
+			const code = url.searchParams.get("code");
+			writeFileSync(join(out, `${name}.log`), body);
+			if (code !== "0") failed++;
+			console.log(`${code === "0" ? "ok  " : "FAIL"} ${flavour} ${name}: exit ${code}, ${(url.searchParams.get("ms") / 1000).toFixed(1)} s`);
+			console.log(body.toString().trim().split("\n").slice(args.includes("--cmd") ? -60 : -14).map((l) => `     ${l.slice(0, 220)}`).join("\n"));
+		} else if (p === "/result") resolveResult(body.toString());
+		return;
+	}
+	if (p === "/config.json") return res.writeHead(200, isolated), res.end(JSON.stringify(config));
+	if (p.startsWith("/files/") && files[p.slice(7)]) return sendFile(req, res, files[p.slice(7)], "application/octet-stream");
+	if (p.startsWith("/img/") && images[p.slice(5)]) return sendFile(req, res, images[p.slice(5)], p.endsWith(".wasm") ? "application/wasm" : "application/octet-stream");
+	if (p === "/js/kwvk-naga.wasm") return sendFile(req, res, join(build, "vk/kwvk-naga.wasm"), "application/wasm");
+	if (p === "/browser.html" || p === "/browser-page.js") return sendFile(req, res, join(here, p.slice(1)), p.endsWith(".js") ? "text/javascript" : "text/html");
+	const rel = normalize(p.slice(1)), file = join(root, rel);
+	if (rel.startsWith("js/") && !relative(root, file).startsWith("..") && existsSync(file) && statSync(file).isFile()) {
+		if (!file.endsWith(".ts")) return sendFile(req, res, file, file.endsWith(".wasm") ? "application/wasm" : "text/javascript");
+		res.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store", ...isolated });
+		return res.end(stripTypeScriptTypes(readFileSync(file, "utf8"), { mode: "strip", sourceUrl: rel }));
+	}
+	res.writeHead(404);
+	res.end();
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const profile = join(out, "chromium-profile");
+console.log(`== ${flavour} on ${realGpu ? "the host's GPU" : "SwiftShader"}; output in ${out}`);
+const chrome = spawn(playwrightChromium(), [...webgpuFlags(), "--no-first-run", `--user-data-dir=${profile}`, `http://127.0.0.1:${server.address().port}/browser.html`], { stdio: ["ignore", "ignore", "pipe"] });
+let chromeErr = "";
+chrome.stderr.on("data", (d) => (chromeErr += d));
+const exited = new Promise((r) => chrome.on("exit", () => r(null)));
+const body = await Promise.race([result, exited, new Promise((r) => setTimeout(() => r(null), (steps.length * (secs + 60) + 300) * 1000))]);
+chrome.kill("SIGKILL");
+server.close();
+await exited;
+writeFileSync(join(out, "chromium.log"), chromeErr);
+rmSync(profile, { recursive: true, force: true });
+if (body) writeFileSync(join(out, "result.json"), body);
+const res = body ? JSON.parse(body) : { error: "no result from the page" };
+if (res.error) console.log(`FAIL the page: ${res.error}`), process.exit(2);
+for (const l of new Set(readFileSync(pageLog, "utf8").split("\n").map((x) => x.replace(/^\[[\d.]+\] /, "")).filter((x) => /^\[(vk|host|gl)\]/.test(x)))) console.log(`     ${l.slice(0, 260)}`);
+console.log(`${steps.length - failed} of ${steps.length} ok`);
+process.exit(failed ? 1 : 0);

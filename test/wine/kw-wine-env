@@ -1,0 +1,57 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+# Sourced: . kw-wine-env FLAVOUR (setup.sh's names). Sets PATH, WINEPREFIX
+# (default ~/.kw-wine/FLAVOUR), WINEARCH, the Vulkan ICDs of the flavour's
+# architectures, and mounts the kwwine disk when it is attached.
+f=${1:-${KW_WINE:-wow64}}
+if [ ! -d /opt/wine/lost+found ] && d=$(sudo -n blkid -L kwwine 2>/dev/null) && ! mountpoint -q /opt/wine; then
+	sudo -n mount -o ro "$d" /opt/wine
+fi
+export KW_WINE="$f" WINEPREFIX="${WINEPREFIX:-$HOME/.kw-wine/$f}"
+export WINEDEBUG="${WINEDEBUG--all,err+all,fixme-all}"
+# no Mono or Gecko download offers
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES-mscoree,mshtml=}"
+k=/usr/lib/kw
+case $f in
+debian-arm64) export WINEARCH=win64 KW_WINE_LIB=/usr/lib/aarch64-linux-gnu/wine ;;
+wow64 | amd64) export WINEARCH=win64 KW_WINE_LIB=/opt/wine/$f/lib/wine PATH="/opt/wine/$f/bin:$PATH" ;;
+i386) export WINEARCH=win32 KW_WINE_LIB=/opt/wine/$f/lib/wine PATH="/opt/wine/$f/bin:$PATH" ;;
+proton-*)
+	export WINEARCH=win64 KW_WINE_LIB=/opt/wine/$f/files/lib/wine PATH="/opt/wine/$f/files/bin:$PATH"
+	# as Valve's proton script does: its own libraries before the system's
+	if [ "$f" = proton-arm64 ]; then t="aarch64-linux-gnu"; else t="x86_64-linux-gnu i386-linux-gnu"; fi
+	for a in $t; do LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/opt/wine/$f/files/lib/$a"; done
+	export LD_LIBRARY_PATH
+	# no Steam client to talk to
+	export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;steam.exe,lsteamclient=;winemenubuilder.exe=d"
+	;;
+*) echo "kw-wine-env: no such flavour: $f" >&2; return 2 ;;
+esac
+case $f in
+wow64) export VK_DRIVER_FILES=$k/x86_64/kw_icd.json ;;
+i386) export VK_DRIVER_FILES=$k/i386/kw_icd.json ;;
+amd64 | proton-x86_64) export VK_DRIVER_FILES=$k/x86_64/kw_icd.json:$k/i386/kw_icd.json ;;
+esac
+mkdir -p "$(dirname "$WINEPREFIX")" # wine makes the last directory only
+# A Proton prefix starts as a copy of Proton's own (its script's copy_pfx:
+# the DLLs are links into the build), stamped so that Wine does not update
+# it, with DXVK and vkd3d-proton as the Direct3D DLLs (kw-dxvk changes it).
+case $f in
+proton-*)
+	if [ ! -e "$WINEPREFIX" ]; then
+		p=/opt/wine/$f/files
+		d=$p/share/default_pfx
+		[ -d "$d" ] || d=$p/share/default_pfx_arm64
+		mkdir "$WINEPREFIX"
+		cp -r --no-preserve=mode,ownership "$d/." "$WINEPREFIX/"
+		(cd "$d" && find . -type l -printf '%p\t%l\n') | while IFS="$(printf '\t')" read -r l t; do
+			case $t in ../*) ln -sfn "$(realpath -ms "$d/$(dirname "$l")/$t")" "$WINEPREFIX/$l" ;; esac
+		done
+		mkdir -p "$WINEPREFIX/dosdevices"
+		[ -e "$WINEPREFIX/dosdevices/c:" ] || ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"
+		[ -e "$WINEPREFIX/dosdevices/z:" ] || ln -s / "$WINEPREFIX/dosdevices/z:"
+		stat -c %Y "$p/share/wine/wine.inf" >"$WINEPREFIX/.update-timestamp"
+	fi
+	;;
+esac
