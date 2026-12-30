@@ -1907,7 +1907,9 @@ function entriesFromVk(binding: number, d: any, visibility: number): any[] {
 
 function makeTexture(c: Conn, msg: any, info: VkFormatInfo): any {
 	const ext = msg.extent || { width: 1, height: 1, depth: 1 };
-	const samples = msg.samples || 1;
+	// WebGPU has 4 samples only, as the ICD reports; Wine's wined3d makes a
+	// null image with 8 whatever the format's counts are
+	const samples = msg.samples > 1 ? 4 : 1;
 	const dim = msg.imageType === 0 ? "1d" : msg.imageType === 2 ? "3d" : "2d";
 	const tex = info.tex!;
 	let usage = TU.TEXTURE_BINDING;
