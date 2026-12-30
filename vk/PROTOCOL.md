@@ -1182,3 +1182,9 @@ sides can (Amendments, "External present").
   B5G6R5, R5G5B5A1, B5G5R5A1 and A1R5G5B5 (2 to 8) are listed as sampled,
   filterable, blendable attachments, kept as RGBA8 like the formats of
   "Formats WebGPU lacks".
+- Samplers (2026-12-30, ICD, host): `vkCreateSampler` carries
+  `"customBorderColor":[r,g,b,a]` with borderColor
+  VK_BORDER_COLOR_FLOAT_CUSTOM_EXT (1000287003; the ICD lists
+  VK_EXT_custom_border_color and maxSamplerLodBias 15). The host takes
+  border colours, unnormalizedCoordinates and mipLodBias into the shaders
+  that sample; an older host clamps to the edge and ignores the others.

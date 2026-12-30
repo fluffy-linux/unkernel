@@ -20,6 +20,7 @@
 
 import { formatTable, formatCaps, attachInfo, CAP_FILTER, CAP_STORAGE, CAP_LINEAR, CAP_ONE_SAMPLE, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
 import { runSubmit, resolveQueries } from "./vk-exec.ts";
+import { patchSamplers, samplerPatch, type SamplerPatch } from "./vk-sampler.ts";
 import { layerInputs, passThroughLayer, vertexLayer } from "./vk-layer.ts";
 
 // The translator's interface (js/core/vk-shader.ts), restated so this
@@ -623,6 +624,8 @@ export class Conn implements VkConnection {
 	subgroupSize = 1;
 	/** the app's engine draws with negative viewport heights (hello's engineName): vertex stages are translated without the y flip first */
 	noFlip = false;
+	/** samplers made that a GPUSampler cannot express (vk-sampler.ts) */
+	patchedSamplers = 0;
 	/** the hello's engineName, and whether a draw in the orientation its pipelines were not made for was logged (once) */
 	engineName = "";
 	flipMissLogged = false;
@@ -1062,12 +1065,13 @@ export class Conn implements VkConnection {
 		if (!t) {
 			const t0 = performance.now();
 			let res: VkShaderResult;
-			// relink and keepReadOnly are the host's own post-passes, not translator options
-			const { relink, keepReadOnly, ...topts } = opts as VkShaderOpts & { relink?: Record<number, string>; keepReadOnly?: boolean };
+			// relink, keepReadOnly and samplers are the host's own post-passes, not translator options
+			const { relink, keepReadOnly, samplers, ...topts } = opts as VkShaderOpts & { relink?: Record<number, string>; keepReadOnly?: boolean; samplers?: [string, SamplerPatch][] };
 			try {
 				res = this.r.shaders.translate(m.code, topts);
 				if (relink) res = { ...res, wgsl: relinkVertexOutputs(res.wgsl, relink) };
 				res = pruneDeadBindings(res);
+				if (samplers) res = { ...res, wgsl: patchSamplers(res.wgsl, new Map(samplers), callArgs, () => this.log("kwvk: a sampler with a border colour, unnormalized coordinates or a level of detail bias is a function's parameter in the shader: ignored there")) };
 				// Compute: read-only storage buffers become read_write. A Vulkan app
 				// may bind one buffer (at other offsets) both read-only and writable
 				// in one dispatch (ggml-vulkan does); WebGPU refuses read-only +
@@ -1221,7 +1225,8 @@ export class Conn implements VkConnection {
 		const layout = this.dev.createPipelineLayout({ bindGroupLayouts: groups });
 		const hasFloatTex = sets.some((s) => s.entries.some((e: any) => e.texture?.sampleType === "float"));
 		const hasStorageTex = sets.some((s) => s.entries.some((e: any) => e.storageTexture));
-		return { layout, sets, pushGroup, pushSize, hasFloatTex, hasStorageTex, wgsl: stages.map((s) => s.res.wgsl) };
+		const samplers = sets.flatMap((slot: any, s: number) => slot.entries.filter((e: any) => e.sampler).map((e: any) => [s, e, slot]));
+		return { layout, sets, pushGroup, pushSize, hasFloatTex, hasStorageTex, samplers, wgsl: stages.map((s) => s.res.wgsl) };
 	}
 
 	placeholders = new Map<string, any>();
@@ -1422,11 +1427,25 @@ export class Conn implements VkConnection {
 	 * Storage images the shader declares without a format take the bound
 	 * view's (vk-shader.ts opts.storageFormats): a pipeline variant per
 	 * combination of bound formats that differ from the default the
-	 * pipeline was made with. Returns the pipeline itself when none differ.
+	 * pipeline was made with. So do the bound samplers a GPUSampler cannot
+	 * express. Returns the pipeline itself when none differ.
 	 */
 	storageVariant(p: any, sets: any[]): any {
-		if (!p.layout.hasStorageTex) return p;
+		const patched = this.patchedSamplers > 0 && p.layout.samplers?.length;
+		if (!p.layout.hasStorageTex && !patched) return p;
 		let key = "";
+		// what the bound samplers want done in the shader (vk-sampler.ts)
+		const samplers: [string, SamplerPatch][] = [];
+		if (patched)
+			for (const [s, e, slot] of p.layout.samplers) {
+				const [b, el] = slot.src?.get(e.binding) || [e.binding >> 1, 0];
+				const set = sets[s];
+				const id = set?.desc.get(dkey(b, el))?.sampler || set?.layout.bindings.get(b)?.immutable?.[el];
+				const o = id && this.objs.get(id);
+				if (!o?.patch) continue;
+				samplers.push([`${s}:${e.binding}`, o.patch]);
+				key += `${s}:${e.binding}=${o.patchKey},`;
+			}
 		const formats: Record<string, string> = { ...(p.storageFormats || {}) };
 		p.layout.sets.forEach((slot: any, s: number) => {
 			for (const e of slot.entries) {
@@ -1449,7 +1468,7 @@ export class Conn implements VkConnection {
 		let v = root.storageVariants?.get(key);
 		if (v) return v;
 		const stages = root.stages.map((st: any) => {
-			const opts = { ...st.opts, storageFormats: formats };
+			const opts = { ...st.opts, storageFormats: formats, ...(samplers.length ? { samplers } : {}) };
 			return { ...st, opts, ...this.translate(st.mod, opts) };
 		});
 		const layout = this.pipelineLayout(root.layoutId ?? root.msg.layout, stages);
@@ -1755,7 +1774,7 @@ export function samplerPairs(wgsl: string): [string, string][] {
 }
 
 /** The top-level comma-separated parts of a parenthesized list whose content starts at `at`, trimmed. */
-function callArgs(t: string, at: number): string[] {
+export function callArgs(t: string, at: number): string[] {
 	const out: string[] = [];
 	const open: string[] = [];
 	let from = at;
@@ -2234,11 +2253,10 @@ const handlers: Record<string, Handler> = {
 		if (msg.anisotropyEnable && msg.maxAnisotropy > 1 && desc.magFilter === "linear" && desc.minFilter === "linear" && desc.mipmapFilter === "linear") {
 			desc.maxAnisotropy = Math.min(16, Math.floor(msg.maxAnisotropy));
 		}
-		// rendering approximations WebGPU forces (logged once each)
-		if ([msg.addressModeU, msg.addressModeV, msg.addressModeW].includes(3)) c.log("kwvk: vkCreateSampler: CLAMP_TO_BORDER is approximated as clamp-to-edge (no border colour)");
-		if (msg.unnormalizedCoordinates) c.log("kwvk: vkCreateSampler: unnormalizedCoordinates is unsupported (coordinates are taken as normalized)");
 		const filtering = desc.magFilter === "linear" || desc.minFilter === "linear" || desc.mipmapFilter === "linear";
-		c.put(msg.id, { t: "sampler", gpu: c.dev.createSampler(desc), filtering, desc });
+		const patch = samplerPatch(msg, desc.magFilter === "linear", desc.compare);
+		if (patch) c.patchedSamplers++;
+		c.put(msg.id, { t: "sampler", gpu: c.dev.createSampler(desc), filtering, desc, patch, patchKey: patch && JSON.stringify(patch) });
 		return undefined;
 	},
 

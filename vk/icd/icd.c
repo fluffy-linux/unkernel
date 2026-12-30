@@ -213,7 +213,7 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	if (layer)
 		return VK_ERROR_LAYER_NOT_PRESENT;
 	enum { N = sizeof dev_exts / sizeof *dev_exts };
-	VkExtensionProperties all[N + 6];
+	VkExtensionProperties all[N + 7];
 	uint32_t n = N;
 	memcpy(all, dev_exts, sizeof dev_exts);
 	all[n++] = (VkExtensionProperties){VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME, 1};
@@ -223,6 +223,7 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	all[n++] = (VkExtensionProperties){VK_KHR_8BIT_STORAGE_EXTENSION_NAME, 1};
 	if (PD(pd)->vertex_layer)
 		all[n++] = (VkExtensionProperties){VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, 1};
+	all[n++] = (VkExtensionProperties){VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, 12};
 	if (PD(pd)->dxvk)
 		all[n++] = (VkExtensionProperties){VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, 1};
 	return fill_props(all, n, count, out);
@@ -404,7 +405,7 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	 * one by one (js/core/vk-exec.ts), so any count works; 2^16 - 1 is the
 	 * least the spec allows with the feature */
 	l->maxDrawIndirectCount = 65535;
-	l->maxSamplerLodBias = 0;
+	l->maxSamplerLodBias = 15; /* in the shader (js/core/vk-sampler.ts), as border colours are */
 	l->maxSamplerAnisotropy = 16;
 	l->maxViewports = 1;
 	l->maxViewportDimensions[0] = l->maxViewportDimensions[1] = t2;
@@ -1598,7 +1599,13 @@ static API VkResult CALL kw_vkCreateSampler(VkDevice dh, const VkSamplerCreateIn
 	jb_float(&j, ci->minLod);
 	JS(&j, ",\"maxLod\":");
 	jb_float(&j, ci->maxLod);
-	jb_printf(&j, ",\"borderColor\":%u,\"unnormalizedCoordinates\":%u}", ci->borderColor, ci->unnormalizedCoordinates);
+	jb_printf(&j, ",\"borderColor\":%u,\"unnormalizedCoordinates\":%u", ci->borderColor, ci->unnormalizedCoordinates);
+	for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext)
+		if (s->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT && ci->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
+			JS(&j, ",\"customBorderColor\":");
+			j_floats(&j, ((const VkSamplerCustomBorderColorCreateInfoEXT *)s)->customBorderColor.float32, 4);
+		}
+	JS(&j, "}");
 	send_msg(d, &j, NULL, 0);
 	*out = (VkSampler)(uintptr_t)o;
 	return VK_SUCCESS;
@@ -4357,6 +4364,10 @@ static API void CALL kw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhys
 			 * BaseInstance read 0 (a draw with non-zero bases warns) */
 			((VkPhysicalDeviceShaderDrawParametersFeatures *)s)->shaderDrawParameters = VK_TRUE;
 			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT:
+			((VkPhysicalDeviceCustomBorderColorFeaturesEXT *)s)->customBorderColors = VK_TRUE;
+			((VkPhysicalDeviceCustomBorderColorFeaturesEXT *)s)->customBorderColorWithoutFormat = VK_TRUE;
+			break;
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT:
 			ZBODY(s, VkPhysicalDeviceTransformFeedbackFeaturesEXT);
 			((VkPhysicalDeviceTransformFeedbackFeaturesEXT *)s)->transformFeedback = PD(pd)->dxvk;
@@ -4382,6 +4393,9 @@ static API void CALL kw_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pdh, VkP
 	p->properties = pd->props;
 	for (VkBaseOutStructure *s = (VkBaseOutStructure *)p->pNext; s; s = s->pNext) {
 		switch (s->sType) {
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT:
+			((VkPhysicalDeviceCustomBorderColorPropertiesEXT *)s)->maxCustomBorderColorSamplers = pd->props.limits.maxSamplerAllocationCount;
+			break;
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT: {
 			VkPhysicalDeviceTransformFeedbackPropertiesEXT *x = (void *)s;
 			ZBODY(x, VkPhysicalDeviceTransformFeedbackPropertiesEXT);

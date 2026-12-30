@@ -764,10 +764,19 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   view formats other than the image's (or its sRGB twin; formats kept in a
   wider one are refused, below), indirect draws
   of triangle fans drawn as lists (indexed fans are rewritten as lists
-  before their render pass), CLAMP_TO_BORDER as clamp-to-edge,
-  unnormalizedCoordinates ignored, timestamps inside render passes taken
+  before their render pass), timestamps inside render passes taken
   at the WebGPU pass's end,
   multiview rendering to layer 0 only.
+- Samplers a GPUSampler cannot express (2026-12-30, `js/core/vk-sampler.ts`):
+  border colours (custom ones too, VK_EXT_custom_border_color),
+  unnormalizedCoordinates and mipLodBias are done in the WGSL that samples:
+  a pipeline variant per combination of bound samplers that have any
+  (`Conn.storageVariant`), the texture builtin's result blended with the
+  border by the weight a linear filter would give it (of level 0 when the
+  shader does not name the level), the comparison made with the border for
+  a comparison sampler. Not for textureGather, cube maps (Vulkan has no
+  border there with seamless filtering) and samplers that are a function's
+  parameters (logged once).
 - Subpasses without attachments (2026-12-15; draws that only write
   storage, and UE 5.0's empty render passes): WebGPU wants an attachment,
   so such a subpass (or vkCmdBeginRendering without one, the render

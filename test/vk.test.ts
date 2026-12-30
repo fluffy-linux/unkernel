@@ -290,3 +290,28 @@ test("Conn.feed: frames in any chunking give the same messages, with pointer pre
 		assert.deepEqual(got, want, `chunks of ${size} bytes`);
 	}
 });
+
+test("patchSamplers: border colour, unnormalized coordinates and a bias in the WGSL that samples", async () => {
+	const { patchSamplers, samplerPatch } = await import("../js/core/vk-sampler.ts");
+	const { callArgs } = await import("../js/core/vk-host.ts");
+	const wgsl = `@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var t_sampler: sampler;
+@group(0) @binding(2) var d: texture_depth_2d_array;
+@group(0) @binding(3) var d_sampler: sampler_comparison;
+fn main() {
+	let a = textureSample(t, t_sampler, vec2<f32>(x, y));
+	let b = textureSampleCompareLevel(d, d_sampler, uv, i32(l), ref_, vec2<i32>(1i, 0i));
+}`;
+	const lost = () => assert.fail("missed");
+	assert.equal(patchSamplers(wgsl, new Map([["1:1", { bias: 1 }]]), callArgs, lost), wgsl);
+	const edge = { addressModeU: 2, addressModeV: 2, addressModeW: 2 };
+	assert.equal(samplerPatch({ ...edge, borderColor: 4 }, true, undefined), undefined);
+	const bias = patchSamplers(wgsl, new Map([["0:1", samplerPatch({ ...edge, mipLodBias: -0.5 }, true, undefined)!]]), callArgs, lost);
+	assert.match(bias, /let a = textureSampleBias\(t, t_sampler, vec2<f32>\(x, y\), -0\.5f\);/);
+	const un = patchSamplers(wgsl, new Map([["0:1", samplerPatch({ ...edge, unnormalizedCoordinates: 1 }, true, undefined)!]]), callArgs, lost);
+	assert.match(un, /textureSample\(t, t_sampler, kwvk_sampler_0\(vec2<f32>\(x, y\)\)\)/);
+	const white = samplerPatch({ addressModeU: 3, addressModeV: 3, addressModeW: 3, borderColor: 4 }, true, "less-equal")!;
+	const shadow = patchSamplers(wgsl, new Map([["0:3", white]]), callArgs, lost);
+	assert.match(shadow, /let b = kwvk_sampler_0\(textureSampleCompareLevel\(d, d_sampler, uv, i32\(l\), ref_, vec2<i32>\(1i, 0i\)\), uv, ref_, vec2<i32>\(1i, 0i\)\);/);
+	assert.match(shadow, /mix\(select\(0\.0f, 1\.0f, d <= 1\.0f\), s, w\)/);
+});
