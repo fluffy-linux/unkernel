@@ -39,5 +39,9 @@ for arch in "${@:-i686 x86_64 aarch64}"; do for arch in $arch; do
     cc d3d/cubevk d3d/cubevk.cpp
     cc d3d/cubedd d3d/cubedd.cpp -lddraw -ldxguid
     cc probes/probe11 probes/probe11.cpp -ld3d11 -ldxgi -Wno-unused-const-variable
+    cc probes/probe12 probes/probe12.cpp -ld3d12 -ldxgi -Wno-unused-const-variable
+    cc probes/probe9 probes/probe9.cpp -ld3d9 -Wno-unused-const-variable
+    cc probes/modes probes/modes.cpp -ld3d11 -ld3d9 -ldxgi
+    cc probes/hlslrt probes/hlslrt.cpp -ld3d11 -ldxgi
     echo "$arch: ok"
 done; done

@@ -48,3 +48,20 @@ p12_cs_wave6 probe11.hlsl cs_wave cs_6_0 SM6=1
 p12_cs_bindless6 probe11.hlsl cs_bindless cs_6_0 SM6=1
 p12_cs_half6 probe11.hlsl cs_half cs_6_2 NATIVE16=1
 p12_cs_int646 probe11.hlsl cs_int64 cs_6_0 INT64=1
+p9_vs11 probe9_vs11.asm - asm
+p9_ps11 probe9_ps11.asm - asm
+p9_ps14 probe9_ps14.asm - asm
+p9_vs probe9.hlsl vs vs_2_0
+p9_vs3 probe9.hlsl vs vs_3_0
+p9_vs_inst probe9.hlsl vs_inst vs_3_0
+p9_vs_fetch probe9.hlsl vs_fetch vs_3_0
+p9_vs_loop probe9.hlsl vs_loop vs_2_0
+p9_ps_color probe9.hlsl ps_color ps_2_0
+p9_ps_color3 probe9.hlsl ps_color ps_3_0
+p9_ps_const probe9.hlsl ps_const ps_2_0
+p9_ps_tex probe9.hlsl ps_tex ps_2_0
+p9_ps_cube probe9.hlsl ps_cube ps_2_0
+p9_ps_volume probe9.hlsl ps_volume ps_2_0
+p9_ps_vpos probe9.hlsl ps_vpos ps_3_0
+p9_ps_mrt probe9.hlsl ps_mrt ps_2_0
+p9_ps_depth probe9.hlsl ps_depth ps_2_0

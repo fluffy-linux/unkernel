@@ -38,5 +38,11 @@ d3d cube12 --frames 60 --dxil
 d3d cubegl --frames 60
 d3d cubevk --frames 60
 d3d cubedd --frames 60
+probes probe9
+probes probe9 --only present_and_reset
+probes probe11
+probes probe12
+probes modes
+probes hlslrt
 LIST
 done; done; done

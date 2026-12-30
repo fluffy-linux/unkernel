@@ -183,7 +183,7 @@ cbuffer R : register(b0) { uint4 root; };
 {
     float16_t h = float16_t(id.x) * float16_t(0.5) + float16_t(1);
     uint16_t w = uint16_t(65535 + id.x);
-    u0[id.x] = asuint16(h) << 16 | w;
+    u0[id.x] = uint(asuint16(h)) << 16 | w;
 }
 #endif
 #ifdef INT64

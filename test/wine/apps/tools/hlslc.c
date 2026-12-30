@@ -3,6 +3,7 @@
 //
 // Compiles HLSL to bytecode with the d3dcompiler_47.dll beside it:
 //   hlslc.exe in.hlsl entry profile out.bin [NAME=VALUE...]
+// With the profile "asm" the file is shader assembly (vs_1_1, ps_1_x).
 // shaders.sh runs it under the host's Wine.
 #include <windows.h>
 #include <d3dcompiler.h>
@@ -26,10 +27,13 @@ int main(int argc, char **argv)
     size_t n = fread(src, 1, sizeof src, f);
     fclose(f);
     HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
+    HRESULT(WINAPI *assemble)(const void *, SIZE_T, const char *, const D3D_SHADER_MACRO *, ID3DInclude *, UINT, ID3DBlob **, ID3DBlob **) =
+        m ? (void *)GetProcAddress(m, "D3DAssemble") : NULL;
     pD3DCompile compile = m ? (pD3DCompile)(void *)GetProcAddress(m, "D3DCompile") : NULL;
     if (!compile) return fprintf(stderr, "no d3dcompiler_47.dll\n"), 1;
     ID3DBlob *code = NULL, *err = NULL;
-    HRESULT hr = compile(src, n, argv[1], macros, NULL, argv[2], argv[3], D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+    HRESULT hr = !strcmp(argv[3], "asm") ? assemble(src, n, argv[1], NULL, NULL, 0, &code, &err) :
+        compile(src, n, argv[1], macros, NULL, argv[2], argv[3], D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
     if (err) fprintf(stderr, "%s", (char *)err->lpVtbl->GetBufferPointer(err));
     if (FAILED(hr)) return fprintf(stderr, "%s %s: 0x%08lx\n", argv[1], argv[2], (unsigned long)hr), 1;
     f = fopen(argv[4], "wb");
