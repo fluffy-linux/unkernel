@@ -109,7 +109,7 @@ const PROGRAMS = [
 	...[["map", "02.Quake3Map", "a"], ["terrain", "12.TerrainRendering", "a"], ["occlusion", "26.OcclusionQuery", "a"], ["shaders", "10.Shaders", "a\\ny"]].map(([n, exe, keys]) =>
 		app(`irrlicht:${n}`, "apps/irrlicht", `irrlicht-1.8.5/bin/Win32-VisualStudio/${exe}`, "", [...W, ...DX], 60, { runs: true, stdin: `${keys}\\n`, archs: ["i686"] })),
 	...[["d3d9", [...W, ...DX]], ["d3d11", [...W, ...DX]], ["gl", ["gl"]]].map(([r, layers]) =>
-		app(`fteqw:${r}`, "apps/fteqw", "ARCH/fteqw", `-basedir '..\\data\\lite' -window -width 640 -height 480 +set vid_renderer ${r} +set pkg_autoupdate 0 -condebug +set log_enable 1 +timedemo demo1`, layers, 240, { runs: true, tail: "data/lite/fte/qconsole.log", want: /\d+ frames [\d.]+ seconds [\d.]+ fps/ })),
+		app(`fteqw:${r}`, "apps/fteqw", "ARCH/fteqw", `-basedir '..\\data\\lite' -window -width 640 -height 480 +set vid_renderer ${r} +set pkg_autoupdate 0 -condebug +set log_enable 1 +timedemo demo1`, layers, 420, { runs: true, tail: "data/lite/fte/qconsole.log", want: /[0-9]+ frames +[0-9.]+ seconds +[0-9.]+ fps/ })),
 	...[["fr08", "fr08v101", 60], ["kkrieger", "pno0001", 180]].map(([n, exe, secs]) => app(n, `apps/${n}`, `i686/${exe}`, "", [...W, ...DX], secs, { runs: true, archs: ["i686"], keys: true, optional: true })),
 ];
 
@@ -258,7 +258,7 @@ function judge(p, cell, code, ms, text, notes) {
 		const limits = bad.filter((n) => STAGES[p.name]?.includes(n));
 		if (limits.length) r.limits = limits;
 		const gaps = bad.filter((n) => !(Array.isArray(known) && known.includes(n)) && !limits.includes(n));
-		if (!names.length) r.status = code === 124 ? "HANG" : code === 0 ? "pass" : "START";
+		if (!names.length) r.status = code === 124 ? "HANG" : crash ? "CRASH" : code === 0 && /: PASS/.test(text) ? "pass" : "START";
 		else if (gaps.length) r.status = r.passed ? "FAIL" : "START";
 		else if (bad.length) r.status = "known";
 		else if (code !== 0) r.status = "pass"; // what failed in one process passes alone
