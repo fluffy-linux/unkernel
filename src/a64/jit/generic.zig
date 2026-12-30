@@ -52,6 +52,8 @@ pub const Kind = enum(u8) {
     mrs_fp,
     /// Xt = NZCV (MRS)
     mrs_nzcv,
+    /// NZCV = Xt bits 31..28 (MSR)
+    msr_nzcv,
     /// Xt = the constant k (MRS DCZID_EL0, CTR_EL0, CNTFRQ_EL0)
     mrs_k,
     /// NZCV = compare of Sn/Dn with Sm/Dm or +0 (FCMP, FCMPE)
@@ -161,6 +163,7 @@ pub fn decode(raw: u32) ?Fast {
         0xd53b_4400 => return .{ .kind = .mrs_fp, .d = d, .h = 0 }, // FPCR
         0xd53b_4420 => return .{ .kind = .mrs_fp, .d = d, .h = 1 }, // FPSR
         0xd53b_4200 => return .{ .kind = .mrs_nzcv, .d = d },
+        0xd51b_4200 => return .{ .kind = .msr_nzcv, .n = d },
         0xd53b_00e0 => return .{ .kind = .mrs_k, .d = d, .k = branch.dczid },
         else => {},
     }
@@ -322,6 +325,7 @@ pub fn usage(f: Fast) Use {
         .dup => cm.rd(xs(f.n)).with(cm.wr(vlo(f.d))),
         .mrs_fp, .mrs_k => cm.wr(xs(f.d)),
         .mrs_nzcv => cm.wr(xs(f.d)).with(.{ .flags_read = true }),
+        .msr_nzcv => cm.rd(xs(f.n)).with(.{ .flags_write = true }),
         .fccmp => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(.{ .flags_read = true, .flags_write = true }),
         .fcmp => cm.rd(vlo(f.n)).with(if (f.zero) .{} else cm.rd(vlo(f.m))).with(.{ .flags_write = true }),
         .farith, .fminmax => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))),
@@ -482,6 +486,14 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
         .mrs_nzcv => {
             alu.nzcv(e);
             cm.set(e, xs(f.d));
+        },
+        .msr_nzcv => {
+            if (alu.isDead(e, at)) return;
+            cm.get(e, xs(f.n));
+            e.k64(0xf000_0000);
+            e.op(W.i64_and);
+            e.set(cm.l_nzcv);
+            alu.exactNow(e);
         },
         .mrs_k => {
             e.k64(f.k);

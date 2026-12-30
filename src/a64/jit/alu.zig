@@ -184,7 +184,8 @@ fn effect(e: *Emit, o: Op) Fx {
         },
         // followed branches: no flags, no exit (ops.zig)
         .branch => if (o.h == .b_f or o.h == .bl_f) .none else .use,
-        .none => if (genPure(o.aux()) or vecPure(e, o.aux()) or (if (crc.decode(o.aux())) |x| crc.enabled(e, x) else false)) .none else .use,
+        .none => if (o.aux() & 0xffff_ffe0 == 0xd51b_4200) .write // MSR NZCV
+        else if (genPure(o.aux()) or vecPure(e, o.aux()) or (if (crc.decode(o.aux())) |x| crc.enabled(e, x) else false)) .none else .use,
         else => .use,
     };
 }
@@ -391,7 +392,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     e.x.alu = x;
 }
 
-fn isDead(e: *Emit, at: At) bool {
+pub fn isDead(e: *Emit, at: At) bool {
     return at.k < 64 and e.x.alu.dead & (@as(u64, 1) << @intCast(at.k)) != 0;
 }
 
