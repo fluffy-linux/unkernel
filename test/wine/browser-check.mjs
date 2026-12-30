@@ -86,9 +86,11 @@ kill $s 2>/dev/null; exit $r`,
 });
 const steps = args.includes("--cmd")
 	? [wrap("cmd", opt("--cmd"))]
-	: probes.map((p) => {
+	: probes.map((p, i) => {
 			if (p === "vulkaninfo") return wrap(p, "env -u VK_DRIVER_FILES vulkaninfo");
-			const [prog, layer] = p.split("@"), [api, renderer] = prog.split(":");
+			const [prog, asked] = p.split("@"), [api, renderer] = prog.split(":");
+			// Wine's own DLLs again after a step on a layer, in the same prefix
+			const layer = asked ?? (probes[i - 1]?.includes("@") ? "wined3d" : undefined);
 			return wrap(p, `${useGlx}${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} ${renderer ? `wine reg add 'HKCU\\Software\\Wine\\Direct3D' /v renderer /d ${renderer} /f >/dev/null;` : "wine reg delete 'HKCU\\Software\\Wine\\Direct3D' /v renderer /f >/dev/null 2>&1;"} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
 		});
 const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [s, { name: `${s.name}-shot`, cmd: "f=/tmp/early.xwd; [ -s $f ] || { DISPLAY=:9 xwd -root -silent -out $f; }; cat $f; rm -f $f" }]), mem: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), capture: args.includes("--capture-shaders") };
