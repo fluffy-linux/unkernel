@@ -89,7 +89,7 @@ const steps = args.includes("--cmd")
 	: probes.map((p) => {
 			if (p === "vulkaninfo") return wrap(p, "env -u VK_DRIVER_FILES vulkaninfo");
 			const [prog, layer] = p.split("@"), [api, renderer] = prog.split(":");
-			return wrap(p, `${useGlx}${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} ${renderer ? `WINED3D_CONFIG=renderer=${renderer}` : ""} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
+			return wrap(p, `${useGlx}${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} ${renderer ? `wine reg add 'HKCU\\Software\\Wine\\Direct3D' /v renderer /d ${renderer} /f >/dev/null;` : "wine reg delete 'HKCU\\Software\\Wine\\Direct3D' /v renderer /f >/dev/null 2>&1;"} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
 		});
 const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [s, { name: `${s.name}-shot`, cmd: "f=/tmp/early.xwd; [ -s $f ] || { DISPLAY=:9 xwd -root -silent -out $f; }; cat $f; rm -f $f" }]), mem: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), capture: args.includes("--capture-shaders") };
 
@@ -146,7 +146,8 @@ const server = createServer(async (req, res) => {
 			writeFileSync(join(out, `${name.replace(":", "-")}.log`), body);
 			if (code !== "0") failed++;
 			console.log(`${code === "0" ? "ok  " : "FAIL"} ${flavour} ${name}: exit ${code}, ${(url.searchParams.get("ms") / 1000).toFixed(1)} s`);
-			console.log(body.toString().trim().split("\n").slice(args.includes("--cmd") ? -60 : -14).map((l) => `     ${l.slice(0, 220)}`).join("\n"));
+			// a line repeated in a loop counts once
+			console.log(body.toString().trim().split("\n").filter((l, i, a) => l !== a[i - 1]).slice(args.includes("--cmd") ? -60 : -14).map((l) => `     ${l.slice(0, 220)}`).join("\n"));
 		} else if (p === "/result") resolveResult(body.toString());
 		return;
 	}
