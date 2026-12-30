@@ -1,0 +1,34 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// 1D images and 1D arrays, which the translator makes 2D ones of height 1
+// (dim1d.rs): stores, loads, sizes, fetches with an offset, sampling with a
+// level, gradients and a projective coordinate, and an image atomic.
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0, r32ui) uniform uimage1DArray img;
+layout(set = 0, binding = 1) uniform sampler1DArray layered;
+layout(set = 0, binding = 2) uniform sampler1D line;
+layout(set = 0, binding = 3, std430) buffer O { float v[64]; } o;
+layout(set = 0, binding = 4, r32ui) uniform writeonly uimage1D dst;
+layout(set = 0, binding = 5, r32ui) uniform uimage1D count;
+void main() {
+	int x = int(gl_LocalInvocationID.x);
+	imageStore(dst, x, uvec4(100u + x));
+	uint k = imageAtomicAdd(count, 1, 1u);
+	if (x != 0)
+		return;
+	o.v[0] = float(imageSize(img).x);
+	o.v[1] = float(imageSize(img).y);
+	o.v[2] = float(textureSize(layered, 1).x);
+	o.v[3] = float(textureSize(layered, 0).y);
+	o.v[4] = float(textureSize(line, 0));
+	o.v[5] = float(imageLoad(img, ivec2(3, 1)).x);
+	o.v[6] = texelFetch(layered, ivec2(1, 2), 1).x;
+	o.v[7] = texelFetchOffset(layered, ivec2(1, 1), 0, 2).x;
+	// between the texels 0 and 1 of layer 1
+	o.v[8] = textureLod(layered, vec2(0.25, 1.0), 0.0).x;
+	o.v[9] = textureLod(line, 0.5, 1.0).x;
+	o.v[10] = textureGrad(line, 0.125 / 2.0, 2.0 / 8.0, 0.0).x;
+	o.v[11] = textureProjLod(line, vec2(0.5, 2.0), 0.0).x;
+	o.v[12] = float(imageSize(count));
+}

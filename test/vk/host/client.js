@@ -2575,10 +2575,30 @@ async function loud(renderer, label, shaderBytes) {
 		check("fake pipeline refused: adjacency topology (VK_ERROR_FEATURE_NOT_PRESENT)", err && err.result === -8 && /topology 8/.test(err.message), err ? `${err.message} (${err.result})` : "created");
 		cl.conn.close();
 	}
-	// a pipeline declaring a 1D-array storage image: made "unusable"; binding it in a submit loses the device
+	// a 1D image of 3 layers and 2 levels (a 2D texture of height 1): one level of one layer cleared, a copy into another
+	{
+		const cl = new Client(renderer);
+		cl.chunky = false;
+		const sub = (mipLevel, baseArrayLayer) => ({ aspectMask: 1, mipLevel, baseArrayLayer, layerCount: 1 });
+		const region = (bufferOffset, mip, layer, width) => ({ bufferOffset, bufferRowLength: 0, bufferImageHeight: 0, imageSubresource: sub(mip, layer), imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width, height: 1, depth: 1 } });
+		cl.post({ op: "vkCreateImage", id: 1, imageType: 0, format: 37, extent: { width: 8, height: 1, depth: 1 }, mipLevels: 2, arrayLayers: 3, samples: 1, usage: 0x1f });
+		cl.post({ op: "vkCreateImageView", id: 2, image: 1, viewType: 4, format: 37, subresourceRange: { aspectMask: 1, baseMipLevel: 0, levelCount: 2, baseArrayLayer: 0, layerCount: 3 } });
+		cl.post({ op: "vkCreateBuffer", id: 3, size: 256, usage: 0x3 });
+		cl.post({ op: "writeBuffer", buffer: 3, offset: 0 }, Uint8Array.from({ length: 32 }, (_, i) => i));
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdClearColorImage", image: 1, color: { float32: [0, 1, 0, 1] }, ranges: [{ aspectMask: 1, baseMipLevel: 1, levelCount: 1, baseArrayLayer: 2, layerCount: 1 }] },
+			{ c: "vkCmdCopyBufferToImage", srcBuffer: 3, dstImage: 1, regions: [region(0, 0, 1, 8)] },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 1, dstBuffer: 3, regions: [region(64, 0, 1, 8), region(128, 1, 2, 4), region(192, 1, 1, 4)] },
+		] });
+		const got = await cl.req({ op: "readBuffer", buffer: 3, offset: 0, size: 256 }).then((r) => [...r.bin], (e) => e.message);
+		const ok = Array.isArray(got) && got.slice(64, 96).every((v, i) => v === i) && got.slice(128, 144).every((v, i) => v === (i & 1 ? 255 : 0)) && got.slice(192, 208).every((v) => v === 0);
+		check("fake 1D image: layers and levels cleared and copied apart", ok && !cl.lost, `${String(got).slice(0, 200)}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+	// a pipeline whose failure is a resource kind WebGPU lacks (UNUSABLE): made "unusable"; binding it in a submit loses the device
 	{
 		const { cl, err, reply } = await computePipe("arr1d.comp");
-		check("fake pipeline unusable: 1D-array storage image", !err && /_1d_array/.test(reply?.json?.unusable), err?.message ?? JSON.stringify(reply?.json));
+		check("fake pipeline unusable: a resource kind WebGPU lacks", !err && /_1d_array/.test(reply?.json?.unusable), err?.message ?? JSON.stringify(reply?.json));
 		const serr = await cl.req({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 4 }, { c: "vkCmdDispatch", groupCountX: 1 }] }).then(() => "ran", (e) => e.message);
 		check("fake unusable pipeline bound: device lost", /cannot run/.test(cl.lost) && /cannot run/.test(serr) && cl.closedByHost === 1, `lost ${cl.lost} | submit ${serr}`);
 	}

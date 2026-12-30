@@ -699,6 +699,10 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	    ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(c & 32)) ||
 	    ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) && !(c & 1)))
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	/* a 1D image is a 2D one of height 1 on the host, too low for a
+	   block-compressed format (BC, ETC2, EAC, ASTC) */
+	if (type == VK_IMAGE_TYPE_1D && fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK)
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	const VkPhysicalDeviceLimits *l = &pd->props.limits;
 	uint32_t dim = type == VK_IMAGE_TYPE_1D ? l->maxImageDimension1D : type == VK_IMAGE_TYPE_3D ? l->maxImageDimension3D : l->maxImageDimension2D;
 	out->maxExtent.width = dim;
@@ -708,10 +712,7 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	while ((dim >> mips) > 0)
 		mips++;
 	out->maxMipLevels = mips;
-	/* WebGPU has no 1D arrays (nor 1D mip chains) */
-	out->maxArrayLayers = type == VK_IMAGE_TYPE_3D || type == VK_IMAGE_TYPE_1D ? 1 : l->maxImageArrayLayers;
-	if (type == VK_IMAGE_TYPE_1D)
-		out->maxMipLevels = 1;
+	out->maxArrayLayers = type == VK_IMAGE_TYPE_3D ? 1 : l->maxImageArrayLayers;
 	out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
 	if (type == VK_IMAGE_TYPE_2D && (c & (4 | 16)) && !(c & KW_CAP_ONE_SAMPLE) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
 		out->sampleCounts |= VK_SAMPLE_COUNT_4_BIT;

@@ -77,7 +77,7 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | GL on virgl | ok | ok | ok | ok | ok | ok, 32-bit ok |
 | wined3d on virgl, d3d11 (FL 10_0) | ok | ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | wined3d on virgl, d3d9 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 |
-| wined3d Vulkan renderer | - | gap 9 | - | - | - | - |
+| wined3d Vulkan renderer | - | d3d9 ok, d3d11 gap 9 | - | - | - | - |
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit ok |
 | DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit ok |
@@ -207,17 +207,20 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
    force software rendering when API explicitly selects a hardware device`,
    then no pixel format. Use GLX as above; the page's DRI3 path does not set
    the variable (untested). S, in the launcher's setup.
-9. **wined3d's Vulkan renderer.** `W wow64 --probes d3d9:vulkan`:
-   `vkCreateGraphicsPipelines: vertex stage of shader module 38: validation:
-   Entry point main at Vertex is invalid: Bindings for [5] conflict with other
-   resource`, and nothing is drawn. `d3d11:vulkan` has feature level 9_1 and
+9. **wined3d's Vulkan renderer, d3d11.** `W wow64 --probes d3d9:vulkan`
+   passes (2026-12-30), `d3d11:vulkan` has feature level 9_1 and
    `CreateVertexShader` fails (80070057); above 9_1 it needs
    `occlusionQueryPrecise`, for 10_0 also `geometryShader`,
-   `pipelineStatisticsQuery` and `VK_EXT_vertex_attribute_divisor`. First
-   part in `vk/naga`, S to M. Low value next to DXVK.
-10. **Wine's vkd3d**: two UAV clear pipelines cannot be made, `WGSL 7:10:
-    unresolved type 'texture_storage_1d_array'`, and using them loses the
-    device; WebGPU has no such type, use a 2D array in `vk/naga`. S.
+   `pipelineStatisticsQuery` and `VK_EXT_vertex_attribute_divisor`. Low
+   value next to DXVK.
+10. **Wine's vkd3d**: `probe12.exe` (test/wine/apps, 64-bit) passes 12 of
+    its tests, skips 4 and fails 6 on `wow64` (2026-12-30, on a GPU);
+    `cube12.exe` draws its DXBC and DXIL cubes right. Two failures are
+    kwvk's, `geometry_shader` (gap 1) and `tessellation` (WebGPU has no
+    hull and domain stages: L). The other four fail the same way on this
+    machine's Wine 11.23 with RADV, so they are vkd3d's: root constants in
+    ExecuteIndirect, bundles, `GetCachedBlob` (E_NOTIMPL) and
+    `BeginRenderPass`' clear.
 11. **DXVK 1.10.3 d3d9 approximations** (host notes, the probe passes):
     `CLAMP_TO_BORDER` as clamp to edge, `unnormalizedCoordinates` ignored,
     an r32float view of an r32uint image. `js/core/vk-host.ts`. S each

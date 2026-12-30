@@ -1354,7 +1354,7 @@ class Exec {
 	clearImage(imgId: number, ranges: any[], color: any, ds: any): void {
 		const img = this.c.get(imgId, "image");
 		// an image WebGPU cannot render to (a format without RENDER_ATTACHMENT on
-		// this device, a 1D image): the value encoded and copied in
+		// this device): the value encoded and copied in
 		if (!ds && img.info.widen) {
 			// what the narrow format would hold (vk-formats.ts widen): the
 			// channels it lacks stay 0, 0, 1, a 16-bit one is clamped and rounded
@@ -1362,7 +1362,7 @@ class Exec {
 			const q = (x: number) => Math.round(Math.min(1, Math.max(0, x)) * 65535) / 65535;
 			color = { float32: img.info.widen === "srgb8" ? [v.r, img.info.bpb > 1 ? v.g : 0, 0, 1] : [q(v.r), q(v.g), q(v.b), q(v.a)] };
 		}
-		if (!ds && (!(img.tex.usage & TU.RENDER_ATTACHMENT) || img.tex.dimension === "1d")) return this.clearByCopy(img, ranges, color);
+		if (!ds && !(img.tex.usage & TU.RENDER_ATTACHMENT)) return this.clearByCopy(img, ranges, color);
 		for (const r of ranges || [{}]) {
 			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
 			const layers = Math.min(isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - (r.baseArrayLayer || 0) : r.layerCount ?? 1, img.layers);
@@ -1408,7 +1408,7 @@ class Exec {
 				const mip = (r.baseMipLevel || 0) + m;
 				if (mip >= img.mipLevels) break;
 				const w = Math.max(1, img.width >> mip);
-				const h = img.tex.dimension === "1d" ? 1 : Math.max(1, img.height >> mip);
+				const h = Math.max(1, img.height >> mip);
 				subs.push(img.is3D ? [mip, 0, Math.max(1, img.depth >> mip), w, h] : [mip, r.baseArrayLayer || 0, layers, w, h]);
 				rowBytes = Math.max(rowBytes, alignUp(w * texel.length, 256));
 				rows = Math.max(rows, h);
