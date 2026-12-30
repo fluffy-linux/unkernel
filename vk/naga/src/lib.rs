@@ -298,6 +298,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::default_switch_cases(words);
 	let words = if o.draw_params { spirv::draw_parameters(words) } else { words };
 	let words = spirv::misc_fixes(words);
+	let words = spirv::nonfinite_constants(spirv::nonfinite_bitcasts(words));
 	let words = spirv::strip_memory_operands(words);
 	// Subgroup builtins without subgroup operations: arithmetic on the local
 	// index for the subgroup size the ICD reports (subgroup.rs).

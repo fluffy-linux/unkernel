@@ -1202,6 +1202,200 @@ pub fn fold_constant_instructions(words: Vec<u32>) -> Vec<u32> {
 	}
 }
 
+// OpBitcast to float of a constant whose bits are a NaN or an infinity
+// (integers live in float registers in Direct3D bytecode: -1 is one): WGSL
+// evaluates it when it compiles and refuses the value, so the bits are read
+// from a private variable.
+pub fn nonfinite_bitcasts(words: Vec<u32>) -> Vec<u32> {
+	const OP_TYPE_FLOAT: u32 = 22;
+	const OP_TYPE_VECTOR: u32 = 23;
+	const OP_CONSTANT: u32 = 43;
+	const OP_CONSTANT_COMPOSITE: u32 = 44;
+	const OP_FUNCTION: u32 = 54;
+	const OP_LOAD: u32 = 61;
+	const OP_BITCAST: u32 = 124;
+	const SC_PRIVATE: u32 = 6;
+	let mut floats: HashSet<u32> = HashSet::default(); // f32 and its vectors
+	let mut consts: HashMap<u32, (u32, bool)> = HashMap::default(); // constant -> its type, bits of a non-finite float
+	let mut vars: Vec<(u32, u32, u32)> = Vec::new(); // constant, its type, variable
+	let mut bound = words[3];
+	each_inst(&words, |op, a| match op {
+		OP_TYPE_FLOAT if a[1] == 32 => {
+			floats.insert(a[0]);
+		}
+		OP_TYPE_VECTOR if floats.contains(&a[1]) => {
+			floats.insert(a[0]);
+		}
+		OP_CONSTANT if a.len() == 3 => {
+			consts.insert(a[1], (a[0], a[2] & 0x7f80_0000 == 0x7f80_0000));
+		}
+		OP_CONSTANT_COMPOSITE => {
+			let any = a[2..].iter().any(|c| consts.get(c).is_some_and(|c| c.1));
+			consts.insert(a[1], (a[0], any));
+		}
+		OP_BITCAST if floats.contains(&a[0]) => {
+			if let Some(&(ty, true)) = consts.get(&a[2]) {
+				if !vars.iter().any(|v| v.0 == a[2]) {
+					vars.push((a[2], ty, bound));
+					bound += 1;
+				}
+			}
+		}
+		_ => {}
+	});
+	if vars.is_empty() {
+		return words;
+	}
+	let mut out = words[..5].to_vec();
+	let mut declared = false;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let (op, a) = (words[i] & 0xffff, &words[i + 1..i + n]);
+		if op == OP_FUNCTION && !declared {
+			declared = true;
+			for &(c, ty, v) in &vars {
+				out.extend(inst(OP_TYPE_POINTER, &[bound, SC_PRIVATE, ty]));
+				out.extend(inst(OP_VARIABLE, &[bound, v, SC_PRIVATE, c]));
+				bound += 1;
+			}
+		}
+		match vars.iter().find(|v| op == OP_BITCAST && floats.contains(&a[0]) && v.0 == a[2]) {
+			Some(&(_, ty, v)) => {
+				out.extend(inst(OP_LOAD, &[ty, bound, v]));
+				out.extend(inst(OP_BITCAST, &[a[0], a[1], bound]));
+				bound += 1;
+			}
+			None => out.extend_from_slice(&words[i..i + n]),
+		}
+		i += n;
+	}
+	out[3] = bound;
+	out
+}
+
+// Float constants that are a NaN or an infinity, which naga and WGSL refuse
+// too (spirv-opt makes them of the bitcasts above): built from their bits
+// where a function that uses one starts.
+pub fn nonfinite_constants(words: Vec<u32>) -> Vec<u32> {
+	const OP_TYPE_INT: u32 = 21;
+	const OP_TYPE_FLOAT: u32 = 22;
+	const OP_CONSTANT: u32 = 43;
+	const OP_CONSTANT_COMPOSITE: u32 = 44;
+	const OP_FUNCTION: u32 = 54;
+	const OP_FUNCTION_END: u32 = 56;
+	const OP_LOAD: u32 = 61;
+	const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+	const OP_BITCAST: u32 = 124;
+	const OP_LABEL: u32 = 248;
+	const SC_PRIVATE: u32 = 6;
+	let mut float = 0;
+	let mut bad: HashMap<u32, Vec<u32>> = HashMap::default(); // constant -> type, then its bits or parts
+	let mut scalars: Vec<(u32, u32)> = Vec::new(); // scalar constant, its bits
+	each_inst(&words, |op, a| match op {
+		OP_TYPE_FLOAT if a[1] == 32 => float = a[0],
+		OP_CONSTANT if a.len() == 3 && a[0] == float && a[2] & 0x7f80_0000 == 0x7f80_0000 => {
+			bad.insert(a[1], vec![a[0], a[2]]);
+			scalars.push((a[1], a[2]));
+		}
+		OP_CONSTANT_COMPOSITE if a[2..].iter().any(|c| bad.contains_key(c)) => {
+			let mut v = vec![a[0]];
+			v.extend(&a[2..]);
+			bad.insert(a[1], v);
+		}
+		_ => {}
+	});
+	if bad.is_empty() {
+		return words;
+	}
+	let mut bound = words[3];
+	let mut id = || {
+		bound += 1;
+		bound - 1
+	};
+	let (uint, ptr) = (id(), id());
+	let vars: HashMap<u32, u32> = scalars.iter().map(|&(c, _)| (c, id())).collect();
+	// the instructions that build constant c, and its new id
+	fn build(c: u32, bad: &HashMap<u32, Vec<u32>>, vars: &HashMap<u32, u32>, uint: u32, id: &mut dyn FnMut() -> u32, made: &mut HashMap<u32, u32>, out: &mut Vec<u32>) -> u32 {
+		if let Some(&m) = made.get(&c) {
+			return m;
+		}
+		let Some(d) = bad.get(&c) else { return c };
+		let r = id();
+		if let Some(&v) = vars.get(&c) {
+			let l = id();
+			out.extend(inst(OP_LOAD, &[uint, l, v]));
+			out.extend(inst(OP_BITCAST, &[d[0], r, l]));
+		} else {
+			let mut x = vec![d[0], r];
+			for &p in &d[1..] {
+				x.push(build(p, bad, vars, uint, id, made, out));
+			}
+			out.extend(inst(OP_COMPOSITE_CONSTRUCT, &x));
+		}
+		made.insert(c, r);
+		r
+	}
+	let mut out = words[..5].to_vec();
+	let mut declared = false;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		if words[i] & 0xffff != OP_FUNCTION {
+			// the constants go: nothing outside functions may use them but each other
+			let a = &words[i + 1..i + n];
+			if !(matches!(words[i] & 0xffff, OP_CONSTANT | OP_CONSTANT_COMPOSITE) && bad.contains_key(&a[1])) {
+				out.extend_from_slice(&words[i..i + n]);
+			}
+			i += n;
+			continue;
+		}
+		if !declared {
+			declared = true;
+			out.extend(inst(OP_TYPE_INT, &[uint, 32, 0]));
+			out.extend(inst(OP_TYPE_POINTER, &[ptr, SC_PRIVATE, uint]));
+			for (c, bits) in &scalars {
+				let b = id();
+				out.extend(inst(OP_CONSTANT, &[uint, b, *bits]));
+				out.extend(inst(OP_VARIABLE, &[ptr, vars[c], SC_PRIVATE, b]));
+			}
+		}
+		// the function: its uses replaced, what they need built after its first block's variables
+		let mut made: HashMap<u32, u32> = HashMap::default();
+		let mut pre: Vec<u32> = Vec::new();
+		let mut body: Vec<u32> = Vec::new();
+		let (mut labels, mut at) = (0, None);
+		loop {
+			let n = (words[i] >> 16) as usize;
+			let op = words[i] & 0xffff;
+			let start = body.len();
+			body.extend_from_slice(&words[i..i + n]);
+			let a = &words[i + 1..i + n];
+			if labels == 1 && at.is_none() && op != OP_VARIABLE {
+				at = Some(start);
+			}
+			labels += (op == OP_LABEL) as u32;
+			let ids = crate::subgroup::id_words(op, a).len();
+			for (k, &w) in a.iter().enumerate() {
+				// the ids, and what OpExtInst has after its instruction number
+				if (if op == 12 { k > 3 } else { k < ids && op != OP_VARIABLE }) && bad.contains_key(&w) {
+					body[start + 1 + k] = build(w, &bad, &vars, uint, &mut id, &mut made, &mut pre);
+				}
+			}
+			i += n;
+			if op == OP_FUNCTION_END {
+				break;
+			}
+		}
+		let at = at.unwrap_or(body.len());
+		out.extend_from_slice(&body[..at]);
+		out.extend(pre);
+		out.extend_from_slice(&body[at..]);
+	}
+	out[3] = bound;
+	out
+}
+
 /// Calls f with the opcode and operands of every instruction.
 fn each_inst(words: &[u32], mut f: impl FnMut(u32, &[u32])) {
 	let mut i = 5;

@@ -51,6 +51,9 @@ for (const [name, size] of [["drawbase.vert", 256], ["drawbase2.vert", 252]] as 
 	check(`${name}: 0 without drawParams`, no?.pushConstantSize === (name === "drawbase.vert" ? 16 : undefined), `${no?.pushConstantSize}`);
 }
 
+// a constant with a NaN's bits as a float (the WebGPU compile below is the check)
+for (const f of ["nanbits.vert.spv", "nanbits.vert.opt.spv"]) run(f, f, { stage: "vertex", entryPoint: "main" });
+
 // DXVK's Direct3D 9 sampler choice: one of the types that share a binding is left
 for (const f of ["dxvksampler.frag.spv", "dxvksampler.frag.opt.spv"])
 	for (const [types, shadow, want] of [[0, 0, "texture_2d<f32>"], [0, 2, "texture_depth_2d"], [4, 0, "texture_3d<f32>"], [8, 0, "texture_cube<f32>"], [12, 0, "texture_2d<f32>"]] as const) {

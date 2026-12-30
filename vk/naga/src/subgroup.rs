@@ -53,7 +53,7 @@ fn inst(out: &mut Vec<u32>, op: u32, a: &[u32]) {
 // Operand words of an instruction inside a function that may be ids
 // (literals skipped where the opcode has them, so that a literal equal to
 // a builtin's id does not count as a use; everything else counts).
-fn id_words(op: u32, a: &[u32]) -> &[u32] {
+pub fn id_words(op: u32, a: &[u32]) -> &[u32] {
 	let upto = |n: usize| &a[..n.min(a.len())];
 	match op {
 		8 => upto(1),            // OpLine: file string
