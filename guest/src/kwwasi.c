@@ -1829,14 +1829,15 @@ static long raw(long r)
 	return r < 0 ? -errno : r;
 }
 
+static pthread_mutex_t accept_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /*
  * accept4() that waits in wait_fds(). No flag has the kernel not wait for a
  * connection that another took since poll() told of it: this process's
- * threads take turns, and another process may still leave it waiting there.
+ * threads take turns (accept_lock), and another process may still leave it waiting there.
  */
 static long do_accept(int fd, struct sockaddr *addr, socklen_t *n, int flags)
 {
-	static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;
 	int64_t end;
 	long r;
 
@@ -1849,11 +1850,11 @@ static long do_accept(int fd, struct sockaddr *addr, socklen_t *n, int flags)
 		r = sock_wait(fd, POLLIN, end, EAGAIN, 0);
 		if (r)
 			return r;
-		pthread_mutex_lock(&turn);
+		pthread_mutex_lock(&accept_lock);
 		ready = poll(&(struct pollfd){ .fd = fd, .events = POLLIN }, 1, 0) != 0;
 		if (ready)
 			r = raw(accept4(fd, addr, n, flags));
-		pthread_mutex_unlock(&turn);
+		pthread_mutex_unlock(&accept_lock);
 		if (ready && r != -EINTR)
 			return r;
 	}
@@ -3646,7 +3647,7 @@ static int forked(uint64_t blocked)
  */
 static int do_fork(struct buf *out)
 {
-	pthread_mutex_t *const locks[] = { &exec_lock, &lim_lock, &sig_lock, &connect_lock, &sems_lock, &threads_lock };
+	pthread_mutex_t *const locks[] = { &exec_lock, &lim_lock, &sig_lock, &connect_lock, &sems_lock, &accept_lock, &threads_lock };
 	const int n_locks = sizeof(locks) / sizeof(*locks);
 	int p[2], e = 0;
 	uint64_t held;

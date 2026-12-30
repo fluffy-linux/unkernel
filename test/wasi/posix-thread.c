@@ -838,11 +838,12 @@ static void clocks(void)
 	if (!failures)
 		say("clocks ok\n");
 }
-/* The ipc's calls that wait, and pd_poll() with a mask: in any thread a signal for it ends one, and thread_interrupt. */
-static int32_t sem, queue, full, set, messages;
+/* The ipc's calls that wait, those of sockets, WASI's for one, and pd_poll() with a mask: in any thread a signal for it ends one, and thread_interrupt. */
+static int32_t sem, queue, full, set, messages, pair[2], listener;
+#define WAITS 12
 static int32_t blocks(int which)
 {
-	static char b[16];
+	static char b[16], much[4096];
 	uint32_t len, priority;
 	const uint64_t usr2 = PP_SIG_ALL & ~PP_SIGBIT(USR1) & ~PP_SIGBIT(USR2);
 
@@ -854,6 +855,11 @@ static int32_t blocks(int which)
 	case 4: return pi_msgrcv(messages, 0, b, sizeof(b), 0, &len, (int32_t *)&priority);
 	case 5: return pd_poll(&(struct pd_pollfd){ .fd = queue, .events = PD_POLLIN }, 1, POSIX_FOREVER, 0, &len);
 	case 6: return pd_poll(&(struct pd_pollfd){ .fd = queue, .events = PD_POLLIN }, 1, POSIX_FOREVER, &usr2, &len);
+	case 7: return ps_recvfrom(pair[1], b, sizeof(b), 0, 0, 0, 0, &len);
+	case 8: return ps_recvmsg(pair[1], &(struct ps_msg){ .iov = &(struct ps_iovec){ b, sizeof(b) }, .iovlen = 1 }, sizeof(struct ps_msg), PS_MSG_WAITALL, &len);
+	case 9: return ps_sendto(pair[1], much, sizeof(much), 0, 0, 0, &len);
+	case 10: return ps_accept(listener, 0, 0, 0, 0, (int32_t *)&len);
+	case 11: return fd_read(pair[1], &(struct { void *at; uint32_t n; }){ b, sizeof(b) }, 1, &len);
 	}
 	return -1;
 }
@@ -863,7 +869,7 @@ static void ended_twice(struct start *s)
 
 	/* pd_poll()'s mask lets it through, this one does not. */
 	mask(PP_SIG_BLOCK, PP_SIGBIT(USR2));
-	for (int i = 0; i < 7; i++) {
+	for (int i = 0; i < WAITS; i++) {
 		step(s, ++at);
 		WANT(blocks(i) * 100 + i, EINTR * 100 + i);
 		WANT(taken(PP_SIG_ALL), PP_SIGBIT(i == 6 ? USR2 : USR1));
@@ -888,9 +894,16 @@ static void ipc(void)
 	pi_sem_unlink("/pt"), pi_mq_unlink("/pt"), pi_mq_unlink("/ptf");
 	WANT(pi_sem_open("/pt", PF_CREATE, 0600, 0, &sem) || pi_mq_open("/pt", PF_READ | PF_CREATE, 0600, 1, 16, &queue) || pi_mq_open("/ptf", PF_WRITE | PF_CREATE, 0600, 1, 16, &full), 0);
 	WANT(pi_mq_send(full, "x", 1, 0, 0) || pi_semget(0, 1, 0, 0600, &set) || pi_msgget(0, 0, 0600, &messages), 0);
+	WANT(ps_socketpair(PS_AF_UNIX, PS_SOCK_STREAM, 0, 0, pair) || ps_socket(PS_AF_INET, PS_SOCK_STREAM, 0, 0, &listener), 0);
+	WANT(ps_bind(listener, &(struct ps_sockaddr_in){ .family = PS_AF_INET }, sizeof(struct ps_sockaddr_in)) || ps_listen(listener, 1), 0);
+	static char much[4096];
+	int32_t e;
+	while (!(e = ps_sendto(pair[1], much, sizeof(much), PS_MSG_DONTWAIT, 0, 0, &known)))
+		;
+	WANT(e, EAGAIN);
 	mask(PP_SIG_BLOCK, PP_SIGBIT(USR2));
 	struct start *s = start(0, ended_twice, 0);
-	for (uint32_t i = 0; i < 7; i++) {
+	for (uint32_t i = 0; i < WAITS; i++) {
 		waits(s, i * 2 + 1);
 		WANT(ph_kill(s->tid, i == 6 ? USR2 : USR1), 0);
 		waits(s, i * 2 + 2);
@@ -898,10 +911,10 @@ static void ipc(void)
 		/* Not this thread's. */
 		WANT(nap(MS), 0);
 	}
-	reach(s, 15);
+	reach(s, WAITS * 2 + 1);
 	WANT(ph_kill(s->tid, USR2), 0);
-	step(s, 16);
-	waits(s, 17);
+	step(s, WAITS * 2 + 2);
+	waits(s, WAITS * 2 + 3);
 	WANT(pp_kill(the_pid, USR2), 0);
 	join(s, 0);
 	WANT(taken(PP_SIG_ALL), 0);

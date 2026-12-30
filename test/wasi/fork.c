@@ -326,6 +326,46 @@ static int ipc(void)
 	return 0;
 }
 
+/* Two that are connected, one end each; a listener that both take from; and a descriptor that the child sends back. */
+static int sockets(void)
+{
+	struct ps_sockaddr_in at = { .family = PS_AF_INET, .addr = { 127, 0, 0, 1 } };
+	struct ps_cmsg *control;
+	_Alignas(4) char room_[sizeof(struct ps_cmsg) + sizeof(int32_t)] = { 0 };
+	char b[8] = "";
+	struct ps_msg m = { .iov = &(struct ps_iovec){ b, 5 }, .iovlen = 1, .control = (void *)room_, .controllen = sizeof(room_) };
+	int32_t pair[2], listener, pid, c, fds[2];
+	uint32_t n, len;
+
+	want("a pair", ps_socketpair(PS_AF_UNIX, PS_SOCK_STREAM, 0, 0, pair), 0);
+	want("a listener", ps_socket(PS_AF_INET, PS_SOCK_STREAM, 0, 0, &listener) || ps_bind(listener, &at, sizeof(at)) || ps_listen(listener, 4) || ps_getsockname(listener, &at, sizeof(at), &len), 0);
+	pid = do_fork(0);
+	control = (void *)room_;
+	if (!pid) {
+		close(pair[0]);
+		want("the parent's", ps_recvfrom(pair[1], b, 5, PS_MSG_WAITALL, 0, 0, 0, &n) || n != 5 || memcmp(b, "there", 5), 0);
+		want("accept", ps_accept(listener, 0, 0, 0, 0, &c), 0);
+		want("its first", read(c, b, 1) != 1 || b[0] != 'c', 0);
+		want("a pipe", pd_pipe(fds, 0) || write(fds[1], "pipe", 4) != 4, 0);
+		*control = (struct ps_cmsg){ .len = sizeof(room_), .level = PS_SOL_SOCKET, .type = PS_SCM_RIGHTS };
+		memcpy(control + 1, &fds[0], 4);
+		memcpy(b, "takes", 5);
+		want("sendmsg", ps_sendmsg(pair[1], &m, sizeof(m), 0, &n) || n != 5, 0);
+		want("the end", read(pair[1], b, 1), 0);
+		done();
+	}
+	close(pair[1]);
+	want("send", ps_sendto(pair[0], "there", 5, 0, 0, 0, &n) || n != 5, 0);
+	want("connect", ps_socket(PS_AF_INET, PS_SOCK_STREAM, 0, 0, &c) || ps_connect(c, &at, sizeof(at)) || write(c, "c", 1) != 1, 0);
+	want("recvmsg", ps_recvmsg(pair[0], &m, sizeof(m), 0, &n) || n != 5 || memcmp(b, "takes", 5), 0);
+	memcpy(&fds[0], control + 1, 4);
+	want("the child's pipe", m.controllen == sizeof(room_) && read(fds[0], b, 4) == 4 && !memcmp(b, "pipe", 4), 1);
+	want("no more", ps_shutdown(pair[0], PS_SHUT_WR), 0);
+	joined("the child", pid, PP_EXITED, 0);
+	want("the end of a child", read(pair[0], b, 1), 0);
+	return 0;
+}
+
 /* The ways that a child ends, and one that outlives its parent. */
 static int ends(void)
 {
@@ -451,6 +491,8 @@ int main(int argc, char **argv)
 		r = state();
 	else if (!strcmp(mode, "ipc"))
 		r = ipc();
+	else if (!strcmp(mode, "sockets"))
+		r = sockets();
 	else if (!strcmp(mode, "ends"))
 		r = ends();
 	else if (!strcmp(mode, "refused"))

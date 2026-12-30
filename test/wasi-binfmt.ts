@@ -932,6 +932,7 @@ async function forkChecks() {
 	await run("descriptors, and those that are close-on-fork", "descriptors");
 	await run("signals, masks, alarms, locks", "state");
 	await run("semaphores, queues, and what is asked of one or to be undone", "ipc");
+	await run("sockets: a pair, a listener, a descriptor in a message", "sockets");
 	await check("posix: fork: children that exec, trap, are killed, or outlive their parent", `timeout -s KILL 60 ${fork} ends > /tmp/w/fork.out; for i in $(seq 100); do grep -q orphan /tmp/w/fork.out && break; sleep 0.1; done; sort /tmp/w/fork.out`,
 		{ stdout: "ends ok\norphan ok\n", stderr: /^kwwasi: [^\n]*wasm trap: unreachable\n$/, code: 0 });
 	await run("arguments that do not fit", "refused");
@@ -963,7 +964,7 @@ async function posixThreadChecks() {
 	await check("posix: threads: the locks of one that ends, however it does", `${many} robust && ${many} odd`, { stdout: "robust ok\nlists ok\n", code: 0 });
 	await check("posix: threads: the first one's locks, signals once it is over, and an exec then",
 		`/root/work/posix-thread.wasm first & echo $! > /tmp/w/first.pid; wait $!`, { stdout: "first ok\n", code: 4 });
-	await check("posix: threads: calls of the ipc's and pd_poll with a mask, which a signal for one ends, or thread_interrupt", `${many} ipc`, { stdout: "ipc ok\n", code: 0 });
+	await check("posix: threads: calls of the ipc's and of sockets, and pd_poll with a mask, which a signal for one ends, or thread_interrupt", `${many} ipc`, { stdout: "ipc ok\n", code: 0 });
 	await check("posix: threads: the clock of each", `${many} clocks`, { stdout: "clocks ok\n", code: 0 });
 	await check("posix: threads: how each is scheduled, and who is woken first", `${many} plan`, { stdout: "scheduled ok\n", code: 0 });
 	await until(quiet, 2000, "no program and no thread");
