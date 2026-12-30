@@ -32,10 +32,10 @@
 //   pushFiles() writes a batch of them into a directory with one exec, as a
 //   tar.
 
+import { CACHE_NAME, sha256 } from "./filecache.ts";
 import { DEFAULT_WISP_SERVERS } from "./net.ts";
 import { fetchOver, wispBackend, type ByteDuplex, type GuestConnect, type KernelHandle, type NetBackend } from "./sdk.ts";
 
-const CACHE_NAME = "kw-files-v1";
 const MAX_REDIRECTS = 5;
 const MIRROR_WAIT_MS = 20_000;
 
@@ -117,14 +117,6 @@ export interface FileSpec {
 }
 
 export type FileSource = "cache" | "downloaded";
-
-const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
-
-/** SHA-256 as hex, or null where crypto.subtle is missing (no secure context). */
-async function sha256(bytes: Uint8Array): Promise<string | null> {
-	if (typeof crypto === "undefined" || !crypto.subtle) return null;
-	return hex(await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>));
-}
 
 /** fetch() from a mirror, whose answer must begin within MIRROR_WAIT_MS (not kept in the browser's HTTP cache: CACHE_NAME has the file). */
 async function mirrorFetch(url: string, signal?: AbortSignal): Promise<Response> {
