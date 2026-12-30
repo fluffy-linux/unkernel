@@ -406,16 +406,18 @@ sides can (Amendments, "External present").
   no DEVICE_LOCAL | HOST_VISIBLE ("BAR") type ("Device memory tracking"
   below).
 - Host (2026-11-24, round 3):
-  - Queries. `vkCreateQueryPool {id, queryType, queryCount}` (1..4096):
+  - Queries. `vkCreateQueryPool {id, queryType, queryCount}` (1..2^18,
+    a WebGPU query set per 4096):
     OCCLUSION (0) on a WebGPU occlusion query set, TIMESTAMP (2) on a
     timestamp query set when the device has `timestamp-query` (values in
     nanoseconds: report timestampPeriod 1; without the feature they read
     0), PIPELINE_STATISTICS (1) reads 0. Commands: `vkCmdResetQueryPool
     {queryPool, firstQuery, queryCount}`, `vkCmdBeginQuery {queryPool,
     query, flags}` / `vkCmdEndQuery {queryPool, query}` (occlusion: inside
-    a render pass, one pool per render pass, as WebGPU wants),
-    `vkCmdWriteTimestamp {pipelineStage, queryPool, query}` (outside render
-    passes; inside one it reads 0. WebGPU has timestamps only at pass
+    a render pass, of any pools: queries of more than one WebGPU set in a
+    pass are counted in parts),
+    `vkCmdWriteTimestamp {pipelineStage, queryPool, query}` (one
+    inside a render pass is taken when the WebGPU pass ends. WebGPU has timestamps only at pass
     boundaries: each is a pass of its own, written at its start, after
     the work before it, with a no-op dispatch so that it is not empty; a
     difference of two is the time between those points, waits for the
@@ -430,7 +432,8 @@ sides can (Amendments, "External present").
     `vkResetQueryPool {queryPool, firstQuery, queryCount}` (1.2 host query
     reset) and `{"op":"getQueryPoolResults","r":N,"queryPool","firstQuery",
     "queryCount"}` -> `{"r":N,"available":[0|1,...]}` + binary: queryCount
-    little-endian u64 values (occlusion normalized to 0/1; a timestamp
+    little-endian u64 values (occlusion normalized to 0/1, but
+    WebGPU's own value for a query begun with PRECISE; a timestamp
     that reads earlier than the one written before it, as WebGPU allows,
     is raised to that one, so differences are never negative), answered once
     the work submitted before it is done (vkGetQueryPoolResults: format per
@@ -480,7 +483,8 @@ sides can (Amendments, "External present").
 - Translator: rejected with a plain message: runtime-sized descriptor
   arrays (texel buffers: Amendments, "Texel buffers"). The
   BaseVertex, BaseInstance and DrawIndex builtins (shader draw parameters)
-  read as 0 (right for draws with firstVertex/vertexOffset/firstInstance 0
+  come from the push constant group with `drawParams` (Amendments,
+  "Features for DXVK"), else read as 0 (right for draws with firstVertex/vertexOffset/firstInstance 0
   and for non-indirect single draws; WGSL's vertex_index/instance_index
   already include the bases, as Vulkan's do). Dual-source blending outputs
   (`layout(location = 0, index = 1)`) come out with
@@ -518,11 +522,7 @@ sides can (Amendments, "External present").
   reply's `features` for "texture-component-swizzle"). Storage images
   declared without a format get the bound view's format (the host passes
   `opts.storageFormats` and makes a pipeline variant per bound format
-  combination at draw/dispatch time). BaseVertex/BaseInstance/DrawIndex
-  read 0 in WGSL: the host logs once when a draw with non-zero
-  firstVertex/vertexOffset/firstInstance uses a shader that reads them
-  (gl_VertexIndex/gl_InstanceIndex are right: WebGPU's include the
-  bases).
+  combination at draw/dispatch time).
 - Translator: every result has `requires`, the WebGPU features its WGSL
   enables: "shader-f16" (float16_t, 16-bit float storage), "subgroups",
   "clip-distances", "dual-source-blending", "primitive-index", and
@@ -1151,3 +1151,34 @@ sides can (Amendments, "External present").
   reports VK_SAMPLE_COUNT_1_BIT for it and refuses vkCreateImage with more
   (VK_ERROR_FORMAT_NOT_SUPPORTED). An older ICD ignores the bit; the
   host then refuses the image, and its first use loses the device, named.
+- Features for DXVK (2026-12-30, ICD, host). DXVK 1.10.3 makes no Direct3D
+  10 or 11 device without features WebGPU has not, which most programs
+  never use. To an instance whose engine name is `DXVK` (or any with
+  `KWVK_DXVK_FEATURES=1`; none with `=0`) the ICD reports geometryShader,
+  tessellationShader, shaderCullDistance, multiViewport (16), occlusionQueryPrecise and
+  VK_EXT_transform_feedback (transformFeedback, 1 stream), and every other
+  app gets none of them. Use is refused or approximated:
+  - vkCreateGraphicsPipelines with a tessellation stage, or a geometry
+    stage other than the layer selections of vk-layer.ts: `err` with
+    VK_ERROR_FEATURE_NOT_PRESENT, named in the log. DXVK then skips the
+    draws of that pipeline.
+  - A stage with a CullDistance variable: refused the same way, the
+    translator's error.
+  - The transform feedback commands record nothing,
+    vkCmdDrawIndirectByteCountEXT draws nothing (logged once by the ICD),
+    its queries read 0.
+  - Only the first viewport and scissor are used.
+  Reported to every app, as the host does them: robustBufferAccess (a draw
+  that reads vertices past the end of a buffer is drawn indexed, which
+  WebGPU does not refuse and bounds; instances and indices past the end of
+  theirs are not drawn, logged once), shaderStorageImageWriteWithoutFormat,
+  shaderImageGatherExtended and fillModeNonSolid (edges as a line list,
+  corners as points; without culling and depth bias, logged once).
+  BaseVertex and BaseInstance: the vertex stage is translated with
+  `drawParams`, and reads them from bytes 240 to 251 of the push constant
+  block, which the host writes per draw; pipelines whose layout has as many
+  sets as WebGPU has bind groups, and indirect draws, read 0 (logged once).
+- 16-bit packed formats (2026-12-30, host): R4G4B4A4, B4G4R4A4, R5G6B5,
+  B5G6R5, R5G5B5A1, B5G5R5A1 and A1R5G5B5 (2 to 8) are listed as sampled,
+  filterable, blendable attachments, kept as RGBA8 like the formats of
+  "Formats WebGPU lacks".

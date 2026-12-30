@@ -75,6 +75,10 @@ pub fn check(words: &[u32]) -> Result<(), String> {
 		if n == 0 || i + n > words.len() {
 			return Err(format!("SPIR-V: bad instruction length at word {}", i));
 		}
+		// OpDecorate %variable BuiltIn CullDistance (a member of gl_PerVertex, which glslang always declares, is fine)
+		if words[i] == (4 << 16 | 71) && words[i + 2] == 11 && words[i + 3] == 4 {
+			return Err("a CullDistance variable (SV_CullDistance): WebGPU has no cull distances".into());
+		}
 		i += n;
 	}
 	Ok(())
@@ -1198,6 +1202,150 @@ pub fn fold_constant_instructions(words: Vec<u32>) -> Vec<u32> {
 	}
 }
 
+/// Calls f with the opcode and operands of every instruction.
+fn each_inst(words: &[u32], mut f: impl FnMut(u32, &[u32])) {
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		f(words[i] & 0xffff, &words[i + 1..i + n]);
+		i += n;
+	}
+}
+
+/// Where the draw's BaseVertex, BaseInstance and DrawIndex are in the push constant block (js/core/vk-exec.ts drawParams).
+pub const DRAW_PARAMS_OFFSET: u32 = 240;
+
+// BaseVertex, BaseInstance and DrawIndex, which WGSL has not: three words the
+// host writes past the push constants (a block of its own when the module has
+// none), read into private variables where the entry point starts. DXVK takes
+// both from gl_VertexIndex and gl_InstanceIndex for SV_VertexID and
+// SV_InstanceID, which start at 0 in every Direct3D draw.
+pub fn draw_parameters(words: Vec<u32>) -> Vec<u32> {
+	const OP_ENTRY_POINT: u32 = 15;
+	const OP_TYPE_INT: u32 = 21;
+	const OP_CONSTANT: u32 = 43;
+	const OP_FUNCTION: u32 = 54;
+	const OP_LOAD: u32 = 61;
+	const OP_STORE: u32 = 62;
+	const OP_ACCESS_CHAIN: u32 = 65;
+	const OP_MEMBER_DECORATE: u32 = 72;
+	const OP_BITCAST: u32 = 124;
+	const OP_LABEL: u32 = 248;
+	const SC_INPUT: u32 = 1;
+	const SC_PRIVATE: u32 = 6;
+	const SC_PUSH: u32 = 9;
+	const DEC_BLOCK: u32 = 2;
+	const DEC_OFFSET: u32 = 35;
+	let mut vars: HashMap<u32, u32> = HashMap::default(); // variable -> which
+	let mut pointers: HashMap<u32, (u32, u32)> = HashMap::default();
+	let mut structs: HashMap<u32, u32> = HashMap::default(); // struct -> members
+	let mut entries: HashSet<u32> = HashSet::default();
+	let mut push: Option<(u32, u32)> = None; // the push constant block's struct, variable
+	let mut inputs: Vec<(u32, u32, u32)> = Vec::new(); // variable, its type, which
+	each_inst(&words, |op, a| match op {
+		OP_ENTRY_POINT => {
+			entries.insert(a[1]);
+		}
+		OP_DECORATE if a.len() >= 3 && a[1] == DEC_BUILTIN && (4424..=4426).contains(&a[2]) => {
+			vars.insert(a[0], a[2] - 4424);
+		}
+		OP_TYPE_POINTER => {
+			pointers.insert(a[0], (a[1], a[2]));
+		}
+		OP_TYPE_STRUCT => {
+			structs.insert(a[0], a.len() as u32 - 1);
+		}
+		OP_VARIABLE if a[2] == SC_PUSH => push = pointers.get(&a[0]).map(|p| (p.1, a[1])),
+		OP_VARIABLE if a[2] == SC_INPUT => {
+			if let (Some(&k), Some(p)) = (vars.get(&a[1]), pointers.get(&a[0])) {
+				inputs.push((a[1], p.1, k));
+			}
+		}
+		_ => {}
+	});
+	if inputs.is_empty() {
+		return words;
+	}
+	let mut bound = words[3];
+	let mut id = || {
+		bound += 1;
+		bound - 1
+	};
+	let (uint, puint) = (id(), id());
+	let own = push.is_none().then(|| (id(), id()));
+	let (block, var) = push.or(own).unwrap();
+	let base = structs.get(&block).copied().unwrap_or(0);
+	let index: Vec<u32> = (0..3).map(|_| id()).collect();
+	let mut out = words[..5].to_vec();
+	let (mut decorated, mut declared, mut entry, mut pending) = (false, false, false, false);
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let (op, a) = (words[i] & 0xffff, &words[i + 1..i + n]);
+		if pending && op != OP_VARIABLE && op != OP_LABEL && op != 8 && op != 317 {
+			for &(v, ty, k) in &inputs {
+				let (p, x, y) = (id(), id(), id());
+				out.extend(inst(OP_ACCESS_CHAIN, &[puint, p, var, index[k as usize]]));
+				out.extend(inst(OP_LOAD, &[uint, x, p]));
+				out.extend(inst(OP_BITCAST, &[ty, y, x]));
+				out.extend(inst(OP_STORE, &[v, y]));
+			}
+			pending = false;
+		}
+		match op {
+			OP_DECORATE if vars.contains_key(&a[0]) => {
+				if !decorated {
+					decorated = true;
+					for k in 0..3 {
+						out.extend(inst(OP_MEMBER_DECORATE, &[block, base + k, DEC_OFFSET, DRAW_PARAMS_OFFSET + 4 * k]));
+					}
+					if own.is_some() {
+						out.extend(inst(OP_DECORATE, &[block, DEC_BLOCK]));
+					}
+				}
+			}
+			OP_TYPE_STRUCT if a[0] == block => {
+				out.extend(inst(OP_TYPE_INT, &[uint, 32, 0]));
+				let mut m = a.to_vec();
+				m.extend([uint; 3]);
+				out.extend(inst(OP_TYPE_STRUCT, &m));
+			}
+			OP_VARIABLE if a[2] == SC_INPUT && inputs.iter().any(|x| x.0 == a[1]) => {
+				let p = id();
+				out.extend(inst(OP_TYPE_POINTER, &[p, SC_PRIVATE, pointers[&a[0]].1]));
+				out.extend(inst(OP_VARIABLE, &[p, a[1], SC_PRIVATE]));
+			}
+			OP_FUNCTION => {
+				if !declared {
+					declared = true;
+					if own.is_some() {
+						let p = id();
+						out.extend(inst(OP_TYPE_INT, &[uint, 32, 0]));
+						out.extend(inst(OP_TYPE_STRUCT, &[block, uint, uint, uint]));
+						out.extend(inst(OP_TYPE_POINTER, &[p, SC_PUSH, block]));
+						out.extend(inst(OP_VARIABLE, &[p, var, SC_PUSH]));
+					}
+					out.extend(inst(OP_TYPE_POINTER, &[puint, SC_PUSH, uint]));
+					for (k, c) in index.iter().enumerate() {
+						out.extend(inst(OP_CONSTANT, &[uint, *c, base + k as u32]));
+					}
+				}
+				entry = entries.contains(&a[1]);
+				out.extend_from_slice(&words[i..i + n]);
+			}
+			OP_LABEL => {
+				pending = entry;
+				entry = false;
+				out.extend_from_slice(&words[i..i + n]);
+			}
+			_ => out.extend_from_slice(&words[i..i + n]),
+		}
+		i += n;
+	}
+	out[3] = bound;
+	out
+}
+
 // OpSwitch cases that go to the default's block: dropped, the default takes
 // them. spv-in makes each an empty case that falls through to the next in
 // its order, which need not be the default (DXVK's d3d9 fog and sampler
@@ -1745,7 +1893,8 @@ pub fn strip_google_hlsl(words: Vec<u32>) -> Vec<u32> {
 // Constructs naga's spv-in rejects that have a WGSL-compatible meaning:
 // - NonSemantic.* extended instructions (DebugPrintf, ...): dropped.
 // - gl_PointCoord (no WGSL builtin; points are 1 px): a private vec2(0.5).
-// - BaseVertex, BaseInstance, DrawIndex (shader draw parameters): 0.
+// - BaseVertex, BaseInstance, DrawIndex (shader draw parameters), where
+//   draw_parameters did not take them: 0.
 // - OpDemoteToHelperInvocation: OpKill (WGSL's discard demotes), followed
 //   by a fresh block label for the instructions after it.
 // - OpCopyLogical (SPIR-V 1.4+, copies between same-shaped types with

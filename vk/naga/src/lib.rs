@@ -99,6 +99,7 @@ struct Opts {
 	entry: String,
 	flip_y: bool,
 	push_group: u32,
+	draw_params: bool,
 	spec: Vec<(String, f64)>,
 	arrays: Vec<(u32, u32, u32, u32)>,
 	dump: bool,
@@ -114,7 +115,7 @@ impl Opts {
 	fn parse(s: &str) -> Opts {
 		NO_VALIDATE.store(false, std::sync::atomic::Ordering::Relaxed);
 		STD_LAYOUT.store(false, std::sync::atomic::Ordering::Relaxed);
-		let mut o = Opts { stage: naga::ShaderStage::Vertex, entry: "main".into(), flip_y: false, push_group: 0, spec: Vec::new(), arrays: Vec::new(), dump: false, link: Vec::new(), storage_formats: Vec::new(), features: Vec::new(), limits: None, subgroup_size: None, layer_out: None };
+		let mut o = Opts { stage: naga::ShaderStage::Vertex, entry: "main".into(), flip_y: false, push_group: 0, draw_params: false, spec: Vec::new(), arrays: Vec::new(), dump: false, link: Vec::new(), storage_formats: Vec::new(), features: Vec::new(), limits: None, subgroup_size: None, layer_out: None };
 		for line in s.lines() {
 			let Some((k, v)) = line.split_once('=') else { continue };
 			match k {
@@ -138,6 +139,7 @@ impl Opts {
 				"layerOut" => o.layer_out = v.parse().ok(),
 				"features" => o.features = v.split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
 				"noValidate" => NO_VALIDATE.store(v == "1", std::sync::atomic::Ordering::Relaxed),
+				"drawParams" => o.draw_params = v == "1",
 				"pushGroup" => o.push_group = v.parse().unwrap_or(0),
 				_ => {
 					// format.<set>.<binding>=<SPIR-V ImageFormat>
@@ -294,6 +296,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::fold_spec_ops(words);
 	let words = spirv::fold_constant_instructions(words);
 	let words = spirv::default_switch_cases(words);
+	let words = if o.draw_params { spirv::draw_parameters(words) } else { words };
 	let words = spirv::misc_fixes(words);
 	let words = spirv::strip_memory_operands(words);
 	// Subgroup builtins without subgroup operations: arithmetic on the local

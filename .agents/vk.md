@@ -630,11 +630,13 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
 ## Unsupported and open (2026-11-24)
 
 - Not offered: geometry and tessellation shaders (geometry stages that
-  only select gl_Layer are emulated: Layered rendering below),
+  only select gl_Layer are emulated: Layered rendering below; reported to
+  DXVK alone, which makes no D3D11 device without them, and refused where a
+  pipeline has one: vk/PROTOCOL.md, Amendments, "Features for DXVK"),
   1D-array storage images (WGSL has none), linear-tiling images but for
   2D ones of one level and layer, sampled or copied (vk/PROTOCOL.md,
   Amendments, "Linear-tiling images"),
-  robustBufferAccess, logicOp, fillModeNonSolid, wide
+  logicOp, wide
   lines, large points, shaderInt16/Int64/Float64, pipeline statistics
   queries, sparse resources; subgroup clustered reductions and
   ballot counts in shaders (naga lacks them).
@@ -706,7 +708,7 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   never picks zink while virgl works, and with no DRM device EGL (Wayland,
   surfaceless) and GLX (Xvfb) take llvmpipe (2026-11-28). Forced
   (`GALLIUM_DRIVER=zink`; not run since texel buffers work), zink takes kwvk and warns that logicOp,
-  fillModeNonSolid, scalarBlockLayout, custom border colours and line
+  scalarBlockLayout, custom border colours and line
   rasterization are missing. After a virgl failure GLX on a DRI3 X server
   would try zink on the first Vulkan device (kwvk), so the base profile
   (`guest/base/rootfs/etc/profile.d/kw-gl.sh`) exports
@@ -753,12 +755,18 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   or sampler; logged once per connection); a sampler binding with
   immutable samplers needs no write.
 - Rendering approximations kept, logged by the host (not errors): polygon
-  modes drawn filled, logic ops, component swizzles without the feature,
+  modes LINE and POINT drawn as a line list and points (`Exec.wire`: the
+  edges indexed on the host, or by a compute pass before the render pass
+  for indexed draws) without culling and depth bias, their indirect draws
+  as lines between pairs of vertices, instances and indices past the end of their buffers
+  not drawn (robustBufferAccess wants zeros; vertices past it are zeros:
+  `Exec.shortVertices`), every viewport but the first ignored, logic ops, component swizzles without the feature,
   view formats other than the image's (or its sRGB twin; formats kept in a
   wider one are refused, below), indirect draws
   of triangle fans drawn as lists (indexed fans are rewritten as lists
   before their render pass), CLAMP_TO_BORDER as clamp-to-edge,
-  unnormalizedCoordinates ignored, timestamps inside render passes read 0,
+  unnormalizedCoordinates ignored, timestamps inside render passes taken
+  at the WebGPU pass's end,
   multiview rendering to layer 0 only.
 - Subpasses without attachments (2026-12-15; draws that only write
   storage, and UE 5.0's empty render passes): WebGPU wants an attachment,

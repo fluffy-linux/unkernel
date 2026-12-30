@@ -41,6 +41,26 @@ check("cube.vert: reflection", JSON.stringify(cv?.bindings) === JSON.stringify([
 const cvn = run("cube.vert.noflip", "cube.vert.spv", { stage: "vertex", entryPoint: "main", flipY: false });
 check("cube.vert: no flip without flipY", !!cvn && !has(cvn, /\.y = -\(/));
 
+// BaseVertex and BaseInstance: words 60 and 61 of the push constant group (vk-exec.ts drawParams)
+for (const [name, size] of [["drawbase.vert", 256], ["drawbase2.vert", 252]] as const) {
+	for (const f of [`${name}.spv`, `${name}.opt.spv`]) {
+		const dp = run(f, f, { stage: "vertex", entryPoint: "main", pushGroup: 0, drawParams: true });
+		check(`${f}: draw parameters after the push constants`, dp?.pushConstantSize === size && has(dp, /bitcast<i32>|i32\(/), `${dp?.pushConstantSize}`);
+	}
+	const no = run(`${name}, no group left`, `${name}.spv`, { stage: "vertex", entryPoint: "main", pushGroup: 0 });
+	check(`${name}: 0 without drawParams`, no?.pushConstantSize === (name === "drawbase.vert" ? 16 : undefined), `${no?.pushConstantSize}`);
+}
+
+// DXVK's Direct3D 9 sampler choice: one of the types that share a binding is left
+for (const f of ["dxvksampler.frag.spv", "dxvksampler.frag.opt.spv"])
+	for (const [types, shadow, want] of [[0, 0, "texture_2d<f32>"], [0, 2, "texture_depth_2d"], [4, 0, "texture_3d<f32>"], [8, 0, "texture_cube<f32>"], [12, 0, "texture_2d<f32>"]] as const) {
+		const name = `${f} ${types} ${shadow}`;
+		const ds = run(name, f, { stage: "fragment", entryPoint: "main", spec: { 0: types, 1: shadow } });
+		const tex = [...(ds?.wgsl ?? "").matchAll(/@binding\(0\)\s*var \w+: ([^;]+);/g)].map((m) => m[1]);
+		check(`${name}: ${want}`, tex.join() === want, tex.join());
+		check(`${name}: centroid kept, no lone blend_src`, has(ds, /@interpolate\(perspective, centroid\)/) && !has(ds, /blend_src/));
+	}
+
 const cf = run("cube.frag", "cube.frag.spv", { stage: "fragment", entryPoint: "main" });
 check("cube.frag: derivative_uniformity off", has(cf, /^diagnostic\(off, derivative_uniformity\);/));
 check("cube.frag: texture at 2, sampler at 3", has(cf, /@binding\(2\)\s*var tex: texture_2d<f32>/) && has(cf, /@binding\(3\)\s*var tex_sampler: sampler;/));

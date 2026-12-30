@@ -213,7 +213,7 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	if (layer)
 		return VK_ERROR_LAYER_NOT_PRESENT;
 	enum { N = sizeof dev_exts / sizeof *dev_exts };
-	VkExtensionProperties all[N + 5];
+	VkExtensionProperties all[N + 6];
 	uint32_t n = N;
 	memcpy(all, dev_exts, sizeof dev_exts);
 	all[n++] = (VkExtensionProperties){VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME, 1};
@@ -223,6 +223,8 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	all[n++] = (VkExtensionProperties){VK_KHR_8BIT_STORAGE_EXTENSION_NAME, 1};
 	if (PD(pd)->vertex_layer)
 		all[n++] = (VkExtensionProperties){VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, 1};
+	if (PD(pd)->dxvk)
+		all[n++] = (VkExtensionProperties){VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, 1};
 	return fill_props(all, n, count, out);
 }
 
@@ -261,7 +263,7 @@ static uint32_t kw_subgroup_request(void)
 }
 
 /* wgpu: the app's engine is wgpu-hal (VkApplicationInfo's pEngineName) */
-static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgpu)
+static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgpu, int dxvk)
 {
 	const char *L = js_get(rep->json, "limits");
 	VkPhysicalDeviceProperties *p = &pd->props;
@@ -479,11 +481,45 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	f->shaderSampledImageArrayDynamicIndexing = 1;
 	f->shaderUniformBufferArrayDynamicIndexing = 1;
 	f->shaderStorageBufferArrayDynamicIndexing = 1;
+	/* the host narrows vertex buffers and WGSL's accesses are in bounds */
+	f->robustBufferAccess = 1;
+	/* a pipeline variant per format of the bound view (Conn.storageVariant) */
+	f->shaderStorageImageWriteWithoutFormat = 1;
+	f->fillModeNonSolid = 1;
+	f->shaderImageGatherExtended = 1;
+	/* DXVK makes no Direct3D 10 or 11 device without these, which most
+	 * programs never use: it is told they are there, and their use is
+	 * refused or approximated where it happens (vk/PROTOCOL.md, Amendments,
+	 * "Features for DXVK") */
+	pd->dxvk = dxvk;
+	if (dxvk) {
+		f->geometryShader = 1;
+		f->tessellationShader = 1;
+		f->multiViewport = 1;
+		f->shaderCullDistance = 1;
+		f->occlusionQueryPrecise = 1;
+		l->maxViewports = 16;
+		l->maxTessellationGenerationLevel = 64;
+		l->maxTessellationPatchSize = 32;
+		l->maxTessellationControlPerVertexInputComponents = 128;
+		l->maxTessellationControlPerVertexOutputComponents = 128;
+		l->maxTessellationControlPerPatchOutputComponents = 120;
+		l->maxTessellationControlTotalOutputComponents = 4096;
+		l->maxTessellationEvaluationInputComponents = 128;
+		l->maxTessellationEvaluationOutputComponents = 128;
+		l->maxGeometryShaderInvocations = 32;
+		l->maxGeometryInputComponents = 128;
+		l->maxGeometryOutputComponents = 128;
+		l->maxGeometryOutputVertices = 1024;
+		l->maxGeometryTotalOutputComponents = 4096;
+	}
 #undef HAS
 	if (f->dualSrcBlend)
 		l->maxFragmentDualSrcAttachments = 1;
 	if (f->shaderClipDistance)
 		l->maxClipDistances = l->maxCombinedClipAndCullDistances = 8;
+	if (f->shaderCullDistance)
+		l->maxCullDistances = 8;
 
 	const char *fm = js_get(rep->json, "formats"), *k, *v, *q = fm;
 	size_t kl;
@@ -564,7 +600,9 @@ static API VkResult CALL kw_vkCreateInstance(const VkInstanceCreateInfo *ci, con
 	set_loader_magic_value(&inst->pd);
 	inst->link = l;
 	inst->pd.inst = inst;
-	pd_init(&inst->pd, rep, ai && ai->pEngineName && !strcmp(ai->pEngineName, "wgpu-hal"));
+	/* KWVK_DXVK_FEATURES=0 or 1: whatever the engine is */
+	const char *en = ai && ai->pEngineName ? ai->pEngineName : "", *dx = getenv("KWVK_DXVK_FEATURES");
+	pd_init(&inst->pd, rep, !strcmp(en, "wgpu-hal"), dx && *dx ? *dx != '0' : !strcmp(en, "DXVK"));
 	reply_free(rep);
 	*out = (VkInstance)inst;
 	return VK_SUCCESS;
@@ -2950,7 +2988,8 @@ static API VkResult CALL kw_vkGetQueryPoolResults(VkDevice dh, VkQueryPool qh, u
 		return VK_ERROR_DEVICE_LOST;
 	}
 	/* statistics queries have one value per enabled statistic */
-	uint32_t nvals = q->type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? (uint32_t)__builtin_popcount(q->stats) : 1;
+	uint32_t nvals = q->type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? (uint32_t)__builtin_popcount(q->stats)
+		: q->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 2 : 1; /* primitives written, needed */
 	size_t vsize = (fl & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
 	const char *av = js_get(rep->json, "available");
 	VkResult res = VK_SUCCESS;
@@ -3703,13 +3742,48 @@ static API void CALL kw_vkCmdWaitEvents(VkCommandBuffer c, uint32_t n, const VkE
 	(void)c, (void)n, (void)e, (void)s, (void)d, (void)a, (void)b, (void)bc, (void)bb, (void)ic, (void)ib;
 }
 #define QID(h) (HANDLE(struct kw_qpool, h) ? HANDLE(struct kw_qpool, h)->id : 0)
+/* Transform feedback (a DXVK device's stream output, kw_physical_device's
+ * dxvk): a pipeline whose shaders capture is refused by the host, so these
+ * record nothing; a draw of the captured vertices draws none. */
+static API void CALL kw_vkCmdBindTransformFeedbackBuffersEXT(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *b,
+	const VkDeviceSize *off, const VkDeviceSize *sz)
+{
+	(void)c, (void)first, (void)n, (void)b, (void)off, (void)sz;
+}
+static API void CALL kw_vkCmdBeginTransformFeedbackEXT(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off)
+{
+	(void)c, (void)first, (void)n, (void)b, (void)off;
+}
+static API void CALL kw_vkCmdEndTransformFeedbackEXT(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off)
+{
+	(void)c, (void)first, (void)n, (void)b, (void)off;
+}
+static API void CALL kw_vkCmdDrawIndirectByteCountEXT(VkCommandBuffer c, uint32_t inst, uint32_t first, VkBuffer b, VkDeviceSize off,
+	uint32_t counter, uint32_t stride)
+{
+	(void)c, (void)inst, (void)first, (void)b, (void)off, (void)counter, (void)stride;
+	static int said;
+	if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+		kw_err("vkCmdDrawIndirectByteCountEXT: transform feedback is not supported: the draw is skipped (logged once)");
+}
+
 static API void CALL kw_vkCmdBeginQuery(VkCommandBuffer c, VkQueryPool q, uint32_t i, VkQueryControlFlags f)
 {
 	jb_printf(cmd(c, "vkCmdBeginQuery"), ",\"queryPool\":%u,\"query\":%u,\"flags\":%u}", QID(q), i, f);
 }
+static API void CALL kw_vkCmdBeginQueryIndexedEXT(VkCommandBuffer c, VkQueryPool q, uint32_t i, VkQueryControlFlags f, uint32_t index)
+{
+	(void)index;
+	kw_vkCmdBeginQuery(c, q, i, f);
+}
 static API void CALL kw_vkCmdEndQuery(VkCommandBuffer c, VkQueryPool q, uint32_t i)
 {
 	jb_printf(cmd(c, "vkCmdEndQuery"), ",\"queryPool\":%u,\"query\":%u}", QID(q), i);
+}
+static API void CALL kw_vkCmdEndQueryIndexedEXT(VkCommandBuffer c, VkQueryPool q, uint32_t i, uint32_t index)
+{
+	(void)index;
+	kw_vkCmdEndQuery(c, q, i);
 }
 static API void CALL kw_vkCmdResetQueryPool(VkCommandBuffer c, VkQueryPool q, uint32_t f, uint32_t n)
 {
@@ -4283,6 +4357,10 @@ static API void CALL kw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhys
 			 * BaseInstance read 0 (a draw with non-zero bases warns) */
 			((VkPhysicalDeviceShaderDrawParametersFeatures *)s)->shaderDrawParameters = VK_TRUE;
 			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT:
+			ZBODY(s, VkPhysicalDeviceTransformFeedbackFeaturesEXT);
+			((VkPhysicalDeviceTransformFeedbackFeaturesEXT *)s)->transformFeedback = PD(pd)->dxvk;
+			break;
 		default:
 			break;
 		}
@@ -4304,6 +4382,20 @@ static API void CALL kw_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pdh, VkP
 	p->properties = pd->props;
 	for (VkBaseOutStructure *s = (VkBaseOutStructure *)p->pNext; s; s = s->pNext) {
 		switch (s->sType) {
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT: {
+			VkPhysicalDeviceTransformFeedbackPropertiesEXT *x = (void *)s;
+			ZBODY(x, VkPhysicalDeviceTransformFeedbackPropertiesEXT);
+			if (!pd->dxvk)
+				break;
+			x->maxTransformFeedbackStreams = 1;
+			x->maxTransformFeedbackBuffers = 4;
+			x->maxTransformFeedbackBufferSize = pd->max_alloc;
+			x->maxTransformFeedbackStreamDataSize = 512;
+			x->maxTransformFeedbackBufferDataSize = 512;
+			x->maxTransformFeedbackBufferDataStride = 2048;
+			x->transformFeedbackQueries = VK_TRUE;
+			break;
+		}
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
 			VkPhysicalDeviceIDProperties *x = (void *)s;
 			ZBODY(x, VkPhysicalDeviceIDProperties);
@@ -4926,6 +5018,8 @@ static const struct {
 	E(vkCmdUpdateBuffer), E(vkCmdFillBuffer), E(vkCmdClearColorImage), E(vkCmdClearDepthStencilImage),
 	E(vkCmdClearAttachments), E(vkCmdResolveImage), E(vkCmdPushConstants), E(vkCmdExecuteCommands),
 	E(vkCmdPipelineBarrier), E(vkCmdSetEvent), E(vkCmdResetEvent), E(vkCmdWaitEvents),
+	E(vkCmdBindTransformFeedbackBuffersEXT), E(vkCmdBeginTransformFeedbackEXT), E(vkCmdEndTransformFeedbackEXT),
+	E(vkCmdDrawIndirectByteCountEXT), E(vkCmdBeginQueryIndexedEXT), E(vkCmdEndQueryIndexedEXT),
 	E(vkCmdBeginQuery), E(vkCmdEndQuery), E(vkCmdResetQueryPool), E(vkCmdWriteTimestamp), E(vkCmdCopyQueryPoolResults),
 	E(vkQueueSubmit), E(vkQueueWaitIdle), E(vkDeviceWaitIdle), E(vkQueueBindSparse),
 	E(vkGetBufferMemoryRequirements2), E(vkGetImageMemoryRequirements2), E(vkGetImageSparseMemoryRequirements2),

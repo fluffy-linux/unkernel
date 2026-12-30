@@ -43,6 +43,8 @@ export interface VkShaderOpts {
 	subgroupSize?: number;
 	/** vertex: its output at this location is the layer (a pass-through geometry stage's gl_Layer, vk-layer.ts) */
 	layerOut?: number;
+	/** BaseVertex, BaseInstance and DrawIndex come after the push constants (vk-exec.ts drawParams) */
+	drawParams?: boolean;
 }
 export interface VkShaderBinding {
 	set: number;
@@ -199,9 +201,10 @@ export const VK_SUBGROUP_SIZE = 32;
  * every pass with a negative viewport height: their graphics pipelines are
  * made for that first, the flipped variant only when a draw needs it
  * (vk/PROTOCOL.md, Amendments, "Y flip hint"). wgpu-hal: set_viewport and
- * begin_render_pass always flip (wgpu-hal 29, vulkan/command.rs).
+ * begin_render_pass always flip (wgpu-hal 29, vulkan/command.rs). DXVK:
+ * every draw of the program's (its own blits and clears do not).
  */
-const NO_FLIP_ENGINES = new Set(["wgpu-hal"]);
+const NO_FLIP_ENGINES = new Set(["wgpu-hal", "DXVK"]);
 
 /** Limits on what one guest stream may make the host hold (the guest is untrusted). */
 export const VK_MAX_FRAME = 1 << 28;
@@ -418,6 +421,8 @@ export class VkRenderer {
 	pushBGL: any;
 	/** indices 0,i,i+1 for drawing triangle fans as lists */
 	fanIndex?: { buf: any; count: number };
+	plainIndex?: { buf: any; count: number };
+	wireIndex?: Map<number, { buf: any; count: number }>;
 	/** resolves when the device is lost (every connection is then failed and closed); the SDK makes a new device and renderer for new programs */
 	lost: Promise<{ reason?: string; message?: string }>;
 	isLost = false;
@@ -651,6 +656,12 @@ export class Conn implements VkConnection {
 	}
 	get pushBGL(): any {
 		return this.r.pushBGL;
+	}
+	get plainIndex(): { buf: any; count: number } | undefined {
+		return this.r.plainIndex;
+	}
+	set plainIndex(v: { buf: any; count: number } | undefined) {
+		this.r.plainIndex = v;
 	}
 	get fanIndex(): { buf: any; count: number } | undefined {
 		return this.r.fanIndex;
@@ -1465,6 +1476,7 @@ export class Conn implements VkConnection {
 		let layerOut: number | undefined;
 		let every: { layers: number; layerOutputs: number[] } | undefined;
 		const gst = (msg.stages || []).find((x: any) => x.stage === 0x8);
+		if ((msg.stages || []).some((x: any) => x.stage === 2 || x.stage === 4)) throw new VkResultError("tessellation shaders are unsupported", VK_ERROR_FEATURE_NOT_PRESENT);
 		if (gst) {
 			const gm = this.get(gst.module, "shader");
 			const r = passThroughLayer(gm.code, gst.name || "main");
@@ -1495,6 +1507,8 @@ export class Conn implements VkConnection {
 			if (kind === "vertex") opts.flipY = !this.noFlip;
 			if (kind === "vertex" && layerOut !== undefined) opts.layerOut = layerOut;
 			let sm = this.get(st.module, "shader");
+			// they take the group after the sets, as push constants do
+			if (sm.baseBuiltins && pushGroupOf < (this.dev.limits?.maxBindGroups ?? 4)) opts.drawParams = true;
 			if (kind === "vertex") {
 				// a vertex stage that writes gl_Layer: an output at a location, as layerOut (vk-layer.ts)
 				const vls: Map<string, any> = (sm.vertexLayers ||= new Map());
@@ -2186,6 +2200,8 @@ const handlers: Record<string, Handler> = {
 		const sw = msg.components || {};
 		const letter = (v: number, own: string) => (!v ? own : ["", "0", "1", "r", "g", "b", "a"][v] || own);
 		let swizzle: string | undefined = letter(sw.r, "r") + letter(sw.g, "g") + letter(sw.b, "b") + letter(sw.a, "a");
+		// a packed format without alpha: its image's holds what was drawn there
+		if (image.info.widen?.startsWith("pack:") && image.info.widen.split(",").length < 4) swizzle = swizzle.replaceAll("a", "1");
 		if (swizzle === "rgba") swizzle = undefined;
 		else if (!c.dev.features.has("texture-component-swizzle")) {
 			c.log("kwvk: vkCreateImageView: component swizzles need WebGPU's texture-component-swizzle (identity used)");
@@ -2483,9 +2499,10 @@ const handlers: Record<string, Handler> = {
 				stage.destroy();
 				for (const b of scratch) b.destroy();
 				if (p.type === 0) {
-					// occlusion: WebGPU's values are only zero / non-zero
+					// occlusion: WebGPU promises only zero or non-zero. A query begun as precise
+					// (DXVK's) gets the backend's value, which on Vulkan and Direct3D 12 is the count
 					const v = new BigUint64Array(out.buffer);
-					for (let i = 0; i < v.length; i++) v[i] = v[i] ? 1n : 0n;
+					for (let i = 0; i < v.length; i++) if (!p.precise?.[first + i]) v[i] = v[i] ? 1n : 0n;
 				}
 				if (order.length > 1) {
 					// WebGPU allows timestamps that go backwards (a counter reset, a sample the
@@ -2606,6 +2623,8 @@ function graphicsPipeline(c: Conn, msg: any): any {
 	const bindings = (vi.vertexBindingDescriptions || []).slice().sort((a: any, b: any) => a.binding - b.binding);
 	const buffers = bindings.map((b: any) => ({
 		binding: b.binding,
+		// where an element's last attribute ends (vk-exec.ts elements)
+		last: Math.max(0, ...(vi.vertexAttributeDescriptions || []).filter((a: any) => a.binding === b.binding).map((a: any) => a.offset + (vkFormat(a.format)?.bpb || 0))),
 		desc: {
 			arrayStride: b.stride,
 			stepMode: b.inputRate === 1 ? "instance" : "vertex",
@@ -2622,8 +2641,7 @@ function graphicsPipeline(c: Conn, msg: any): any {
 	// adjacency and patch lists: drawing them as lists would make wrong primitives
 	if (!(topo >= 0 && topo <= 5)) throw new VkResultError(`primitive topology ${topo} (adjacency or patch list) is unsupported`, VK_ERROR_FEATURE_NOT_PRESENT);
 	const rs = msg.rasterizationState || {};
-	// fillModeNonSolid is false: drawn filled (visible, not silent), logged
-	if (rs.polygonMode) c.log("kwvk: vkCreateGraphicsPipelines: polygon modes other than FILL are unsupported (drawn filled)");
+	if (rs.polygonMode && topo >= 3) c.log(`kwvk: vkCreateGraphicsPipelines: polygon mode ${rs.polygonMode === 1 ? "LINE" : "POINT"} is drawn as ${rs.polygonMode === 1 ? "a line list" : "points"}, without culling or depth bias (logged once)`);
 	const p = {
 		t: "pipeline",
 		kind: "graphics",
@@ -2634,7 +2652,7 @@ function graphicsPipeline(c: Conn, msg: any): any {
 		topology: topo,
 		dynamic: new Set<number>(msg.dynamicState?.dynamicStates || []),
 		variants: new Map<string, any>(),
-		// BaseVertex / BaseInstance / DrawIndex: WGSL has none, the translator reads 0
+		// reads BaseVertex, BaseInstance or DrawIndex (vk-exec.ts drawParams)
 		usesBase: stages.some((st: any) => st.mod.baseBuiltins),
 		// a geometry or vertex stage chose the layer (vk-layer.ts): a layered render pass draws it once per layer
 		// (drawLayers: every triangle to that many layers)
@@ -2775,7 +2793,9 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	}
 	const eff = effectiveExt(p, dyn.ext);
 	const topoN = eff.topology ?? p.topology;
-	const topo = TOPOLOGY[topoN];
+	// triangles drawn as their edges (vk-exec.ts wire: indexed as such) or corners
+	const mode = topoN >= 3 && topoN <= 5 ? p.msg.rasterizationState?.polygonMode : 0;
+	const topo = mode === 1 ? "line-list" : mode === 2 ? "point-list" : TOPOLOGY[topoN];
 	if (!topo) throw new Error(`primitive topology ${topoN} (adjacency or patch list) is unsupported`);
 	const strip = topo.endsWith("strip") ? stripFormat : undefined;
 	const useBias = p.dynamic.has(3) ? dyn.bias : undefined;
@@ -2859,6 +2879,8 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 				return t;
 			}),
 		};
+		// WebGPU takes a second blend source with one target only: not the unused ones DXVK's passes name after it
+		while (desc.fragment.targets.length > 1 && !desc.fragment.targets.at(-1)) desc.fragment.targets.pop();
 		if (cb.logicOpEnable) c.log("kwvk: vkCreateGraphicsPipelines: logic ops are unsupported");
 	} else if (!fs && !rs.rasterizerDiscardEnable && sp.colorFormats.some((f: string | null) => f)) {
 		// no fragment stage (a depth-only pipeline, as UE5's mobile prepass) in a subpass with colour
