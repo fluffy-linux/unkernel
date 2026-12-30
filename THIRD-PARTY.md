@@ -139,9 +139,8 @@ source in that repository and its npm package),
 [wterm](https://wterm.dev/) (Apache-2.0), React (MIT) and the Geist fonts
 (SIL Open Font License 1.1).
 
-It also has unkernel's Windows test programs (`wine-programs.bin`, a
-release asset too, made by [guest/wine/programs.sh](guest/wine/programs.sh);
-sources in [test/wine/apps](test/wine/apps)), built with llvm-mingw, whose
+It also has unkernel's Windows test programs (`wine-programs.bin`,
+made by [guest/wine/programs.sh](guest/wine/programs.sh); sources in [test/wine/apps](test/wine/apps)), built with llvm-mingw, whose
 mingw-w64 and LLVM runtimes are linked in, and with them an example of
 [Dear ImGui](https://github.com/ocornut/imgui) 1.93.1 (MIT, Copyright (c)
 2014-2026 Omar Cornut; its license text is in that archive as

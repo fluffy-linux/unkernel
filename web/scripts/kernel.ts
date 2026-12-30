@@ -63,13 +63,17 @@
 // of its sha256>.wasm.
 //
 // The Windows programs of the launcher's Wine apps (web/src/apps/wine.ts; Wine
-// itself comes from the upstream releases, in the page): wine-programs.bin
-// (guest/wine/programs.sh), optional, picked the same way:
-// KW_WINE_PROGRAMS=<file> (KW_WINE_PROGRAMS=0: none), else a local build's
-// vendor/build/wine/ with a local kernel, else the release's (page.json's
-// winePrograms) on the mirror. Without it the apps that run them are dimmed.
-// The dev server serves it at /_wine/wine-programs.bin; a build emits it as
-// /assets/wine-programs-<16 hex digits of its sha256>.bin.
+// itself comes from the upstream releases, in the page): wine-programs.bin,
+// which the page's build and the dev server make from source whatever the
+// kernel is (guest/wine/programs.sh: nothing to do when it is up to date,
+// else about 15 s, and an 87 MB toolchain the first time), in
+// vendor/build/wine/, on Vercel in .vercel/cache/, which it keeps from one
+// build to the next. KW_WINE_PROGRAMS=<file> is a ready one,
+// KW_WINE_PROGRAMS=0 none. Without it (offline, not an x86-64 Linux) the log
+// says why, and the apps that run them are dimmed. The dev server serves it
+// at /_wine/wine-programs.bin; a build emits it as
+// /assets/wine-programs-<16 hex digits of its sha256>.bin, for a release's
+// kernel too: it is the one file of these that no release has.
 //
 // The images' URLs: the dev server answers /distros/<name>.erofs itself
 // (vite.config.ts, server/range.ts; revalidated, since a local image is
@@ -86,7 +90,7 @@
 //                             gives their image ids)
 //   KW_GL=<dir> | 0           the GL renderer (virgl.mjs, virgl.wasm) | none
 //   KW_VK=<dir> | 0           the Vulkan translator (kwvk-naga.wasm) | none
-//   KW_WINE_PROGRAMS=<file> | 0  the Wine apps' programs (wine-programs.bin) | none
+//   KW_WINE_PROGRAMS=<file> | 0  the Wine apps' programs (wine-programs.bin), not built | none
 //   KW_KERNEL_RELEASE=<tag>   this release instead of the newest (e.g. v0.2.0)
 //   KW_MIRROR=<url>           the release mirror (the base before /<tag>/<file>)
 //   KW_LOCAL=1 | 0            use a local build when there is one (default,
@@ -98,6 +102,7 @@
 //                             https://api.github.com, https://github.com):
 //                             a stand-in server for testing
 // A local build whose ABI is not this checkout's only gets a warning.
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
@@ -121,9 +126,9 @@ export const GL_FILES = ["virgl.mjs", "virgl.wasm"] as const;
 const LOCAL_VK = `${ROOT}vendor/build/vk/`;
 /** The guest Vulkan renderer's translator (vk/naga/build.sh; a release asset of the same name). */
 export const VK_FILE = "kwvk-naga.wasm";
-/** The Wine apps' programs (guest/wine/programs.sh; a release asset of the same name). */
+/** The Wine apps' programs (guest/wine/programs.sh). */
 export const WINE_PROGRAMS_FILE = "wine-programs.bin";
-const LOCAL_WINE_PROGRAMS = `${ROOT}vendor/build/wine/${WINE_PROGRAMS_FILE}`;
+const WINE_PROGRAMS = `${ROOT}${process.env.VERCEL ? ".vercel/cache/unkernel" : "vendor/build/wine"}/${WINE_PROGRAMS_FILE}`;
 const BASE_ASSET = "unkernel.wasm";
 const INDEX_ASSET = "distros.json";
 /** An image file: NAME.erofs or NAME.ext4 (distros.json's `file`). */
@@ -194,9 +199,8 @@ export interface PageRemote {
 	vk: string | null;
 }
 
-/** The Wine apps' programs: a local file, or (file "") the mirror's URL. */
+/** The Wine apps' programs. */
 export interface PagePrograms {
-	url: string;
 	file: string;
 	size: number;
 	sha256: string;
@@ -435,7 +439,7 @@ const DEFAULT_MIRROR = `https://mirror.unkernel.dev/github/${REPO}/releases/down
 interface PageFile { file: string; size: number; sha256: string; gz?: { file: string; size: number; sha256: string } }
 interface PageJson {
 	tag: string | null; abi: number | null; base: string | null; linux: string;
-	kernel: PageFile; kernelSmp: PageFile | null; gl: PageFile[] | null; vk: PageFile | null; winePrograms?: PageFile | null; distros: IndexEntry[];
+	kernel: PageFile; kernelSmp: PageFile | null; gl: PageFile[] | null; vk: PageFile | null; distros: IndexEntry[];
 }
 
 /** The release mirror's base (see the top). */
@@ -458,7 +462,7 @@ async function releaseSource(why: string): Promise<PageSource> {
 	const abi = await wantAbi();
 	const entries = checkIndex({ abi: j.abi, base: j.base, distros: j.distros }, r.tag, abi);
 	const okFile = (f: PageFile | null | undefined) => !!f && /^[a-z0-9.-]+$/.test(f.file) && Number.isSafeInteger(f.size) && /^[0-9a-f]{64}$/.test(f.sha256);
-	if (!okFile(j.kernel) || (j.kernelSmp && !okFile(j.kernelSmp)) || (j.vk && !okFile(j.vk)) || (j.winePrograms && !okFile(j.winePrograms)) || (j.gl && (j.gl.length !== GL_FILES.length || !j.gl.every(okFile))))
+	if (!okFile(j.kernel) || (j.kernelSmp && !okFile(j.kernelSmp)) || (j.vk && !okFile(j.vk)) || (j.gl && (j.gl.length !== GL_FILES.length || !j.gl.every(okFile))))
 		throw new Error(`release ${r.tag}: ${PAGE_ASSET}: a bad file entry`);
 	const url = (name: string) => `${MIRROR}/${encodeURIComponent(r.tag)}/${name}`;
 	// The gzipped copy where there is one (the SDK gunzips it).
@@ -473,8 +477,7 @@ async function releaseSource(why: string): Promise<PageSource> {
 		linux: j.linux, base: "", distros, gl: null, vk: null,
 		glWhy: gl ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${GL_FILES.join(" and ")}`,
 		vkWhy: j.vk ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${VK_FILE}`,
-		winePrograms: j.winePrograms ? { url: url(j.winePrograms.file), size: j.winePrograms.size, sha256: j.winePrograms.sha256, file: "" } : null,
-		wineProgramsWhy: j.winePrograms ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${WINE_PROGRAMS_FILE}`,
+		winePrograms: null, wineProgramsWhy: "",
 		remote: { kernel: pick(j.kernel), kernelSmp: j.kernelSmp ? pick(j.kernelSmp) : null, gl: gl ? url(gl.file) : null, vk: j.vk ? pick(j.vk) : null },
 	};
 }
@@ -534,18 +537,26 @@ async function withVk(s: PageSource): Promise<PageSource> {
 
 /** `file` as the Wine apps' programs, hashed as it is now, or null when it is missing. */
 export async function programsFile(file: string): Promise<PagePrograms | null> {
-	return (await isFile(file)) ? { url: `/_wine/${WINE_PROGRAMS_FILE}`, file, size: (await stat(file)).size, sha256: await fileSha256(file) } : null;
+	return (await isFile(file)) ? { file, size: (await stat(file)).size, sha256: await fileSha256(file) } : null;
 }
 
-/** The Wine apps' programs (see the top): KW_WINE_PROGRAMS, else a local kernel's vendor/build/wine/, else the release's. */
+/** The Wine apps' programs (see the top): KW_WINE_PROGRAMS, else built here. */
 async function withWinePrograms(s: PageSource): Promise<PageSource> {
 	const kw = process.env.KW_WINE_PROGRAMS;
 	if (kw === "0") return { ...s, winePrograms: null, wineProgramsWhy: "KW_WINE_PROGRAMS=0" };
-	if (!kw && s.kernel.tag !== "local") return s;
-	const file = kw ? path.resolve(kw) : LOCAL_WINE_PROGRAMS;
-	const winePrograms = await programsFile(file);
-	if (!winePrograms && kw) throw new Error(`KW_WINE_PROGRAMS=${kw}: no such file (guest/wine/programs.sh)`);
-	return { ...s, winePrograms, wineProgramsWhy: !winePrograms ? `no ${rel(file)}: run guest/wine/programs.sh` : kw ? `KW_WINE_PROGRAMS=${kw}` : "a local build" };
+	if (kw) {
+		const winePrograms = await programsFile(path.resolve(kw));
+		if (!winePrograms) throw new Error(`KW_WINE_PROGRAMS=${kw}: no such file (guest/wine/programs.sh)`);
+		return { ...s, winePrograms, wineProgramsWhy: `KW_WINE_PROGRAMS=${kw}` };
+	}
+	const slow = setTimeout(() => log("building the Windows programs of the Wine apps (guest/wine/programs.sh; the first time it downloads an 87 MB toolchain; KW_WINE_PROGRAMS=0 does without)"), 1000);
+	const failed = await new Promise<string>((done) => {
+		execFile("bash", [`${ROOT}guest/wine/programs.sh`, WINE_PROGRAMS], { maxBuffer: 1 << 26 }, (e, out, err) => done(e ? `${err}\n${out}\n${e.code === "ENOENT" ? "no bash" : ""}`.trim() || e.message : ""));
+	});
+	clearTimeout(slow);
+	if (!failed) return { ...s, winePrograms: await programsFile(WINE_PROGRAMS), wineProgramsWhy: "built from source" };
+	log(`warning: the Windows programs were not built (guest/wine/programs.sh), so the page dims the apps that run them:\n${failed.split("\n").slice(-12).join("\n")}`);
+	return { ...s, winePrograms: null, wineProgramsWhy: "guest/wine/programs.sh failed, above" };
 }
 
 async function choose(): Promise<PageSource> {
@@ -598,7 +609,7 @@ export function pageSource(dev: boolean): Promise<PageSource> {
 			}
 			log(`  GL renderer: ${s.gl ? `${rel(path.dirname(s.gl.mjs))}/ (${s.glWhy})` : s.remote?.gl ? `${s.remote.gl} (${s.glWhy})` : `none (${s.glWhy})`}`);
 			log(`  Vulkan translator: ${s.vk ? `${rel(s.vk.wasm)} (${s.vkWhy})` : s.remote?.vk ? `${s.remote.vk} (${s.vkWhy})` : `none (${s.vkWhy})`}`);
-			log(`  Windows programs: ${s.winePrograms ? `${s.winePrograms.file ? rel(s.winePrograms.file) : s.winePrograms.url} (${s.wineProgramsWhy})` : `none (${s.wineProgramsWhy})`}`);
+			log(`  Windows programs: ${s.winePrograms ? `${rel(s.winePrograms.file)} (${s.wineProgramsWhy})` : `none (${s.wineProgramsWhy})`}`);
 			log(line);
 		}
 		return s;

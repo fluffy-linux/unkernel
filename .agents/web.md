@@ -134,15 +134,16 @@ attaches by URL and reads lazily with Range requests (the SDK's
 server starts or a page build begins (the `unkernel:build-info` plugin's
 `config` hook in `vite.config.ts`, before anything is served or built), and
 logs which and why (a build between two lines of `=`). Building or
-deploying the page needs no kernel toolchain.
+deploying the page needs no kernel toolchain (but one for the Wine apps'
+programs, which it fetches: below).
 
 - The source, in this order:
   1. `KW_KERNEL=<file>` and/or `KW_DISTROS=<dir>` (relative to `web/`):
      that base bundle and the images in that directory (`<name>.erofs`, or
      `<name>.ext4` where there is no `.erofs`; `distros.json` there gives
      image ids), the other part from the local build, whatever `KW_LOCAL`
-     says. `KW_WINE_PROGRAMS=<file>` is the Wine apps' programs (below),
-     `KW_WINE_PROGRAMS=0` none, with any source.
+     says. `KW_WINE_PROGRAMS=<file>` is a ready file of the Wine apps'
+     programs (below), `KW_WINE_PROGRAMS=0` none, with any source.
   2. A local build, when one may be used: `KW_LOCAL=1` forces it,
      `KW_LOCAL=0` forbids it, and by default it is used unless `CI` or
      `VERCEL` is set (a deploy or CI build has no `vendor/` and must ship
@@ -166,7 +167,7 @@ deploying the page needs no kernel toolchain.
   addresses, `*.vercel.app`). The kernels and the Vulkan translator are
   their `.wasm.gz` (the mirror sends files as they are; the SDK gunzips a
   body that starts with gzip's magic, `js/core/load.ts`), the GL renderer
-  and the images as they are, and nothing goes into the output;
+  and the images as they are, and none of them goes into the output;
   `page.json`'s ABI must be this checkout's. The GitHub API gives the
   newest release (60 requests an hour per IP without `GITHUB_TOKEN` or
   `GH_TOKEN`; on any API failure the build follows `github.com`'s
@@ -183,15 +184,23 @@ deploying the page needs no kernel toolchain.
   `KW_DISTROS`, `KW_LOCAL=1` or a matching `KW_KERNEL_RELEASE`). A
   release changes a deployed page only once the page is rebuilt.
 - The Wine apps' programs (`virtual:unkernel-kernel`'s `winePrograms`, `{url,
-  size, sha256}` or null; Wine itself is the apps' `tree`, below):
-  `vendor/build/wine/wine-programs.bin` of a local build
-  (`guest/wine/programs.sh`, under a minute), at `/_wine/wine-programs.bin`
-  on the dev server and `/assets/wine-programs-<sha256 prefix>.bin` in a
-  build; of a release, `page.json`'s `winePrograms`, which `page-assets.ts`
-  writes when the file is among the assets (the release workflow builds
-  it). With none the dev server and the build log say so and name the
-  script, and the apps with `needs.winPrograms` (all but Wine and Doom) are
-  dimmed with that reason.
+  size, sha256}` or null; Wine itself is the apps' `tree`, below) are made by
+  the page's build and by the dev server when it starts, from source and
+  with any kernel, a release's too: no release has them. Both run
+  `guest/wine/programs.sh`, which does nothing when its output is of these
+  sources (0.05 s), else takes about 15 s, and the first time downloads 87
+  MB (llvm-mingw, Dear ImGui, Vulkan headers, all from github.com) into
+  `vendor/`, where the toolchain takes 620 MB. It needs an x86-64 Linux with
+  bash, curl, tar, gzip and xz or bsdtar, and nothing else of `vendor/`. The
+  file is `vendor/build/wine/wine-programs.bin`; on Vercel
+  `.vercel/cache/unkernel/wine-programs.bin`, a directory that Vercel's build
+  cache keeps, so only a deploy after a change to the sources (or without
+  the cache) builds it. The dev server serves it at
+  `/_wine/wine-programs.bin`, a build emits it as `/assets/wine-programs-<16
+  hex digits of its sha256>.bin` on the page's own origin. When the script
+  fails (offline, another platform) the build goes on, as it does without the
+  GL renderer or the Vulkan translator: the log has the error, and the apps
+  with `needs.winPrograms` (all but Wine and Doom) are dimmed with the reason.
 - The kernel's URLs (`virtual:unkernel-kernel`'s `kernelUrl` and
   `kernelSmpUrl`, which `src/sdk.ts` exports): `baseSplit()` takes the
   SMP patch section off the bundle: the UP kernel is the bundle without it
@@ -2828,7 +2837,8 @@ installs come from the data disk on later tours. `KW.showcase` has
   Elsewhere, `NITRO_PRESET=vercel pnpm build:web` produces the same for
   `vercel deploy --prebuilt`. Vercel's build sets `VERCEL`, so it takes
   the newest release: deploy only after a release with this layout
-  (unkernel.wasm, distros.json, the images) exists. The images are about
+  (unkernel.wasm, distros.json, the images) exists. It also builds the Wine
+  apps' programs, about 20 s the first time (above). The images are about
   77 MB of static files (alpine 4.0, debian 72.6 MB).
 - A LAN `http://` page is not a secure context: no clipboard API, no
   `deviceMemory`, no Web Locks, and no cross-origin isolation. It still

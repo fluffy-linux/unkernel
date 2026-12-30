@@ -131,9 +131,9 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
 			const images = dev ? await (devImages ??= rescanImages(s)) : buildImages || s.remote ? s.distros : [];
 			const distros = images.map(({ name, url, size, imageId }) => ({ name, url, size, ...(imageId ? { imageId } : {}) }));
 			// Hashed again in dev: it may have been rebuilt in place.
-			const wp = dev && s.winePrograms?.file ? await programsFile(s.winePrograms.file) : s.winePrograms;
-			let wpUrl = JSON.stringify(wp?.url);
-			if (wp?.file && !dev) {
+			const wp = dev && s.winePrograms ? await programsFile(s.winePrograms.file) : s.winePrograms;
+			let wpUrl = JSON.stringify(`/_wine/${WINE_PROGRAMS_FILE}`);
+			if (wp && !dev) {
 				const ref = this.emitFile({ type: "asset", fileName: `assets/wine-programs-${wp.sha256.slice(0, 16)}.bin`, source: await readFile(wp.file) });
 				wpUrl = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url).href`;
 			}
