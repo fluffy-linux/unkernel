@@ -139,9 +139,25 @@ const R_WAIT = 58;
 const R_OPEN = 59;
 const R_FDFLAGS = 60;
 const R_LIMIT = 61;
+const R_IPC_LIMIT = 80;
+const R_MQ_OPEN = 81;
+const R_IPC_UNLINK = 82;
+const R_MQ_SEND = 83;
+const R_MQ_RECEIVE = 84;
+const R_MQ_ATTR = 85;
+const R_MQ_NOTIFY = 86;
+const R_SEM_OPEN = 87;
+const R_SEM = 88;
+const R_SEM_WAIT = 89;
+const R_IPC_GET = 90;
+const R_MSGSND = 91;
+const R_MSGRCV = 92;
+const R_IPC_CTL = 93;
+const R_SEMOP = 94;
+const R_SEMVAL = 95;
+const R_FORK = 126;
 const R_PPOLL = 128;
 const R_LISTENERS = 129;
-const R_FORK = 126;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -193,7 +209,7 @@ export const POSIX_SECTIONS: Record<"processes" | "files" | "descriptors" | "ter
 			"PP_SPAWN_SETUMASK PP_SPAWN_SETCTTY PP_SPAWN_FOREGROUND PP_DUP2 PP_CLOSE PP_OPEN PP_BLOCKING PP_CHDIR PP_FCHDIR PP_FORK_SHARED PP_P_ALL PP_P_PID PP_P_PGID " +
 			"PP_WAIT_NOHANG PP_WAIT_STOPPED PP_WAIT_CONTINUED PP_WAIT_EXITED PP_WAIT_NOWAIT PP_EXITED PP_KILLED PP_STOPPED PP_CONTINUED PP_COREDUMP PP_SIG_DFL " +
 			"PP_SIG_IGN PP_SIG_CATCH PP_SA_NOCLDSTOP PP_SA_NOCLDWAIT PP_SIG_ALL PP_SIG_BLOCK PP_SIG_UNBLOCK PP_SIG_SETMASK PP_SI_OTHER PP_SI_USER PP_SI_QUEUE " +
-			"PP_SI_TIMER PP_SI_CHILD PP_ALARM_KEEP PP_RUSAGE_SELF PP_RUSAGE_CHILDREN PP_RLIMIT_CORE PP_RLIMIT_CPU PP_RLIMIT_DATA PP_RLIMIT_FSIZE PP_RLIMIT_NOFILE " +
+			"PP_SI_TIMER PP_SI_CHILD PP_SI_MESGQ PP_ALARM_KEEP PP_RUSAGE_SELF PP_RUSAGE_CHILDREN PP_RLIMIT_CORE PP_RLIMIT_CPU PP_RLIMIT_DATA PP_RLIMIT_FSIZE PP_RLIMIT_NOFILE " +
 			"PP_RLIMIT_STACK PP_RLIMIT_AS PP_RLIM_INFINITY PP_PRIO_PROCESS PP_PRIO_PGRP PP_PRIO_USER",
 	},
 	files: {
@@ -231,8 +247,12 @@ export const POSIX_SECTIONS: Record<"processes" | "files" | "descriptors" | "ter
 		names: "",
 	},
 	ipc: {
-		functions: [],
-		names: "",
+		functions: [
+			"ipc_limit", "mq_open", "mq_unlink", "mq_send", "mq_receive", "mq_getattr", "mq_setflags", "mq_notify", "sem_open", "sem_close", "sem_unlink", "sem_post",
+			"sem_wait", "sem_getvalue", "msgget", "msgsnd", "msgrcv", "msgctl", "semget", "semop", "semval", "semset", "semctl",
+		],
+		names: "PI_LIMIT_MQ_PRIO PI_LIMIT_SEM_VALUE PI_LIMIT_NAME PI_LIMIT_MSG_SIZE PI_LIMIT_MSG_QUEUE PI_LIMIT_SEMS PI_NOTIFY_NONE PI_RMID PI_SET PI_STAT PI_NOERROR " +
+			"PI_EXCEPT PI_UNDO",
 	},
 	sockets: {
 		functions: [],
@@ -350,6 +370,14 @@ const RLIMITS = [4, 0, 2, 1, 7, 3, 9], RUSAGE = 144, ITIMERVAL = 32;
 const UTS_FIELDS = 5, UTS_LINUX = 65, UTS_FIELD = 256;
 /** struct pp_action's ops that have a path, the last op, and the flag of pf_open() that makes a file. */
 const ACTION_OPEN = 3, ACTION_CHDIR = 5, ACTIONS = 6, OPEN_CREATE = 4, OPEN_NONBLOCK = 256;
+/** pi_limit()'s that are looked at here: MQ_PRIO, NAME (a semaphore's file has "sem." before it), and how many there are. */
+const MQ_PRIO_MAX = 32768, IPC_NAME_MAX = 255, SEM_NAME_MAX = 251, IPC_LIMITS = 6;
+/** struct pi_mq_attr's, pi_msqid's, pi_semid's, pi_sem's and pi_sembuf's sizes. */
+const MQ_ATTR_SIZE = 16, MSQID_SIZE = 72, SEMID_SIZE = 48, SEM_SIZE = 16, SEMBUF_SIZE = 12;
+/** The most bytes of a message, and operations or values of a set, that are sent to kwwasi: with more, which no host's limit allows, it is told their number alone (kwwasi.c IPC_BYTES), or gets too few. */
+const IPC_BYTES = 16 << 20, IPC_ELEMENTS = 65536;
+/** Linux's IPC_CREAT, IPC_EXCL, IPC_NOWAIT, MSG_NOERROR and MSG_EXCEPT. */
+const IPC_CREAT = 0o1000, IPC_EXCL = 0o2000, IPC_NOWAIT = 0o4000, MSG_NOERROR = 0o10000, MSG_EXCEPT = 0o20000;
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 /** Those that the POSIX module's look at. */
@@ -530,7 +558,7 @@ const STATX_BTIME = 0x800;
 
 // WASI errno values.
 const E = {
-	SUCCESS: 0, TOOBIG: 1, BADF: 8, FAULT: 21, INVAL: 28, IO: 29, NAMETOOLONG: 37, NOSYS: 52, NOTSUP: 58, RANGE: 68,
+	SUCCESS: 0, TOOBIG: 1, ACCES: 2, BADF: 8, FAULT: 21, INVAL: 28, IO: 29, NAMETOOLONG: 37, NOENT: 44, NOSYS: 52, NOTSUP: 58, RANGE: 68,
 } as const;
 // Linux errno (asm-generic, which arm64 uses) -> WASI errno. One with no
 // WASI counterpart (ENOTBLK, ENODATA, EREMOTEIO, ...) is EIO.
@@ -2130,7 +2158,127 @@ class Program {
 
 	/** The ipc section: pi_*. */
 	#ipcCalls(): Record<string, (...a: any[]) => Maybe<number>> {
-		return {};
+		const CREATE = 4, EXCL = 8, NONBLOCK = 256, NOERROR = 0x10000, EXCEPT = 0x20000, SET = 1, STAT = 2;
+		const failed = (r: Reply) => r.err;
+		/** What is new is made as it says: no mode bits but permissions', and EXCL with CREATE only. */
+		const making = (flags: number, mode: number) => !(flags & EXCL && !(flags & CREATE)) && !(flags & CREATE && mode & ~0o777);
+		const creat = (flags: number) => (flags & CREATE ? O_CREAT : 0) | (flags & EXCL ? O_EXCL : 0);
+		/** `call` with a name, with its slash and NUL, or why there is none: where it is not in the memory, before the other arguments are found not `valid`. `bare`: for one without a slash. */
+		const named = (ptr: number, most: number, valid: boolean, call: (name: Uint8Array) => Maybe<number>, bare: number = E.INVAL): Maybe<number> => {
+			const s = this.#cstr(ptr >>>= 0, PATH_MAX);
+			if (!s && !this.#inside(ptr, PATH_MAX)) return E.FAULT;
+			if (!valid) return E.INVAL;
+			if (this.#u8[ptr] !== 0x2f) return bare;
+			if (!s) return E.NAMETOOLONG;
+			if (s.length === 2) return E.NOENT;
+			if (s.indexOf(0x2f, 1) > 0) return E.ACCES;
+			return s.length - 2 > most ? E.NAMETOOLONG : call(s);
+		};
+		/** A call whose result is a u32 at `out`, which was checked. */
+		const u32 = (out: number, call: Maybe<Reply>) => then(call, (r) => r.err || this.#put32(out, this.#u32(r)));
+		/** The `len` bytes at `ptr`, but none of what is too much. */
+		const message = (ptr: number, len: number) => len > IPC_BYTES ? [] : [this.#bytes(ptr, len)];
+		/** msgget() and semget(). */
+		const get = (set: number, key: number, count: number, flags: number, mode: number, out: number) => this.#result(out >>>= 0, 4,
+			() => flags & ~(CREATE | EXCL) || !making(flags, 0) || mode & ~0o777 ? E.INVAL :
+				this.#call(R_IPC_GET, new Enc().u32(set).u32(key).u32(count).u32((flags & CREATE ? IPC_CREAT : 0) | (flags & EXCL ? IPC_EXCL : 0)).u32(mode)),
+			(r) => this.#put32(out, this.#u32(r)));
+		/** msgctl() and semctl(), whose struct has `want` bytes and its `zero` at `zero`. `command` says whether there is one. */
+		const control = (set: number, want: number, zero: number, id: number, command: number, ptr: number, size: number, known: number): Maybe<number> => {
+			const req = new Enc().u32(set).u32(id).u32(command);
+			if (command >>> 0 > STAT) return E.INVAL;
+			if (command === STAT) return this.#struct(ptr, size, known, want, () => this.#call(R_IPC_CTL, req), (r, _dv, b) => b.set(r.data.subarray(0, want)));
+			if (command === SET) {
+				const b = this.#given(ptr, size, want);
+				if (typeof b === "number") return b;
+				const v = new DataView(b.buffer), mode = v.getUint32(20, true);
+				if (v.getUint32(zero, true) || mode & ~0o777) return E.INVAL;
+				req.u32(v.getUint32(4, true)).u32(v.getUint32(8, true)).u32(mode).u32(set ? 0 : v.getUint32(32, true));
+			}
+			return this.#simple(R_IPC_CTL, req);
+		};
+		return {
+			// (u32 which, u64 *value)
+			ipc_limit: (which: number, out: number) => this.#result(out >>>= 0, 8, () => which >>> 0 >= IPC_LIMITS ? E.INVAL : this.#call(R_IPC_LIMIT, new Enc().u32(which)), (r) => {
+				this.#dv.setBigUint64(out, this.#u64(r), true);
+				return E.SUCCESS;
+			}),
+			// (name, u32 flags: 1 read, 2 write, 4 create, 8 only create, 256 nonblocking, u32 mode, u32 maxmsg, u32 msgsize, i32 *fd)
+			mq_open: (name: number, flags: number, mode: number, maxmsg: number, msgsize: number, out: number) => !this.#inside(out >>>= 0, 4) ? E.FAULT :
+				named(name, IPC_NAME_MAX, !!(flags & 3) && !(flags & ~(3 | CREATE | EXCL | NONBLOCK)) && making(flags, mode), (s) => {
+					const fl = ((flags & 3) === 3 ? O_RDWR : flags & 2 ? O_WRONLY : 0) | creat(flags) | (flags & NONBLOCK ? O_NONBLOCK : 0);
+					return u32(out, this.#call(R_MQ_OPEN, new Enc().u32(fl).u32(flags & CREATE ? mode : 0).u32(maxmsg).u32(msgsize).bytes(s)));
+				}),
+			// (name)
+			mq_unlink: (name: number) => named(name, IPC_NAME_MAX, true, (s) => this.#simple(R_IPC_UNLINK, new Enc().u32(0).bytes(s))),
+			// (i32 fd, data, u32 len, u32 priority, u64 deadline)
+			mq_send: (fd: number, data: number, len: number, priority: number, deadline: bigint) => !this.#inside(data >>>= 0, len >>>= 0) ? E.FAULT : priority >>> 0 >= MQ_PRIO_MAX ? E.INVAL :
+				then(this.#call(R_MQ_SEND, new Enc().u32(fd).u32(priority).u64(deadline).u32(len), message(data, len)), failed),
+			// (i32 fd, buf, u32 room, u64 deadline, u32 *len, u32 *priority)
+			mq_receive: (fd: number, buf: number, room: number, deadline: bigint, len: number, priority: number) => {
+				if (!this.#inside(buf >>>= 0, room >>>= 0) || !this.#inside(len >>>= 0, 4) || !this.#inside(priority >>>= 0, 4)) return E.FAULT;
+				return then(this.#call(R_MQ_RECEIVE, new Enc().u32(fd).u32(room).u64(deadline)), (r) => {
+					if (r.err) return r.err;
+					this.#u8.set(r.data.subarray(4), buf);
+					this.#put32(len, r.data.length - 4);
+					return this.#put32(priority, this.#u32(r));
+				});
+			},
+			// (i32 fd, struct pi_mq_attr *, u32 size, u32 *known)
+			mq_getattr: (fd: number, out: number, size: number, known: number) => this.#struct(out, size, known, MQ_ATTR_SIZE, () => this.#call(R_MQ_ATTR, new Enc().u32(fd).u32(0).u32(0)), (r, dv, b) => {
+				b.set(r.data.subarray(0, MQ_ATTR_SIZE));
+				dv.setUint32(0, this.#u32(r) & O_NONBLOCK ? NONBLOCK : 0, true);
+			}),
+			// (i32 fd, u32 flags: 256 or 0)
+			mq_setflags: (fd: number, flags: number) => flags & ~NONBLOCK ? E.INVAL : this.#simple(R_MQ_ATTR, new Enc().u32(fd).u32(1).u32(flags ? O_NONBLOCK : 0)),
+			// (i32 fd, u32 signal: 0 nothing is sent, ~0 ask no more, i32 value)
+			mq_notify: (fd: number, signal: number, value: number) => this.#simple(R_MQ_NOTIFY, new Enc().u32(fd).u32(signal).u32(value)),
+			// (name, u32 flags: 4 create, 8 only create, 1 and 2 say nothing, u32 mode, u32 value, i32 *sem)
+			sem_open: (name: number, flags: number, mode: number, value: number, out: number) => !this.#inside(out >>>= 0, 4) ? E.FAULT :
+				named(name, SEM_NAME_MAX, !(flags & ~(3 | CREATE | EXCL)) && making(flags, mode), (s) =>
+					u32(out, this.#call(R_SEM_OPEN, new Enc().u32(creat(flags)).u32(flags & CREATE ? mode : 0).u32(value).bytes(s)))),
+			// (i32 sem)
+			sem_close: (sem: number) => this.#simple(R_SEM, new Enc().u32(sem).u32(0)),
+			// (name)
+			sem_unlink: (name: number) => named(name, SEM_NAME_MAX, true, (s) => this.#simple(R_IPC_UNLINK, new Enc().u32(1).bytes(s)), E.NOENT),
+			// (i32 sem)
+			sem_post: (sem: number) => this.#simple(R_SEM, new Enc().u32(sem).u32(1)),
+			// (i32 sem, u32 flags: 256 does not wait, u64 deadline)
+			sem_wait: (sem: number, flags: number, deadline: bigint) => flags & ~NONBLOCK ? E.INVAL : this.#simple(R_SEM_WAIT, new Enc().u32(sem).u32(flags ? 1 : 0).u64(deadline)),
+			// (i32 sem, u32 *value)
+			sem_getvalue: (sem: number, out: number) => this.#result(out >>>= 0, 4, () => this.#call(R_SEM, new Enc().u32(sem).u32(2)), (r) => this.#put32(out, this.#u32(r))),
+			// (u32 key, u32 flags: 4 create, 8 only create, u32 mode, i32 *id)
+			msgget: (key: number, flags: number, mode: number, out: number) => get(0, key, 0, flags, mode, out),
+			// (i32 id, i32 type, data, u32 len, u32 flags: 256 does not wait)
+			msgsnd: (id: number, type: number, data: number, len: number, flags: number) => !this.#inside(data >>>= 0, len >>>= 0) ? E.FAULT : flags & ~NONBLOCK || type < 1 ? E.INVAL :
+				then(this.#call(R_MSGSND, new Enc().u32(id).u32(type).u32(flags ? 1 : 0).u32(len), message(data, len)), failed),
+			// (i32 id, i32 type, buf, u32 room, u32 flags: 256 does not wait, 0x10000 cuts it, 0x20000 any but that type, u32 *len, i32 *found)
+			msgrcv: (id: number, type: number, buf: number, room: number, flags: number, len: number, found: number) => {
+				if (!this.#inside(buf >>>= 0, room >>>= 0) || !this.#inside(len >>>= 0, 4) || !this.#inside(found >>>= 0, 4)) return E.FAULT;
+				if (flags & ~(NONBLOCK | NOERROR | EXCEPT) || (flags & EXCEPT && type < 1) || room > 0x7fffffff) return E.INVAL;
+				const fl = (flags & NONBLOCK ? IPC_NOWAIT : 0) | (flags & NOERROR ? MSG_NOERROR : 0) | (flags & EXCEPT ? MSG_EXCEPT : 0);
+				return then(this.#call(R_MSGRCV, new Enc().u32(id).u32(type).u32(room).u32(fl)), (r) => {
+					if (r.err) return r.err;
+					this.#u8.set(r.data.subarray(8), buf);
+					this.#put32(len, r.data.length - 8);
+					return this.#put32(found, new DataView(r.data.buffer, r.data.byteOffset).getUint32(4, true));
+				});
+			},
+			// (i32 id, u32 command: 0 remove, 1 set, 2 stat, struct pi_msqid *, u32 size, u32 *known), and struct pi_semid *
+			msgctl: (id: number, command: number, ptr: number, size: number, known: number) => control(0, MSQID_SIZE, 44, id, command, ptr, size, known),
+			semctl: (id: number, command: number, ptr: number, size: number, known: number) => control(1, SEMID_SIZE, 28, id, command, ptr, size, known),
+			// (u32 key, u32 count, u32 flags, u32 mode, i32 *id)
+			semget: (key: number, count: number, flags: number, mode: number, out: number) => get(1, key, count, flags, mode, out),
+			// (i32 id, const struct pi_sembuf *: u32 num, i32 op, u32 flags: 256 does not wait, 0x40000 undone at the end, u32 count, u64 timeout): kwwasi looks at the flags, but not of too many
+			semop: (id: number, ops: number, count: number, timeout: bigint) => !this.#inside(ops >>>= 0, (count >>>= 0) * SEMBUF_SIZE) ? E.FAULT :
+				then(this.#call(R_SEMOP, new Enc().u32(id).u32(count).u64(timeout), [this.#bytes(ops, Math.min(count, IPC_ELEMENTS) * SEMBUF_SIZE)]), failed),
+			// (i32 id, u32 num, struct pi_sem *, u32 size, u32 *known)
+			semval: (id: number, num: number, out: number, size: number, known: number) => this.#struct(out, size, known, SEM_SIZE, () => this.#call(R_SEMVAL, new Enc().u32(id).u32(num).u32(1)),
+				(r, _dv, b) => b.set(r.data.subarray(0, SEM_SIZE))),
+			// (i32 id, u32 num, const u32 *values, u32 count)
+			semset: (id: number, num: number, values: number, count: number) => !this.#inside(values >>>= 0, (count >>>= 0) * 4) ? E.FAULT :
+				then(this.#call(R_SEMVAL, new Enc().u32(id).u32(num).u32(0).u32(count), [this.#bytes(values, Math.min(count, IPC_ELEMENTS) * 4)]), failed),
+		};
 	}
 
 	/** The sockets' section: ps_*. */

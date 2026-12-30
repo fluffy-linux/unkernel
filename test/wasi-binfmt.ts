@@ -24,7 +24,7 @@
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, inherited
 // descriptors, limits, CPU times, what is refused;
 // posix-threads.zig; preopen.zig: zig's own search for "/"; fork.c, fork-threads.zig and fork-callback.wat, which need Binaryen's wasm-opt), its files (posix-fs.c: modes, owners, paths, the
-// umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), its descriptors (posix-fd.c: poll, owners, what WASI's calls do with them), its terminals (posix-tty.c, posix-tty-jobs.c, on
+// umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), its descriptors (posix-fd.c: poll, owners, what WASI's calls do with them), its ipc (posix-ipc.c, posix-ipc-threads.zig), its terminals (posix-tty.c, posix-tty-jobs.c, on
 // pty.c's terminals, their own and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
 // file locks, urgent data, listeners; linux-alone.c: without the POSIX module) and an embedder's import
@@ -69,7 +69,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-fs-child", "posix-tty", "posix-tty-jobs", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-fs-child", "posix-ipc", "posix-tty", "posix-tty-jobs", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/posix-fd.c"), "posix-fd.wasm");
 for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "linux_v0"], ["no-module", "other_proc_v0"], ["no-version", "posix"], ["no-posix", "posix_none_v9"], ["no-section", "posix_proc_v0"]])
 	cc("wasm32-wasi", path.join(root, "test/wasi/has.c"), `${f}.wasm`, [`-DOTHER="${module}"`]);
@@ -86,14 +86,14 @@ cc("aarch64-linux-musl", path.join(root, "test/wasi/sockclient.c"), "sockclient"
 cc("aarch64-linux-musl", path.join(root, "test/wasi/clock.c"), "clock.a64");
 cc("aarch64-linux-musl", path.join(root, "test/wasi/pty.c"), "pty");
 // wasi-threads: zig's wasi-libc has no pthreads (its thread stub), so this one is Zig (std.Thread).
-for (const t of ["threads", "posix-threads"]) execFileSync(zig, ["build-exe", path.join(root, `test/wasi/${t}.zig`), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
+for (const t of ["threads", "posix-threads", "posix-ipc-threads"]) execFileSync(zig, ["build-exe", path.join(root, `test/wasi/${t}.zig`), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
 	"-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory", "--max-memory=67108864", "--export=wasi_thread_start",
 	`-femit-bin=${path.join(dir, `${t}.wasm`)}`], { cwd: dir });
 
 execFileSync(zig, ["build-exe", path.join(root, "test/wasi/preopen.zig"), "-target", "wasm32-wasi", "-O", "ReleaseSmall", `-femit-bin=${path.join(dir, "preopen.wasm")}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
-for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posix-fs-child", "posix_v0"], ["posix-threads", "posix_v0"], ["posix-tty", "posix_v0"], ["posix-tty-jobs", "posix_v0"], ["linux", "linux_v0 posix_v0"], ["linux-alone", "linux_v0"]] as const) {
+for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posix-fs-child", "posix_v0"], ["posix-ipc", "posix_v0"], ["posix-threads", "posix_v0"], ["posix-tty", "posix_v0"], ["posix-tty-jobs", "posix_v0"], ["linux", "linux_v0 posix_v0"], ["linux-alone", "linux_v0"]] as const) {
 	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, `${f}.wasm`)))).map((i) => i.module);
 	assert.equal([...new Set(mods)].filter((m) => /_v0$/.test(m)).sort().join(" "), want, `${f}.wasm's import modules`);
 }
@@ -120,7 +120,6 @@ setscheduler
 PP_LIMIT_TIMERS
 PP_SPAWN_SETSCHEDULER
 PP_SPAWN_SETSCHEDPARAM
-PP_SI_MESGQ
 PP_TIMER_ABSTIME
 PP_SCHED_OTHER
 PP_SCHED_FIFO
@@ -138,43 +137,6 @@ thread_exit
 thread_robust
 PH_WAITERS
 PH_OWNER_DIED
-// ipc
-ipc_limit
-mq_open
-mq_unlink
-mq_send
-mq_receive
-mq_getattr
-mq_setflags
-mq_notify
-sem_open
-sem_close
-sem_unlink
-sem_post
-sem_wait
-sem_getvalue
-msgget
-msgsnd
-msgrcv
-msgctl
-semget
-semop
-semval
-semset
-semctl
-PI_LIMIT_MQ_PRIO
-PI_LIMIT_SEM_VALUE
-PI_LIMIT_NAME
-PI_LIMIT_MSG_SIZE
-PI_LIMIT_MSG_QUEUE
-PI_LIMIT_SEMS
-PI_NOTIFY_NONE
-PI_RMID
-PI_SET
-PI_STAT
-PI_NOERROR
-PI_EXCEPT
-PI_UNDO
 // sockets
 socket_limit
 socket
@@ -380,6 +342,7 @@ try {
 	await forkChecks();
 	await posixFsChecks();
 	await posixFdChecks();
+	await posixIpcChecks();
 	await ttyChecks();
 	await linuxChecks();
 	await hasChecks();
@@ -1088,6 +1051,23 @@ async function execChecks(posix: string) {
 	await check("posix: a signal kills the new program", `timeout -s TERM 1 ${posix} exec sleep 30; echo $?`, { stdout: /^pid \d+\n143\n$/, code: 0 });
 	await execQuiet("a program", logged);
 	assert.equal(wasi.stats.failed, failures, "an exec is no failure");
+}
+
+/** The ipc of test/wasi/posix.h (posix-ipc.c), against the guest's own limits, its mqueue file system and glibc's layout of a semaphore. */
+async function posixIpcChecks() {
+	const ipc = "/root/work/posix-ipc.wasm", user = "/tmp/w/posix-ipc.wasm";
+	await check("posix-ipc: the limits are the guest's", `${ipc} limits > /tmp/w/ipc.got && cd /proc/sys; set -- $(cat kernel/sem); msl=$1 opm=$3; a=$(cat kernel/msgmax) b=$(cat fs/mqueue/msgsize_max) c=$(cat kernel/msgmnb)
+		echo "32768 32767 255 $((a < b ? a : b)) $((c < 65536 ? c : 65536)) $((msl < opm ? msl : opm))" | diff - /tmp/w/ipc.got && echo same`, { stdout: "same\n", stderr: /^$/, code: 0 });
+	for (const [mode, what] of [["refused", "pointers, names, flags, modes and sizes that do not fit, in their order"], ["mq", "queues by name"], ["notify", "a signal for a message"], ["sem", "semaphores by name"],
+		["msg", "queues by key"], ["set", "sets of semaphores"], ["two", "two processes: waiting, who is counted, removals, what an end undoes"], ["signal", "a caught signal ends the calls that wait"],
+		["exec", "what an exec leaves"]]) await check(`posix-ipc: ${what}`, `cd / && umask 022; timeout -s KILL 90 ${ipc} ${mode}`, { stdout: `${mode} ok\n`, code: 0 });
+	if (!messages) await check("posix-ipc: threads that wait at once, and one that waits at the program's end", "timeout -s KILL 60 /root/work/posix-ipc-threads.wasm", { stdout: "ipc threads ok\n", code: 0 });
+	await check("posix-ipc: the umask, and another user's rights",
+		`cp ${ipc} ${user} && (umask 027; ${ipc} make) && su nobody -s /bin/sh -c 'umask 0; timeout -s KILL 60 ${user} user'; ${ipc} gone`, { stdout: "make ok\nuser ok\ngone ok\n", code: 0 });
+	await check("posix-ipc: the guest's own programs see them: a queue in its mqueue file system, a semaphore as glibc has it",
+		`umask 022; mkdir -p /tmp/w/mq && mount -t mqueue none /tmp/w/mq && ${ipc} host /natives /natives && sed 's/ .*//' /tmp/w/mq/natives && stat -c '%a %s' /tmp/w/mq/natives /dev/shm/sem.natives | cut -d' ' -f1
+		od -An -v -tu4 -N 12 /dev/shm/sem.natives; stat -c %s /dev/shm/sem.natives; ${ipc} host /natives /natives; od -An -v -tu4 -N 4 /dev/shm/sem.natives
+		umount /tmp/w/mq; rm /dev/shm/sem.natives; ls /dev/shm; ipcs -q 2>/dev/null | grep -c 0x`, { stdout: /^host ok\nQSIZE:5\n640\n600\n +6 +0 +128\n32\nhost ok\n +7\n0\n$/, code: 1 });
 }
 
 /**

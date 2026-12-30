@@ -391,7 +391,11 @@
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/ipc.h>
+#include <sys/mman.h>
+#include <sys/msg.h>
 #include <sys/resource.h>
+#include <sys/sem.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -404,6 +408,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/capability.h>
+#include <linux/futex.h>
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
@@ -499,6 +504,22 @@ enum {
 	R_FDFLAGS = 60,   /* u32 fd, u32 1: set them to u32 PD_FD_* -> u32 the flags */
 	R_LIMIT = 61,     /* u32 PP_LIMIT_PROCESSES, _PROCESSORS or _MEMORY -> u64 */
 	/* From here on, numbers by section of posix.h: 64 to 79 threads, 80 to 95 ipc, 96 to 111 sockets, 112 to 127 processes, 128 to 143 descriptors. */
+	R_IPC_LIMIT = 80,  /* u32 PI_LIMIT_* -> u64 */
+	R_MQ_OPEN = 81,    /* u32 O_* flags, u32 mode, u32 maxmsg, u32 msgsize, name with its slash and its NUL -> u32 fd */
+	R_IPC_UNLINK = 82, /* u32 0 a queue, 1 a semaphore, name as above */
+	R_MQ_SEND = 83,    /* u32 fd, u32 priority, u64 deadline (ns since 1970, ~0: none), u32 len, bytes (none if they are more than IPC_BYTES) */
+	R_MQ_RECEIVE = 84, /* u32 fd, u32 room, u64 deadline -> u32 priority, bytes */
+	R_MQ_ATTR = 85,    /* u32 fd, u32 1: set u32 O_NONBLOCK or 0 -> u32 O_NONBLOCK or 0, u32 maxmsg, u32 msgsize, u32 messages in it */
+	R_MQ_NOTIFY = 86,  /* u32 fd, u32 signal (0: none is sent, ~0: ask no more), i32 value */
+	R_SEM_OPEN = 87,   /* u32 O_CREAT, O_EXCL, u32 mode, u32 value, name as above -> u32 its number */
+	R_SEM = 88,        /* u32 number, u32 0 close, 1 post, 2 look -> u32 value (0 but for the last) */
+	R_SEM_WAIT = 89,   /* u32 number, u32 1: do not wait, u64 deadline */
+	R_IPC_GET = 90,    /* u32 0 a queue, 1 a set, u32 key, u32 count (a set's), u32 IPC_CREAT, IPC_EXCL, u32 mode -> u32 id */
+	R_MSGSND = 91,     /* u32 id, i32 type, u32 1: do not wait, u32 len, bytes (as R_MQ_SEND's) */
+	R_MSGRCV = 92,     /* u32 id, i32 type, u32 room, u32 IPC_NOWAIT, MSG_NOERROR, MSG_EXCEPT -> i32 type, bytes */
+	R_IPC_CTL = 93,    /* u32 0 a queue, 1 a set, u32 id, u32 PI_RMID, PI_SET or PI_STAT, for PI_SET u32 uid, gid, mode, qbytes -> for PI_STAT struct pi_msqid or pi_semid */
+	R_SEMOP = 94,      /* u32 id, u32 count, u64 timeout (ns, ~0: none), count x (u32 num, i32 op, u32 flags: struct pi_sembuf; fewer if they are too many) */
+	R_SEMVAL = 95,     /* u32 id, u32 num, u32 1 -> struct pi_sem; or 0, u32 count, count x u32 value (fewer if they are too many): set them */
 	R_FORK = 126,     /* -> u32 the child's pid; its FORKED came on a connection of its own */
 	R_PPOLL = 128,    /* u32 n, u64 ns (~0: for ever), u32 1: with u64 mask (else 0), n x struct pollfd -> u32 how many are ready, n x u16 revents */
 	R_LISTENERS = 129, /* -> bytes: "ADDRESS:PORT\n" for each address at which the machine listens for TCP */
@@ -575,7 +596,7 @@ static struct note { /* struct pp_siginfo */
 } notes[64 + NOTES_MAX];
 static int n_notes;
 static atomic_flag notes_busy = ATOMIC_FLAG_INIT;
-enum { SI_IS_OTHER, SI_IS_USER, SI_IS_QUEUE, SI_IS_TIMER, SI_IS_CHILD }; /* struct pp_siginfo's code */
+enum { SI_IS_OTHER, SI_IS_USER, SI_IS_QUEUE, SI_IS_TIMER, SI_IS_CHILD, SI_IS_MESGQ }; /* struct pp_siginfo's code */
 enum { CHILD_EXITED = 1, CHILD_KILLED, CHILD_STOPPED, CHILD_CONTINUED }; /* PP_EXITED ... */
 /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
 static int sig_ev = -1;
@@ -819,13 +840,15 @@ static struct note note_of(int sig, const siginfo_t *si)
 		n.code = SI_IS_USER;
 	else if (si->si_code == SI_QUEUE)
 		n.code = SI_IS_QUEUE;
+	else if (si->si_code == SI_MESGQ)
+		n.code = SI_IS_MESGQ;
 	else if (sig == SIGALRM && si->si_code == SI_KERNEL) /* setitimer()'s */
 		n.code = SI_IS_TIMER;
-	if (n.code == SI_IS_CHILD || n.code == SI_IS_USER || n.code == SI_IS_QUEUE) {
+	if (n.code == SI_IS_CHILD || n.code == SI_IS_USER || n.code == SI_IS_QUEUE || n.code == SI_IS_MESGQ) {
 		n.pid = si->si_pid;
 		n.uid = n.pid ? si->si_uid : 0;
 	}
-	if (n.code == SI_IS_QUEUE)
+	if (n.code == SI_IS_QUEUE || n.code == SI_IS_MESGQ)
 		n.value = si->si_value.sival_int;
 	if (n.code == SI_IS_CHILD) {
 		n.state = child_state(si->si_code);
@@ -1095,6 +1118,7 @@ static int fd_kind(int fd)
 		case 0x00004d44: /* vfat */
 		case 0x9123683e: /* btrfs */
 		case 0x58465342: /* xfs */
+		case 0x19800202: /* mqueue: a read is a line about the queue, and never waits, though poll() tells of messages */
 			k = KIND_NEVER;
 			break;
 		}
@@ -2753,6 +2777,7 @@ static void on_nothing(int sig)
 }
 
 static uint64_t started_ignored(void);
+static void mq_asked(int before);
 
 /*
  * R_EXEC: returns only when it failed, with the errno, and nothing of this
@@ -2773,6 +2798,8 @@ static int do_exec(struct req *r)
 	if (!e) {
 		started_ignored();
 		pthread_mutex_lock(&exec_lock);
+		if (p.n_actions)
+			mq_asked(1);
 		/* A handler becomes the default at the exec, and until then this one is as good as ignoring. */
 		for (int sig = 1; sig <= 64; sig++) {
 			struct ksigaction sa;
@@ -2794,6 +2821,8 @@ static int do_exec(struct req *r)
 		for (int sig = 1; sig <= 64; sig++)
 			if (ign & BIT(sig))
 				signal(sig, SIG_IGN);
+		if (p.n_actions)
+			mq_asked(0);
 		pthread_mutex_unlock(&exec_lock);
 		/* One that came to that thread. */
 		if (sig_pending) {
@@ -3458,6 +3487,949 @@ static int do_fork(struct buf *out)
 
 /* ---------------------------------- ipc ----------------------------------- */
 
+/*
+ * posix.h's ipc. Queues by name and all that has a key are the kernel's own
+ * (mq_open() needs no mount of mqueue), and semaphores by name are files (below).
+ *
+ * The kernel has no poll() for most of these waits, and to try again and again would
+ * not do: who waits counts, for mq_notify() (a message that somebody
+ * waits for tells nobody) and for pi_semval()'s ncnt and zcnt. So a call is tried without
+ * waiting, and only if it has to wait a second thread makes it, which blocks in the
+ * kernel while this one is in wait_fds() (wait_call()). A signal that the
+ * program catches, or the end of the connection, has the second thread
+ * interrupted (SIG_NUDGE), and what the call says then goes: it was done or it was not. That thread is made for the first wait
+ * and kept for the next. The threads of a process share what SEM_UNDO undoes (CLONE_SYSVSEM), so it is the
+ * process's end that undoes it, whichever thread did it.
+ */
+#define SIG_NUDGE 32 /* one of libc's (LIBC_SIGS), which musl uses for SIGEV_THREAD timers alone: there are none here */
+/* The most bytes of a message that the host sends, or `room` that is looked at (wasi-program.ts IPC_BYTES): the kernel has none that are longer by name (HARD_MSGSIZEMAX). */
+#define IPC_BYTES (16u << 20)
+
+/* Who blocks for a thread that serves a connection. */
+struct waiter {
+	pthread_t thread;
+	pid_t tid;
+	int ev; /* an eventfd: the call has returned */
+	sem_t go;
+	_Atomic int stop, quit;
+	long (*call)(void *);
+	void *arg;
+	long result;
+};
+static __thread struct waiter *waiter;
+static pthread_key_t waiter_key;
+
+static void *waiter_thread(void *p)
+{
+	struct waiter *w = p;
+
+	w->tid = gettid();
+	for (;;) {
+		while (sem_wait(&w->go) && errno == EINTR)
+			;
+		if (w->quit)
+			return NULL;
+		/* An EINTR without `stop` is libc's own signal (setuid()). */
+		do
+			w->result = w->stop ? -EINTR : w->call(w->arg);
+		while (w->result == -EINTR && !w->stop);
+		(void)!write(w->ev, &(uint64_t){ 1 }, 8);
+	}
+}
+
+/* Have its call end: again and again, as the signal may come just before the system call. */
+static void nudge(struct waiter *w)
+{
+	w->stop = 1;
+	if (w->tid)
+		syscall(SYS_tgkill, getpid(), w->tid, SIG_NUDGE);
+}
+
+/* The thread that it is for has ended (pthread_exit(), in lost()), perhaps in wait_call(). */
+static void waiter_end(void *p)
+{
+	struct waiter *w = p;
+
+	w->quit = 1;
+	sem_post(&w->go);
+	do
+		nudge(w);
+	while (pthread_tryjoin_np(w->thread, NULL) && !usleep(1000));
+	if (w->ev < OWN_MAX)
+		own[w->ev] = 0;
+	close(w->ev);
+	free(w);
+}
+
+static void ipc_fork(void), ipc_fork_parent(void), ipc_fork_child(void);
+
+static void ipc_init(void)
+{
+	pthread_key_create(&waiter_key, waiter_end);
+	pthread_atfork(ipc_fork, ipc_fork_parent, ipc_fork_child);
+	ksigaction(SIG_NUDGE, &(struct ksigaction){ .handler = on_nothing }, NULL);
+}
+static pthread_once_t ipc_once = PTHREAD_ONCE_INIT;
+
+static struct waiter *new_waiter(void)
+{
+	struct waiter *w = calloc(1, sizeof(*w));
+	int ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	pthread_attr_t a;
+	uint64_t old;
+	int e;
+
+	pthread_once(&ipc_once, ipc_init);
+	if (w)
+		w->ev = ev < 0 ? -1 : fcntl(ev, F_DUPFD_CLOEXEC, 540);
+	if (ev >= 0)
+		close(ev);
+	if (!w || w->ev < 0 || sem_init(&w->go, 0, 0)) {
+		free(w);
+		return NULL;
+	}
+	if (w->ev < OWN_MAX)
+		own[w->ev] = 1;
+	pthread_attr_init(&a);
+	pthread_attr_setstacksize(&a, 64 << 10);
+	/* The program's signals are for the threads that serve it. */
+	old = kmask(SIG_BLOCK, ~LIBC_SIGS);
+	e = pthread_create(&w->thread, &a, waiter_thread, w);
+	kmask(SIG_SETMASK, old);
+	pthread_attr_destroy(&a);
+	if (e) {
+		if (w->ev < OWN_MAX)
+			own[w->ev] = 0;
+		close(w->ev);
+		free(w);
+		return NULL;
+	}
+	pthread_setspecific(waiter_key, w);
+	return waiter = w;
+}
+
+/* call(arg), which may block: its result (-errno), or wait_fds()'s -EINTR or -ECANCELED, and then it did nothing. */
+static long wait_call(long (*call)(void *), void *arg)
+{
+	struct waiter *w = waiter ? waiter : new_waiter();
+	struct pollfd p[3];
+	uint64_t n;
+	int k;
+
+	if (!w)
+		return -ENOMEM;
+	w->call = call;
+	w->arg = arg;
+	w->stop = 0;
+	sem_post(&w->go);
+	p[0] = (struct pollfd){ .fd = w->ev, .events = POLLIN };
+	k = wait_fds(p, 1, -1);
+	if (k < 0) {
+		struct pollfd done = { .fd = w->ev, .events = POLLIN };
+
+		do
+			nudge(w);
+		while (poll(&done, 1, 1) <= 0);
+	}
+	(void)!read(w->ev, &n, sizeof(n));
+	if (k >= 0)
+		return w->result;
+	if (w->result == -EINTR || k == -ECANCELED)
+		return k;
+	/* It was done as the signal came, which is to end the next one then. */
+	if (k == -EINTR)
+		sig_new |= sig_pending;
+	return w->result;
+}
+
+/* A `deadline` for the kernel (NULL: none), or -1 if it is past. */
+static int until(uint64_t deadline, struct timespec *ts, const struct timespec **to)
+{
+	struct timespec now;
+
+	*to = NULL;
+	if (deadline == ~0ull)
+		return 0;
+	*ts = (struct timespec){ deadline / 1000000000, deadline % 1000000000 };
+	*to = ts;
+	clock_gettime(CLOCK_REALTIME, &now);
+	return ts->tv_sec < now.tv_sec || (ts->tv_sec == now.tv_sec && ts->tv_nsec <= now.tv_nsec) ? -1 : 0;
+}
+
+/* The number at `at` in a file of /proc/sys. */
+static uint64_t sysctl(const char *path, int at, uint64_t otherwise)
+{
+	FILE *f = fopen(path, "re");
+	unsigned long v = otherwise;
+
+	for (int i = 0; f && i <= at; i++)
+		if (fscanf(f, "%lu", &v) != 1) {
+			v = otherwise;
+			break;
+		}
+	if (f)
+		fclose(f);
+	return v;
+}
+
+/* System V's highest value (the kernel's SEMVMX), which posix.h has for the semaphores by name too; bytes of a semaphore's file. */
+enum { SEM_MAX = 32767, SEM_FILE = 32 };
+
+/* R_IPC_LIMIT, by PI_LIMIT_*: where one stands for two things, the lower one. */
+static int ipc_limit(uint32_t which, uint64_t *value)
+{
+	uint64_t a, b;
+
+	switch (which) {
+	case 0: /* the kernel's MQ_PRIO_MAX */
+		*value = 32768;
+		return 0;
+	case 1:
+		*value = SEM_MAX;
+		return 0;
+	case 2:
+		*value = 255;
+		return 0;
+	case 3:
+		a = sysctl("/proc/sys/kernel/msgmax", 0, 8192);
+		b = sysctl("/proc/sys/fs/mqueue/msgsize_max", 0, 8192);
+		break;
+	case 4:
+		/* Not fs.mqueue.msg_max, which holds for who lacks CAP_SYS_RESOURCE, and may be 10: no System V queue would do with that. The kernel's own is HARD_MSGMAX. */
+		a = sysctl("/proc/sys/kernel/msgmnb", 0, 16384);
+		b = 65536;
+		break;
+	case 5:
+		a = sysctl("/proc/sys/kernel/sem", 0, 32000);
+		b = sysctl("/proc/sys/kernel/sem", 2, 500);
+		break;
+	default:
+		return EINVAL;
+	}
+	*value = a < b ? a : b;
+	return 0;
+}
+
+static uint64_t limit_of(uint32_t which)
+{
+	uint64_t v = 0;
+
+	ipc_limit(which, &v);
+	return v;
+}
+
+/* Another file, 1, or none left, 0, for the EMFILE of a call that has it for more than that. */
+static int fd_left(void)
+{
+	int fd = fcntl(root_fd, F_DUPFD_CLOEXEC, 0);
+
+	if (fd >= 0)
+		close(fd);
+	return fd >= 0;
+}
+
+/* R_MQ_OPEN; an errno. */
+static int do_mq_open(const char *name, int fl, uint32_t mode, uint32_t maxmsg, uint32_t msgsize, int *fd)
+{
+	struct mq_attr { long flags, maxmsg, msgsize, curmsgs, zero[4]; } a = { .maxmsg = maxmsg, .msgsize = msgsize };
+	int own_choice = !maxmsg && !msgsize;
+
+	/* These are for a new one only; the kernel has other limits for who is privileged. */
+	if ((fl & O_CREAT) && !own_choice && (!maxmsg || !msgsize || maxmsg > limit_of(4) || msgsize > limit_of(3))) {
+		*fd = syscall(SYS_mq_open, name + 1, (fl & ~(O_CREAT | O_EXCL)) | O_CLOEXEC, 0, NULL);
+		if (*fd >= 0 && (fl & O_EXCL)) {
+			close(*fd);
+			return EEXIST;
+		}
+		return *fd >= 0 ? 0 : errno == ENOENT ? EINVAL : (fl & O_EXCL) && errno == EACCES ? EEXIST : errno;
+	}
+	*fd = syscall(SYS_mq_open, name + 1, fl | O_CLOEXEC, mode, own_choice ? NULL : &a);
+	if (*fd >= 0)
+		return 0;
+	/* Beyond RLIMIT_MSGQUEUE it is EMFILE too, which POSIX has for descriptors. */
+	return errno == EMFILE && fd_left() ? ENOSPC : errno;
+}
+
+struct mq_io {
+	int nr, fd;
+	void *p;
+	size_t n;
+	uintptr_t priority; /* or where it goes */
+	const struct timespec *until;
+};
+
+static long mq_io(void *arg)
+{
+	struct mq_io *c = arg;
+
+	return raw(syscall(c->nr, c->fd, c->p, c->n, c->priority, c->until));
+}
+
+/* mq_timedsend() and mq_timedreceive(). A time of 0 is long past, and the kernel does not sleep for it: ETIMEDOUT where it would wait. */
+static long do_mq_io(struct mq_io *c, uint64_t deadline)
+{
+	const struct timespec zero = { 0 };
+	struct timespec ts;
+	void *copy = NULL;
+	long r;
+
+	c->until = &zero;
+	do
+		r = mq_io(c);
+	while (r == -EINTR);
+	if (r != -ETIMEDOUT || until(deadline, &ts, &c->until))
+		return r;
+	/* Not in the request's buffer, which lost() frees. */
+	if (c->nr == SYS_mq_timedsend && c->n) {
+		copy = malloc(c->n);
+		if (!copy)
+			return -ENOMEM;
+		c->p = memcpy(copy, c->p, c->n);
+	}
+	r = wait_call(mq_io, c);
+	free(copy);
+	return r;
+}
+
+/*
+ * mq_notify()s of this process that may still stand. The kernel ends one when any of the
+ * process's descriptors of the queue is closed, and so when do_exec()'s thread, which has a
+ * copy of the descriptors for its file actions, ends without an exec. So they are asked for
+ * again after that (mq_asked()), with exec_lock.
+ */
+static struct mq_note {
+	int fd, live;
+	uint32_t sig;
+	int32_t value;
+} *mq_notes;
+static size_t n_mq_notes;
+
+static int mq_notify_(int fd, uint32_t sig, int32_t value)
+{
+	/* No signal 0: the kernel has EINVAL for it. */
+	struct sigevent ev = { .sigev_notify = sig ? SIGEV_SIGNAL : SIGEV_NONE, .sigev_signo = sig };
+
+	ev.sigev_value.sival_int = value;
+	return syscall(SYS_mq_notify, fd, sig == ~0u ? NULL : &ev) < 0 ? errno : 0;
+}
+
+/* `before` the exec: which do stand, for which asking is EBUSY. After one that failed: again. */
+static void mq_asked(int before)
+{
+	size_t n = 0;
+
+	for (size_t i = 0; i < n_mq_notes; i++) {
+		struct mq_note *a = &mq_notes[i];
+
+		if (before) {
+			int e = mq_notify_(a->fd, 0, 0);
+
+			if (!e)
+				mq_notify_(a->fd, ~0u, 0);
+			if (e == EBUSY)
+				mq_notes[n++] = *a;
+		} else {
+			mq_notify_(a->fd, a->sig, a->value);
+		}
+	}
+	if (before)
+		n_mq_notes = n;
+}
+
+/* R_MQ_NOTIFY; an errno. */
+static int do_mq_notify(int fd, uint32_t sig, int32_t value)
+{
+	struct mq_note *a;
+	size_t i;
+	int e;
+
+	if (sig != ~0u && (sig > 64 || (sig && (LIBC_SIGS & BIT(sig)))))
+		return EINVAL;
+	pthread_mutex_lock(&exec_lock);
+	e = mq_notify_(fd, sig, value);
+	if (!e) {
+		for (i = 0; i < n_mq_notes && mq_notes[i].fd != fd; i++)
+			;
+		if (sig == ~0u) {
+			if (i < n_mq_notes)
+				mq_notes[i] = mq_notes[--n_mq_notes];
+		} else if (i < n_mq_notes || (a = realloc(mq_notes, (n_mq_notes + 1) * sizeof(*a)))) {
+			if (i == n_mq_notes) {
+				mq_notes = a;
+				n_mq_notes++;
+			}
+			mq_notes[i] = (struct mq_note){ .fd = fd, .sig = sig, .value = value };
+		}
+	}
+	pthread_mutex_unlock(&exec_lock);
+	return e;
+}
+
+/*
+ * Semaphores by name, of which the kernel has none: a file "sem.NAME" in /dev/shm for each,
+ * mapped, with a futex in it, as C libraries have them. Name and layout are those of
+ * glibc on 64 bits, so its programs meet these by the same names (musl has others): u64 `data`,
+ * the value in its low half and how many wait in the high one, u32 128 (the futex is
+ * shared between processes), 0 up to SEM_FILE. Its owner, mode and removal are the file's. A number is
+ * an index of sems[]; an exec ends them, a fork()'s child has them.
+ */
+#define SEM_DIR "/dev/shm"
+#define SEM_WAITER (1ull << 32)
+struct sem {
+	dev_t dev;
+	ino_t ino;
+	_Atomic uint64_t *data;
+	int opens, refs; /* how often it is open; and who uses it: 1 while it is open, and each call */
+};
+static struct sem **sems;
+static size_t n_sems;
+static pthread_mutex_t sems_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void ipc_fork(void)
+{
+	pthread_mutex_lock(&sems_lock);
+}
+
+static void ipc_fork_parent(void)
+{
+	pthread_mutex_unlock(&sems_lock);
+}
+
+/* The child has this thread alone, and no mq_notify(). */
+static void ipc_fork_child(void)
+{
+	pthread_mutex_unlock(&sems_lock);
+	n_mq_notes = 0;
+	if (waiter) {
+		if (waiter->ev < OWN_MAX)
+			own[waiter->ev] = 0;
+		close(waiter->ev);
+		pthread_setspecific(waiter_key, NULL);
+		free(waiter);
+		waiter = NULL;
+	}
+}
+
+/* With sems_lock. */
+static void sem_unref(struct sem *s)
+{
+	if (--s->refs)
+		return;
+	munmap((void *)s->data, SEM_FILE);
+	free(s);
+}
+
+/* The semaphore `id`, for sem_put(), or NULL. */
+static struct sem *sem_get(uint32_t id)
+{
+	struct sem *s;
+
+	pthread_mutex_lock(&sems_lock);
+	s = id < n_sems ? sems[id] : NULL;
+	if (s)
+		s->refs++;
+	pthread_mutex_unlock(&sems_lock);
+	return s;
+}
+
+static void sem_put(struct sem *s)
+{
+	pthread_mutex_lock(&sems_lock);
+	sem_unref(s);
+	pthread_mutex_unlock(&sems_lock);
+}
+
+/* A new file for one at `path`; its descriptor, or -1 with errno. Nobody sees it before it is whole. */
+static int sem_make(const char *path, uint32_t mode, uint32_t value)
+{
+	const union {
+		struct { uint64_t data; uint32_t shared; } s;
+		uint8_t bytes[SEM_FILE];
+	} new = { .s = { value, 128 } };
+	int fd = open(SEM_DIR, O_TMPFILE | O_RDWR | O_CLOEXEC, mode), e;
+	char link[40];
+
+	if (fd < 0)
+		return -1;
+	snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+	if (write(fd, &new, sizeof(new)) == sizeof(new) && !linkat(AT_FDCWD, link, AT_FDCWD, path, AT_SYMLINK_FOLLOW))
+		return fd;
+	e = errno;
+	close(fd);
+	errno = e;
+	return -1;
+}
+
+/* R_SEM_OPEN; an errno. ENOSYS on a machine without a /dev/shm. */
+static int do_sem_open(const char *name, int fl, uint32_t mode, uint32_t value, uint32_t *id)
+{
+	char path[sizeof(SEM_DIR "/sem.") + 256];
+	struct stat st;
+	struct sem *s = NULL;
+	size_t at, room;
+	int fd, e = 0;
+
+	pthread_once(&ipc_once, ipc_init);
+	snprintf(path, sizeof(path), SEM_DIR "/sem.%s", name + 1);
+	for (;;) {
+		/* With O_EXCL only to see whether there is one, which whoever may not open it is told too. */
+		fd = fl & O_EXCL ? open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC) : open(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (fd >= 0 && (fl & O_EXCL)) {
+			close(fd);
+			return EEXIST;
+		}
+		if (fd >= 0)
+			break;
+		if (errno != ENOENT)
+			return errno;
+		if (stat(SEM_DIR, &st))
+			return ENOSYS;
+		if (!(fl & O_CREAT))
+			return ENOENT;
+		if (value > SEM_MAX)
+			return EINVAL;
+		fd = sem_make(path, mode, value);
+		if (fd >= 0)
+			break;
+		if (errno != EEXIST)
+			return errno == EOPNOTSUPP ? ENOSYS : errno;
+	}
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < SEM_FILE) {
+		close(fd);
+		return EINVAL;
+	}
+	pthread_mutex_lock(&sems_lock);
+	for (at = 0, room = n_sems; at < n_sems; at++) {
+		if (sems[at] && sems[at]->dev == st.st_dev && sems[at]->ino == st.st_ino)
+			break;
+		if (!sems[at] && room == n_sems)
+			room = at;
+	}
+	if (at == n_sems) {
+		void *p = mmap(NULL, SEM_FILE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		struct sem **more = sems;
+
+		at = room;
+		s = malloc(sizeof(*s));
+		if (at == n_sems && (more = realloc(sems, (n_sems + 1) * sizeof(*sems)))) {
+			sems = more;
+			sems[n_sems++] = NULL;
+		}
+		if (p == MAP_FAILED || !s || !more) {
+			if (p != MAP_FAILED)
+				munmap(p, SEM_FILE);
+			free(s);
+			e = ENOMEM;
+		} else {
+			*s = (struct sem){ .dev = st.st_dev, .ino = st.st_ino, .data = p, .refs = 1 };
+			sems[at] = s;
+		}
+	}
+	if (!e) {
+		sems[at]->opens++;
+		*id = at;
+	}
+	pthread_mutex_unlock(&sems_lock);
+	close(fd);
+	return e;
+}
+
+static int sem_shut(uint32_t id)
+{
+	struct sem *s;
+
+	pthread_mutex_lock(&sems_lock);
+	s = id < n_sems ? sems[id] : NULL;
+	if (s && !--s->opens) {
+		sems[id] = NULL;
+		sem_unref(s);
+	}
+	pthread_mutex_unlock(&sems_lock);
+	return s ? 0 : EINVAL;
+}
+
+static int sem_up(struct sem *s)
+{
+	uint64_t d = *s->data;
+
+	do
+		if ((uint32_t)d >= SEM_MAX)
+			return EOVERFLOW;
+	while (!atomic_compare_exchange_weak(s->data, &d, d + 1));
+	if (d >> 32)
+		syscall(SYS_futex, s->data, FUTEX_WAKE, 1, NULL, NULL, 0);
+	return 0;
+}
+
+/* Takes 1 off, and `more` of `data`, if there is one. */
+static int sem_down(struct sem *s, uint64_t more)
+{
+	uint64_t d = *s->data;
+
+	while ((uint32_t)d)
+		if (atomic_compare_exchange_weak(s->data, &d, d - 1 - more))
+			return 1;
+	return 0;
+}
+
+struct sem_nap {
+	struct sem *s;
+	const struct timespec *until;
+};
+
+static long sem_nap(void *arg)
+{
+	struct sem_nap *n = arg;
+
+	atomic_fetch_add(n->s->data, SEM_WAITER);
+	while (!sem_down(n->s, SEM_WAITER)) {
+		long r = raw(syscall(SYS_futex, n->s->data, FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME, 0, n->until, NULL, FUTEX_BITSET_MATCH_ANY));
+
+		if (r < 0 && r != -EAGAIN) {
+			atomic_fetch_sub(n->s->data, SEM_WAITER);
+			return r;
+		}
+	}
+	return 0;
+}
+
+/* R_SEM_WAIT; an errno. */
+static int do_sem_wait(uint32_t id, int nowait, uint64_t deadline)
+{
+	struct sem *s = sem_get(id);
+	struct sem_nap n = { .s = s };
+	struct timespec ts;
+	int e = 0;
+
+	if (!s)
+		return EINVAL;
+	if (!sem_down(s, 0))
+		e = nowait ? EAGAIN : until(deadline, &ts, &n.until) ? ETIMEDOUT : -wait_call(sem_nap, &n);
+	sem_put(s);
+	return e;
+}
+
+/* System V's queues and sets: struct pi_perm, pi_msqid, pi_sem and pi_semid of posix.h. */
+struct perm {
+	uint32_t key, uid, gid, cuid, cgid, mode;
+};
+struct msqid {
+	struct perm perm;
+	uint32_t cbytes, qnum, qbytes;
+	int32_t lspid, lrpid;
+	uint32_t zero;
+	int64_t stime, rtime, ctime;
+};
+struct semid {
+	struct perm perm;
+	uint32_t nsems, zero;
+	int64_t otime, ctime;
+};
+union semun {
+	int val;
+	struct semid_ds *buf;
+	unsigned short *array;
+};
+#ifndef MSG_STAT_ANY
+#define MSG_STAT_ANY 13
+#endif
+#ifndef SEM_STAT_ANY
+#define SEM_STAT_ANY 20
+#endif
+#ifndef MSG_EXCEPT
+#define MSG_EXCEPT 020000
+#endif
+
+static struct perm perm_of(const struct ipc_perm *p)
+{
+	return (struct perm){ p->__key, p->uid, p->gid, p->cuid, p->cgid, p->mode & 0777 };
+}
+
+/* One that this user may not read too, by its place in the kernel's table, which is the low 15 bits of its id; 0: there is none. */
+static int msg_look(int id, struct msqid_ds *ds)
+{
+	return id >= 0 && msgctl(id & 0x7fff, MSG_STAT_ANY, ds) == id;
+}
+
+static int sem_look(int id, struct semid_ds *ds)
+{
+	return id >= 0 && semctl(id & 0x7fff, 0, SEM_STAT_ANY, (union semun){ .buf = ds }) == id;
+}
+
+/* R_IPC_GET: an id, or -errno. */
+static long do_ipc_get(int set, uint32_t key, uint32_t count, int fl, uint32_t mode)
+{
+	if (set && count > limit_of(5))
+		return -EINVAL;
+	for (;;) {
+		long r = raw(set ? semget(key, count, fl | mode) : msgget(key, fl | mode));
+
+		/* Of one that is there the kernel also asks for the right to execute, which says nothing here. */
+		if (r != -EACCES || !(mode & 0111))
+			return r;
+		r = raw(set ? semget(key, count, mode & 0666) : msgget(key, mode & 0666));
+		if (r != -ENOENT)
+			return r;
+	}
+}
+
+/* R_IPC_CTL with PI_SET; an errno. */
+static int do_ipc_set(int set, int id, uint32_t uid, uint32_t gid, uint32_t mode, uint32_t qbytes)
+{
+	struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
+	struct __user_cap_data_struct cap[2] = { 0 };
+	struct semid_ds s = { .sem_perm = { .uid = uid, .gid = gid, .mode = mode } };
+	struct msqid_ds m = { 0 };
+
+	if (set)
+		return semctl(id, 0, IPC_SET, (union semun){ .buf = &s }) < 0 ? errno : 0;
+	if (!msg_look(id, &m) || qbytes > limit_of(4))
+		return EINVAL;
+	/* The kernel lets the owner raise it as far as kernel.msgmnb. */
+	if (qbytes > m.msg_qbytes && (syscall(SYS_capget, &h, cap) < 0 || !(cap[0].effective & 1u << CAP_SYS_RESOURCE)))
+		return EPERM;
+	m.msg_perm.uid = uid;
+	m.msg_perm.gid = gid;
+	m.msg_perm.mode = mode;
+	m.msg_qbytes = qbytes;
+	return msgctl(id, IPC_SET, &m) < 0 ? errno : 0;
+}
+
+/* ... with PI_STAT. */
+static int do_ipc_stat(int set, int id, struct buf *out)
+{
+	struct semid_ds s;
+	struct msqid_ds m;
+
+	if (set) {
+		if (semctl(id, 0, IPC_STAT, (union semun){ .buf = &s }) < 0)
+			return errno;
+		bput(out, &(struct semid){ perm_of(&s.sem_perm), s.sem_nsems, 0, s.sem_otime, s.sem_ctime }, sizeof(struct semid));
+		return 0;
+	}
+	if (msgctl(id, IPC_STAT, &m) < 0)
+		return errno;
+	bput(out, &(struct msqid){ perm_of(&m.msg_perm), m.msg_cbytes, m.msg_qnum, m.msg_qbytes, m.msg_lspid, m.msg_lrpid, 0, m.msg_stime, m.msg_rtime, m.msg_ctime }, sizeof(struct msqid));
+	return 0;
+}
+
+/* wait_call() for something with an id that was there a moment ago: that it is not now is EIDRM, as for one that is removed later. */
+static long wait_id(long (*call)(void *), void *arg)
+{
+	long r = wait_call(call, arg);
+
+	return r == -EINVAL ? -EIDRM : r;
+}
+
+struct msg_io {
+	int id, flags, send;
+	int32_t type; /* to receive */
+	void *p;      /* struct msgbuf: a long, the type, then the text */
+	size_t n;
+};
+
+static long msg_io(void *arg)
+{
+	struct msg_io *c = arg;
+
+	return raw(c->send ? msgsnd(c->id, c->p, c->n, c->flags) : msgrcv(c->id, c->p, c->n, c->type, c->flags));
+}
+
+/* msgsnd() and msgrcv(): bytes, or -errno. */
+static long do_msg_io(struct msg_io *c, int nowait)
+{
+	struct msqid_ds ds;
+	long r;
+
+	c->flags |= IPC_NOWAIT;
+	r = msg_io(c);
+	if (r != (c->send ? -EAGAIN : -ENOMSG))
+		return r;
+	/* What will never fit the kernel would wait for all the same. */
+	if (c->send && msg_look(c->id, &ds) && c->n > ds.msg_qbytes)
+		return -EINVAL;
+	if (nowait)
+		return r;
+	c->flags &= ~IPC_NOWAIT;
+	return wait_id(msg_io, c);
+}
+
+struct sem_io {
+	int id;
+	struct sembuf *ops;
+	size_t n;
+	int64_t end; /* mono_ns(), 0: none */
+};
+
+static long sem_io(void *arg)
+{
+	struct sem_io *c = arg;
+	int64_t left = c->end ? c->end - mono_ns() : 0;
+	struct timespec ts;
+
+	if (left < 0)
+		left = 0;
+	ts = (struct timespec){ left / 1000000000, left % 1000000000 };
+	return raw(semtimedop(c->id, c->ops, c->n, c->end ? &ts : NULL));
+}
+
+/*
+ * Is the first of the operations that cannot be done now one with IPC_NOWAIT? The kernel has
+ * EAGAIN for that and for a time that is over. Two more operations that together
+ * go beyond the highest value make it try those before them and do none: ERANGE where all of
+ * these could be done, EAGAIN where not. `ops` has room for them.
+ */
+static int stuck_nowait(int id, const struct sembuf *ops, size_t n, size_t most)
+{
+	struct sembuf *t;
+	size_t lo = 1, hi = n;
+	int alter = 0;
+
+	for (size_t i = 0; i < n; i++)
+		alter |= ops[i].sem_op;
+	if (!alter) {
+		/* The right to read is all that these need. */
+		for (size_t i = 0; i < n; i++)
+			if (semctl(id, ops[i].sem_num, GETVAL) > 0)
+				return !!(ops[i].sem_flg & IPC_NOWAIT);
+		return 0;
+	}
+	t = malloc((n + 2) * sizeof(*t));
+	if (!t)
+		return 0;
+	while (lo < hi) {
+		size_t mid = (lo + hi) / 2;
+
+		if (mid + 2 > most)
+			break;
+		memcpy(t, ops, mid * sizeof(*t));
+		t[mid] = t[mid + 1] = (struct sembuf){ .sem_num = ops[0].sem_num, .sem_op = SEM_MAX };
+		for (size_t i = 0; i < mid; i++)
+			t[i].sem_flg = IPC_NOWAIT;
+		if (semop(id, t, mid + 2) < 0 && errno == EAGAIN)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	free(t);
+	return !!(ops[hi - 1].sem_flg & IPC_NOWAIT);
+}
+
+/* R_SEMOP, with `count` struct pi_sembuf at `p` (`have` bytes); an errno. */
+static int do_semop(int id, uint32_t count, uint64_t timeout, const uint8_t *p, size_t have)
+{
+	enum { NONBLOCK = 256, UNDO = 0x40000 }; /* PF_NONBLOCK, PI_UNDO */
+	/* The kernel's default, below which it has the last word itself. */
+	const uint64_t most = count > 256 ? limit_of(5) : 500;
+	const struct timespec zero = { 0 };
+	struct sem_io c = { .id = id };
+	uint32_t nowait = 0;
+	long r;
+
+	if (!count)
+		return EINVAL;
+	if (count > most)
+		return E2BIG;
+	if (have / 12 < count)
+		return EINVAL;
+	c.ops = malloc((count + 1) * sizeof(*c.ops));
+	if (!c.ops)
+		return ENOMEM;
+	r = 0;
+	for (uint32_t i = 0, more = 1; i < count; i++) {
+		struct { uint32_t num; int32_t op; uint32_t flags; } o;
+
+		memcpy(&o, p + i * 12, 12);
+		if (o.flags & ~(NONBLOCK | UNDO)) {
+			free(c.ops);
+			return EINVAL;
+		}
+		if (o.num > UINT16_MAX)
+			r = EFBIG;
+		if (!more)
+			continue;
+		/* A sem_op has 16 bits. No value is as low as to be taken more off than those have, and as much as two of the highest is always too much: what comes after that does not matter. */
+		c.ops[c.n++] = (struct sembuf){ o.num, o.op > SEM_MAX ? SEM_MAX : o.op < INT16_MIN ? INT16_MIN : o.op, (o.flags & NONBLOCK ? IPC_NOWAIT : 0) | (o.flags & UNDO ? SEM_UNDO : 0) };
+		nowait += !!(o.flags & NONBLOCK);
+		if (o.op > SEM_MAX) {
+			c.ops[c.n] = c.ops[c.n - 1];
+			nowait += !!(o.flags & NONBLOCK);
+			if (++c.n > most)
+				r = ERANGE;
+			more = 0;
+		}
+	}
+	if (r)
+		goto out;
+	do
+		r = -raw(semtimedop(id, c.ops, c.n, &zero));
+	while (r == EINTR);
+	if (r != EAGAIN || nowait == c.n)
+		goto out;
+	/* With more time than this the kernel's EAGAIN comes well before its end, if it is for IPC_NOWAIT. */
+	if (nowait && timeout < 10000000 && stuck_nowait(id, c.ops, c.n, most))
+		goto out;
+	r = ETIMEDOUT;
+	if (!timeout)
+		goto out;
+	/* 146 years are for ever. */
+	c.end = timeout >> 62 ? 0 : mono_ns() + (int64_t)timeout;
+	r = -wait_id(sem_io, &c);
+	if (r == EAGAIN && c.end && mono_ns() >= c.end)
+		r = ETIMEDOUT;
+out:
+	free(c.ops);
+	return r;
+}
+
+/* R_SEMVAL, to look; an errno. The four are not of one moment. */
+static int do_semval(int id, uint32_t num, struct buf *out)
+{
+	static const int what[] = { GETVAL, GETPID, GETNCNT, GETZCNT };
+
+	if (num > INT32_MAX)
+		return EINVAL;
+	for (int i = 0; i < 4; i++) {
+		int v = semctl(id, num, what[i]);
+
+		if (v < 0)
+			return errno;
+		bu32(out, v);
+	}
+	return 0;
+}
+
+/* ... and to set `count` from `num` on, all of them in one step, or else one after the other. */
+static int do_semset(int id, uint32_t num, uint32_t count, const uint8_t *p, size_t have)
+{
+	struct semid_ds ds;
+	unsigned short *v;
+	int e = 0;
+
+	/* The kernel lets who may write do this, not read alone. */
+	if (!sem_look(id, &ds) || !count || num > ds.sem_nsems || count > ds.sem_nsems - num || have / 4 < count)
+		return EINVAL;
+	v = malloc(count * sizeof(*v));
+	if (!v)
+		return ENOMEM;
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t value;
+
+		memcpy(&value, p + i * 4, 4);
+		if (value > SEM_MAX)
+			e = ERANGE;
+		v[i] = value;
+	}
+	if (!e && count == ds.sem_nsems)
+		e = semctl(id, 0, SETALL, (union semun){ .array = v }) < 0 ? errno : 0;
+	else
+		for (uint32_t i = 0; !e && i < count; i++)
+			e = semctl(id, num + i, SETVAL, (union semun){ .val = v[i] }) < 0 ? errno : 0;
+	free(v);
+	return e;
+}
+
+
 /* -------------------------------- sockets --------------------------------- */
 
 /* ------------------------------ the requests ------------------------------ */
@@ -3976,6 +4948,234 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		break;
 	/* Threads. */
 	/* Ipc. */
+	case R_IPC_LIMIT: {
+		uint32_t which = ru32(r);
+		uint64_t value;
+
+		e = r->bad ? EINVAL : ipc_limit(which, &value);
+		if (!e)
+			bu64(out, value);
+		break;
+	}
+	case R_MQ_OPEN: {
+		int fl = ru32(r), fd;
+		uint32_t mode = ru32(r), maxmsg = ru32(r), msgsize = ru32(r);
+
+		if (r->bad || r->end - r->p < 2 || r->end[-1])
+			return EINVAL;
+		e = do_mq_open((const char *)r->p, fl, mode, maxmsg, msgsize, &fd);
+		if (!e) {
+			forget_kind(fd);
+			bu32(out, fd);
+		}
+		break;
+	}
+	case R_IPC_UNLINK: {
+		int sem = ru32(r);
+		char path[sizeof(SEM_DIR "/sem.") + 256];
+
+		if (r->bad || r->end - r->p < 2 || r->end[-1])
+			return EINVAL;
+		snprintf(path, sizeof(path), SEM_DIR "/sem.%s", (const char *)r->p + 1);
+		SYS(sem ? unlink(path) : syscall(SYS_mq_unlink, r->p + 1));
+		/* Both directories are everybody's, and sticky. */
+		if (e == EPERM)
+			e = EACCES;
+		break;
+	}
+	case R_MQ_SEND: {
+		struct mq_io c = { .nr = SYS_mq_timedsend };
+		uint64_t deadline;
+
+		c.fd = ru32(r);
+		c.priority = ru32(r);
+		deadline = ru64(r);
+		c.n = ru32(r);
+		if (r->bad)
+			return EINVAL;
+		if (own_fd(c.fd))
+			return EBADF;
+		c.p = (void *)r->p;
+		/* Too many to be here; first, whether it is a queue to send to at all. */
+		if (c.n > (size_t)(r->end - r->p))
+			e = syscall(SYS_mq_getsetattr, c.fd, NULL, NULL) < 0 || (fcntl(c.fd, F_GETFL) & O_ACCMODE) == O_RDONLY ? EBADF : EMSGSIZE;
+		else
+			e = -do_mq_io(&c, deadline);
+		break;
+	}
+	case R_MQ_RECEIVE: {
+		struct mq_io c = { .nr = SYS_mq_timedreceive };
+		uint64_t deadline;
+		size_t at = out->len;
+		uint32_t priority = 0;
+		long n;
+
+		c.fd = ru32(r);
+		c.n = ru32(r);
+		deadline = ru64(r);
+		if (r->bad)
+			return EINVAL;
+		if (own_fd(c.fd))
+			return EBADF;
+		if (c.n > IPC_BYTES)
+			c.n = IPC_BYTES;
+		bspace(out, 4 + c.n);
+		c.p = out->p + at + 4;
+		c.priority = (uintptr_t)&priority;
+		n = do_mq_io(&c, deadline);
+		if (n < 0) {
+			e = -n;
+			break;
+		}
+		memcpy(out->p + at, &priority, 4);
+		out->len = at + 4 + n;
+		break;
+	}
+	case R_MQ_ATTR: {
+		int fd = ru32(r), set = ru32(r);
+		long nonblock[8] = { ru32(r) }, a[8];
+
+		if (r->bad)
+			return EINVAL;
+		if (own_fd(fd))
+			return EBADF;
+		SYS(syscall(SYS_mq_getsetattr, fd, set ? nonblock : NULL, a));
+		for (int i = 0; !e && i < 4; i++)
+			bu32(out, a[i]);
+		break;
+	}
+	case R_MQ_NOTIFY: {
+		int fd = ru32(r);
+		uint32_t sig = ru32(r), value = ru32(r);
+
+		e = r->bad ? EINVAL : do_mq_notify(own_fd(fd) ? -1 : fd, sig, value);
+		break;
+	}
+	case R_SEM_OPEN: {
+		int fl = ru32(r);
+		uint32_t mode = ru32(r), value = ru32(r), id;
+
+		if (r->bad || r->end - r->p < 2 || r->end[-1])
+			return EINVAL;
+		e = do_sem_open((const char *)r->p, fl, mode, value, &id);
+		if (!e)
+			bu32(out, id);
+		break;
+	}
+	case R_SEM: {
+		uint32_t id = ru32(r), what = ru32(r), value = 0;
+		struct sem *s;
+
+		if (r->bad || what > 2)
+			return EINVAL;
+		if (!what) {
+			e = sem_shut(id);
+		} else if ((s = sem_get(id))) {
+			if (what == 1)
+				e = sem_up(s);
+			else
+				value = *s->data;
+			sem_put(s);
+		} else {
+			e = EINVAL;
+		}
+		if (!e)
+			bu32(out, value);
+		break;
+	}
+	case R_SEM_WAIT: {
+		uint32_t id = ru32(r), nowait = ru32(r);
+		uint64_t deadline = ru64(r);
+
+		e = r->bad ? EINVAL : do_sem_wait(id, nowait, deadline);
+		break;
+	}
+	case R_IPC_GET: {
+		uint32_t set = ru32(r), key = ru32(r), count = ru32(r), fl = ru32(r), mode = ru32(r);
+		long id = r->bad || (fl & ~(IPC_CREAT | IPC_EXCL)) || mode > 0777 ? -EINVAL : do_ipc_get(set, key, count, fl, mode);
+
+		if (id < 0)
+			e = -id;
+		else
+			bu32(out, id);
+		break;
+	}
+	case R_MSGSND: {
+		struct msg_io c = { .send = 1, .id = ru32(r) };
+		long type = (int32_t)ru32(r);
+		uint32_t nowait = ru32(r);
+
+		c.n = ru32(r);
+		/* Fewer than `n`: too many. */
+		if (r->bad || c.n > (size_t)(r->end - r->p))
+			return EINVAL;
+		c.p = malloc(sizeof(long) + c.n);
+		if (!c.p)
+			return ENOMEM;
+		memcpy(c.p, &type, sizeof(type));
+		memcpy((char *)c.p + sizeof(type), r->p, c.n);
+		e = -do_msg_io(&c, nowait);
+		free(c.p);
+		break;
+	}
+	case R_MSGRCV: {
+		struct msg_io c = { 0 };
+		size_t at = out->len;
+		int32_t type;
+		long n;
+
+		c.id = ru32(r);
+		c.type = ru32(r);
+		c.n = ru32(r);
+		c.flags = ru32(r);
+		if (r->bad || (c.flags & ~(IPC_NOWAIT | MSG_NOERROR | MSG_EXCEPT)))
+			return EINVAL;
+		if (c.n > IPC_BYTES)
+			c.n = IPC_BYTES;
+		bspace(out, 8 + c.n);
+		c.p = out->p + at;
+		n = do_msg_io(&c, c.flags & IPC_NOWAIT);
+		if (n < 0) {
+			e = -n;
+			break;
+		}
+		/* The type is a long there: its low half goes just before the text. */
+		memcpy(&type, out->p + at, 4);
+		memcpy(out->p + at + 4, &type, 4);
+		out->len = at + 8 + n;
+		break;
+	}
+	case R_IPC_CTL: {
+		uint32_t set = ru32(r), id = ru32(r), command = ru32(r);
+
+		if (r->bad || command > 2)
+			return EINVAL;
+		if (command == 2) {
+			e = do_ipc_stat(set, id, out);
+		} else if (command == 1) {
+			uint32_t uid = ru32(r), gid = ru32(r), mode = ru32(r), qbytes = ru32(r);
+
+			e = r->bad ? EINVAL : do_ipc_set(set, id, uid, gid, mode, qbytes);
+		} else {
+			SYS(set ? semctl(id, 0, IPC_RMID) : msgctl(id, IPC_RMID, NULL));
+		}
+		break;
+	}
+	case R_SEMOP: {
+		int id = ru32(r);
+		uint32_t count = ru32(r);
+		uint64_t timeout = ru64(r);
+
+		e = r->bad ? EINVAL : do_semop(id, count, timeout, r->p, r->end - r->p);
+		break;
+	}
+	case R_SEMVAL: {
+		int id = ru32(r);
+		uint32_t num = ru32(r), look = ru32(r), count = look ? 0 : ru32(r);
+
+		e = r->bad ? EINVAL : look ? do_semval(id, num, out) : do_semset(id, num, count, r->p, r->end - r->p);
+		break;
+	}
 	/* Sockets. */
 	default:
 		e = ENOSYS;
