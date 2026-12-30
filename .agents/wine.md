@@ -81,7 +81,7 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit ok |
 | DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit ok |
-| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (2) | ok, 32-bit - | - | ok | - | ok, 32-bit - |
+| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (2) | ok, 32-bit ok | - | ok | - | ok, 32-bit ok |
 | DXVK 2.7.1 (3.2.1 on `wow64` only) | n/a (2) | gap 7 | - | gap 7 | - | gap 7 |
 | vkd3d-proton 3.2 | n/a (2) | gap 7 | - | - | - | - |
 
@@ -127,7 +127,8 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 
 1. **D3D10 and D3D11 on DXVK 1.10.3: the stages WebGPU lacks.** Devices are
    made at feature level 11_0 and draw correctly (2026-12-30: cube10 and
-   cube11 0.00% of pixels off; probe11 56 of 67 tests pass, 6 are skipped).
+   cube11 0.00% of pixels off, imgui-dx10 and imgui-dx11 run; probe11 56 of
+   67 tests pass, 6 are skipped).
    The ICD reports features WebGPU has no equivalent of to DXVK only
    (vk.md); a program that uses one gets a refused pipeline, named on the
    guest's stderr and in the host's log, and those draws are missing. The
@@ -142,6 +143,7 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 
    11_1 needs `logicOp`, `variableMultisampleRate` and
    `vertexPipelineStoresAndAtomics`, which are not reported.
+
 3. **Random crashes of x86-64 Wine, so far only with the JIT.** Each run a
    new VM, `node test/wine/smoke.mjs --flavour amd64 --steps
    prefix,cmd,pe64,pe32,gl`: 9 of 26 runs failed with the JIT, 0 of 8 with
@@ -233,15 +235,15 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     does.
 13. **Frame rates** of a clear and present loop are 90 to 300 frames/s with
     any backend, DXVK's 90 to 140. These time presentation under Xvfb, not
-    drawing. The cubes on DXVK 1.10.3, 300 frames (2026-12-30, one run each
-    on a machine busy with other work, so read them as rough):
+    drawing. The cubes on DXVK 1.10.3, 300 frames, two runs each
+    (2026-12-30; load averages of 40 to 120 on the shared 32-core machine,
+    so read them as a lower bound):
 
     | | cube9 | cube10 | cube11 |
     | --- | --- | --- | --- |
-    | wow64 | 75.9 | 108.5 | 110.4 |
-    | i386 | 55.5 | 46.1 | 82.8 |
-    | proton-arm64 | 12.9 | 24.6 | 26.4 |
+    | wow64 | 63, 76 | 60, 109 | 62, 110 |
+    | i386 | 26, 56 | 41, 46 | 33, 83 |
+    | proton-arm64 | 13, 34 | 25, 32 | 26, 35 |
 
-    The proton-arm64 run shared the machine with a build of this tree.
 Harmless noise: `ZwLoadDriver failed ... winebth`, `do_file_copyW Unsupported
 style(s) 0x10`, `winemenubuilder.exe` not found.
