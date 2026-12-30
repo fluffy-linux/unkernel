@@ -3,7 +3,7 @@
 Wine runs Windows programs in the Debian guest, in six flavours. Direct3D
 goes through wined3d on guest GL (gl.md), or DXVK, vkd3d and vkd3d-proton on
 guest Vulkan (vk.md). State as of 2026-12-30. Everything here was run unless
-it says "inferred". Not tried: audio, SMP, Wine on Alpine, SwiftShader.
+it says "inferred". Not tried: SMP, Wine on Alpine, SwiftShader.
 
 ## Setup
 
@@ -46,13 +46,39 @@ the disk labelled `kwwine`, or downloads the pins. Then:
 - With `LIBGL_ALWAYS_SOFTWARE=1` (the vtest link) Wine 11 needs GLX: `wine reg
   add 'HKCU\Software\Wine\X11 Driver' /v UseEGL /d N /f`; gap 8.
 
+- **Sound**: the guest's card (kwsnd, there when the host plays sound, as
+  the page does) takes one stream, and Wine opens one per program and API:
+  the second got "device in use". `kw-wine-env` writes an ALSA configuration
+  with dmix (`ALSA_CONFIG_PATH`); WASAPI, waveOut and DirectSound then play
+  together. `KW_WINE_SOUND=null` gives a guest without a card a null device,
+  about three times faster than real time; `=0` leaves ALSA alone.
+- **FEX** (`proton-arm64`, x86 programs) gets what Proton's launcher gives it:
+  `FEX_APP_CONFIG_LOCATION`, whose `Config.json` does x87 at double precision,
+  and `FEX_DISKCACHE=1`. Without the first, x87 is 80-bit softfloat: 32-bit
+  Chocolate Doom's sounds and a 1000-tic demo took 132 s, now 21 s
+  (`wow64`: 21 s). With the cache a small 32-bit program starts in about
+  150 ms the second time, else 600. `FEX_X87REDUCEDPRECISION=0` for a program
+  that needs the 80 bits (64-bit integers copied through x87).
+- `wine_fix` (`pins.sh`) repairs that FEX when it is unpacked: its x87
+  handlers of `fsin`, `fcos`, `fptan`, `fpatan`, `fyl2x` and `f2xm1` lost the
+  x86-64 program's RBX at full precision (`x87.exe` tests it). It checks the
+  DLL's sha256: look again with a new Proton.
+
 ## Tests
 
 ```sh
 node test/wine/smoke.mjs [--flavour F,...] [--steps S,...] [--no-jit]   # Node, llvmpipe, no Vulkan
 node test/wine/browser-check.mjs --gpu --flavour F --probes vk,gl,d3d9,d3d11,d3d12,d3d9@dxvk-1 [--bits 32]
 node test/wine/browser-check.mjs --gpu --flavour F --cmd 'wine ...'     # anything else
+node test/wine/run-set.mjs --gpu --flavour F,... --arch A --layer L,... --suite S,...   # the test programs
 ```
+
+`run-set.mjs` runs the programs of `test/wine/apps/MANIFEST.md` (suites
+`sanity`, `cubes`, `probes`, `winetest`, `apps`; `--list`), judges them against
+the host's reference runs and writes JSON, logs, pictures and `table.md` to
+`vendor/build/wine/set` (`--out`). `--only cube9,probe11/texture_unbound`
+reruns one program or one test into the same table. `--tree DIR` takes another
+worktree's build. One run per cell (flavour, architecture, layer) at a time.
 
 `browser-check.mjs` is a headless Chromium with guest GL (vtest under Xvfb)
 and Vulkan; `--gpu` uses the host's GPU, without it SwiftShader. Probes are
@@ -66,7 +92,7 @@ The launcher's Windows folder (web.md) runs `proton-arm64` from one file,
 the Wine image (`guest/wine/build.sh`): GE-Proton11-20 without its x86-64
 half (its arm64 DLLs are ARM64X, x86-64 programs load them), Gecko, Mono,
 media and DLLs that nothing kept imports, with DXVK 1.10.3, our sanity and
-cube programs, Dear ImGui, and a prefix ready made: 101,761,024 bytes (97
+cube programs, Dear ImGui, and a prefix ready made: 101,814,272 bytes (97
 MiB; erofs, zstd), against 683 MB for the GE-Proton archive and about 1.7 GB
 unpacked. It is mounted, not unpacked; the prefix links into it and is
 copied to `~/.kw-wine/proton-arm64` (6.6 MB, 0.3 s).
@@ -117,7 +143,8 @@ Chocolate Doom 3.1.1 (x86-64) plays on SDL's `direct3d` (wined3d) and starts
 with `opengl` and `software`. With `direct3d11` it dies as its first frame
 is drawn: `Unhandled page fault on read access to 0000000005C60C70 at address
 00006FFFF94CBC70`, wined3d.dll + 0x21BC70 (three of three runs; the cause is
-not known, `cube11` and Dear ImGui are fine there). With DXVK's it runs on.
+not known, `cube11` and Dear ImGui are fine there). With DXVK's it runs on. That was before `wine_fix` and FEX's
+settings; under Xvfb with them it plays the demo on both (Results).
 
 Wine's first window came 46 to 166 s after the click (load again), about 35 s
 of it apt; an app after that takes 11 to 50 s.
@@ -142,7 +169,7 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit ok |
 | DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit ok |
-| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (2) | ok, 32-bit ok | - | ok | - | ok, 32-bit ok |
+| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (2) | ok, 32-bit ok | - | ok | ok, 32-bit ok | ok, 32-bit ok |
 | DXVK 2.7.1 (3.2.1 on `wow64` only) | n/a (2) | gap 7 | - | gap 7 | - | gap 7 |
 | vkd3d-proton 3.2 | n/a (2) | gap 7 | - | - | - | - |
 
@@ -170,6 +197,39 @@ rough:
 
 `proton-arm64` is the fastest to start and needs no x86 ICD: its arm64 Wine
 uses the base layer's.
+
+## Results
+
+`run-set.mjs --gpu`, 2026-12-30, headless Chromium on an AMD RX 9070 XT
+(RADV), one guest CPU, load averages of 10 to 90 on a shared 32-core
+machine: frame rates are low and rough. "ok" is every test that this
+machine's Wine passes; `known` failures (MANIFEST.md) are left out. The
+`gl` rows use the renderer of the branch `wined3d-gl`; without it gap 4
+fails every cube9, 14 of probe9's tests and 5 more of probe11's. 32-bit
+Doom, Irrlicht and kkrieger on `wow64` use the kernel of `wined3d-jit`
+(gap 3).
+
+| | proton-arm64 | wow64 | i386 | proton-x86_64 |
+| --- | --- | --- | --- | --- |
+| sanity (6 programs; `x87.exe` on the first two) | ok, x86 without gap 17 | ok | ok | ok |
+| `gl`: 11 cubes, probe9 (30), modes | ok, 3 archs | ok (64-bit run) | ok | ok (32-bit: gap 3 in probe11) |
+| `gl`: probe11 | 7 fail (4) | 7 fail (4) | 7 fail (4) | 7 fail (4) |
+| `dxvk-1`: 8 cubes | ok | ok | ok | ok |
+| `dxvk-1`: probe9 | gap 11 | gap 11 | gap 11 | gap 11 |
+| `dxvk-1`: probe11 (56 pass) | gaps 1, 14 | gaps 1, 14 | gaps 1, 14 | gaps 1, 14 |
+| `dxvk-1`: modes | gap 15 | ok | ok | gap 15 |
+| `vkd3d`: cube12, DXIL, cubevk, probe12 | ok, 3 archs (5) | ok (5) | ok (5) | ok (5) |
+
+(4) `texture_cube`, `sampler_border`, `sample_mask`, the geometry stages and
+stream output, `query_pipeline_statistics`; WebGL2's limits, or Wine 11.0's
+(`sample_mask`).
+(5) Without the geometry and tessellation stages (gaps 1 and 10).
+
+`sanity` passes on `amd64` and `debian-arm64` too. Wine's own tests (x86-64;
+`d3d8`, `d3d9`, `d3d12`, `ddraw` and `d3dcompiler` units that are clean on
+the host) all pass on `wow64`, with the host's counts but for the two that
+loop over display modes, of which Xvfb has one; on the Protons `d3d9ex`
+fails three checks (0x8760878; both, so Proton's), and gap 16.
 
 ## Gaps
 
@@ -219,6 +279,13 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
    next to the x86-64 wineserver, so compiled code or state shared between
    the two modes is the first suspect (inferred). Look in `src/x64` and
    `src/emu`. Size unknown; blocks `amd64`, use `wow64` or `proton-arm64`.
+   Two more forms (2026-12-30): `proton-x86_64`'s wineserver crashed in the
+   32-bit `probe11` on wined3d, and in `wow64` a 32-bit Chocolate Doom hung,
+   after which every `wine` of that VM died at once, all at the same address
+   (`wine[2608]: segfault at f5c4f804 ip f5c4f804`), so the bad code outlives
+   its process. Blocks of the two modes in one JIT region explain both: with
+   a kernel that keeps them apart (branch `wined3d-jit`) the same 32-bit
+   programs ran, Doom, Irrlicht and kkrieger, in one VM (one run).
 4. **wined3d d3d9 colours are sRGB encoded on virgl.** `W wow64 --probes
    d3d9`: `clear: 124 170 231 (want 51 102 204)`, the encoded value. WebGL2
    always encodes on writes to an sRGB target; desktop GL does only with
@@ -286,8 +353,38 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     `BeginRenderPass`' clear.
 11. **DXVK 1.10.3 d3d9**: cube9 draws correctly and 29 of probe9's 31 tests
     pass (2026-12-30; one is skipped). `ff_point_sprite` fails: WebGPU's
-    points are one pixel; needs points drawn as quads, M. An r32float view
-    of an r32uint image uses the image's format. S.
+    points are one pixel; needs points drawn as quads, M.
+14. **A Direct3D 11 program on DXVK 1.10.3 that samples a texture slot with
+    nothing bound loses its device.** Real programs do: FTEQW stops at its
+    first frame. `node test/wine/run-set.mjs --gpu --flavour wow64 --arch
+    x86_64 --layer dxvk-1 --only probe11/texture_unbound` (passes on the
+    host; `--suite apps --only fteqw:d3d11` is the program): `kwvk: device
+    lost: vkQueueSubmit: ... None of the supported sample types (Uint) of
+    [Texture "kwvk image 5"] match the expected sample types
+    (UnfilterableFloat)`, at the bind group. DXVK binds an r32float view of
+    an r32uint image there, and `vkCreateImageView` (`js/core/vk-host.ts`)
+    keeps the image's format, with a note (that this image is DXVK's dummy is
+    inferred). Fix: a twin texture of the view's format, zero for the dummy,
+    copied through a buffer for others. S.
+15. **Fullscreen on DXVK in both Protons loses the device**, then the program
+    hangs; Wine 11.0 passes. `node test/wine/run-set.mjs --gpu --flavour
+    proton-arm64 --arch x86_64 --layer dxvk-1 --only modes/dxgi_fullscreen`:
+    `Format (TextureFormat::BGRA8Unorm) of [Texture "kwvk image 69"] expected
+    to be (TextureFormat::RGBA8Unorm)`, a compute bind group's write-only
+    storage texture. Proton scales a fullscreen swapchain with a compute
+    shader that declares rgba8 whatever the image is (inferred). Fix: a
+    pipeline variant with the bound view's format (WebGPU has
+    `bgra8unorm-storage`), in `js/core/vk-host.ts`. S to M.
+16. **DirectDraw programs hang as they exit on `proton-arm64`.**
+    `ddraw_test:ddrawmodes` and `:refcount` (`--layer gl --suite winetest`)
+    end their tests without a failure, then `RtlpWaitForCriticalSection ...
+    uia_com_client.c: com_event_handlers_cs ... blocked by 0138` until they
+    are killed, in three of three runs; `ddrawmodes` ends on `proton-x86_64`
+    and `cubedd.exe` on both. Cause not known; the arm64 build or FEX's
+    thread exit. Size unknown.
+17. **FEX raises no divide error**: `seh.exe` on `proton-arm64`, x86 only,
+    `frame: divide by zero FAIL`; Arm's division does not trap (FEX issue
+    6097, upstream).
 
 ### Performance
 
@@ -305,6 +402,11 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     | wow64 | 63, 76 | 60, 109 | 62, 110 |
     | i386 | 26, 56 | 41, 46 | 33, 83 |
     | proton-arm64 | 13, 34 | 25, 32 | 26, 35 |
+
+18. **Games on DXVK are slow under Xvfb**, `proton-arm64` more than `wow64`
+    (rough, by load). Each frame is read back from the GPU there (FTEQW: 3.3
+    GB in 2664 frames), which the page's Xwayland should not need
+    (inferred): measure there first.
 
 Harmless noise: `ZwLoadDriver failed ... winebth`, `do_file_copyW Unsupported
 style(s) 0x10`, `winemenubuilder.exe` not found.
