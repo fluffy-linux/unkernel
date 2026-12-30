@@ -1197,6 +1197,7 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	if (label === "spirv") await storageAcrossStages(renderer, label, shaderBytes);
 	if (label === "spirv") await viewFormats(renderer, label, shaderBytes);
 	if (label === "spirv") await largePoints(renderer, label, shaderBytes);
+	if (label === "spirv") await indirectBases(renderer, label, shaderBytes);
 	if (label === "spirv") await attachmentless(renderer, label, shaderBytes);
 	if (label === "spirv") await indirectWritable(renderer, label, shaderBytes);
 	if (label === "spirv") await linearImages(renderer, label);
@@ -2535,6 +2536,45 @@ async function largePoints(renderer, label, shaderBytes) {
 		check(`${label} points of a size as quads, ${flip ? "negative" : "positive"} viewport height`, got === "ok" && !cl.lost, `${got}; lost ${cl.lost}`);
 		cl.conn.close();
 	}
+}
+
+// --- BaseVertex, BaseInstance and DrawIndex of indirect draws: from their
+// records, next to push constants changed between the draws
+async function indirectBases(renderer, label, shaderBytes) {
+	const W = 8, H = 2;
+	const cl = new Client(renderer);
+	cl.chunky = false;
+	await cl.req({ op: "hello", version: 1, subgroupSize: 0 });
+	cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("bases.vert"));
+	cl.post({ op: "vkCreateShaderModule", id: 2 }, shaderBytes("flatcolor.frag"));
+	cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [], pushConstantRanges: [{ stageFlags: 1, offset: 0, size: 4 }] });
+	cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 });
+	cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+	cl.post({ op: "vkCreateRenderPass", id: 12, attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+	cl.post({ op: "vkCreateFramebuffer", id: 13, renderPass: 12, attachments: [11], width: W, height: H, layers: 1 });
+	cl.post({
+		op: "vkCreateGraphicsPipelines", id: 4, layout: 3, renderPass: 12, subpass: 0,
+		viewportState: { viewports: [{ x: 0, y: 0, width: W, height: H, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: W, height: H } }] },
+		stages: [{ stage: 1, module: 1, pName: "main" }, { stage: 0x10, module: 2, pName: "main" }],
+		vertexInputState: {}, inputAssemblyState: { topology: 3 }, rasterizationState: { cullMode: 0 }, multisampleState: { rasterizationSamples: 1 }, colorBlendState: { attachments: [{ colorWriteMask: 15 }] },
+	});
+	cl.post({ op: "vkCreateBuffer", id: 20, size: 128, usage: 0x100 | 0x40 });
+	// two records of 2 instances and of 1 (cells 0, 1 and 2), then an indexed one at 48 (cells 0 and 1), its indices 0 to 5 at 96
+	cl.post({ op: "writeBuffer", buffer: 20, offset: 0 }, u8(new Uint32Array([6, 2, 10, 20, 0, 0, 6, 1, 30, 40, 0, 0, 6, 1, 0, 50, 60, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5])));
+	const blue = (v) => ({ c: "vkCmdPushConstants", layout: 3, stageFlags: 1, offset: 0, size: 4, values: [...u8(new Float32Array([v]))] });
+	cl.post({ op: "vkQueueSubmit", cmds: [
+		{ c: "vkCmdBeginRenderPass", renderPass: 12, framebuffer: 13, clearValues: [{ color: { float32: [0, 0, 0, 1] } }] },
+		{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 4 },
+		{ c: "vkCmdBindIndexBuffer", buffer: 20, offset: 96, indexType: 1 },
+		blue(0),
+		{ c: "vkCmdDrawIndirect", buffer: 20, offset: 0, drawCount: 2, stride: 24 },
+		blue(1),
+		{ c: "vkCmdDrawIndexedIndirect", buffer: 20, offset: 48, drawCount: 1, stride: 20 },
+		{ c: "vkCmdEndRenderPass" },
+	] });
+	const got = await cl.req({ op: "present", image: 10, readback: 1 }).then(({ bin }) => [1, 3, 5, 7].map((x) => [...bin.subarray(x * 4, x * 4 + 3)].join()).join(" "), (e) => e.message);
+	check(`${label} BaseVertex, BaseInstance and DrawIndex of indirect draws`, got === "50,60,255 10,20,0 30,40,0 0,0,0" && !cl.lost, `${got}; lost ${cl.lost}`);
+	cl.conn.close();
 }
 
 async function flipHint(renderer, label, shaderBytes) {

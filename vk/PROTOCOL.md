@@ -1177,8 +1177,9 @@ sides can (Amendments, "External present").
   corners as points; without culling and depth bias, logged once).
   BaseVertex and BaseInstance: the vertex stage is translated with
   `drawParams`, and reads them from bytes 240 to 251 of the push constant
-  block, which the host writes per draw; pipelines whose layout has as many
-  sets as WebGPU has bind groups, and indirect draws, read 0 (logged once).
+  block, which the host writes per draw (an indirect draw's from a copy of
+  its record made before the render pass); pipelines whose layout has as many
+  sets as WebGPU has bind groups read 0 (logged once).
 - 16-bit packed formats (2026-12-30, host): R4G4B4A4, B4G4R4A4, R5G6B5,
   B5G6R5, R5G5B5A1, B5G5R5A1 and A1R5G5B5 (2 to 8) are listed as sampled,
   filterable, blendable attachments, kept as RGBA8 like the formats of

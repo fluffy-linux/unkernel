@@ -250,7 +250,7 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 1. **D3D10 and D3D11 on DXVK 1.10.3: the stages WebGPU lacks.** Devices are
    made at feature level 11_0 and draw correctly (2026-12-30: cube10 and
    cube11 0.00% of pixels off, imgui-dx10 and imgui-dx11 run; probe11 57 of
-   67 tests pass, 5 are skipped).
+   68 tests pass, 6 are skipped).
    The ICD reports features WebGPU has no equivalent of to DXVK only
    (vk.md); a program that uses one gets a refused pipeline, named on the
    guest's stderr and in the host's log, and those draws are missing. The

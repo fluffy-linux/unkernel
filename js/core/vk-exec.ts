@@ -748,17 +748,28 @@ class Exec {
 	 */
 	argsAside(): void {
 		this.drawArgs.clear();
+		this.drawBases.clear();
+		// the push constants and pipeline as the subpass's commands set them, for the records' bases (drawBases)
+		let p = this.gfx.pipeline;
+		const push = this.push.slice();
+		const bases: { i: number; group: number; at: number[]; push: Uint8Array }[] = [];
 		const jobs: { i: number; buf: any; off: number; size: number }[] = [];
 		for (let i = this.index + 1; i < this.cmds.length; i++) {
 			const k = this.cmds[i];
 			const kc = k?.c;
 			if (typeof kc !== "string" || kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
+			if (kc === "vkCmdBindPipeline") {
+				const o = this.c.objs.get(k.pipeline);
+				if (o?.t === "pipeline" && o.kind !== "compute") p = o;
+			} else if (kc === "vkCmdPushConstants" && (k.offset || 0) + (k.values?.length || 0) <= 256) push.set(k.values || [], k.offset || 0);
 			if (kc !== "vkCmdDrawIndirect" && kc !== "vkCmdDrawIndexedIndirect") continue;
 			const b = this.c.objs.get(k.buffer);
 			if (b?.t !== "buffer" || !b.buf || !(b.buf.usage & BU.STORAGE)) continue;
 			const r = indirectRecords(k, b.size);
 			if (!r.n || (k.offset || 0) % 4) continue;
 			const size = alignUp((r.n - 1) * r.stride + r.rec, 4);
+			// BaseVertex (firstVertex) and BaseInstance: the record's last two words but DrawIndex
+			if (p?.usesBase && p.layout.pushGroup >= 0) bases.push({ i, group: jobs.length, at: Array.from({ length: r.n }, (_, j) => j * r.stride + r.rec - 8), push: push.slice() });
 			jobs.push({ i, buf: b.buf, off: k.offset || 0, size });
 		}
 		if (!jobs.length) return;
@@ -768,14 +779,36 @@ class Exec {
 			total += alignUp(j.size, 4);
 			return o;
 		});
-		const out = this.dev.createBuffer({ size: Math.max(16, total), usage: BU.INDIRECT | BU.COPY_DST, label: "kwvk indirect records" });
+		const out = this.dev.createBuffer({ size: Math.max(16, total), usage: BU.INDIRECT | BU.COPY_SRC | BU.COPY_DST, label: "kwvk indirect records" });
 		this.scratch.push(out);
 		jobs.forEach((j, n) => {
 			this.enc.copyBufferToBuffer(j.buf, j.off, out, at[n]!, j.size);
 			this.drawArgs.set(j.i, { buf: out, off: at[n]! });
 		});
 		this.c.stats.indirectCopies += jobs.length;
+		const n = bases.reduce((s, x) => s + x.at.length, 0);
+		if (!n) return;
+		// a push constant block per record, the two words copied into it from the records' copy
+		const buf = this.dev.createBuffer({ size: n * ALIGN, usage: BU.UNIFORM | BU.COPY_DST, mappedAtCreation: true, label: "kwvk indirect draw parameters" });
+		this.scratch.push(buf);
+		const map = new Uint8Array(buf.getMappedRange());
+		let o = 0;
+		const copies: [number, number][] = [];
+		const bg = this.dev.createBindGroup({ layout: this.c.pushBGL, entries: [{ binding: 0, resource: { buffer: buf, offset: 0, size: 256 } }] });
+		for (const x of bases) {
+			this.drawBases.set(x.i, { bg, off: o });
+			x.at.forEach((r, j) => {
+				map.set(x.push, o);
+				new DataView(map.buffer, map.byteOffset).setUint32(o + 248, j, true);
+				copies.push([at[x.group]! + r, o + 240]);
+				o += ALIGN;
+			});
+		}
+		buf.unmap();
+		for (const [from, to] of copies) this.enc.copyBufferToBuffer(out, from, buf, to, 8);
 	}
+	/** indirect draws of the subpass whose shaders read BaseVertex or BaseInstance: their records' push constant blocks (argsAside), by command index */
+	drawBases = new Map<number, { bg: any; off: number }>();
 
 	prepareFans(): void {
 		this.fanLists.clear();
@@ -2189,7 +2222,8 @@ class Exec {
 				const indexed = k.c === "vkCmdDrawIndexedIndirect";
 				this.drawParams(0, 0);
 				this.pointsPixels();
-				if (this.gfx.pipeline?.usesBase) this.c.log("kwvk: indirect draw: the shader reads BaseVertex/BaseInstance/DrawIndex, which read 0 there");
+				const bases = this.drawBases.get(this.index);
+				if (this.gfx.pipeline?.usesBase && !bases) this.c.log("kwvk: indirect draw: the shader reads BaseVertex/BaseInstance/DrawIndex, which read 0 there");
 				this.flushDraw(indexed);
 				const ab = this.buffer(k.buffer);
 				const { n, stride } = indirectRecords(k, ab.size);
@@ -2200,6 +2234,10 @@ class Exec {
 				if (this.fan()) this.c.log("kwvk: indirect draws of triangle fans are unsupported (drawn as lists)");
 				if (this.wire()) this.c.log("kwvk: indirect draws of wireframes are unsupported (drawn as lines between pairs of vertices)");
 				for (let i = 0; i < n; i++) {
+					if (bases) {
+						this.pass.setBindGroup(this.gfx.pipeline.layout.pushGroup, bases.bg, [bases.off + i * ALIGN]);
+						this.bound.push = undefined;
+					}
 					if (indexed) this.pass.drawIndexedIndirect(b, base + i * stride);
 					else this.pass.drawIndirect(b, base + i * stride);
 				}
