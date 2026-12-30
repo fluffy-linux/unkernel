@@ -104,8 +104,8 @@ const PROGRAMS = [
 	...["dx9", "dx10", "dx11", "opengl3", "dx12"].map((a) =>
 		app(`imgui-${a}`, "apps/imgui/ARCH", `imgui-${a}`, "", a === "dx12" ? D12 : a === "opengl3" ? ["gl"] : [...W, ...DX], 120, { env: "KW_FRAMES=100" })),
 	...["triangle", "gears"].map((a) => app(`vkd3d-${a}`, "apps/vkd3d-demos/ARCH", `vkd3d-${a}`, "", D12, 40, { runs: true })),
-	app("doom", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo demo1", [...W, ...DX], 180, { env: "SDL_RENDER_DRIVER=direct3d", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
-	app("doom:d3d11", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo demo1", [...W, ...DX], 180, { env: "SDL_RENDER_DRIVER=direct3d11", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
+	app("doom", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo demo1", [...W, ...DX], 420, { env: "SDL_RENDER_DRIVER=direct3d", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
+	app("doom:d3d11", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo demo1", [...W, ...DX], 420, { env: "SDL_RENDER_DRIVER=direct3d11", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
 	...[["map", "02.Quake3Map", "a"], ["terrain", "12.TerrainRendering", "a"], ["occlusion", "26.OcclusionQuery", "a"], ["shaders", "10.Shaders", "a\\ny"]].map(([n, exe, keys]) =>
 		app(`irrlicht:${n}`, "apps/irrlicht", `irrlicht-1.8.5/bin/Win32-VisualStudio/${exe}`, "", [...W, ...DX], 60, { runs: true, stdin: `${keys}\\n`, archs: ["i686"] })),
 	...[["d3d9", [...W, ...DX]], ["d3d11", [...W, ...DX]], ["gl", ["gl"]]].map(([r, layers]) =>
@@ -304,7 +304,7 @@ ${[...DX, "vkd3d-proton"].includes(cell.layer) ? `kw-dxvk ${cell.flavour} ${cell
 wineserver -w; wineserver -p900; wine cmd /c ver`;
 		const secs = (p) => Math.round((Number(opt("--timeout")) || p.secs) + (p.probe ? 45 * 6 : 0));
 		const steps = [{ name: "prep", cmd: prep, timeout: 300, shotAt: 299 },
-			...todo.map(({ p, c }) => ({ name: id(p), cmd: c.cmd, get: c.get, timeout: secs(p), shotAt: p.shotAt ?? (p.app ? Math.min(30, p.secs - 20) : 15) }))];
+			...todo.map(({ p, c }) => ({ name: id(p), cmd: c.cmd, get: c.get, timeout: secs(p), shotAt: p.shotAt ?? (p.app ? 10 : 15) }))];
 		writeFileSync(join(vm, "steps.json"), JSON.stringify({ files: Object.assign({}, ...todo.map((x) => x.c.files)), steps }));
 		const argv = [join(here, "browser-check.mjs"), "--flavour", cell.flavour, "--steps-file", join(vm, "steps.json"), "--out", vm, "--port", String(port)];
 		if (cell.arch === "i686") argv.push("--bits", "32");

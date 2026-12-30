@@ -29,7 +29,7 @@
 // is a minute over its time. --sound: a sound card whose output goes nowhere.
 // --tree: another worktree whose js/ and vendor/build to test (its ICDs and
 // kernel, but this one's scripts and Wine disks). --port: of its HTTP server on 127.0.0.1 (default a free one). Writes a .log and a .png
-// (the X screen at the end or after 20 s) per step to --out (default
+// (the X screen, every 20 s while it runs: the last) per step to --out (default
 // vendor/build/wine/browser). The disks are read over HTTP and never
 // written. The ICDs of vendor/build/vk (vk/icd/build.sh, also x86_64 and
 // i386) replace the image's. Exit 0 when every step's program passed.
@@ -88,7 +88,7 @@ const wrap = (name, cmd, secs = Number(opt("--timeout", "300")), shotAt = 20) =>
 	cmd: `${env}
 { ${cmd}
 } & p=$!
-( sleep ${shotAt}; DISPLAY=:9 xwd -root -silent -out /tmp/early.xwd ) & s=$!
+( while sleep ${shotAt}; do DISPLAY=:9 xwd -root -silent -out /tmp/shot.xwd && mv /tmp/shot.xwd /tmp/early.xwd; done ) & s=$!
 i=0; while kill -0 $p 2>/dev/null && [ $i -lt ${secs * 5} ]; do sleep 0.2; i=$((i+1)); done
 if kill -0 $p 2>/dev/null; then echo "TIMEOUT after ${secs} s"; ps ax -o pid,stat,time,args | grep -i '\\.exe\\|wine' | head -n 30; wineserver -k; kill -9 $p; r=124; else wait $p; r=$?; fi
 kill $s 2>/dev/null; exit $r`,
