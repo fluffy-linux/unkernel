@@ -75,6 +75,7 @@ const l_src = cm.l_t + 2;
 const l_dst = cm.l_t + 3;
 const l_val = cm.l_t + 4;
 const l_ret = cm.l_t + 5;
+const l_end = l_ret;
 
 const charge_off: u64 = jc.priv_off + @offsetOf(@FieldType(kwemu.Cpu, "priv"), "x64") + @offsetOf(state.Priv, "rep_charge");
 
@@ -131,6 +132,68 @@ fn repeated(e: *Emit, step: u8) void {
         e.op(W.i64_mul);
     }
     e.set(l_val);
+}
+
+/// Stores `n` bytes of l_val (16: twice) at l_src, or the last before l_end.
+fn storeVal(e: *Emit, n: u8, at_end: bool) void {
+    if (at_end) {
+        e.get(l_end);
+        e.k64(n);
+        e.op(W.i64_sub);
+    } else e.get(l_src);
+    e.addr();
+    e.get(l_val);
+    if (n == 16) {
+        e.vop(cm.S.i64x2_splat);
+        e.vop(cm.S.v128_store);
+        e.uleb(0);
+        e.uleb(0);
+    } else e.mem(switch (n) {
+        2 => W.i64_store16,
+        4 => W.i64_store32,
+        else => W.i64_store,
+    }, 0, 0);
+}
+
+/// l_total bytes at l_dst from l_val, whose bytes differ: `wide` ones at a
+/// time and the last `wide` once more (elements are aligned to the
+/// destination, so the overlap stores the same), or element by element when
+/// there are fewer. (l_src is free: nothing is copied.)
+fn pattern(e: *Emit, step: u8) void {
+    const wide: u8 = if (e.simd) 16 else 8;
+    e.get(l_dst);
+    e.tee(l_src);
+    e.get(l_total);
+    e.op(W.i64_add);
+    e.set(l_end);
+    e.get(l_total);
+    e.k64(wide);
+    e.op(W.i64_lt_u);
+    e.open(W.@"if", W.void_t);
+    storeLoop(e, step, 0);
+    e.op(W.@"else");
+    storeLoop(e, wide, wide - 1);
+    storeVal(e, wide, true);
+    e.close();
+}
+
+/// Stores `n` bytes at l_src and advances it, until at most `slack` bytes are
+/// left.
+fn storeLoop(e: *Emit, n: u8, slack: u8) void {
+    e.open(W.loop, W.void_t);
+    storeVal(e, n, false);
+    e.get(l_src);
+    e.k64(n);
+    e.op(W.i64_add);
+    e.tee(l_src);
+    if (slack != 0) {
+        e.k64(slack);
+        e.op(W.i64_add);
+    }
+    e.get(l_end);
+    e.op(W.i64_lt_u);
+    brIf(e, 0);
+    e.close();
 }
 
 fn advance(e: *Emit, f: Form, r: u8) void {
@@ -195,13 +258,15 @@ fn fast(e: *Emit, f: Form) void {
     } else if (f.store_only) {
         repeated(e, f.step);
         if (f.step > 1) {
-            // memory.fill stores one byte value; else the reference
+            // memory.fill stores one byte value
             e.get(l_val);
             e.get(l_val);
             e.k64(8);
             e.op(W.i64_rotl);
             e.op(W.i64_ne);
-            brIf(e, 0);
+            e.open(W.@"if", W.void_t);
+            pattern(e, f.step);
+            e.op(W.@"else");
         }
         e.get(l_dst);
         e.addr();
@@ -210,6 +275,7 @@ fn fast(e: *Emit, f: Form) void {
         e.get(l_total);
         e.addr();
         e.ops(&.{ 0xfc, 0x0b, 0 }); // memory.fill
+        if (f.step > 1) e.close();
     } else {
         // memory.copy is memmove: the elements' order shows when the
         // destination starts inside the source.

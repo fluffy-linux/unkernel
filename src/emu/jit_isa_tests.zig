@@ -164,6 +164,92 @@ test "a64 jit: a foreign block replacing a region guest is excluded on rebuild" 
     try t.expectEqual(@as(u64, 0), cpu.priv.jit.fails);
 }
 
+/// Every member of a live module that is still the decode it was compiled
+/// from is x86-64 code, or every one i386 code.
+fn expectRegionModes(cpu: *kwemu.Cpu) !void {
+    for (jc.pool(cpu)) |*entry| {
+        if (entry.owner == 0) continue;
+        var mode: ?u64 = null;
+        for (entry.members, entry.member_op) |member, op| {
+            if (member == 0) continue;
+            const b = &cpu.blocks()[member - 1];
+            if (@as(u16, @truncate(b.op)) != op) continue;
+            if (mode) |x| try t.expectEqual(x, b.pc >> 63);
+            mode = b.pc >> 63;
+        }
+    }
+}
+
+test "a64 jit: a block of the other x86 mode replacing a region guest is excluded on rebuild" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Wine runs i386 programs beside an x86-64 wineserver: a block-table
+    // entry that a member of the server's region had holds an i386 block when
+    // the region is compiled again. Together in one module, the epilogue of
+    // the one emitted last cut the server's RIP to 32 bits.
+    const hi: u64 = 1 << 32;
+    var ms: [2]mach.Machine = .{ try mach.Machine.init(t.allocator), try mach.Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(hi + 0x10000, &.{0xd503201f});
+        m.code(hi + 0x20000, &.{0xd503201f});
+        @memcpy(m.at(hi + 0x10000)[0..8], &[_]u8{ 0x48, 0xff, 0xc0, 0xe9, 0xf8, 0xff, 0x00, 0x00 }); // inc rax; jmp 0x20000
+        @memcpy(m.at(hi + 0x20000)[0..8], &[_]u8{ 0x48, 0xff, 0xc1, 0xe9, 0xf8, 0xff, 0xfe, 0xff }); // inc rcx; jmp 0x10000
+        for ([_]u64{ 0x10040, 0x20040 }) |at| @memcpy(m.at(hi + at)[0..4], &[_]u8{ 0x48, 0xff, 0xc2, 0xcc }); // inc rdx; int3
+        m.cpu.priv.jit.grow_threshold = 0;
+    }
+    const both = struct {
+        fn run(xs: *[2]mach.Machine, rip: u64, compat: bool) !void {
+            var xr: [2]XRegs = .{ .{}, .{} };
+            for (xs, &xr) |*m, *r| {
+                r.rip = rip;
+                r.is_compat = @intFromBool(compat);
+                m.cpu.budget = 100;
+            }
+            try t.expectEqual(xrun.runRef(xs[1].cpu, &xr[1]), xrun.run(xs[0].cpu, &xr[0]));
+            try t.expectEqualDeep(xr[1], xr[0]);
+        }
+    }.run;
+    try both(&ms, hi + 0x10000, false);
+    const cpu = ms[0].cpu;
+    try t.expect(cpu.priv.jit.exit_grows != 0);
+    var source: ?usize = null;
+    var guest: u32 = 0;
+    for (jc.pool(cpu), 0..) |*entry, slot| {
+        if (entry.owner == 0) continue;
+        for (entry.members) |member| {
+            if (member == 0 or jc.slotOf(&cpu.blocks()[member - 1]) == slot + 1) continue;
+            source = slot;
+            guest = member - 1;
+        }
+    }
+    const owner_pc = cpu.blocks()[jc.pool(cpu)[source orelse return error.TestUnexpectedResult].owner - 1].pc;
+    // i386 blocks of the guest's set, until one has its entry.
+    const set = @as(usize, guest) & ~@as(usize, kwemu.block_ways - 1);
+    const ia32: u64 = 1 << 63;
+    var pc: u64 = 0x30000;
+    while (cpu.blocks()[guest].pc & ia32 == 0 and pc < 0x300000) : (pc += 1) {
+        if (cpu.blockSetFor(true, pc | ia32) != set or pc & 4095 > 4090) continue;
+        for (&ms) |*m| {
+            m.code(pc & ~@as(u64, 4095), &.{0xd503201f});
+            @memcpy(m.at(pc)[0..2], &[_]u8{ 0x40, 0xcc }); // inc eax; int3
+        }
+        try both(&ms, pc, true);
+        pc |= 4095; // one a page
+    }
+    try t.expect(cpu.blocks()[guest].pc & ia32 != 0);
+    try t.expect(jc.pool(cpu)[source.?].owner != 0);
+    // A new block of the region's page has the region compiled again.
+    const grows = cpu.priv.jit.grows;
+    try both(&ms, (owner_pc & ~@as(u64, 4095)) + 0x40, false);
+    try t.expect(cpu.priv.jit.grows > grows);
+    try expectRegionModes(cpu);
+    try both(&ms, hi + 0x10000, false);
+    try both(&ms, hi + 0x20000, false);
+    try expectRegionModes(cpu);
+    try t.expectEqual(ms[1].cpu.icount, cpu.icount);
+    try t.expectEqual(@as(u64, 0), cpu.priv.jit.fails);
+}
+
 const xtier = @import("../x64/tier.zig");
 
 /// The physical address of the frame mapped at `va` in `m`.

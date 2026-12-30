@@ -47,7 +47,7 @@ if (spawnSync("cp", ["--reflink=auto", "--sparse=always", base, data]).status !=
 
 const t0 = performance.now();
 const vm = await boot(data, { out, memoryMiB: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), ...(args.includes("--no-jit") ? { jit: false } : {}), log: (m) => console.log(m) });
-await run(vm, "Xvfb :9 -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb.log 2>&1 & for i in $(seq 100); do [ -S /tmp/.X11-unix/X9 ] && break; sleep 0.1; done");
+await run(vm, "Xvfb :9 -noreset -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb.log 2>&1 & for i in $(seq 100); do [ -S /tmp/.X11-unix/X9 ] && break; sleep 0.1; done");
 console.log(`booted, Xvfb up after ${((performance.now() - t0) / 1000).toFixed(1)} s`);
 
 /** Screenshot of the X screen to NAME.png; returns the image. */
