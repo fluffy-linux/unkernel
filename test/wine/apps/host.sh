@@ -13,12 +13,20 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 . "$here/toolchain.sh"
+# Fedora's wine-dxvk package replaces the 64-bit d3d*.dll and dxgi.dll: with it
+# gl and vk would test DXVK.
+if [[ "$(readlink -f /usr/lib64/wine-wow64/wine/x86_64-windows/dxgi.dll)" = *dxvk* ]]; then
+    echo "host.sh: remove the wine-dxvk packages first" >&2
+    exit 125
+fi
 mode=$1 exe=$(realpath "$2")
 shift 2
 base=$root/vendor/build/wine-apps/host
 export WINEPREFIX=$base/$mode WINEDEBUG=${WINEDEBUG:--all} WINEDLLOVERRIDES='mscoree,mshtml=;winemenubuilder.exe=d'
 export VK_DRIVER_FILES=${VK_DRIVER_FILES:-$(ls /usr/share/vulkan/icd.d/*"${KW_GPU:-radeon}"*.json | paste -sd:)}
 mkdir -p "$base"
+exec {lock}> "$base/$mode.lock"   # one at a time per prefix
+flock "$lock"
 
 if [ ! -f "$WINEPREFIX/.kw-ready" ]; then
     DISPLAY='' wineboot -i >/dev/null 2>&1

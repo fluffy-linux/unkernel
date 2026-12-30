@@ -1,0 +1,50 @@
+# NAME FILE ENTRY PROFILE [DEFINE=VALUE...]
+p11_vs_full probe11.hlsl vs_full vs_4_0
+p11_vs_inst probe11.hlsl vs_inst vs_4_0
+p11_vs_color probe11.hlsl vs_color vs_4_0
+p11_ps_color probe11.hlsl ps_color ps_4_0
+p11_ps_const probe11.hlsl ps_const ps_4_0
+p11_ps_uint probe11.hlsl ps_uint ps_4_0
+p11_ps_mrt probe11.hlsl ps_mrt ps_4_0
+p11_ps_tex probe11.hlsl ps_tex ps_4_0
+p11_ps_tex_aniso probe11.hlsl ps_tex_aniso ps_4_0
+p11_ps_tex_border probe11.hlsl ps_tex_border ps_4_0
+p11_ps_array probe11.hlsl ps_array ps_4_0
+p11_ps_cube probe11.hlsl ps_cube ps_4_0
+p11_ps_volume probe11.hlsl ps_volume ps_4_0
+p11_ps_ms probe11.hlsl ps_ms ps_4_1
+p11_ps_shadow probe11.hlsl ps_shadow ps_4_0
+p11_ps_tbuffer probe11.hlsl ps_tbuffer ps_4_0
+p11_ps_gather probe11.hlsl ps_gather ps_5_0
+p11_ps_deriv probe11.hlsl ps_deriv ps_4_0
+p11_ps_depth probe11.hlsl ps_depth ps_4_0
+p11_ps_dual probe11.hlsl ps_dual ps_4_0
+p11_vs_clip probe11.hlsl vs_clip vs_4_0
+p11_vs_point probe11.hlsl vs_point vs_4_0
+p11_gs_quad probe11.hlsl gs_quad gs_4_0
+p11_gs_layers probe11.hlsl gs_layers gs_4_0
+p11_ps_layer probe11.hlsl ps_layer ps_4_0
+p11_vs_so probe11.hlsl vs_so vs_4_0
+p11_vs_patch probe11.hlsl vs_patch vs_5_0
+p11_hs probe11.hlsl hs hs_5_0
+p11_ds probe11.hlsl ds ds_5_0
+p11_cs_square probe11.hlsl cs_square cs_5_0
+p11_cs_shared probe11.hlsl cs_shared cs_5_0
+p11_cs_append probe11.hlsl cs_append cs_5_0
+p11_cs_consume probe11.hlsl cs_consume cs_5_0
+p11_cs_image probe11.hlsl cs_image cs_5_0
+p11_cs_image_atomic probe11.hlsl cs_image_atomic cs_5_0
+p11_cs_image_float probe11.hlsl cs_image_float cs_5_0
+p11_cs_image_float_load probe11.hlsl cs_image_float_load cs_5_0
+p11_cs_raw probe11.hlsl cs_raw cs_5_0
+p11_cs_double probe11.hlsl cs_double cs_5_0 DOUBLES=1
+p11_ps_uav probe11.hlsl ps_uav ps_5_0
+p11_ps_minprec probe11.hlsl ps_minprec ps_4_0
+p12_vs_full6 probe11.hlsl vs_full vs_6_0
+p12_ps_const6 probe11.hlsl ps_const ps_6_0
+p12_cs_square6 probe11.hlsl cs_square cs_6_0
+p12_cs_shared6 probe11.hlsl cs_shared cs_6_0
+p12_cs_wave6 probe11.hlsl cs_wave cs_6_0 SM6=1
+p12_cs_bindless6 probe11.hlsl cs_bindless cs_6_0 SM6=1
+p12_cs_half6 probe11.hlsl cs_half cs_6_2 NATIVE16=1
+p12_cs_int646 probe11.hlsl cs_int64 cs_6_0 INT64=1

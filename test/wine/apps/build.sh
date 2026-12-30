@@ -38,5 +38,6 @@ for arch in "${@:-i686 x86_64 aarch64}"; do for arch in $arch; do
     cc d3d/cubegl d3d/cubegl.cpp -lopengl32 -lgdi32
     cc d3d/cubevk d3d/cubevk.cpp
     cc d3d/cubedd d3d/cubedd.cpp -lddraw -ldxguid
+    cc probes/probe11 probes/probe11.cpp -ld3d11 -ldxgi -Wno-unused-const-variable
     echo "$arch: ok"
 done; done
