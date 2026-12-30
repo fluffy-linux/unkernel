@@ -5,7 +5,7 @@
 // .agents/wine.md). vkd3d makes two pipelines at start-up that WebGPU cannot run
 // (1D-array storage images) and the cube never uses.
 import type { TerminalApp } from "../types.ts";
-import { WINE_CUBE_README, WINE_DOWNLOADS, WINE_FILES, WINE_VK_PACKAGES } from "../wine.ts";
+import { WINE_CUBE_README, WINE_DOWNLOADS, WINE_FILES, WINE_VK_PACKAGES, WINE_TREE } from "../wine.ts";
 
 export default {
 	id: "d3d12cube",
@@ -25,5 +25,6 @@ export default {
 			"\"cannot run on WebGPU\"; the cube never uses them.\n" + WINE_CUBE_README,
 	},
 	downloads: WINE_DOWNLOADS,
+	tree: WINE_TREE,
 	commands: ["cat README", "./wine.sh -a x64/cube12 d3d12cube"],
 } satisfies TerminalApp;

@@ -4,7 +4,7 @@
 // x86-64 and i386 code at once: the first runs as it is, the others through
 // FEX's DLLs in the same Wine (../wine.ts, .agents/wine.md).
 import type { TerminalApp } from "../types.ts";
-import { WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES } from "../wine.ts";
+import { WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES, WINE_TREE } from "../wine.ts";
 
 export default {
 	id: "winarch",
@@ -24,6 +24,7 @@ export default {
 			"Click a window and type; close all three to end.\n",
 	},
 	downloads: WINE_DOWNLOADS,
+	tree: WINE_TREE,
 	commands: [
 		"cat README",
 		"for a in arm64 x64 x86; do ./wine.sh -a $a/hello hello-$a; done",

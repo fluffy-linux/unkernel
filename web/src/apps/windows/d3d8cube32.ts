@@ -4,7 +4,7 @@
 // program (fixed function), through FEX in Wine's WoW64; Wine's wined3d turns
 // Direct3D 8 into guest GL (../wine.ts, .agents/wine.md).
 import type { TerminalApp } from "../types.ts";
-import { WINE_CUBE_README, WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES } from "../wine.ts";
+import { WINE_CUBE_README, WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES, WINE_TREE } from "../wine.ts";
 
 export default {
 	id: "d3d8cube32",
@@ -23,5 +23,6 @@ export default {
 			"is this browser's WebGL2 (guest GL, Options).\n" + WINE_CUBE_README,
 	},
 	downloads: WINE_DOWNLOADS,
+	tree: WINE_TREE,
 	commands: ["cat README", "./wine.sh -a x86/cube8 d3d8cube32"],
 } satisfies TerminalApp;

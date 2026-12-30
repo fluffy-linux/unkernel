@@ -189,8 +189,9 @@ deploying the page needs no kernel toolchain.
   `/distros/wine.erofs` on the dev server and `/distros/wine-<sha256
   prefix>.erofs` in a build; of a release, `page.json`'s `wine`, which
   `page-assets.ts` writes when `wine-arm64.erofs` is among the assets. The
-  release workflow does not build it: with none the apps are dimmed and say
-  that this page's build has no Wine image (`needs.wine`).
+  release workflow does not build it, and nothing needs it: with none
+  (`KW_WINE=0` to try that) the apps' `tree` (below) makes the same files out
+  of GE-Proton's and DXVK's own releases.
 - The kernel's URLs (`virtual:unkernel-kernel`'s `kernelUrl` and
   `kernelSmpUrl`, which `src/sdk.ts` exports): `baseSplit()` takes the
   SMP patch section off the bundle: the UP kernel is the bundle without it
@@ -1308,9 +1309,10 @@ external buffer), else as wl_shm windows (frames read back).
   device lost.
 - The Windows folder (`apps/windows/`, Debian; `needs.wine`, `wayland`,
   `net`, and `vk` for those on guest Vulkan): Windows programs in Wine, on
-  `apps/wine.ts`, which has the packages (72 on a fresh disk), the Wine
-  image as a download shared by the apps (`~/.local/share/kw-wine`) and
-  `wine.sh`, which mounts it at `/opt/wine`, makes the prefix and starts the
+  `apps/wine.ts`, which has the packages (76 on a fresh disk), Wine
+  itself, shared by the apps (`~/.local/share/kw-wine`: the Wine image as a
+  download, or without one a `tree`), and `wine.sh`, which mounts it at
+  `/opt/wine`, makes the prefix and starts the
   program on the relay's Xwayland (or `WSI=wayland`). Wine (a shell, Notepad
   open), one program as arm64, x86-64 and i386 at once, Chocolate Doom's
   Windows build with Freedoom (both fetched from their GitHub releases
@@ -2722,7 +2724,17 @@ API (`kw-files-v1`), then pushes it with one `vm.exec()` (through a
 not fatal, so the app's script checks the file itself and downloads it
 when it is missing (Ubuntu does). A `bundle` is many files fetched so,
 each from its `mirror` (a CORS site, `fetch()`) first when it names one
-(VLC). On 2026-11-15 (Node, the default Wisp
+(VLC). A `tree` (Wine) is a directory that the page makes out of byte
+ranges of others' `.tar.gz` files, by a recipe (`src/picked.ts`): it fetches
+six ranges at once from a server with CORS and Range, inflates them with
+`DecompressionStream`, checks each file's SHA-256 and streams tars into
+`DIR.part`, renamed to `DIR` when all is there. Its failure is the
+install's (Retry): the app cannot run without it. The ranges stay in the
+Cache API, so a retry fetches only what is missing. The release mirror
+serves any GitHub repository's releases so, but only to the
+project's origins (unkernel.dev, www.unkernel.dev and localhost do, others
+get 403; 2026-12-30). On
+2026-11-15 (Node, the default Wisp
 server) the riscv64 Ubuntu Base tarball (31 MB) took 1.5 to 4.4 s to
 fetch and 0.2 s to push; the arm64 26.10 one (35 MB) took 0.3 s to push
 (Node SDK, 2026-11-18). Launch failures are toasts. The installer is

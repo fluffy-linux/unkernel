@@ -66,7 +66,7 @@
 // (guest/wine/build.sh), optional, picked the same way: KW_WINE=<file>
 // (KW_WINE=0: none), else a local build's vendor/build/wine/ with a local
 // kernel, else the release's (page.json's wine) on the mirror. Without it the
-// Wine apps say so. Served beside the images below, as /distros/wine.erofs
+// page makes Wine out of the upstream releases (web/src/picked.ts). Served beside the images below, as /distros/wine.erofs
 // by the dev server and /distros/wine-<16 hex digits of its sha256>.erofs by
 // a build.
 //

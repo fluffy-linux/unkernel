@@ -6,9 +6,7 @@
 // with Direct3D 9, Wine's wined3d on guest GL (../wine.ts, .agents/wine.md):
 // its Direct3D 11 renderer crashes in wined3d.dll (2026-12-30). No sound.
 import type { TerminalApp } from "../types.ts";
-import { WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES } from "../wine.ts";
-
-const MIRROR = "https://mirror.unkernel.dev/github";
+import { MIRROR, WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES, WINE_TREE } from "../wine.ts";
 
 export default {
 	id: "windoom",
@@ -47,6 +45,7 @@ opengl or software there. Doom's own Linux version is in the Games folder.
 			path: "freedoom.zip", unless: "test -e doom/.ready",
 		},
 	],
+	tree: WINE_TREE,
 	commands: [
 		"cat README",
 		"[ -e doom/.ready ] || { mkdir -p doom && bsdtar -xf chocolate-doom.zip -C doom && bsdtar -xf freedoom.zip -C doom --strip-components 1 '*/freedoom1.wad' '*/COPYING.txt' && touch doom/.ready && rm -f chocolate-doom.zip freedoom.zip; }",

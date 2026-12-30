@@ -24,6 +24,7 @@
 import type { ReactNode } from "react";
 import type { FileSpec } from "../download.ts";
 import type { CommandId } from "../keys.ts";
+import type { Recipe } from "../picked.ts";
 
 export interface AppFile {
 	content: string;
@@ -93,6 +94,26 @@ export interface AppBundle {
 	unless: string;
 }
 
+/**
+ * A directory the page makes in the guest out of parts of archives that
+ * others publish, before the app runs (picked.ts). Unlike a download it must
+ * succeed: a failure stays in the installer, with Retry.
+ */
+export interface AppTree {
+	/** What it is, for the installer. */
+	name: string;
+	/** The directory: absolute, or in ~ (~/...). It is whole when it exists. */
+	path: string;
+	/** What it downloads, about (bytes): its share of the installer's bar. */
+	bytes: number;
+	/** The recipe (loaded when it is needed). */
+	recipe: () => Promise<Recipe>;
+	/** Where an archive of the recipe is fetched from: a server that allows other origins and Range. */
+	url: (url: string) => string;
+	/** The recipe's archive without a URL: the page's own. */
+	own: () => Promise<Uint8Array>;
+}
+
 /** The distro images an app can name packages for. */
 export type Distro = "alpine" | "debian";
 
@@ -111,7 +132,7 @@ interface AppBase {
 	icon?: string | AppIcon;
 	/** The tile's gradient, top left to bottom right (CSS colours). */
 	colors?: [string, string];
-	/** wayland: the Wayland desktop (wayland.ts: a kernel with vsock and kwshm); vk: guest Vulkan (the Vulkan option); serial: Web Serial, for the guest's serial ports (serial.ts); bluetooth: Web Bluetooth, for the guest's adapter (bluetooth.ts); camera: the guest's /dev/video0 (kwcam, ?cam); cpus: at least this many CPUs (the SMP kernel, the CPUs option); wine: the page's Wine image and the memory it takes (apps/wine.ts). */
+	/** wayland: the Wayland desktop (wayland.ts: a kernel with vsock and kwshm); vk: guest Vulkan (the Vulkan option); serial: Web Serial, for the guest's serial ports (serial.ts); bluetooth: Web Bluetooth, for the guest's adapter (bluetooth.ts); camera: the guest's /dev/video0 (kwcam, ?cam); cpus: at least this many CPUs (the SMP kernel, the CPUs option); wine: the memory that Wine takes (apps/wine.ts). */
 	needs?: { display?: boolean; net?: boolean; sound?: boolean; wayland?: boolean; vk?: boolean; serial?: boolean; bluetooth?: boolean; camera?: boolean; cpus?: number; wine?: boolean };
 }
 
@@ -138,6 +159,8 @@ export interface TerminalApp extends AppBase {
 	downloads?: AppDownload[];
 	/** Many files fetched and pushed together, after the downloads. */
 	bundle?: AppBundle;
+	/** A tree the page makes in the guest from others' archives, after those. */
+	tree?: AppTree;
 	/**
 	 * Packages to install first (those not installed yet), per distro. With
 	 * it, the app runs only on the distros it names (an empty list: nothing

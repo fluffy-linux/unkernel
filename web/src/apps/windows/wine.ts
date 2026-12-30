@@ -3,7 +3,7 @@
 // Wine: a shell with Wine ready and Notepad open, for trying Windows programs
 // (../wine.ts, .agents/wine.md).
 import type { TerminalApp } from "../types.ts";
-import { WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES } from "../wine.ts";
+import { WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES, WINE_TREE } from "../wine.ts";
 
 export default {
 	id: "wine",
@@ -36,5 +36,6 @@ sound, browser engine (Gecko), .NET (Mono) or 16-bit programs here.
 `,
 	},
 	downloads: WINE_DOWNLOADS,
+	tree: WINE_TREE,
 	commands: ["cat README", "./wine.sh -s notepad"],
 } satisfies TerminalApp;

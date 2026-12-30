@@ -33,6 +33,8 @@
 //      guest; a failure is logged, not fatal: the app's script must check
 //      the file and fetch it itself when missing; then the app's bundle
 //      (many files, several at once, pushed in batches), the same way;
+//    - its tree (picked.ts: a directory made of parts of others' archives),
+//      without which it does not start;
 //    - install.sh, run on pipes (vm.spawn(), no terminal) in a login shell,
 //      its output the installer's log and progress (installer.ts
 //      packageParser(); KW_STATUS=1 adds apt's status lines): unless the
@@ -81,6 +83,7 @@ import { WINE_MIN_MIB } from "./apps/wine.ts";
 import { isPageApp, type AppDef, type AppDownload, type AppFiles, type Distro, type TerminalApp } from "./apps/types.ts";
 import { Installer } from "./components/Installer.tsx";
 import { getFile, getFiles, pushFile, pushFiles, type FileSpec } from "./download.ts";
+import { makeTree, recipeBytes } from "./picked.ts";
 import { fmtMiB } from "./format.ts";
 import { cancelInstall, cleanLine, InstallCancelled, packageParser, runInstall, showInstaller, type InstallCtl } from "./installer.ts";
 import { keyFor, PREFIX } from "./keys.ts";
@@ -148,7 +151,7 @@ export function unavailable(d: AppDef): string | null {
 	if (d.needs?.camera && !KW.config.cam) return "needs the camera (off with ?cam=0)";
 	if (d.needs?.cpus && KW.config.cpus < d.needs.cpus) return `needs ${d.needs.cpus} or more CPUs (Settings, Machine, CPUs; this boot has ${KW.config.cpus})`;
 	if (d.needs?.vk && !KW.config.vk) return `needs guest Vulkan (${KW.config.vkWhy ?? "off in Settings, Display and sound"})`;
-	if (d.needs?.wine && !wineImage) return "needs the Wine image, which this build of the page does not have (guest/wine/build.sh)";
+	if (d.needs?.wine && !wineImage && typeof DecompressionStream === "undefined") return "needs a newer browser (DecompressionStream)";
 	const mib = KW.memActualMiB || KW.config.memMiB;
 	if (d.needs?.wine && mib < WINE_MIN_MIB) return `needs ${WINE_MIN_MIB} MiB of memory (Settings, Machine, Memory; this boot has ${mib})`;
 	if (d.needs?.wayland && KW.vm && !ui$().get().wayland.available) return "needs the Wayland desktop: this boot has no kwshm (?shm=0, or a session resumed from before the desktop)";
@@ -312,8 +315,10 @@ interface Plan {
 	downloads: AppDownload[];
 	/** Its bundle is missing in the guest. */
 	bundle: boolean;
+	/** Its tree is missing in the guest. */
+	tree: boolean;
 }
-const needsWork = (p: Plan) => p.packages || p.downloads.length > 0 || p.bundle;
+const needsWork = (p: Plan) => p.packages || p.downloads.length > 0 || p.bundle || p.tree;
 
 // need DIR PATH SIZE UNLESS: succeeds when PATH (relative to ~, or absolute)
 // is missing or not SIZE bytes long and the test UNLESS fails, run in DIR
@@ -328,13 +333,14 @@ const NEED_SH = `need() {
 async function planApp(vm: KernelHandle, d: TerminalApp, dir: string, signal?: AbortSignal): Promise<Plan> {
 	const test = installedTest(d);
 	const dls = d.downloads ?? [];
-	if (!test && !dls.length && !d.bundle) return { packages: false, downloads: [], bundle: false };
+	if (!test && !dls.length && !d.bundle && !d.tree) return { packages: false, downloads: [], bundle: false, tree: false };
 	const home = dir.replace(/^~\/?/, "") || ".";
 	const script = [
 		test ? `${test} || echo packages` : "",
 		dls.length ? NEED_SH : "",
 		...dls.map((f, i) => `need ${q(home)} ${q(fromHome(appPath(dir, f.path)))} ${f.size ?? -1} ${q(f.unless ?? "")} && echo need ${i}`),
 		d.bundle ? `( cd ~ && cd ${q(home)} && eval ${q(d.bundle.unless)} ) >/dev/null 2>&1 || echo bundle` : "",
+		d.tree ? `( cd ~ && [ -d ${q(fromHome(d.tree.path))} ] ) || echo tree` : "",
 		"true",
 	].filter(Boolean).join("\n");
 	const r = await vm.exec("/bin/sh", ["-c", script], { signal });
@@ -344,6 +350,7 @@ async function planApp(vm: KernelHandle, d: TerminalApp, dir: string, signal?: A
 		packages: lines.includes("packages"),
 		downloads: dls.filter((_, i) => lines.includes(`need ${i}`)),
 		bundle: lines.includes("bundle"),
+		tree: lines.includes("tree"),
 	};
 }
 
@@ -432,6 +439,47 @@ async function fetchBundle(vm: KernelHandle, d: TerminalApp, dir: string, files:
 	ctl.stage("bundle", 1);
 }
 
+/** An app's tree (picked.ts), which it cannot do without: a failure is the install's. */
+async function fetchTree(vm: KernelHandle, d: TerminalApp, ctl: InstallCtl): Promise<void> {
+	const t = d.tree!, signal = ctl.signal, t0 = performance.now();
+	const mb = (n: number) => fmtMiB(n).replace(/ MiB$/, "");
+	ctl.stage("tree", 0);
+	ctl.step(`Preparing ${t.name}…`);
+	const recipe = await t.recipe();
+	const total = recipeBytes(recipe);
+	for (const a of recipe.archives) {
+		if (a.url) ctl.log(`[installer] ${t.name}: ${fmtMiB(a.ranges.reduce((n, r) => n + r[1], 0))} of the ${fmtMiB(a.size)} of ${t.url(a.url)}`);
+	}
+	const rec = startTransfer({ kind: "download", name: t.name, total, path: t.path, app: d.id, cancel: () => cancelInstall(d.id) });
+	let fetched = 0;
+	try {
+		const p = await makeTree(vm, t.path, recipe, {
+			url: t.url, own: t.own, signal,
+			onWait: () => { ctl.log(`[installer] another app installs ${t.name} already: waiting for it`); ctl.step(`Waiting for ${t.name}…`); },
+			onProgress: (p) => {
+				rec.progress(p.got);
+				// Fetching and writing overlap: the bar has both, the line what is still under way.
+				ctl.stage("tree", 0.8 * (p.got / p.total) + 0.2 * (p.written / p.size));
+				if (p.got < p.total) ctl.step(`Downloading ${t.name}: ${mb(p.got)} of ${fmtMiB(p.total)}…`);
+				else {
+					fetched ||= performance.now();
+					ctl.step(p.written < p.size ? `Unpacking ${t.name}: ${mb(p.written)} of ${fmtMiB(p.size)}…` : `Writing ${t.name} to the disk…`);
+				}
+			},
+		});
+		const s = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+		const msg = p ? `${t.name}: ${fmtMiB(p.total)} (${mb(p.cached)} from the browser cache) in ${s(fetched - t0)}, all of its ${fmtMiB(p.size)} on the disk after ${s(performance.now() - t0)}` : `${t.name}: installed by another app`;
+		ctl.log(`[installer] ${msg}`);
+		KW.ui!.log(`[app] ${d.id}: ${msg}`, "h");
+		rec.finish();
+	} catch (e) {
+		if (signal.aborted) { rec.cancelled(); throw new InstallCancelled(); }
+		rec.fail(e);
+		throw new Error(`${t.name}: ${(e as Error)?.message ?? e}`);
+	}
+	ctl.stage("tree", 1);
+}
+
 /** The weights of the installer's stages (installer.ts: any scale). */
 const W_FILES = 2, W_SHARE = 98;
 /** Of a download's weight: fetching it (the rest: pushing it into the guest). */
@@ -452,13 +500,15 @@ async function prepare(vm: KernelHandle, d: TerminalApp, dir: string, ctl: Insta
 	const sizes = dls.map((f) => f.size ?? 8 << 20);
 	const bundle = plan.bundle ? await d.bundle!.files() : [];
 	const bundleSize = bundle.reduce((n, f) => n + f.size, 0);
-	const sum = sizes.reduce((a, b) => a + b, 0) + bundleSize || 1;
-	const dlShare = dls.length || bundle.length ? (plan.packages ? 0.4 : 1) * W_SHARE : 0;
+	const treeSize = plan.tree ? d.tree!.bytes : 0;
+	const sum = sizes.reduce((a, b) => a + b, 0) + bundleSize + treeSize || 1;
+	const dlShare = dls.length || bundle.length || treeSize ? (plan.packages ? 0.4 : 1) * W_SHARE : 0;
 	const pkgShare = plan.packages ? W_SHARE - dlShare : 0;
 	ctl.plan([
 		["files", W_FILES],
 		...dls.flatMap((_, i): [string, number][] => [[`get${i}`, dlShare * (sizes[i]! / sum) * FETCH_SHARE], [`push${i}`, dlShare * (sizes[i]! / sum) * (1 - FETCH_SHARE)]]),
 		["bundle", dlShare * (bundleSize / sum)],
+		["tree", dlShare * (treeSize / sum)],
 		["packages", pkgShare],
 	]);
 
@@ -504,6 +554,7 @@ async function prepare(vm: KernelHandle, d: TerminalApp, dir: string, ctl: Insta
 	}
 
 	if (bundle.length) await fetchBundle(vm, d, appPath(dir, d.bundle!.path), bundle, bundleSize, ctl);
+	if (plan.tree) await fetchTree(vm, d, ctl);
 
 	if (!plan.packages) return;
 	ctl.stage("packages", null);

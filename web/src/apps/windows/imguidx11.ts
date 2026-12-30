@@ -3,7 +3,7 @@
 // Dear ImGui's Direct3D 11 example (Wine): x86-64, its HLSL compiled at the
 // start by Wine's d3dcompiler_47 (../wine.ts, .agents/wine.md).
 import type { TerminalApp } from "../types.ts";
-import { WINE_DOWNLOADS, WINE_FILES, WINE_VK_PACKAGES } from "../wine.ts";
+import { WINE_DOWNLOADS, WINE_FILES, WINE_VK_PACKAGES, WINE_TREE } from "../wine.ts";
 
 export default {
 	id: "imguidx11",
@@ -20,11 +20,9 @@ export default {
 		README: "Dear ImGui's demo (https://github.com/ocornut/imgui, MIT), its Direct3D 11 example\n" +
 			"built for x86-64 Windows: FEX turns its code into arm64, Wine's wined3d its\n" +
 			"Direct3D into the guest's OpenGL, this browser's WebGL2 (guest GL, Options).\n" +
-			"Other builds in the Wine image:\n" +
-			"  ./wine.sh -a x86/imgui-dx9 imgui32       32-bit, Direct3D 9\n" +
-			"  ./wine.sh -a x64/imgui-dx12 imgui12      Direct3D 12, on guest Vulkan\n" +
-			"  ./wine.sh -a arm64/imgui-dx11 imguiarm   arm64 code\n",
+			"DXVK=1 ./wine.sh bin/imguidx11.exe draws it on guest Vulkan instead.\n",
 	},
 	downloads: WINE_DOWNLOADS,
+	tree: WINE_TREE,
 	commands: ["cat README", "./wine.sh -a x64/imgui-dx11 imguidx11"],
 } satisfies TerminalApp;

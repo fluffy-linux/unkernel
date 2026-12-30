@@ -4,7 +4,7 @@
 // Wine's wined3d turns Direct3D 11 into guest GL, at feature level 10_0 (../wine.ts,
 // .agents/wine.md).
 import type { TerminalApp } from "../types.ts";
-import { WINE_CUBE_README, WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES } from "../wine.ts";
+import { WINE_CUBE_README, WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES, WINE_TREE } from "../wine.ts";
 
 export default {
 	id: "d3d11cube",
@@ -23,5 +23,6 @@ export default {
 			"OpenGL is this browser's WebGL2 (guest GL, Options).\n" + WINE_CUBE_README,
 	},
 	downloads: WINE_DOWNLOADS,
+	tree: WINE_TREE,
 	commands: ["cat README", "./wine.sh -a x64/cube11 d3d11cube"],
 } satisfies TerminalApp;

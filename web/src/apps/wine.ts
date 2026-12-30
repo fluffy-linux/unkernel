@@ -3,14 +3,20 @@
 // Windows programs through Wine (Debian), what the Windows folder's apps
 // (windows/) share (.agents/wine.md, On the page).
 //
-// Wine is the page's Wine image (guest/wine/build.sh; sdk.ts wineImage): a
-// cut-down GE-Proton for arm64, whose Wine is arm64 code and which runs
-// x86-64 and i386 programs through FEX's DLLs, with a prefix ready made,
-// DXVK 1.10.3 and the test programs of test/wine/apps/, one erofs file of
-// about 95 MB. The page downloads it like any app's file (once for all the
-// apps, ~/.local/share/kw-wine) and wine.sh mounts it at /opt/wine, so
-// nothing is unpacked. Without it in the page's build the apps say so
-// (needs.wine).
+// Wine is a cut-down GE-Proton for arm64, whose Wine is arm64 code and which
+// runs x86-64 and i386 programs through FEX's DLLs, with a prefix ready made,
+// DXVK 1.10.3 and the test programs of test/wine/apps/ (guest/wine/build.sh
+// makes it and lists what is in it). All the apps share one, in
+// ~/.local/share/kw-wine, which wine.sh mounts at /opt/wine. It comes in one
+// of two ways:
+// - WINE_DOWNLOADS: the Wine image, one erofs file of about 97 MiB, where the
+//   page's build has one (sdk.ts wineImage: a local build, or a release with
+//   that asset);
+// - WINE_TREE: else the same files as a directory, which the page makes
+//   (../picked.ts) out of GE-Proton's and DXVK's own releases, of which it
+//   downloads the parts it needs (127 of 660 MiB) through the release mirror,
+//   and our programs (wine/programs.bin), by wine/recipe.json
+//   (`guest/wine/build.sh recipe` makes both). About 430 MiB on the data disk.
 //
 // Windows come through X (the winex11 driver) by default: the relay's own
 // Xwayland, which has DRI3 (guest GL without a copy), or, where a relay has
@@ -18,12 +24,18 @@
 // faster for DXVK and Vulkan but draws GDI windows too small and has no GL
 // for wined3d (2026-12-30; .agents/wine.md).
 import { wineImage } from "../sdk.ts";
-import type { AppDownload, AppFiles } from "./types.ts";
+import type { AppDownload, AppFiles, AppTree } from "./types.ts";
+import programsUrl from "./wine/programs.bin?url";
+import { WINE_ID } from "./wine/id.ts";
+import recipeUrl from "./wine/recipe.json?url";
 import { XWL_PACKAGES, XWL_SH } from "./xwl.ts";
 
-/** Where the image lives in the guest, shared by the apps (relative to home), named by its content. */
+/** Where Wine lives in the guest, shared by the apps (relative to home): the image or the tree, named by its content. */
 const DIR = ".local/share/kw-wine";
-const FILE = wineImage ? `wine-${wineImage.sha256.slice(0, 16)}.erofs` : "";
+const FILE = wineImage ? `wine-${wineImage.sha256.slice(0, 16)}.erofs` : `wine-${WINE_ID}`;
+
+/** GitHub's releases with CORS and Range (.agents/web.md): MIRROR/<owner>/<repo>/releases/download/<tag>/<file>. */
+export const MIRROR = "https://mirror.unkernel.dev/github";
 
 /** What Wine's Unix libraries link or open, X, and Mesa's GL (Xwayland brings most of it anyway). */
 export const WINE_PACKAGES = [
@@ -45,11 +57,26 @@ export const WINE_DOWNLOADS: AppDownload[] = wineImage && typeof location !== "u
 	cors: true,
 }] : [];
 
+const own = async (url: string): Promise<Response> => {
+	const r = await fetch(url);
+	if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+	return r;
+};
+
+export const WINE_TREE: AppTree | undefined = wineImage ? undefined : {
+	name: "Wine",
+	path: `~/${DIR}/${FILE}`,
+	bytes: 134_674_372,
+	recipe: async () => (await own(recipeUrl)).json(),
+	url: (u) => u.replace("https://github.com", MIRROR),
+	own: async () => new Uint8Array(await (await own(programsUrl)).arrayBuffer()),
+};
+
 const WINE_SH = String.raw`#!/bin/bash
 # wine.sh: Windows programs with the page's Wine (GE-Proton for arm64; x86
 # programs through FEX). Written by the unkernel launcher (web/src/apps/wine.ts).
 #   ./wine.sh PROGRAM.exe [ARGS...]     run it (a path, or a name Wine knows: notepad)
-#   ./wine.sh -a ARCH/NAME AS [ARGS...] run one of the image's programs
+#   ./wine.sh -a ARCH/NAME AS [ARGS...] run one of its test programs
 #                                       (/opt/wine/apps) as AS.exe, copied here
 #   ./wine.sh -s [PROGRAM]              a shell with wine, wineserver, ... in PATH
 #   DXVK=1 ./wine.sh ...   Direct3D 9 to 11 through DXVK on guest Vulkan: its
@@ -67,17 +94,22 @@ img=$HOME/${DIR}/${FILE}
 if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1; then SUDO=sudo; else SUDO=; fi
 [ -n "$WAYLAND_DISPLAY$DISPLAY" ] || die "No Wayland session: the windows need the page's desktop."
 
-# The image, mounted read-only at /opt/wine (again after a boot, or when the page has a newer one).
+# Wine (an image, or a directory), read-only at /opt/wine (again after a boot, or when the page has a newer one).
 at=$(findmnt -no LABEL,SOURCE /opt/wine 2>/dev/null || true)
 if [ -n "$at" ] && [ -e "$img" ] && [ "$(cat /run/kw-wine-image 2>/dev/null)" != "$img" ]; then
-	$SUDO umount /opt/wine 2>/dev/null || echo "An older Wine image is still in use: close its programs (wineserver -k) to change to the new one."
+	$SUDO umount /opt/wine 2>/dev/null || echo "An older Wine is still in use: close its programs (wineserver -k) to change to the new one."
 fi
 if ! mountpoint -q /opt/wine; then
-	[ -e "$img" ] || die "No Wine image ($img): its download failed. Start the app again from the launcher."
+	[ -e "$img" ] || die "No Wine ($img): its download failed. Start the app again from the launcher."
 	$SUDO mkdir -p /opt/wine
-	$SUDO mount -t erofs -o ro,loop,nosuid,nodev "$img" /opt/wine
+	if [ -d "$img" ]; then
+		$SUDO mount --bind "$img" /opt/wine
+		$SUDO mount -o remount,bind,ro,nosuid,nodev /opt/wine
+	else
+		$SUDO mount -t erofs -o ro,loop,nosuid,nodev "$img" /opt/wine
+	fi
 	echo "$img" | $SUDO tee /run/kw-wine-image >/dev/null
-	for f in "$HOME/${DIR}"/wine-*.erofs; do [ "$f" = "$img" ] || rm -f "$f"; done
+	for f in "$HOME/${DIR}"/wine-*; do case $f in "$img" | "$img.part") ;; *) rm -rf "$f" ;; esac; done
 fi
 
 # Guest GL is virgl; what Wine needs told about it is in kw-wine-env.
@@ -144,7 +176,7 @@ export const WINE_FILES: AppFiles = { "wine.sh": { content: WINE_SH, mode: 0o755
 export const WINE_CUBE_README = "\nClose the window (or Esc) to stop it; its title shows the frame rate.\n" +
 	"wine.sh runs any Windows program (arm64, x86-64 or 32-bit x86):\n" +
 	"  ./wine.sh ~/Downloads/program.exe    a file dropped on the page\n" +
-	"  ls /opt/wine/apps/*                  the programs in the Wine image\n" +
+	"  ls /opt/wine/apps/*                  the programs that came with it\n" +
 	"  ./wine.sh -a x64/cube11 test --frames 60    one of them, checked against a\n" +
 	"                                       software renderer (PASS or FAIL)\n" +
 	"wine.sh's first lines list the rest. Lines from \"ZwLoadDriver\" and\n" +
