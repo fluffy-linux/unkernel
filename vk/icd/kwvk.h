@@ -127,6 +127,7 @@ struct kw_device {
 	pthread_mutex_t fl_mu;
 	uint32_t inflight[KW_INFLIGHT];
 	int ninflight;
+	int map_placed; /* created with memoryMapPlaced */
 	int fence_sync; /* KWVK_FENCE_SYNC=1: fences signal at their submit's reply */
 	struct kw_buffer *buffers;
 	struct kw_memory *mems;
@@ -151,6 +152,8 @@ struct kw_memory {
 	VkDeviceSize size;
 	uint8_t *shadow, *sent;
 	int mapped, touched;
+	size_t maplen; /* the shadow is a shared mapping of this length (0: malloc'd) */
+	void *placed; /* where vkMapMemory2 also mapped its pages */
 	struct kw_memory *next, *prev;
 };
 /* byte ranges [lo, hi) of a buffer, sorted, disjoint and not adjacent; past

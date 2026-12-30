@@ -696,6 +696,27 @@ for (const f of ["signedidx.comp.spv", "signedidx.comp.opt.spv"]) {
 	const r = run(f, f, { stage: "compute", entryPoint: "main" });
 	check(`${f}: main reads the signed copy of local_invocation_index`, has(r, /= i32\(gl_LocalInvocationIndex\);/), r?.wgsl);
 }
+// 1D images as 2D ones of height 1 (dim1d.rs), sizes with layers and fetch offsets (spirv.rs), run below.
+for (const f of ["dim1d.comp.spv", "dim1d.comp.opt.spv"]) {
+	const r = run(f, f, { stage: "compute", entryPoint: "main" });
+	const dims = r?.bindings.filter((b) => b.viewDimension).map((b) => `${b.binding}:${b.viewDimension}`).sort().join();
+	check(`${f}: no 1D texture left`, !!r && !/_1d/.test(r.wgsl) && dims === "0:2d-array,1:2d-array,2:2d,4:2d", dims);
+}
+// Core instructions on operands of the other signedness (spirv.rs int_inst_signedness), run below.
+for (const f of ["shiftsign.comp.spv", "shiftsign.comp.opt.spv"]) run(f, f, { stage: "compute", entryPoint: "main" });
+// Uniform blocks sharing a binding (spirv.rs merge_uniform_blocks), run below.
+for (const f of ["ublocks.comp.spv", "ublocks.comp.opt.spv"]) {
+	const r = run(f, f, { stage: "compute", entryPoint: "main" });
+	const refl = r?.bindings.map((b) => `${b.binding}:${b.kind}`).sort().join();
+	check(`${f}: one uniform per binding`, refl === "3:uniform,4:uniform,5:storage" && has(r, /var<uniform>[^]*var<uniform>/) && !/var<uniform>[^]*var<uniform>[^]*var<uniform>/.test(r!.wgsl), refl);
+}
+// DXVK's D3D9 pixel shaders: Index 0 on the one output, two images at one binding.
+for (const f of ["dxvkps.frag.spv", "dxvkps.frag.opt.spv"]) for (const [on, st] of [[0, "float"], [1, "depth"]] as const) {
+	const r = run(`${f} ${st}`, f, { stage: "fragment", entryPoint: "main", spec: { 1235: on } });
+	const refl = r?.bindings.map((b) => `${b.binding}:${b.kind}:${b.sampleType ?? ""}`).join();
+	check(`${f}: Centroid without an interpolation decoration kept`, has(r, /@location\(0\) @interpolate\(perspective, centroid\) \w+: vec4<f32>\) -> @location\(0\) vec4/), r?.wgsl);
+	check(`${f}: no blend_src, the ${st} image alone`, !!r && !/blend_src/.test(r.wgsl) && refl === `4:texture:${st},4:${on ? "comparison-sampler" : "sampler"}:`, refl);
+}
 for (const f of ["texelw.vert.spv", "texelw.vert.opt.spv"]) {
 	try {
 		t.translate(readFileSync(new URL(f, here)), { stage: "vertex", entryPoint: "main", flipY: true });
@@ -1500,6 +1521,100 @@ try {
 			}
 			res.push({ name: "WebGPU run " + name + ": texels of " + size + " bytes, neighbours kept", ok: !err && !bad.length, detail: (err ? err.message + " " : "") + bad.length + " wrong: " + bad.slice(0, 6).join(", ") });
 		}
+	}
+	// Core integer instructions on operands of the other signedness (shiftsign.comp).
+	for (const name of ["shiftsign.comp.spv", "shiftsign.comp.opt.spv"]) {
+		const r = out[name];
+		if (!r) continue;
+		const U = GPUBufferUsage;
+		const buf = device.createBuffer({ size: 36, usage: U.STORAGE | U.COPY_SRC | U.COPY_DST });
+		const rb = device.createBuffer({ size: 36, usage: U.MAP_READ | U.COPY_DST });
+		device.queue.writeBuffer(buf, 0, new Int32Array([-16]));
+		device.pushErrorScope("validation");
+		const pl = await device.createComputePipelineAsync({ layout: "auto", compute: { module: mods[name], entryPoint: r.entryPoint } });
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		pass.setPipeline(pl);
+		pass.setBindGroup(0, device.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: [{ binding: r.bindings[0].wgslBinding, resource: { buffer: buf } }] }));
+		pass.dispatchWorkgroups(1);
+		pass.end();
+		enc.copyBufferToBuffer(buf, 0, rb, 0, 36);
+		device.queue.submit([enc.finish()]);
+		const err = await device.popErrorScope();
+		await rb.mapAsync(GPUMapMode.READ);
+		const got = [...new Uint32Array(rb.getMappedRange())].join();
+		const u = 0xfffffff0;
+		const want = [u, u >>> 2, -4 >>> 0, u >> 28 >>> 0, (u << 1) >>> 0, 15, 16, 16, 3].join();
+		res.push({ name: "WebGPU run " + name + ": shifts, bit fields and conversions by the opcode's signedness", ok: !err && got === want, detail: (err ? err.message + " " : "") + got + " != " + want });
+	}
+	// Uniform blocks sharing a binding (ublocks.comp).
+	for (const name of ["ublocks.comp.spv", "ublocks.comp.opt.spv"]) {
+		const r = out[name];
+		if (!r) continue;
+		const U = GPUBufferUsage;
+		const mk = (first) => { const b = device.createBuffer({ size: 256, usage: U.UNIFORM | U.COPY_DST }); device.queue.writeBuffer(b, 0, new Float32Array(Array.from({ length: 64 }, (_, k) => first + k))); return b; };
+		const o = device.createBuffer({ size: 24, usage: U.STORAGE | U.COPY_SRC });
+		const rb = device.createBuffer({ size: 24, usage: U.MAP_READ | U.COPY_DST });
+		const at = { 6: mk(0), 8: mk(100), 10: o };
+		device.pushErrorScope("validation");
+		const pl = await device.createComputePipelineAsync({ layout: "auto", compute: { module: mods[name], entryPoint: r.entryPoint } });
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		pass.setPipeline(pl);
+		pass.setBindGroup(0, device.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: r.bindings.map((b) => ({ binding: b.wgslBinding, resource: { buffer: at[b.wgslBinding] } })) }));
+		pass.dispatchWorkgroups(1);
+		pass.end();
+		enc.copyBufferToBuffer(o, 0, rb, 0, 24);
+		device.queue.submit([enc.finish()]);
+		const err = await device.popErrorScope();
+		await rb.mapAsync(GPUMapMode.READ);
+		const got = [...new Float32Array(rb.getMappedRange())].join();
+		res.push({ name: "WebGPU run " + name + ": every member at its offset", ok: !err && got === "21,25,6,32,21,103", detail: (err ? err.message + " " : "") + got });
+	}
+	// 1D images, their arrays, mips and queries on 2D textures of height 1 (dim1d.comp).
+	for (const name of ["dim1d.comp.spv", "dim1d.comp.opt.spv"]) {
+		const r = out[name];
+		if (!r) continue;
+		const U = GPUBufferUsage, T = GPUTextureUsage;
+		const tex = (format, w, layers, mips, usage) => device.createTexture({ size: [w, 1, layers], format, mipLevelCount: mips, usage: usage | T.COPY_DST | T.COPY_SRC });
+		const put = (t, mip, layer, a) => device.queue.writeTexture({ texture: t, mipLevel: mip, origin: [0, 0, layer] }, a, {}, [a.byteLength / 4, 1, 1]);
+		const reds = (n, f) => new Uint8Array(Array.from({ length: n * 4 }, (_, k) => (k % 4 ? 0 : f(k >> 2))));
+		const img = tex("r32uint", 4, 2, 1, T.STORAGE_BINDING);
+		put(img, 0, 1, new Uint32Array([0, 0, 0, 77]));
+		const layered = tex("rgba8unorm", 4, 3, 2, T.TEXTURE_BINDING);
+		for (let l = 0; l < 3; l++) {
+			put(layered, 0, l, reds(4, (x) => l * 50 + x * 10));
+			put(layered, 1, l, reds(2, (x) => l * 50 + x * 100));
+		}
+		const line = tex("rgba8unorm", 8, 1, 2, T.TEXTURE_BINDING);
+		put(line, 0, 0, reds(8, (x) => x * 20));
+		put(line, 1, 0, reds(4, (x) => 100 + x * 10));
+		const dst = tex("r32uint", 4, 1, 1, T.STORAGE_BINDING);
+		const o = device.createBuffer({ size: 256, usage: U.STORAGE | U.COPY_SRC });
+		const words = device.createBuffer({ size: 260, usage: U.STORAGE | U.COPY_SRC });
+		const par = device.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST });
+		device.queue.writeBuffer(par, 0, new Uint32Array([64, 5, 1, 1]));
+		const smp = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+		const at = { 0: img.createView({ dimension: "2d-array" }), 2: layered.createView({ dimension: "2d-array" }), 3: smp, 4: line.createView(), 5: smp, 6: { buffer: o }, 8: dst.createView(), 10: { buffer: words }, 11: { buffer: par } };
+		device.pushErrorScope("validation");
+		const pl = await device.createComputePipelineAsync({ layout: layout(device, [[r, GPUShaderStage.COMPUTE]], 0), compute: { module: mods[name], entryPoint: r.entryPoint } });
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginComputePass();
+		pass.setPipeline(pl);
+		pass.setBindGroup(0, device.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: r.bindings.map((b) => ({ binding: b.wgslBinding, resource: at[b.wgslBinding] })) }));
+		pass.dispatchWorkgroups(1);
+		pass.end();
+		const rb = device.createBuffer({ size: 1024, usage: U.MAP_READ | U.COPY_DST });
+		enc.copyBufferToBuffer(o, 0, rb, 0, 256);
+		enc.copyBufferToBuffer(words, 0, rb, 256, 256);
+		enc.copyTextureToBuffer({ texture: dst }, { buffer: rb, offset: 512 }, [4, 1, 1]);
+		device.queue.submit([enc.finish()]);
+		const err = await device.popErrorScope();
+		await rb.mapAsync(GPUMapMode.READ);
+		const f = new Float32Array(rb.getMappedRange(0, 256)), w = new Uint32Array(rb.getMappedRange(256, 256)), d = new Uint32Array(rb.getMappedRange(512, 16));
+		const got = [...f.slice(0, 13)].map((v, k) => (k >= 6 && k <= 11 ? Math.round(v * 255) : v)).join() + " | " + w[1] + " | " + d.join();
+		const want = "4,2,2,3,8,77,200,80,55,115,100,30,5 | 4 | 100,101,102,103";
+		res.push({ name: "WebGPU run " + name + ": 1D images, arrays and mips as 2D ones", ok: !err && got === want, detail: (err ? err.message + " " : "") + got + " != " + want });
 	}
 	// A signed local_invocation_index (signedidx.comp), 3 workgroups.
 	for (const name of ["signedidx.comp.spv", "signedidx.comp.opt.spv"]) {

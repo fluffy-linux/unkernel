@@ -343,6 +343,8 @@ class Exec {
 		}
 		// a layered pass counts them in parts (queryPart): the one toLayer goes on with, and those that begin
 		if (layered && (resume || !rp.layer) && queries + (cont ? 1 : 0)) desc.occlusionQuerySet = this.querySet(queries + (cont ? 1 : 0));
+		// and so does a query begun outside the render pass: a part per WebGPU pass
+		if (this.openQuery) desc.occlusionQuerySet = this.querySet(1);
 		if (!resume && !rp.layer) {
 			this.prepareFans();
 			this.argsAside();
@@ -352,6 +354,7 @@ class Exec {
 		this.bound = { groups: [], vbs: [] };
 		if (clears.length) this.clearAttachments({ attachments: clears, rects: [{ rect: ar }] }, !rp.layer);
 		else this.applyDynamic();
+		if (this.openQuery) this.queryPart(this.openQuery);
 	}
 
 	/** vkCmdBeginRendering (dynamic rendering): a one-subpass render pass made from the attachments. */
@@ -805,7 +808,7 @@ class Exec {
 						this.fbCopies.set(a, f);
 					}
 					if (f.dirty) {
-						if (this.activeQuery !== undefined) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, inside an occlusion query: unsupported`);
+						if (this.activeQuery !== undefined && !this.openQuery) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, inside an occlusion query: unsupported`);
 						if (this.passKind === "render") this.endPass();
 						this.enc.copyTextureToTexture({ texture: f.img.tex, mipLevel: f.mip, origin: { x: 0, y: 0, z: f.layer } }, { texture: f.tex }, [f.w, f.h, 1]);
 						f.dirty = false;
@@ -1254,20 +1257,23 @@ class Exec {
 		rp.layer = l;
 		this.stateVer++;
 		this.beginSubpass(true, !!q);
-		if (q) this.queryPart(q);
+		if (q && !this.openQuery) this.queryPart(q);
 	}
 
-	/** the query the active occlusion query of a layered render pass is a part of */
+	/** the occlusion query begun outside a render pass and not ended yet, which counts in every pass begun meanwhile (beginSubpass) */
+	openQuery?: { p: any; q: number };
+	/** the query the active occlusion query of a layered render pass, or of one begun in openQuery, is a part of */
 	partOf?: { p: any; q: number };
 	/** the scratch query set those parts are counted in, and how many it has taken */
 	partSet?: { set: any; used: number };
-	/** the subpass's parts, to add up at its end (sumParts) */
+	/** the subpass's or openQuery's parts, to add up at its end (sumParts) */
 	parts: { set: any; i: number; p: any; q: number }[] = [];
 
 	/**
 	 * The scratch query set of a WebGPU pass of a layered render pass that
-	 * begins at most n queries: a query may count over several passes (one
-	 * per layer drawn), where a WebGPU query holds the last pass's count only.
+	 * begins at most n queries, or of one inside openQuery: a query may count
+	 * over several passes (one per layer drawn), where a WebGPU query holds
+	 * the last pass's count only.
 	 */
 	querySet(n: number): any {
 		const max = 4096; // WebGPU's largest query set
@@ -1279,7 +1285,7 @@ class Exec {
 		return this.partSet.set;
 	}
 
-	/** Begins the next part of a query in the current pass of a layered render pass. */
+	/** Begins the next part of a query in the current pass (of a layered render pass, or inside openQuery). */
 	queryPart(of: { p: any; q: number }): void {
 		const s = this.partSet!;
 		this.parts.push({ set: s.set, i: s.used, ...of });
@@ -1288,8 +1294,9 @@ class Exec {
 		this.partOf = of;
 	}
 
-	/** At the end of a layered subpass: each query's result, the sum of its parts. */
+	/** At the end of a layered subpass or of openQuery: each query's result, the sum of its parts. */
 	sumParts(): void {
+		if (this.openQuery) return;
 		const parts = this.parts.splice(0);
 		if (!parts.length) return;
 		const slots = new Map<any, Map<number, number>>(); // pool -> query -> slot of `sums`
@@ -1347,7 +1354,7 @@ class Exec {
 	clearImage(imgId: number, ranges: any[], color: any, ds: any): void {
 		const img = this.c.get(imgId, "image");
 		// an image WebGPU cannot render to (a format without RENDER_ATTACHMENT on
-		// this device, a 1D image): the value encoded and copied in
+		// this device): the value encoded and copied in
 		if (!ds && img.info.widen) {
 			// what the narrow format would hold (vk-formats.ts widen): the
 			// channels it lacks stay 0, 0, 1, a 16-bit one is clamped and rounded
@@ -1355,7 +1362,7 @@ class Exec {
 			const q = (x: number) => Math.round(Math.min(1, Math.max(0, x)) * 65535) / 65535;
 			color = { float32: img.info.widen === "srgb8" ? [v.r, img.info.bpb > 1 ? v.g : 0, 0, 1] : [q(v.r), q(v.g), q(v.b), q(v.a)] };
 		}
-		if (!ds && (!(img.tex.usage & TU.RENDER_ATTACHMENT) || img.tex.dimension === "1d")) return this.clearByCopy(img, ranges, color);
+		if (!ds && !(img.tex.usage & TU.RENDER_ATTACHMENT)) return this.clearByCopy(img, ranges, color);
 		for (const r of ranges || [{}]) {
 			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
 			const layers = Math.min(isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - (r.baseArrayLayer || 0) : r.layerCount ?? 1, img.layers);
@@ -1401,7 +1408,7 @@ class Exec {
 				const mip = (r.baseMipLevel || 0) + m;
 				if (mip >= img.mipLevels) break;
 				const w = Math.max(1, img.width >> mip);
-				const h = img.tex.dimension === "1d" ? 1 : Math.max(1, img.height >> mip);
+				const h = Math.max(1, img.height >> mip);
 				subs.push(img.is3D ? [mip, 0, Math.max(1, img.depth >> mip), w, h] : [mip, r.baseArrayLayer || 0, layers, w, h]);
 				rowBytes = Math.max(rowBytes, alignUp(w * texel.length, 256));
 				rows = Math.max(rows, h);
@@ -1773,7 +1780,15 @@ class Exec {
 					this.queryPart({ p, q });
 					break;
 				}
-				if (this.passKind !== "render" || this.occlusionPool !== p) throw new Error("occlusion queries must begin inside a render pass (one pool per pass)");
+				if (this.passKind !== "render") {
+					// vkd3d (D3D12 queries know no render pass): counted in parts as well
+					this.outside();
+					this.touchAvail(p, q);
+					p.written[q] = 0;
+					this.openQuery = { p, q };
+					break;
+				}
+				if (this.occlusionPool !== p) throw new Error("occlusion queries of one render pass must be of one pool");
 				if (this.activeQuery !== undefined) this.pass.endOcclusionQuery();
 				this.pass.beginOcclusionQuery(q);
 				this.activeQuery = q;
@@ -1781,7 +1796,11 @@ class Exec {
 				break;
 			}
 			case "vkCmdEndQuery":
-				if (this.activeQuery !== undefined && this.passKind === "render") {
+				if (this.openQuery) {
+					this.outside();
+					this.openQuery = undefined;
+					this.sumParts();
+				} else if (this.activeQuery !== undefined && this.passKind === "render") {
 					this.pass.endOcclusionQuery();
 					this.activeQuery = undefined;
 					this.partOf = undefined;

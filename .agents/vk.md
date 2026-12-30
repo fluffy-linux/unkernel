@@ -112,10 +112,20 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   and results of the other signedness bitcast to the opcode's (spv-in takes
   it from the operands): naga's own writer, as wgpu uses it, emits its
   bounds checks as UMin on i32 values (FilmCraft), and glslang findMSB(uint)
-  as FindUMsb with an int result. OpLogicalAnd/OpLogicalOr on bool vectors,
+  as FindUMsb with an int result. So do shifts, bit field extracts and
+  integer to float conversions (vkd3d shifts signed constants). The offset
+  of an image fetch is added to its coordinate and arrayed images' size
+  queries get their layers, both of which spv-in drops. OpLogicalAnd/OpLogicalOr on bool vectors,
   which spv-in types as scalars only, become OpSelect with an all-false or
   all-true vector (naga's writer guards integer vector divisions with them:
   egui-wgpu 0.37's fragment shaders).
+  1D images become 2D ones of height 1, as which the host makes them
+  (`src/dim1d.rs`): vkd3d's UAV clears declare 1D-array storage images.
+  Branches on specialization constants are folded through integer
+  operations, so that of two images DXVK's D3D9 pixel shaders declare at
+  one binding only the one read is left. Uniform blocks at one binding with
+  members of their own (vkd3d-shader's parameters, wined3d's Vulkan
+  renderer) become one block.
   A load of a workgroup variable (or of an element at constant indices)
   in straight-line code after a barrier becomes `workgroupUniformLoad`,
   the barrier dropped when nothing reads workgroup memory between (UE
@@ -196,7 +206,7 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   as a render target where the device has `rg11b10ufloat-renderable`, and
   copied only on a device without it, whose caps say so;
   vkCmdClearColorImage of images WebGPU cannot render to (snorm,
-  E5B9G9R9, B10G11R11 without that feature, 1D images: the value encoded
+  E5B9G9R9, B10G11R11 without that feature: the value encoded
   per texel and copied in, compared by bytes; block-compressed ones
   refused, named); unwritten textures and samplers, unwritten
   immutable samplers; multi-draw indirect at strides past the record;
@@ -361,8 +371,7 @@ kwemu, except the subgroup size's effect on the user's GPU (below).
   `testgpu_spinning_cube`, 27-31 FPS); GTK 4.18 with
   `GSK_RENDERER=vulkan` (gtk4-demo: as with the cairo renderer, shadow
   included; GTK's default renderer stays GL); vkd3d-gears (Direct3D 12 on
-  vkd3d) under Xvfb (2026-11-28: its texel buffer UAV-clear pipelines are
-  made; the two for 1D-array images stay unusable, Unsupported below).
+  vkd3d) under Xvfb (again 2026-12-30, with vkmark).
 - 2026-11-28, under weston headless: mpv 0.40 with `--vo=gpu-next
   --gpu-api=vulkan` (libplacebo 7.349 takes kwvk: it needs
   timelineSemaphore and hostQueryReset) draws a 320x240 yuv420p clip
@@ -511,6 +520,14 @@ vk/PROTOCOL.md, Amendments, "Device memory tracking", is the contract.
   the run against 180 (67); per-token readback no longer grows with the
   model. Those fences now signal at their submit (Performance below), as
   the copies write device-only memory.
+- Placed mappings (VK_KHR_map_memory2, VK_EXT_map_memory_placed with
+  memoryUnmapReserve, not memoryMapRangePlaced; Wine puts the memory of
+  32-bit programs in 64-bit processes below 4 GiB with them): on a device
+  made with memoryMapPlaced a shadow is shared anonymous memory instead of
+  malloc's, and a placed vkMapMemory2 maps its pages a second time at the
+  app's address (mremap with an old size of 0). The ICD keeps using them at
+  its own address, so nothing moves under a readback. Test:
+  `test/vk/guest/vk-map.c`.
 - Fences: a fence of a submit that writes no host-visible memory signals
   at the submit (its reply is collected later, an error losing the device
   at the next wait or submit; at most 8 unanswered), the others at the
@@ -631,7 +648,7 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
 
 - Not offered: geometry and tessellation shaders (geometry stages that
   only select gl_Layer are emulated: Layered rendering below),
-  1D-array storage images (WGSL has none), linear-tiling images but for
+  linear-tiling images but for
   2D ones of one level and layer, sampled or copied (vk/PROTOCOL.md,
   Amendments, "Linear-tiling images"),
   robustBufferAccess, logicOp, fillModeNonSolid, wide
@@ -870,10 +887,10 @@ Amendments, "Loud failures", is the contract.
   barrier in non-uniform control flow, a 512-wide workgroup with shared
   memory on a 256-invocation device that cannot run as virtual
   invocations) or VK_ERROR_FEATURE_NOT_PRESENT
-  (adjacency or patch topologies), with the reason. Pipelines that only
-  declare 1D-array storage images are made "unusable" (vkd3d
-  makes such pipelines at start-up and never runs them): binding one makes
-  vkQueueSubmit lose the device. The ICD refuses buffers over maxBufferSize,
+  (adjacency or patch topologies), with the reason. A pipeline whose
+  failure matches the host's `UNUSABLE` (resource kinds WebGPU lacks; none
+  now) is made "unusable" instead: binding it makes vkQueueSubmit lose the
+  device. The ICD refuses buffers over maxBufferSize,
   images of unlisted formats and buffer views of formats the hello does
   not list for the buffer's texel usages.
 - Later: a submit the host cannot encode or WebGPU refuses (it drops the
