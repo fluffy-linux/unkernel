@@ -15,7 +15,7 @@ export default {
 	terminal: "window",
 	needs: { net: true, wayland: true, wine: true },
 	packages: { debian: WINE_PACKAGES },
-	waylandIds: ["notepad.exe"],
+	waylandIds: ["notepad.exe", "winecfg.exe", "winemine.exe", "regedit.exe", "explorer.exe", "taskmgr.exe"],
 	files: {
 		...WINE_FILES,
 		README: `Windows programs in unkernel: Wine (GE-Proton for arm64, cut down) shows them as
@@ -26,7 +26,7 @@ In this shell:
   wine winecfg                     Wine's settings
   wine winemine                    Minesweeper
   wine cmd                         the Windows command prompt (exit leaves it)
-  wine regedit; wine explorer; wine wordpad; wine taskmgr
+  wine regedit; wine explorer; wine taskmgr
   wine ~/Downloads/program.exe     a program dropped on the page
   wine /opt/wine/apps/x86/gdi.exe  one of the test programs there (arm64, x64, x86)
   wineserver -k                    stop everything

@@ -98,17 +98,20 @@ node test/wine/page-check.mjs --gpu --port N --shots DIR   # the real page, ever
 `page-check.mjs` clicks each app of the folder, compares the window's pixels
 and runs its program again with `--frames 60` (compared with a software
 renderer). 2026-12-30, headless Chromium, the host's GPU, one guest CPU, on a
-host with three to four times more work than CPUs, so the frame rates are
+host with up to four times more work than CPUs, so the frame rates are
 low and vary; "alone" is the program without a tile on a quieter host:
 
 | App | Program | Path | Result | Title, frames/s | `--frames 60` | alone |
 | --- | --- | --- | --- | --- | --- | --- |
-| Direct3D 8 (32-bit) | i386 | wined3d, GL | ok | 39 to 60 | 14 to 17 | 35 |
-| Direct3D 9 | x86-64 | wined3d, GL | ok | 45 to 61 | 22 | - |
-| Direct3D 9 (DXVK) | x86-64 | DXVK 1.10.3, kwvk | ok | 16 | 8 | - |
+| Direct3D 8 (32-bit) | i386 | wined3d, GL | ok | 39 to 60 | 14 to 24 | 35 |
+| Direct3D 9 | x86-64 | wined3d, GL | ok | 45 to 61 | 22 to 223 | - |
+| Direct3D 9 (DXVK) | x86-64 | DXVK 1.10.3, kwvk | ok | 16 to 112 | 8 to 60 | - |
 | Direct3D 11 | x86-64 | wined3d, GL, level 10_0 | ok | 54 to 60 | 56 to 79 | 267 |
-| Direct3D 11 (DXVK) | x86-64 | DXVK 1.10.3, kwvk | ok | 30 | 15 | - |
-| Direct3D 12 | x86-64 | Wine's vkd3d, kwvk | ok | 13 to 30 | 17 to 28 | 116 |
+| Direct3D 11 (DXVK) | x86-64 | DXVK 1.10.3, kwvk, level 11_0 | ok | 30 to 53 | 15 to 27 | - |
+| Direct3D 12 | x86-64 | Wine's vkd3d, kwvk | ok | 13 to 83 | 17 to 58 | 116 |
+
+The i386 builds of cube9 and cube11 on DXVK and of cube12 and cubevk pass the
+same comparison, as does cube10 (x86-64) on both.
 
 Chocolate Doom 3.1.1 (x86-64) plays on SDL's `direct3d` (wined3d) and starts
 with `opengl` and `software`. With `direct3d11` it dies as its first frame
