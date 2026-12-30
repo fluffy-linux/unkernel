@@ -89,8 +89,8 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 looked into.
 (2) DXVK and vkd3d-proton releases have x86 DLLs only; an arm64 Wine without
 FEX cannot load them (`no Direct3DCreate9`).
-(3) 52 s, most of it in Proton's start, which looks for OpenXR; a 45 s limit
-cut it off once.
+(3) It took 52 s, where that time goes was not measured; a 45 s limit cut it
+off once.
 
 The d3d12 probe clears and reads back; it does not draw. A `-` under DXVK is
 expected to match `wow64` (inferred: the features come from the host).
