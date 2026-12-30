@@ -17,11 +17,17 @@
 //   node test/wine/browser-check.mjs --flavour NAME [--probes A,B,...] [--gpu]
 //        [--bits 32] [--cmd SHELL] [--env NAME=VALUE]... [--mem MIB] [--cpus N]
 //        [--timeout S] [--out DIR] [--capture-shaders] [--files DIR] [--disk FILE]
+//        [--steps-file JSON] [--sound] [--port N]
 //
 // --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (test/chromium.ts).
 // --timeout: seconds per step (default 300). --cmd: SHELL (as the user, the
 // flavour's kw-wine-env sourced, DISPLAY set) instead of the probes. --files
-// DIR: also at /mnt/wine-test/files in the guest. Writes a .log and a .png
+// DIR: also at /mnt/wine-test/files in the guest. --steps-file: the steps
+// from a file instead (run-set.mjs writes it), { files: { NAME: PATH },
+// steps: [{ name, cmd, timeout, shotAt, get: [GUEST PATH] }] }; each file of
+// `get` is written to --out as STEP.BASENAME, and the check ends when a step
+// is a minute over its time. --sound: a sound card whose output goes nowhere.
+// --port: of its HTTP server on 127.0.0.1 (default a free one). Writes a .log and a .png
 // (the X screen at the end or after 20 s) per step to --out (default
 // vendor/build/wine/browser). The disks are read over HTTP and never
 // written. The ICDs of vendor/build/vk (vk/icd/build.sh, also x86_64 and
@@ -44,7 +50,6 @@ const opt = (name, dflt) => (args.includes(name) ? args[args.indexOf(name) + 1] 
 const all = (name) => args.flatMap((a, i) => (a === name ? [args[i + 1]] : []));
 const flavour = opt("--flavour", "wow64");
 const probes = opt("--probes", "vk,gl,d3d9,d3d11,d3d12").split(",");
-const secs = Number(opt("--timeout", "300"));
 const out = resolve(opt("--out", join(build, "wine/browser")));
 mkdirSync(out, { recursive: true });
 const arch = { "debian-arm64": "aarch64", i386: "i386" }[flavour] ?? (opt("--bits") === "32" ? "i386" : "x86_64");
@@ -57,6 +62,8 @@ const add = (as, path) => {
 for (const f of ["kw-wine", "kw-wine-env", "kw-dxvk"]) add(f, join(here, f));
 add("pe", join(build, `wine/pe/${arch}`));
 if (opt("--files")) add("files", resolve(opt("--files")));
+const given = opt("--steps-file") ? JSON.parse(readFileSync(opt("--steps-file"), "utf8")) : null;
+for (const [as, path] of Object.entries(given?.files ?? {})) add(`files/${as}`, path);
 for (const [a, d] of [["arm64", ""], ["x86_64", "x86_64/"], ["i386", "i386/"]])
 	for (const f of ["libvulkan_kw.so", "kw_icd.json"]) if (existsSync(join(build, "vk", d, f))) add(`icd/${a}/${f}`, join(build, "vk", d, f));
 
@@ -74,24 +81,26 @@ ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
 const env = `. /etc/profile; export DISPLAY=:9 GALLIUM_DRIVER=virpipe LIBGL_ALWAYS_SOFTWARE=1 ${all("--env").map((e) => `'${e.replaceAll("'", "'\\''")}'`).join(" ")}; . kw-wine-env ${flavour}`;
 // Wine 11's EGL asks Mesa for a hardware device, which refuses LIBGL_ALWAYS_SOFTWARE
 const useGlx = "wine reg add 'HKCU\\Software\\Wine\\X11 Driver' /v UseEGL /d N /f >/dev/null 2>&1; ";
-const wrap = (name, cmd) => ({
+const wrap = (name, cmd, secs = Number(opt("--timeout", "300")), shotAt = 20) => ({
 	name,
 	cmd: `${env}
 { ${cmd}
 } & p=$!
-( sleep 20; DISPLAY=:9 xwd -root -silent -out /tmp/early.xwd ) & s=$!
+( sleep ${shotAt}; DISPLAY=:9 xwd -root -silent -out /tmp/early.xwd ) & s=$!
 i=0; while kill -0 $p 2>/dev/null && [ $i -lt ${secs * 5} ]; do sleep 0.2; i=$((i+1)); done
 if kill -0 $p 2>/dev/null; then echo "TIMEOUT after ${secs} s"; ps ax -o pid,stat,time,args | grep -i '\\.exe\\|wine' | head -n 30; wineserver -k; kill -9 $p; r=124; else wait $p; r=$?; fi
 kill $s 2>/dev/null; exit $r`,
 });
-const steps = args.includes("--cmd")
+const steps = given
+	? given.steps.map((s) => ({ ...wrap(s.name, s.cmd, s.timeout, s.shotAt), secs: s.timeout, get: s.get }))
+	: args.includes("--cmd")
 	? [wrap("cmd", opt("--cmd"))]
 	: probes.map((p) => {
 			if (p === "vulkaninfo") return wrap(p, "env -u VK_DRIVER_FILES vulkaninfo");
 			const [prog, layer] = p.split("@"), [api, renderer] = prog.split(":");
 			return wrap(p, `${useGlx}${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} ${renderer ? `wine reg add 'HKCU\\Software\\Wine\\Direct3D' /v renderer /d ${renderer} /f >/dev/null;` : "wine reg delete 'HKCU\\Software\\Wine\\Direct3D' /v renderer /f >/dev/null 2>&1;"} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
 		});
-const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [s, { name: `${s.name}-shot`, cmd: "f=/tmp/early.xwd; [ -s $f ] || { DISPLAY=:9 xwd -root -silent -out $f; }; cat $f; rm -f $f" }]), mem: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), capture: args.includes("--capture-shaders") };
+const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [s, ...(s.get ?? []).map((f) => ({ name: `${s.name}-get`, as: `${s.name}.${f.split("/").at(-1)}`, cmd: `cat '${f}'; rm -f '${f}'` })), { name: `${s.name}-shot`, as: "shot", cmd: "f=/tmp/early.xwd; [ -s $f ] || { DISPLAY=:9 xwd -root -silent -out $f; }; cat $f; rm -f $f" }]), mem: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), capture: args.includes("--capture-shaders"), sound: args.includes("--sound") };
 
 const images = {
 	"unkernel.wasm": opt("--kernel", join(build, "bundle/unkernel.wasm")),
@@ -120,7 +129,13 @@ function sendFile(req, res, file, type) {
 	if (req.method === "HEAD" || !st.size) res.end();
 	else createReadStream(file, { start, end }).pipe(res);
 }
-let resolveResult, failed = 0;
+let resolveResult, failed = 0, watch;
+// with --steps-file, no step may take more than its own time and a minute
+const beat = () => {
+	if (!given) return;
+	clearTimeout(watch);
+	watch = setTimeout(() => resolveResult(JSON.stringify({ error: "the VM or the page hangs" })), (Math.max(...given.steps.map((s) => s.timeout)) + 60) * 1000);
+};
 const result = new Promise((r) => (resolveResult = r));
 const server = createServer(async (req, res) => {
 	const url = new URL(req.url, "http://x"), p = decodeURIComponent(url.pathname);
@@ -136,6 +151,7 @@ const server = createServer(async (req, res) => {
 		else if (p.startsWith("/file/") && /^[\w.-]+$/.test(p.slice(6))) writeFileSync(join(out, p.slice(6)), body);
 		else if (p.startsWith("/step/") && /^[\w.@+:-]+$/.test(p.slice(6))) {
 			const name = p.slice(6);
+			beat();
 			if (name.endsWith("-shot")) {
 				try {
 					writeFileSync(join(out, `${name.slice(0, -5).replace(":", "-")}.png`), encodePng(decodeXwd(body)));
@@ -165,14 +181,16 @@ const server = createServer(async (req, res) => {
 	res.writeHead(404);
 	res.end();
 });
-await new Promise((r) => server.listen(0, "127.0.0.1", r));
+await new Promise((r) => server.listen(Number(opt("--port", "0")), "127.0.0.1", r));
 const profile = join(out, "chromium-profile");
+beat();
 console.log(`== ${flavour} on ${realGpu ? "the host's GPU" : "SwiftShader"}; output in ${out}`);
 const chrome = spawn(playwrightChromium(), [...webgpuFlags(), "--no-first-run", `--user-data-dir=${profile}`, `http://127.0.0.1:${server.address().port}/browser.html`], { stdio: ["ignore", "ignore", "pipe"] });
 let chromeErr = "";
 chrome.stderr.on("data", (d) => (chromeErr += d));
 const exited = new Promise((r) => chrome.on("exit", () => r(null)));
-const body = await Promise.race([result, exited, new Promise((r) => setTimeout(() => r(null), (steps.length * (secs + 60) + 300) * 1000))]);
+const body = await Promise.race([result, exited, new Promise((r) => setTimeout(() => r(null), (steps.reduce((t, s) => t + (s.secs ?? Number(opt("--timeout", "300"))) + 60, 300)) * 1000))]);
+clearTimeout(watch);
 chrome.kill("SIGKILL");
 server.close();
 await exited;

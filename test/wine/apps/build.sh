@@ -30,6 +30,7 @@ for arch in "${@:-i686 x86_64 aarch64}"; do for arch in $arch; do
     cc sanity/files sanity/files.c
     cc sanity/seh sanity/seh.cpp -fms-extensions
     cc sanity/gdi sanity/gdi.c -lgdi32 -luser32
+    cc sanity/sound sanity/sound.c -lwinmm -ldsound -lole32 -luuid
     cc d3d/cube8 d3d/cube8.cpp
     cc d3d/cube9 d3d/cube9.cpp -ld3d9
     cc d3d/cube10 d3d/cube11.cpp -DD3D10 -ld3d10 -ldxgi

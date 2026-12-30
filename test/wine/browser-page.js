@@ -40,7 +40,7 @@ try {
 		kernel: "/img/unkernel.wasm",
 		distro: "/img/debian.erofs",
 		disks: [{ kind: "http", url: "/img/wine-data.img" }, { kind: "http", url: "/img/wine-opt.ext4" }],
-		gl: true, gpu: true, vk: true,
+		gl: true, gpu: true, vk: true, sound: cfg.sound,
 		memoryMiB: cfg.mem, cpus: cfg.cpus,
 		mounts: { "/mnt/wine-test": { fs: tree, readOnly: true } },
 		log,
@@ -55,6 +55,10 @@ try {
 		const gl0 = { ...vm.gl?.gpu?.stats };
 		const r = await sh(s.cmd, s.user || "user");
 		const ms = Math.round(performance.now() - t);
+		if (s.as) { // a screenshot or a file, as it is
+			await post(s.as === "shot" ? `/step/${s.name}` : `/file/${s.as}`, r.stdout);
+			continue;
+		}
 		await post(`/step/${s.name}?code=${r.exitCode ?? `signal${r.signal}`}&ms=${ms}`, text(r.stdout) + text(r.stderr));
 		const gl1 = vm.gl?.gpu?.stats ?? {};
 		log(`${s.name}: exit ${r.exitCode}, ${ms} ms; vk ${JSON.stringify(vm.vk?.stats?.renderer ?? vm.vk?.status)}; gl submits ${(gl1.submits ?? 0) - (gl0.submits ?? 0)}`);
