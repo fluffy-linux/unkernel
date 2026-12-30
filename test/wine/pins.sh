@@ -29,15 +29,25 @@ WINE_EXCLUDES='*/include */share/man */share/applications *.debug *.a'
 # slot where they saved x27, the guest's RBX, so x86-64 programs lose RBX
 # (.agents/wine.md). Each `str x1, [sp, #0x10]` and `ldr x8, [sp, #0x10]`
 # gets the free slot at 0x58 instead: the second byte 0x0b becomes 0x2f.
+# And ProcessTerm, there and in the 32-bit libwow64fex.dll, suspends every
+# other thread as the process exits, with FEX's ThreadCreationMutex held: a
+# thread that waits for that mutex never stops, and the program hangs. `cbnz w1, end` becomes `b end`, so Wine kills
+# the threads as it does without FEX.
 wine_fix() {
 	[ "$1" = proton-arm64 ] || return 0
-	local f="$2/files/lib/wine/aarch64-windows/libarm64ecfex.dll" o
-	if ! echo "a244a0ab965ac606a02372d4d6faaa315323fb158a3f7203bdee7b0ff28a36ed  $f" | sha256sum -c --quiet; then
-		echo "wine_fix: not the FEX of GE-Proton11-20: is it still miscompiled?" >&2
+	local d="$2/files/lib/wine/aarch64-windows" f o
+	if ! sha256sum -c --quiet <<-EOF; then
+		a244a0ab965ac606a02372d4d6faaa315323fb158a3f7203bdee7b0ff28a36ed  $d/libarm64ecfex.dll
+		dc90f72fc2b71c64a19c977a5dcec84e276965bb01a58faf1ac601837d19f7cc  $d/libwow64fex.dll
+	EOF
+		echo "wine_fix: not the FEX of GE-Proton11-20: does it still need these?" >&2
 		return 1
 	fi
-	chmod u+w "$f"
+	chmod u+w "$d/libarm64ecfex.dll" "$d/libwow64fex.dll"
+	f="$d/libarm64ecfex.dll"
 	for o in 855549 855645 855877 855977 856373 856473 856709 856809 859413 859585 859825 859929; do
 		printf '\057' | dd of="$f" bs=1 seek="$o" conv=notrunc status=none
 	done
+	printf '\062\0\0\024' | dd of="$f" bs=1 seek=10772 conv=notrunc status=none
+	printf '\062\0\0\024' | dd of="$d/libwow64fex.dll" bs=1 seek=12348 conv=notrunc status=none
 }

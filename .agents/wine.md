@@ -62,10 +62,19 @@ the disk labelled `kwwine`, or downloads the pins. Then:
   (`wow64`: 21 s). With the cache a small 32-bit program starts in about
   150 ms the second time, else 600. `FEX_X87REDUCEDPRECISION=0` for a program
   that needs the 80 bits (64-bit integers copied through x87).
-- `wine_fix` (`pins.sh`) repairs that FEX when it is unpacked: its x87
-  handlers of `fsin`, `fcos`, `fptan`, `fpatan`, `fyl2x` and `f2xm1` lost the
-  x86-64 program's RBX at full precision (`x87.exe` tests it). It checks the
-  DLL's sha256: look again with a new Proton.
+- `wine_fix` (`pins.sh`) repairs that FEX when it is unpacked, for the test
+  disk and the page's image. It checks the DLLs' sha256: look again with a
+  new Proton. Both are FEX's own bugs (2026-12-30; the second is in its main
+  branch too):
+  - The x87 handlers of `fsin`, `fcos`, `fptan`, `fpatan`, `fyl2x` and `f2xm1`
+    lost the x86-64 program's RBX at full precision (`x87.exe` tests it).
+  - x86-64 and i386 programs hung as they exited with a thread still at work,
+    as games do: `ProcessTerm` suspends every thread while it holds
+    `ThreadCreationMutex`, which a thread may be waiting for. It no longer
+    suspends them, so Wine kills them as it does without FEX; a thread killed
+    while it holds one of FEX's locks could still block the exit (not seen).
+    `exit.exe` tests it: it hung every time (32-bit too), and with the repair
+    0 of 48 runs did, `ddraw_test` among them.
 
 ## Tests
 
@@ -95,7 +104,7 @@ The launcher's Windows folder (web.md) runs `proton-arm64` from one file,
 the Wine image (`guest/wine/build.sh`): GE-Proton11-20 without its x86-64
 half (its arm64 DLLs are ARM64X, x86-64 programs load them), Gecko, Mono,
 media and DLLs that nothing kept imports, with DXVK 1.10.3, our sanity and
-cube programs, Dear ImGui, and a prefix ready made: 101,814,272 bytes (97
+cube programs, Dear ImGui, and a prefix ready made: 101,826,560 bytes (97
 MiB; erofs, zstd), against 683 MB for the GE-Proton archive and about 1.7 GB
 unpacked. It is mounted, not unpacked; the prefix links into it and is
 copied to `~/.kw-wine/proton-arm64` (6.6 MB, 0.3 s).
@@ -104,6 +113,7 @@ copied to `~/.kw-wine/proton-arm64` (6.6 MB, 0.3 s).
 test/wine/apps/build.sh && test/wine/apps/build-apps.sh && guest/wine/build.sh
 vk/build.sh && kernel/build.sh base && kernel/build.sh distro debian   # the page's Vulkan drivers
 node test/wine/page-check.mjs --gpu --port N --shots DIR   # the real page, every tile
+node test/wine/page-check.mjs --gpu --defaults             # with the CPUs and memory a visitor gets
 ```
 
 - **X is the default** (`winex11.drv`; the relay's Xwayland, `DISPLAY=:1`):
@@ -150,8 +160,15 @@ Chocolate Doom 3.1.1 (x86-64) plays on SDL's `direct3d` (wined3d) and starts
 with `opengl` and `software`; with `direct3d11` on wined3d it ran for 45 s
 twice without an error.
 
-Wine's first window came 46 to 166 s after the click (load again), about 35 s
-of it apt; an app after that takes 11 to 50 s.
+Wine's first window came 35 to 166 s after the click (load again), about 35 s
+of it apt; an app after that takes 6 to 50 s.
+
+A visitor's defaults pass too, every tile (`--defaults`, 2026-12-30): 4 CPUs
+and 2 GiB, 1.7 of it still free; the sizes that smaller devices get, 4 CPUs
+or 2 with 512 MiB, leave 200 MiB or more. With 256 MiB (a device that reports
+2 GB) Chocolate Doom is killed for want of memory, so the launcher offers the
+folder's apps from 512 MiB (`WINE_MIN_MIB`) and says so below, as it does on
+Alpine or without guest Vulkan.
 
 ## Matrix
 
@@ -229,7 +246,7 @@ fails too.
 `d3d9`, `d3d12`, `ddraw`, `d3dcompiler` units that are clean on the host) all
 pass on `wow64`; two that loop over display modes make fewer checks, as
 Xvfb has one mode (inferred). On both Protons `d3d9ex` fails three checks
-(0x8760878), so that is Proton's; and see gap 16.
+(0x8760878), so that is Proton's.
 
 Programs, frames/s, x86-64 unless said:
 
@@ -351,13 +368,6 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     machine's Wine 11.23 with RADV, so they are vkd3d's: root constants in
     ExecuteIndirect, bundles, `GetCachedBlob` (E_NOTIMPL) and
     `BeginRenderPass`' clear.
-16. **DirectDraw programs hang as they exit on `proton-arm64`.**
-    `ddraw_test:ddrawmodes` and `:refcount` (`--layer gl --suite winetest`)
-    end their tests without a failure, then `RtlpWaitForCriticalSection ...
-    uia_com_client.c: com_event_handlers_cs ... blocked by 0138` until they
-    are killed, in three of three runs; `ddrawmodes` ends on `proton-x86_64`
-    and `cubedd.exe` on both. Cause not known; the arm64 build or FEX's
-    thread exit. Size unknown.
 17. **FEX raises no divide error**: `seh.exe` on `proton-arm64`, x86 only,
     `frame: divide by zero FAIL`; Arm's division does not trap (FEX issue
     6097, upstream).
