@@ -147,12 +147,8 @@ The i386 builds of cube9 and cube11 on DXVK and of cube12 and cubevk pass the
 same comparison, as does cube10 (x86-64) on both.
 
 Chocolate Doom 3.1.1 (x86-64) plays on SDL's `direct3d` (wined3d) and starts
-with `opengl` and `software`. With `direct3d11` it dies as its first frame
-is drawn: `Unhandled page fault on read access to 0000000005C60C70 at address
-00006FFFF94CBC70`, wined3d.dll + 0x21BC70 (three of three runs; the cause is
-not known, `cube11` and Dear ImGui are fine there). With DXVK's it runs on.
-That was before `wine_fix` and FEX's settings; under Xvfb with them it plays
-the demo on wined3d too (Results). Not tried again on the page.
+with `opengl` and `software`; with `direct3d11` on wined3d it ran for 45 s
+twice without an error.
 
 Wine's first window came 46 to 166 s after the click (load again), about 35 s
 of it apt; an app after that takes 11 to 50 s.
