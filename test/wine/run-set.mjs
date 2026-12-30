@@ -69,7 +69,7 @@ const cube = (name, argv, layers) => P(name, "cubes", "d3d", `--frames 60 ${argv
 const wt = (exe, unit, layers, secs, more) => P(`${exe}:${unit}`, "winetest", "probes", unit, layers, secs, { exe: `winetest/${exe}`, winetest: true, ...more });
 const app = (name, dir, exe, argv, layers, secs, more) => P(name, "apps", dir, argv, layers, secs, { exe, app: true, ...more });
 const PROGRAMS = [
-	...["hello", "threads", "files", "seh"].map((n) => P(n, "sanity", "sanity", "", ["none"], 90)),
+	...["hello", "threads", "files", "seh", "x87"].map((n) => P(n, "sanity", "sanity", "", ["none"], 90)),
 	P("gdi", "sanity", "sanity", "--frames 5", ["none"], 90),
 	P("sound", "sanity", "sanity", "", ["none"], 90),
 	cube("cubedd", "", W),

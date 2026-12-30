@@ -51,6 +51,7 @@ modes, i686 and x86_64.
 | `files.exe` | file I/O, directories, mappings |
 | `seh.exe` | SEH and C++ exceptions, guard pages (large: static libc++) |
 | `sound.exe` | WASAPI, waveOut and DirectSound at once, positions against the clock; skips without a sound device (guest only, not run on the host) |
+| `x87.exe` | the x87 functions give their values and keep the callee-saved registers | `x87: PASS` |
 | `gdi.exe --frames 5` | window, message loop, GDI drawing, read back. No `--frames`: stays open |
 
 ## One cube per API (`d3d/ARCH/`)
