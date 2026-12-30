@@ -1566,12 +1566,15 @@ fn gen(r: std.Random, out: []u32, i: usize) usize {
             9 => 0x5ea1_b800 | (r.uintLessThan(u32, 2) << 29) | (r.uintLessThan(u32, 2) << 22) | (r.uintLessThan(u32, 32) << 5) | r.uintLessThan(u32, 32), // fcvtzs/fcvtzu s|d, s|d
             else => 0x9e66_0000 | (r.uintLessThan(u32, 32) << 5) | rd, // fmov x, d
         },
-        88...89 => w = switch (r.uintLessThan(u32, 6)) { // system registers
+        88...89 => w = switch (r.uintLessThan(u32, 9)) { // system registers, FEAT_FlagM
             0 => 0xd53b_4200 | rd, // mrs nzcv
             1 => 0xd51b_4200 | rn, // msr nzcv
             2 => 0xd53b_d040 | rd, // mrs tpidr_el0
             3 => 0xd51b_d040 | rn, // msr tpidr_el0
             4 => 0xd53b_e040 | rd, // mrs cntvct_el0
+            5 => 0xd500_401f, // cfinv
+            6 => 0xba00_0400 | (r.uintLessThan(u32, 64) << 15) | (rn << 5) | r.uintLessThan(u32, 16), // rmif
+            7 => 0x3a00_080d | (r.uintLessThan(u32, 2) << 14) | (rn << 5), // setf8, setf16
             else => 0xd53b_4400 | rd, // mrs fpcr
         },
         90 => w = switch (r.uintLessThan(u32, 3)) { // exclusives on x20
