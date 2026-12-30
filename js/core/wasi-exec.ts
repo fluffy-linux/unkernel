@@ -68,9 +68,9 @@
 
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
-	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, H_THREAD_CPU, hostClockNs,
+	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, CH_WORD, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_NOTED, EV_SIGNAL, H_CPU, H_THREAD_CPU, hostClockNs,
 	absentModule, EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_FORKED, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, settlesPaths, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
-	type WasiForkState, type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
+	WALL_BYTES, WALL_SET, type WasiForkState, type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
 import { errorText } from "./output.ts";
@@ -262,16 +262,16 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 		started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, workers: 0, idle: 0, channels: 0,
 		get busyMs() { return busy.ms(); },
 	};
-	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats);
-	const pool = new WorkerPool(opts.spawn, opts.idleWorkers ?? 2, stats);
 	const shared = opts.sharedMemory ?? wasiSharedChannelAvailable();
+	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats, shared);
+	const pool = new WorkerPool(opts.spawn, opts.idleWorkers ?? 2, stats);
 	const imports = new Map<string, string>();
 	for (const [mod, url] of Object.entries(opts.imports ?? {})) {
 		if (WASI_MODULES.includes(mod) || HOST_FUNCTIONS.has(mod) || mod === WASI_MEMORY.module || mod === WASI_THREAD_SPAWN.module)
 			throw new TypeError(`serveWasiPrograms: the import module ${mod} is the host's own`);
 		imports.set(mod, new URL(url).href);
 	}
-	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, imports, programs: new Map() };
+	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, imports, wall: shared ? new SharedArrayBuffer(WALL_BYTES) : undefined, programs: new Map() };
 	const listener: VsockListener = vsock.listen(port, (conn) => {
 		void accept(conn, ctx).catch((e) => log(`[wasi] ${errorText(e)}`));
 	});
@@ -315,6 +315,8 @@ interface RunContext {
 	shared: boolean;
 	/** The embedder's import modules (WasiExecOptions.imports): their URLs. */
 	imports: Map<string, string>;
+	/** The wall clock's words (WALL_*), on the shared path. */
+	wall?: SharedArrayBuffer;
 	/** Running programs by their token (MODULE gave it to kwwasi; its THREAD frames bring it back). */
 	programs: Map<string, Program>;
 	/** The best guest-minus-host monotonic offset of recent STARTs (programClock()). */
@@ -426,6 +428,40 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
 }
 
 /**
+ * The module with its own memory made a shared one, if it imports the POSIX module's
+ * sigword: a word that the owner sets while the program computes can be in no other. A shared memory
+ * does all that another does, and needs a maximum: the most there can be, if
+ * the module says none.
+ */
+function shareMemory(b: Uint8Array): Uint8Array {
+	const leb = (at: number): [value: number, next: number] => {
+		let v = 0;
+		for (let shift = 0; ; shift += 7) {
+			const c = b[at++]!;
+			v += (c & 0x7f) * 2 ** shift;
+			if (!(c & 0x80)) return [v, at];
+		}
+	};
+	const text = (s: string) => String.fromCharCode(s.length) + s;
+	let wanted = false;
+	for (let at = 8; at < b.length;) {
+		const id = b[at]!, [size, body] = leb(at + 1), end = body + size;
+		if (id === 2) wanted = new TextDecoder("latin1").decode(b.subarray(body, end)).includes(text(POSIX_MODULE) + text("sigword"));
+		if (id === 5 && wanted && b[body] === 1 && b[body + 1]! <= 1) {
+			const limits = b.slice(body + 2, end), max = b[body + 1] ? [] : [0x80, 0x80, 0x04]; // 65536 pages
+			const section = [5, 2 + limits.length + max.length, 1, 3, ...limits, ...max]; // at most 12 bytes: a size of one byte
+			const out = new Uint8Array(at + section.length + b.length - end);
+			out.set(b.subarray(0, at));
+			out.set(section, at);
+			out.set(b.subarray(end), at + section.length);
+			return out;
+		}
+		at = end;
+	}
+	return b;
+}
+
+/**
  * Compiled modules, by the SHA-256 of their bytes (a counter where there is
  * no crypto.subtle), and the identities kwwasi gave for those bytes (size,
  * dev, ino, mtime, ctime of the file it opened; only settled ones, whose
@@ -446,7 +482,9 @@ class ModuleCache {
 	#serial = 0;
 	static readonly ID_LIMIT = 256;
 
-	constructor(count: number, bytes: number, stats: WasiExecStats) {
+	#shared: boolean;
+	constructor(count: number, bytes: number, stats: WasiExecStats, shared: boolean) {
+		this.#shared = shared;
 		this.#count = Math.max(1, count);
 		this.#limit = bytes;
 		this.#stats = stats;
@@ -507,6 +545,7 @@ class ModuleCache {
 		let memory: MemoryImport | undefined;
 		try {
 			memory = importedMemory(bytes);
+			if (this.#shared) bytes = shareMemory(bytes);
 		} catch {
 			// not a valid module: compile() says why
 		}
@@ -563,6 +602,8 @@ async function receiveModule(reader: ByteReader, size: number, identity: Uint8Ar
 /** kwwasi's first frame on a connection: START (a program), THREAD (one of its threads, wasi-threads), or FORKED (a child that is a copy of a program). */
 async function accept(conn: VsockConnection, ctx: RunContext): Promise<void> {
 	const reader = new ByteReader(conn.readable);
+	// Before kwwasi reads its clocks: once more is seen, they were set since.
+	const set = ctx.wall && Atomics.load(new Int32Array(ctx.wall), WALL_SET);
 	const head = await reader.exact(8);
 	if (!head) return conn.reset();
 	const hv = view(head);
@@ -574,7 +615,7 @@ async function accept(conn: VsockConnection, ctx: RunContext): Promise<void> {
 	}
 	const payload = await reader.exact(len);
 	if (!payload) return conn.reset();
-	return op === OP_START ? runProgram(conn, reader, payload, ctx) : op === OP_THREAD ? attachThread(conn, reader, payload, ctx) : attachChild(conn, reader, payload, ctx);
+	return op === OP_START ? runProgram(conn, reader, payload, ctx, set) : op === OP_THREAD ? attachThread(conn, reader, payload, ctx) : attachChild(conn, reader, payload, ctx);
 }
 
 /** FORKED: u32 version, the parent's token, u32 pid, u32 ppid, u32 n, n x u32 fd that the child has not (kwwasi.c). */
@@ -607,7 +648,7 @@ function attachThread(conn: VsockConnection, reader: ByteReader, t: Uint8Array, 
 const newToken = () => crypto.getRandomValues(new Uint8Array(WASI_TOKEN_BYTES));
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
-async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint8Array, ctx: RunContext): Promise<void> {
+async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint8Array, ctx: RunContext, set?: number): Promise<void> {
 	// The host's clock when START came, against which its guest clock readings become offsets (ProgramClock).
 	const host = hostClockNs();
 	let prog: Program | undefined;
@@ -639,6 +680,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		unsettled = (sv.getBigUint64(at + IDENTITY, true) & 1n) !== 0n;
 		at += IDENTITY + 8;
 		clock = programClock(ctx, sv.getBigUint64(at, true), sv.getBigUint64(at + 8, true), host);
+		clock.wall = ctx.wall;
+		clock.set = set;
 		at += 16;
 		ids = Array.from({ length: 6 }, u32);
 		args = Array.from({ length: argc }, str);
@@ -900,22 +943,41 @@ class Link {
 	}
 	/**
 	 * The next frame's header, a REPLY's: its length (-1: another frame, or `h`
-	 * false: the connection's end). kwwasi's EV_SIGNALs before it are taken
-	 * here: a signal that the program catches has come (CH_SIGNAL; on the
+	 * false: the connection's end). kwwasi's EV_SIGNALs and EV_NOTEDs before it are taken
+	 * here: a signal that the program catches has come (CH_SIGNAL, and CH_WORD if this thread hears of it; on the
 	 * message path the program asks).
 	 */
 	async #head(): Promise<{ h: boolean; len: number }> {
 		for (;;) {
 			const h = await this.reader.into(this.#replyHead);
 			const op = h ? this.#replyView.getUint32(0, true) : 0, len = h ? this.#replyView.getUint32(4, true) : 0;
-			if (op === EV_SIGNAL && len === 0) {
+			if ((op === EV_SIGNAL || op === EV_NOTED) && len === 0) {
 				if (this.#ctl) Atomics.store(this.#ctl, CH_SIGNAL, 1);
+				if (op === EV_SIGNAL) this.#setWord();
 				continue;
 			}
 			return { h, len: op === OP_REPLY ? len : -1 };
 		}
 	}
-	/** The next REPLY's header, read ahead: for the program's own connection when it imports the POSIX module, as its signals come between requests too. */
+	/** The program's memory, a shared one (the worker's "memory"). */
+	#memory: WebAssembly.Memory | undefined;
+	/** A signal came for a word (CH_WORD) before `#memory` did. */
+	#unset = false;
+	/** The thread's word for signals (pp_sigword()) is in `memory`. */
+	words(memory: WebAssembly.Memory): void {
+		this.#memory = memory;
+		if (this.#unset) this.#setWord();
+	}
+	#setWord(): void {
+		const at = this.#ctl ? Atomics.load(this.#ctl, CH_WORD) : 0;
+		if (at && !this.#memory) this.#unset = true;
+		else if (at) {
+			// Its buffer here may be from before the program grew it.
+			if (at >= this.#memory!.buffer.byteLength) this.#memory!.grow(0);
+			if (at < this.#memory!.buffer.byteLength) Atomics.store(new Int32Array(this.#memory!.buffer), at >>> 2, 1);
+		}
+	}
+	/** The next REPLY's header, read ahead, when the program imports the POSIX module, as its signals come between requests too. */
 	#next: Promise<{ h: boolean; len: number }> | undefined;
 	watch(): void {
 		this.#next = this.#head();
@@ -1128,7 +1190,7 @@ class Program {
 			ctx.stats.running++;
 		}
 		const channel = ctx.shared ? link.channel() : undefined;
-		if (this.#start.posix && !thread) link.watch();
+		if (this.#start.posix) link.watch();
 		if (channel && this.#cpu) {
 			// Counted before its worker starts (CPU_LIVE), from its start on (CH_CPU0, the worker writes it).
 			part.cpu0 = new BigInt64Array(channel, 0, CH_DATA / 8);
@@ -1158,6 +1220,11 @@ class Program {
 					returned();
 				} else if (m.t === "forked") {
 					this.#half(m.pid, { copy: m });
+				} else if (m.t === "memory") {
+					link.words(m.memory);
+				} else if (m.t === "clock") {
+					// The message path's programs; the shared path's look at ProgramClock's `wall`.
+					for (const p of ctx.programs.values()) if (p !== this) p.#main?.worker.ep.post(m);
 				} else if (m.t === "log") {
 					ctx.log(m.msg);
 				}

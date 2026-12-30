@@ -69,7 +69,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "kwwasi-"));
 const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
-for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-fs-child", "posix-ipc", "posix-tty", "posix-tty-jobs", "posix-socket", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-more", "posix-fs", "posix-fs-child", "posix-ipc", "posix-tty", "posix-tty-jobs", "posix-socket", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
 cc("wasm32-wasi", path.join(root, "test/wasi/posix-fd.c"), "posix-fd.wasm");
 for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "linux_v0"], ["no-module", "other_proc_v0"], ["no-version", "posix"], ["no-posix", "posix_none_v9"], ["no-section", "posix_proc_v0"]])
 	cc("wasm32-wasi", path.join(root, "test/wasi/has.c"), `${f}.wasm`, [`-DOTHER="${module}"`]);
@@ -87,7 +87,7 @@ cc("aarch64-linux-musl", path.join(root, "test/wasi/sockclient.c"), "sockclient"
 cc("aarch64-linux-musl", path.join(root, "test/wasi/clock.c"), "clock.a64");
 cc("aarch64-linux-musl", path.join(root, "test/wasi/pty.c"), "pty");
 // wasi-threads: zig's wasi-libc has no pthreads (its thread stub), so this one is Zig (std.Thread).
-for (const t of ["threads", "posix-threads", "posix-ipc-threads"]) execFileSync(zig, ["build-exe", path.join(root, `test/wasi/${t}.zig`), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
+for (const t of ["threads", "posix-threads", "posix-ipc-threads", "posix-more-threads"]) execFileSync(zig, ["build-exe", path.join(root, `test/wasi/${t}.zig`), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory",
 	"-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory", "--max-memory=67108864", "--export=wasi_thread_start",
 	`-femit-bin=${path.join(dir, `${t}.wasm`)}`], { cwd: dir });
 
@@ -100,7 +100,7 @@ for (const t of ["threads", "posix-threads", "posix-ipc-threads"]) execFileSync(
 execFileSync(zig, ["build-exe", path.join(root, "test/wasi/preopen.zig"), "-target", "wasm32-wasi", "-O", "ReleaseSmall", `-femit-bin=${path.join(dir, "preopen.wasm")}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
-for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posix-fs-child", "posix_v0"], ["posix-ipc", "posix_v0"], ["posix-threads", "posix_v0"], ["posix-alone", "posix_v0"], ["posix-thread", "posix_v0"], ["posix-tty", "posix_v0"], ["posix-tty-jobs", "posix_v0"], ["posix-socket", "posix_v0"], ["posix-socket-linux", "linux_v0 posix_v0"], ["linux", "linux_v0 posix_v0"], ["linux-alone", "linux_v0"]] as const) {
+for (const [f, want] of [["posix", "posix_v0"], ["posix-more", "posix_v0"], ["posix-more-threads", "posix_v0"], ["posix-fs", "posix_v0"], ["posix-fs-child", "posix_v0"], ["posix-ipc", "posix_v0"], ["posix-threads", "posix_v0"], ["posix-alone", "posix_v0"], ["posix-thread", "posix_v0"], ["posix-tty", "posix_v0"], ["posix-tty-jobs", "posix_v0"], ["posix-socket", "posix_v0"], ["posix-socket-linux", "linux_v0 posix_v0"], ["linux", "linux_v0 posix_v0"], ["linux-alone", "linux_v0"]] as const) {
 	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, `${f}.wasm`)))).map((i) => i.module);
 	assert.equal([...new Set(mods)].filter((m) => /_v0$/.test(m)).sort().join(" "), want, `${f}.wasm's import modules`);
 }
@@ -111,26 +111,6 @@ for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posi
  * POSIX_SECTIONS (js/core/wasi-program.ts) deletes its line.
  */
 const NOT_YET = `
-// processes
-sigpending
-sigaccept
-sigword
-timer_create
-timer_delete
-timer_settime
-timer_gettime
-timer_getoverrun
-clock_settime
-cputime
-getscheduler
-setscheduler
-PP_LIMIT_TIMERS
-PP_SPAWN_SETSCHEDULER
-PP_SPAWN_SETSCHEDPARAM
-PP_TIMER_ABSTIME
-PP_SCHED_OTHER
-PP_SCHED_FIFO
-PP_SCHED_RR
 // sockets: the guest's kernel has no IPv6
 PS_AF_INET6
 PS_IPPROTO_IPV6
@@ -265,6 +245,7 @@ try {
 	await posixChecks();
 	await forkChecks();
 	await posixThreadChecks();
+	await posixMoreChecks();
 	await posixFsChecks();
 	await posixFdChecks();
 	await posixIpcChecks();
@@ -1028,6 +1009,23 @@ async function posixIpcChecks() {
 		umount /tmp/w/mq; rm /dev/shm/sem.natives; ls /dev/shm; ipcs -q 2>/dev/null | grep -c 0x`, { stdout: /^host ok\nQSIZE:5\n640\n600\n +6 +0 +128\n32\nhost ok\n +7\n0\n$/, code: 1 });
 }
 
+/** More of the processes of test/wasi/posix.h (posix-more.c): signals held back, a word for them, timers, clocks, scheduling. */
+async function posixMoreChecks() {
+	const more = "/root/work/posix-more.wasm", user = (args: string) => `cp ${more} /tmp/w/ && su nobody -s /bin/sh -c "/tmp/w/posix-more.wasm ${args}"`;
+	await check("posix-more: signals that are held back: which, taken from there, waited for, dropped", `timeout -s KILL 60 ${more} held`, { stdout: "SigBlk:\tfffffffc7ffbfeff\nheld ok\n", code: 0 });
+	await check("posix-more: timers: once, at an interval, by a moment, what they count, their end", `timeout -s KILL 60 ${more} timers`, { stdout: "timers ok\n", code: 0 });
+	await check("posix-more: as many timers as there can be; none for a child or after an exec, all after a failed one", `timeout -s KILL 60 ${more} many`, { stdout: "none ok\nmany ok\n", code: 0 });
+	await check("posix-more: timers by CPU time, and what the clocks of it say", `timeout -s KILL 60 ${more} cputimers`, { stdout: "cputimers ok\n", code: 0 });
+	await check("posix-more: policy and priority: its own, a child's, exec's, set by root", `timeout -s KILL 60 ${more} sched root`, { stdout: "sched ok\n", code: 205 });
+	await check("posix-more: ... by another user", user("sched user"), { stdout: "sched ok\n", code: 0 });
+	await check("posix-more: the wall clock set, by another user", user("setclock user"), { stdout: "setclock ok\n", code: 0 });
+	await check("posix-more: ... by root: a program that waits for a moment of it, one that starts then", `${more} wall > /tmp/w/wall & p=$!; for i in $(seq 200); do grep -q ready /tmp/w/wall && break; sleep 0.05; done; sleep 0.3; timeout -s KILL 60 ${more} setclock root; rc=$?
+		( sleep 20; kill -9 $p 2>/dev/null ) & k=$!; wait $p; echo $? $rc; kill $k; cat /tmp/w/wall`, { stdout: "setclock ok\n0 0\nready\nwall ok\n", code: 0 });
+	if (!messages) await check("posix-more: timers by a thread's CPU time, the word in a program with threads", "timeout -s KILL 60 /root/work/posix-more-threads.wasm", { stdout: "posix more threads ok\n", code: 0 });
+	if (messages) await check("posix-more: no word that a signal sets", `${more} word`, { stdout: "word ok\n", code: 0 });
+	else await check("posix-more: a word that a signal sets while the program computes", `${more} word shared > /tmp/w/word & p=$!; for l in ready 0 1; do for i in $(seq 200); do grep -q "^$l" /tmp/w/word && break; sleep 0.05; done; sleep 0.1; kill -USR1 $p; done; wait $p; rc=$?; cat /tmp/w/word; exit $rc`, { stdout: "ready\n0\n1\nword ok\n", code: 0 });
+}
+
 /**
  * The files of test/wasi/posix.h (posix-fs.c, which imports nothing of its
  * other sections): against the guest's own `stat`, and as another user.
@@ -1388,7 +1386,7 @@ async function kwwasiLinuxChecks() {
 		await ask("a spawn with no ids where its flags promise them", spawnAs(32), 22);
 		await ask("a spawn with 2^30 groups and none there", spawnAs(32, 0, 0, 0x40000000), 22);
 		await ask("a spawn with more groups than its bytes", spawnAs(32, 0, 0, 3, 1, 2), 22);
-		await ask("a spawn with an unknown flag", spawnAs(1024, 0, 0, 0), 22);
+		await ask("a spawn with an unknown flag", spawnAs(4096, 0, 0, 0), 22);
 		await ask("a spawn with a terminal and no session", spawnAs(256, 0), 22);
 		await ask("a spawn with no terminal where its flags promise one", spawnAs(512), 22);
 		await ask("a spawn with kwwasi's connection as its terminal", spawnAs(512, 512), 9);

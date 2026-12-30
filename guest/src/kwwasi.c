@@ -237,6 +237,12 @@
  * - The program's alarm (pp_alarm()) is this process's ITIMER_REAL, set with
  *   R_SYSCALL: so an exec keeps it, a child has none, and SIGALRM ends a
  *   program that does not catch it, all by the kernel. kwwasi uses no such timer.
+ * - Its timers (pp_timer_create()) are the kernel's too, but those by a CPU time
+ *   (timers[]), which go off at one of the program's calls: only then does the host tell what
+ *   it has computed (R_CPU, before each request once there is such a timer).
+ *   A signal of a timer that is noted and not taken yet stands for the later
+ *   ones, which are counted. A moment of the wall clock that is waited for
+ *   (poll_oneoff's, R_POLL_WALL) or that a timer has follows that clock when it is set.
  * - Limits (R_RLIMIT): of a core dump's and a file's size they are this
  *   process's own. The others would hit kwwasi, not the program, whose memory and
  *   computation are the host's: they are kept here, and put in force in a
@@ -315,14 +321,17 @@
  *                             host remembers the identity only when it is
  *                             the one START gave)
  *                  9 EV_SIGNAL (empty) a signal that the program catches has
- *                             come; between requests, or before a REPLY,
- *                             on the program's own connection only
+ *                             come, and this connection's thread is to
+ *                             hear of it; between requests, or before a
+ *                             REPLY
  *                 10 FORKED   the first frame of a forked child's connection:
  *                             u32 version, the parent's token (TOKEN
  *                             bytes), u32 pid, u32 ppid, u32 n, n x u32 fd:
  *                             the descriptors that it has not, as they
  *                             were close-on-fork. The host answers with MODULE
  *                             (0, the child's own token)
+ *                 11 EV_NOTED (empty) as EV_SIGNAL, to the first thread, of
+ *                             one that another one hears of
  *   host -> guest  4 MODULE   u32 1: send the module (DATA until its size,
  *                             then END), 0: the host has it; then the
  *                             program's token (TOKEN bytes)
@@ -406,12 +415,14 @@
 #include <sys/msg.h>
 #include <sys/resource.h>
 #include <sys/sem.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
+#include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -466,6 +477,7 @@ enum {
 	OP_THREAD = 7,
 	OP_EXTEND = 8,
 	EV_SIGNAL = 9,
+	EV_NOTED = 11,
 	OP_FORKED = 10,
 	R_READ = 16,      /* u32 fd, u32 len -> bytes */
 	R_PREAD = 17,     /* u32 fd, u32 len, u64 off -> bytes */
@@ -518,9 +530,20 @@ enum {
 	R_THREAD_INTERRUPT = 65, /* i32 tid */
 	R_THREAD_WAIT = 66, /* u32 the word's address, u32 how many wakes there were before it was looked at, u64 ns (~0: for ever) */
 	R_THREAD_WAKE = 67, /* u32 the word's address, u32 the most to wake, u32 which wake this is -> u32 how many were woken */
-	R_THREAD_CPU = 68, /* i32 tid (0: all of this process) -> u64 ns of CPU time here */
+	R_THREAD_CPU = 68, /* i32 tid -> u64 ns of CPU time here */
 	R_THREAD_SCHED = 69, /* i32 tid (0: the caller), u32 1: set it to u32 PP_SCHED_*, i32 priority -> u32 policy, i32 priority */
 	R_THREAD_END = 70, /* the calling thread is over, but for the wakes that this connection may still ask for */
+	/* Processes. */
+	R_SIGACCEPT = 112, /* as R_SIGWAIT, but also one that this thread holds back, whatever is made of it */
+	R_TIMER_CREATE = 113, /* u32 WASI's clock (3: this thread's), u32 signal, i32 value -> u32 timer */
+	R_TIMER_DELETE = 114, /* u32 timer */
+	R_TIMER_SET = 115, /* u32 timer, u32 1: `ns` is a moment, u64 ns, u64 interval, u64 the program's wall clock now, u64 its monotonic one -> u64 ns that were left, u64 interval */
+	R_TIMER_GET = 116, /* u32 timer -> u64 ns left, u64 interval */
+	R_TIMER_OVERRUN = 117, /* u32 timer -> u32 */
+	R_CPU = 118,      /* u64 what the program computed so far (ns), u64 this thread of it, u32 1: what was done here for them is in both -> u64, u64 the same with what was done here for them; sends the signals of the timers by those clocks */
+	R_CLOCK_SET = 119, /* u64 ns -> i64 how far the wall clock is ahead of the monotonic one */
+	R_POLL_WALL = 120, /* i64 timeout ns (-1: none), i64 ns until a moment of the wall clock, u32 n, n x (u32 fd, u32 events) -> u32 1: that moment has come, n x u32 revents */
+	R_SIGHEARD = 121, /* -> u32 1: a caught signal is noted that this thread was to hear of (EV_SIGNAL) */
 	/* From here on, numbers by section of posix.h: 64 to 79 threads, 80 to 95 ipc, 96 to 111 sockets, 112 to 127 processes, 128 to 143 descriptors. */
 	R_IPC_LIMIT = 80,  /* u32 PI_LIMIT_* -> u64 */
 	R_MQ_OPEN = 81,    /* u32 O_* flags, u32 mode, u32 maxmsg, u32 msgsize, name with its slash and its NUL -> u32 fd */
@@ -586,7 +609,7 @@ static int poll_fd(int fd)
 
 /* The program imports the POSIX or the Linux module (OP_EXTEND). */
 static int extended;
-/* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
+/* It started a wasm thread, or catches a signal: its first connection's idle wait watches sig_ev too (idle()), as each other thread's does its own eventfd. */
 static _Atomic int threaded, sig_on;
 /*
  * SIGCHLD does not wake a wait for a child (chld_nap()): it is ignored, or the
@@ -621,12 +644,18 @@ struct thread {
 	 * the first one's). Both change as sig_pending does.
 	 */
 	_Atomic uint64_t own, fresh;
+	/* Those of both that it was to hear of, whether they have ended a call or not (R_SIGHEARD); also the first one's. */
+	_Atomic uint64_t heard;
+	_Atomic int untold; /* what its host is not told yet (tell()) */
+	int over;           /* thread_over() was here */
 	/* The word it waits for (R_THREAD_WAIT; 0: none, or it was woken), and when it began, against the others. */
 	_Atomic uint32_t word;
 	uint64_t since;
 	/* What R_THREAD_SCHED set, if it did. */
 	int told, policy, priority;
 };
+/* `untold`: a caught signal was noted, and that thread hears of it. */
+enum { UNTOLD_NOTED = 1, UNTOLD_HEARD = 2 };
 static struct thread first_thread = { .ev = -1 };
 static struct thread *threads = &first_thread;
 static __thread struct thread *me = &first_thread;
@@ -658,6 +687,36 @@ enum { SI_IS_OTHER, SI_IS_USER, SI_IS_QUEUE, SI_IS_TIMER, SI_IS_CHILD, SI_IS_MES
 enum { CHILD_EXITED = 1, CHILD_KILLED, CHILD_STOPPED, CHILD_CONTINUED }; /* PP_EXITED ... */
 /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
 static int sig_ev = -1;
+/*
+ * pp_timer_create()'s timers, by their number. One by the wall clock or the
+ * monotonic one is the kernel's (kid), which does all that a signal's
+ * being blocked or ignored means for it, and takes it away at an exec. One by
+ * CPU time is kept here (kid -1), as only the host knows what the program
+ * computes, and tells it with R_CPU (do_cpu()). The signal of either carries
+ * timer_mark(), not `value`. All this changes with notes_busy held (hold()).
+ */
+#define TIMERS_MAX 256 /* wasi-program.ts LIMITS */
+static struct timer {
+	int used, kid, real; /* real: by the wall clock */
+	uint32_t gen, sig; /* gen: of those that had this number */
+	int32_t value;
+	uint32_t unheard, last; /* how often it went off beside the signal that waits here, and beside the last that was taken */
+	uint64_t every;
+	uint64_t skipped; /* the kernel's: went off meanwhile without a signal (went_off()) */
+	/* By CPU time: */
+	int thread;       /* a thread's, not the process's */
+	pid_t tid;        /* that thread, -1 when it has ended */
+	uint64_t at, now; /* when it goes off next (0: not), and what its clock was last */
+	int fresh;        /* `at` counts from what the thread will tell first */
+	int sent;         /* it has sent a signal */
+} timers[TIMERS_MAX];
+/* How many of them go by CPU time, and what the process's was last. */
+static _Atomic int cpu_timers;
+static uint64_t process_cpu;
+/* si_code of those timers' signals: one that is nobody's (the kernel takes any below 0 from a process for itself). */
+#define SI_CPUTIMER (-100)
+/* Unheard, a timer with a shorter interval than this (ns) goes off once in as long: its signals would leave this process no time for anything else. */
+#define TIMER_PACE 1000000
 /* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
 static _Atomic int sig_fd = -1;
 /* Held by what takes signals or makes sig_fd (any thread), never by on_signal(). */
@@ -809,7 +868,7 @@ static uint8_t *recv_frame(uint32_t h[2])
 		rx.len -= rx_at;
 		rx_at = 0;
 	}
-	if (rx.len < HDR && !thread_conn && (threaded || sig_on))
+	if (rx.len < HDR && (thread_conn ? extended && !me->over : threaded || sig_on))
 		idle();
 	if (rx_fill(HDR))
 		lost(errno);
@@ -864,8 +923,9 @@ static void send_all(const void *p, size_t n);
 
 static void notes_lock(void)
 {
+	/* Not sched_yield(): a thread with a real-time policy (pp_setscheduler()) would never let the other one go on. */
 	while (atomic_flag_test_and_set(&notes_busy))
-		sched_yield();
+		nanosleep(&(struct timespec){ .tv_nsec = 20000 }, NULL);
 }
 
 static void notes_unlock(void)
@@ -887,11 +947,75 @@ static uint32_t child_state(int code)
 	return code == CLD_EXITED ? CHILD_EXITED : code == CLD_KILLED || code == CLD_DUMPED ? CHILD_KILLED : code == CLD_CONTINUED ? CHILD_CONTINUED : CHILD_STOPPED;
 }
 
-/* What a signal's siginfo says, as struct pp_siginfo has it. */
+/* What the signal of timer `i` carries, by which timer_of() knows it, or that another has its number now. */
+static int timer_mark(int i)
+{
+	return (int)(timers[i].gen << 8 | (uint32_t)i);
+}
+
+static int timer_of(int mark)
+{
+	int i = mark & (TIMERS_MAX - 1);
+
+	return timers[i].used && timer_mark(i) == mark ? i : -1;
+}
+
+/* n + m, as an overrun is counted. */
+static uint32_t add_overrun(uint64_t n, uint64_t m)
+{
+	return n + m < INT32_MAX ? n + m : INT32_MAX;
+}
+
+static int timer_noted(int i)
+{
+	for (int j = 0; j < n_notes; j++)
+		if (notes[j].timer == i)
+			return 1;
+	return 0;
+}
+
+/* A signal of the kernel's timer `t` came while one of it is noted: counted, as the kernel counts those of one that is blocked. */
+static void went_off(struct timer *t, const struct note *n)
+{
+	t->unheard = add_overrun(t->unheard, 1ull + n->overrun);
+	if (t->every && t->every < TIMER_PACE) {
+		struct itimerspec it = { .it_interval.tv_nsec = t->every };
+
+		t->skipped = TIMER_PACE / t->every;
+		it.it_value.tv_nsec = (t->skipped + 1) * t->every;
+		syscall(SYS_timer_settime, t->kid, 0, &it, NULL);
+	}
+}
+
+/* The signal in `n` is the program's now: what pp_timer_getoverrun() says of its timer. */
+static void heard(struct note *n)
+{
+	if (n->timer < 0)
+		return;
+	n->overrun = timers[n->timer].last = timers[n->timer].unheard;
+	timers[n->timer].unheard = 0;
+}
+
+/* What a signal's siginfo says, as struct pp_siginfo has it; `sig` 0 for that of a timer which is no more. With notes_busy held. */
 static struct note note_of(int sig, const siginfo_t *si)
 {
 	struct note n = { .sig = sig, .timer = -1 };
 
+	if (si->si_code == SI_TIMER || si->si_code == SI_CPUTIMER) {
+		int i = timer_of(si->si_value.sival_int);
+		struct timer *t = &timers[i < 0 ? 0 : i];
+
+		if (i < 0)
+			return (struct note){ 0 };
+		n.timer = i;
+		n.code = SI_IS_TIMER;
+		n.value = t->value;
+		if (t->kid >= 0) {
+			n.overrun = add_overrun(si->si_overrun, t->skipped);
+			t->skipped = 0;
+		}
+		return n;
+	}
 	if (sig == SIGCHLD && si->si_code > 0 && si->si_code != SI_KERNEL)
 		n.code = SI_IS_CHILD;
 	else if (si->si_code == SI_USER && (by_kernel & (1ull << (sig - 1))) && si->si_pid == getpid())
@@ -928,18 +1052,38 @@ static void on_signal(int sig, siginfo_t *si, void *context)
 		/* One for this thread alone (R_THREAD_KILL), or for the process: that is the first thread's to hear of, unless it blocks it. */
 		int alone = si->si_code == SI_TKILL, here = thread_conn && (alone || (first_blocks & bit));
 		_Atomic uint64_t *to = alone ? &me->own : &sig_pending;
+		struct note n;
+		int again;
 
 		notes_lock();
+		n = note_of(sig, si);
+		again = n.timer >= 0 && timer_noted(n.timer);
+		if (again)
+			went_off(&timers[n.timer], &n);
+		if (!n.sig || again) {
+			notes_unlock();
+			errno = e;
+			return;
+		}
 		if (n_notes < (int)(sizeof(notes) / sizeof(*notes)) &&
 			(!(*to & bit) || (sig > SIGSYNCCALL && n_notes - __builtin_popcountll(sig_pending) - n_own < NOTES_MAX))) {
+			if (n.timer >= 0 && timers[n.timer].kid >= 0)
+				timers[n.timer].unheard = n.overrun;
 			note_for[n_notes] = alone ? me->tid : 0;
-			notes[n_notes++] = note_of(sig, si);
+			notes[n_notes++] = n;
 			if (alone && !(*to & bit))
 				n_own++;
 			*to |= bit;
 		}
-		if (*to & bit)
+		if (*to & bit) {
+			struct thread *hears = here ? me : &first_thread;
+
 			*(here ? &me->fresh : &sig_new) |= bit;
+			hears->heard |= bit;
+			hears->untold |= UNTOLD_NOTED | UNTOLD_HEARD;
+			if (!alone)
+				first_thread.untold |= UNTOLD_NOTED;
+		}
 		notes_unlock();
 		if (here && me->ev >= 0)
 			(void)!write(me->ev, &one, sizeof(one));
@@ -1004,20 +1148,32 @@ static int thread_ev(void)
 	return me->ev;
 }
 
-/* This thread's eventfd was readable. The first one's (sig_ev): tell the host of signals not taken yet (EV_SIGNAL), as a program that computes makes no request. */
+/*
+ * Tell the host of a signal that was noted since the last time and is not taken yet: EV_SIGNAL
+ * for one that this thread hears of, and to the first one EV_NOTED for another's, which it may
+ * take all the same.
+ */
+static void tell(void)
+{
+	int what = atomic_exchange(&me->untold, 0);
+
+	if (what && sig_mine())
+		send_all((uint32_t[2]){ what & UNTOLD_HEARD ? EV_SIGNAL : EV_NOTED, 0 }, HDR);
+}
+
+/* This thread's eventfd was readable: a program that computes makes no request, so the host is told now. */
 static void announce(void)
 {
 	uint64_t n;
 
 	(void)!read(thread_ev(), &n, sizeof(n));
-	if (!thread_conn && sig_mine())
-		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
+	tell();
 }
 
 /* Wait for the next request, announcing the signals that come meanwhile. */
 static void idle(void)
 {
-	struct pollfd p[2] = { { .fd = sock, .events = POLLIN }, { .fd = sig_ev, .events = POLLIN } };
+	struct pollfd p[2] = { { .fd = sock, .events = POLLIN }, { .fd = thread_ev(), .events = POLLIN } };
 
 	do {
 		p[0].revents = p[1].revents = 0;
@@ -1636,6 +1792,11 @@ static const struct syscall_rule {
 	{ SYS_umask, 1, 0, ANY, { I } },
 	{ SYS_getpriority, 2, 0, ANY, { I, I } },
 	{ SYS_setpriority, 3, 0, ANY, { I, I, I } },
+	{ SYS_sched_getscheduler, 1, 0, ANY, { I } },
+	{ SYS_sched_getparam, 2, 0, ANY, { I, OUT(4) } },
+	{ SYS_sched_setscheduler, 3, 0, ANY, { I, I, IN(4) } },
+	{ SYS_clock_gettime, 2, 0, ANY, { I, OUT(16) } },
+	{ SYS_rt_sigpending, 2, 0, ANY, { OUT(8), I } },
 	{ SYS_getrusage, 2, 0, ANY, { I, OUT(144) } },
 	{ SYS_prlimit64, 4, 0, ANY, { I, I, NUL, OUT(16) } }, /* reads only: this process needs its own limits (R_RLIMIT) */
 	{ SYS_times, 1, 0, ANY, { OUT(32) } },
@@ -2432,10 +2593,11 @@ static char *rcstr(struct req *r)
 }
 
 /* R_SPAWN_PROC's and R_EXEC's flags: struct pp_spawn's (wasi-program.ts), from bit 0 up, and from bit 31 down SP_INHERIT_ENV, for this process's environment. */
-enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 16, SP_SETGROUPS = 32, SP_ENVPATH = 64, SP_UMASK = 128, SP_SETCTTY = 256, SP_FOREGROUND = 512, SP_PUBLIC = 1023 };
+enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 16, SP_SETGROUPS = 32, SP_ENVPATH = 64, SP_UMASK = 128, SP_SETCTTY = 256, SP_FOREGROUND = 512, SP_SETSCHEDULER = 1024, SP_SETSCHEDPARAM = 2048, SP_PUBLIC = 4095 };
 #define SP_INHERIT_ENV (1u << 31)
 #define SP_ALL (SP_PUBLIC | SP_INHERIT_ENV)
 #define SP_TTY (SP_SETCTTY | SP_FOREGROUND)
+#define SP_SCHED (SP_SETSCHEDULER | SP_SETSCHEDPARAM)
 #define SP_IDS (SP_SETUID | SP_SETGID | SP_SETGROUPS)
 
 /* A file action: 1 `arg` at `fd`, 2 close `fd`, 3 open `path` there with the flags `arg` and `mode`, 4 clear O_NONBLOCK of `fd`, 5 change to the directory `path`, 6 to that at `fd`. */
@@ -2447,7 +2609,8 @@ struct action {
 
 /* What R_SPAWN_PROC and R_EXEC ask for (read_plan()). */
 struct plan {
-	uint32_t flags, pgroup, umask, tty, uid, gid, n_groups, n_actions;
+	uint32_t flags, pgroup, umask, tty, uid, gid, n_groups, n_actions, policy;
+	int priority;
 	uint64_t mask, dfl;
 	const char *path, *cwd;
 	char **vec[2], **envp; /* argv and the environment sent, and the one to use */
@@ -2775,8 +2938,8 @@ static int become(struct plan *p)
  * signal mask, u64 signals set to their default, string path, string cwd ("":
  * this process's), u32 argc, strings, u32 envc, strings, u32 n, then n file
  * actions (struct action), each u32 op, fd, arg, mode, string path, with any of
- * SP_TTY u32 the terminal's descriptor, and with any of SP_IDS u32 uid, u32
- * gid, u32 n, n x u32 group. A string has its length and its NUL, and is used in place. An errno; free_plan() in any case.
+ * SP_TTY u32 the terminal's descriptor, with any of SP_SCHED u32 policy, i32
+ * priority, and with any of SP_IDS u32 uid, u32 gid, u32 n, n x u32 group. A string has its length and its NUL, and is used in place. An errno; free_plan() in any case.
  */
 static int read_plan(struct req *r, struct plan *p)
 {
@@ -2785,7 +2948,7 @@ static int read_plan(struct req *r, struct plan *p)
 	*p = (struct plan){ .flags = ru32(r), .n_actions = 0 };
 	p->pgroup = ru32(r);
 	p->umask = ru32(r);
-	p->mask = ru64(r);
+	p->mask = ru64(r) & ~LIBC_SIGS;
 	p->dfl = ru64(r);
 	p->path = rcstr(r);
 	p->cwd = rcstr(r);
@@ -2830,6 +2993,12 @@ static int read_plan(struct req *r, struct plan *p)
 		if (r->bad)
 			return EINVAL;
 	}
+	if (p->flags & SP_SCHED) {
+		p->policy = ru32(r);
+		p->priority = ru32(r);
+		if (r->bad)
+			return EINVAL;
+	}
 	if (p->flags & SP_IDS) {
 		p->uid = ru32(r);
 		p->gid = ru32(r);
@@ -2854,6 +3023,22 @@ static void free_plan(struct plan *p)
 	free(p->shell);
 }
 
+/*
+ * The policy and priority of a new program, in its child or do_exec()'s thread:
+ * those asked for (an errno), or the process's (`pid`, this one). The kernel
+ * gives it those of the thread that makes it, which may have its own.
+ */
+static int schedule(const struct plan *p, pid_t pid)
+{
+	int policy = syscall(SYS_sched_getscheduler, pid), priority = 0;
+
+	if (p->flags & SP_SCHED)
+		return syscall(SYS_sched_setscheduler, 0, p->flags & SP_SETSCHEDULER ? (int)p->policy : policy, &p->priority) < 0 ? errno : 0;
+	if (policy >= 0 && !syscall(SYS_sched_getparam, pid, &priority))
+		syscall(SYS_sched_setscheduler, 0, policy, &priority);
+	return 0;
+}
+
 /* The child of do_spawn_proc(), every signal blocked, until its exec or its end. */
 static int child(void *arg)
 {
@@ -2871,7 +3056,7 @@ static int child(void *arg)
 	}
 	if (((p->flags & SP_SETSID) && setsid() < 0) || ((p->flags & SP_SETPGROUP) && setpgid(0, p->pgroup) < 0))
 		p->err = errno;
-	else
+	else if (!(p->err = schedule(p, getppid())))
 		p->err = become(p);
 	_exit(127);
 }
@@ -2917,7 +3102,9 @@ static void *exec_thread(void *arg)
 	struct plan *p = arg;
 
 	in_exec = 1;
-	p->err = unshare(CLONE_FS | (p->n_actions ? CLONE_FILES : 0)) < 0 ? errno : become(p);
+	p->err = unshare(CLONE_FS | (p->n_actions ? CLONE_FILES : 0)) < 0 ? errno : schedule(p, getpid());
+	if (!p->err)
+		p->err = become(p);
 	return NULL;
 }
 
@@ -3039,9 +3226,6 @@ static int do_sigmask(uint32_t how, uint64_t set, uint64_t *old)
 	chld_blocked = !!(set & BIT(SIGCHLD));
 	if (!thread_conn)
 		first_blocks = set;
-	/* What was held back has come: the host knows before the reply. */
-	if (sig_mine() && !thread_conn)
-		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
 	return 0;
 }
 
@@ -3049,8 +3233,10 @@ static int do_sigmask(uint32_t how, uint64_t set, uint64_t *old)
 static void unhear(uint64_t mask)
 {
 	sig_new &= ~mask | sig_pending | first_thread.own;
-	for (struct thread *t = threads; t; t = t->next)
+	for (struct thread *t = threads; t; t = t->next) {
 		t->fresh &= ~mask | sig_pending | t->own;
+		t->heard &= ~mask | sig_pending | t->own;
+	}
 }
 
 /* The caught signals in `mask`, which are taken, with all that is known of them; the others stay, in `left` (R_SIGTAKE). */
@@ -3072,7 +3258,9 @@ static uint64_t take(uint64_t mask, uint64_t *left)
 	me->own &= ~mask;
 	unhear(mask);
 	for (int i = 0; i < n_notes; i++)
-		if (!(mask & BIT(notes[i].sig)) || (note_for[i] && note_for[i] != me->tid)) {
+		if ((mask & BIT(notes[i].sig)) && (!note_for[i] || note_for[i] == me->tid)) {
+			heard(&notes[i]);
+		} else {
 			note_for[n] = note_for[i];
 			notes[n++] = notes[i];
 		}
@@ -3136,6 +3324,7 @@ static int take_one(uint64_t mask, struct note *out)
 		int alone = note_for[at];
 
 		*out = notes[at];
+		heard(out);
 		n_notes--;
 		memmove(notes + at, notes + at + 1, (n_notes - at) * sizeof(*notes));
 		memmove(note_for + at, note_for + at + 1, (n_notes - at) * sizeof(*note_for));
@@ -3175,8 +3364,14 @@ static int do_sigaction(uint32_t sig, uint32_t how, uint32_t sa)
 	/* The kernel sends them for a terminal's read, write or ioctl from the background, which would send them again for ever: EINTR, as POSIX has it. */
 	if (sig == SIGTTIN || sig == SIGTTOU)
 		flags = 0;
-	/* SIGCHLD's default is a handler here too (chld_nap()). Ignored, or with SA_NOCLDWAIT, the kernel reaps the children, and a wait ends with ECHILD. */
+	/*
+	 * SIGCHLD's default is a handler here too (chld_nap()), but one that waits
+	 * blocked is dropped, as by any default that ignores a signal. Ignored, or with
+	 * SA_NOCLDWAIT, the kernel reaps the children, and a wait ends with ECHILD.
+	 */
 	if (sig == SIGCHLD) {
+		if (how == 0)
+			signal(sig, SIG_DFL);
 		chld_ignored = how == 1 || (sa & 2);
 		chld_nostop = sa & 1;
 	}
@@ -3188,6 +3383,9 @@ static int do_sigaction(uint32_t sig, uint32_t how, uint32_t sa)
 		sig_caught &= ~bit;
 		return errno;
 	}
+	/* A child's end that came while there was no handler. */
+	if (how == 0 && sig == SIGCHLD)
+		(void)!write(sig_ev, &(uint64_t){ 1 }, 8);
 	if (how != 2) {
 		if (how == 1)
 			by_kernel &= ~bit;
@@ -3206,22 +3404,94 @@ static int do_sigqueue(int32_t pid, uint32_t sig, int32_t value)
 	return sigqueue(pid, sig, (union sigval){ .sival_int = value }) < 0 ? errno : 0;
 }
 
-/* R_SIGWAIT: one caught signal in `mask`, waiting `ns` (-1: for ever) for it: 0, ETIMEDOUT, EINTR for another, or ECANCELED (wait_fds()). */
-static int do_sigwait(uint64_t mask, int64_t ns, struct note *n)
+/* What was just opened, as a descriptor of kwwasi's own: at 512 or above, close-on-exec; -1 with errno. */
+static int own_new(int fd)
+{
+	int hi = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 512), e = errno;
+
+	if (fd >= 0)
+		close(fd);
+	if (hi >= 0 && hi < OWN_MAX)
+		own[hi] = 1;
+	errno = e;
+	return hi;
+}
+
+static void own_close(int fd)
+{
+	if (fd >= 0 && fd < OWN_MAX)
+		own[fd] = 0;
+	if (fd >= 0)
+		close(fd);
+}
+
+/* Every signal is blocked and notes_busy held, until let_go() of what this gives. */
+static uint64_t hold(void)
+{
+	uint64_t old = kmask(SIG_BLOCK, ~LIBC_SIGS);
+
+	notes_lock();
+	return old;
+}
+
+static void let_go(uint64_t old)
+{
+	notes_unlock();
+	kmask(SIG_SETMASK, old);
+}
+
+/* take_one() for R_SIGACCEPT: from the kernel if this thread holds back a lower one. */
+static int accept_one(uint64_t mask, struct note *n)
+{
+	uint64_t held = 0, noted = sig_mine() & mask;
+
+	syscall(SYS_rt_sigpending, &held, 8);
+	held &= mask;
+	if (held && (!noted || (held & -held) < (noted & -noted))) {
+		uint64_t one = held & -held, old;
+		siginfo_t si;
+		int sig;
+
+		old = hold();
+		sig = syscall(SYS_rt_sigtimedwait, &one, &si, &(struct timespec){ 0 }, 8);
+		if (sig > 0) {
+			*n = note_of(sig, &si);
+			if (n->timer >= 0 && timers[n->timer].kid >= 0)
+				timers[n->timer].unheard = n->overrun;
+			heard(n);
+		}
+		let_go(old);
+		/* Else another thread was first, or it is of a timer that is no more. */
+		if (sig > 0 && n->sig)
+			return 1;
+	}
+	return take_one(mask, n);
+}
+
+/*
+ * R_SIGWAIT: one caught signal in `mask`, waiting `ns` (-1: for ever) for it: 0, ETIMEDOUT, EINTR for another, or ECANCELED (wait_fds()).
+ * With `held` (R_SIGACCEPT), also one that this thread blocks: a signalfd tells of those.
+ */
+static int await_signal(uint64_t mask, int64_t ns, struct note *n, int held, int *sfd)
 {
 	int64_t end = ns > 0 ? mono_ns() + ns : 0, left = ns;
 
 	for (;;) {
 		/* As chld_nap(): the event of thread_ev() ends the wait, but in another thread only for a signal that it hears of. */
-		struct pollfd p[3] = { { .fd = thread_ev(), .events = POLLIN } };
-		int k, nap = thread_conn && (left < 0 || left > 20000000);
+		struct pollfd p[4] = { { .fd = -1 }, { .fd = thread_ev(), .events = POLLIN } };
+		int k, nap;
 
-		if (take_one(mask, n))
+		if (held ? accept_one(mask, n) : take_one(mask, n))
 			return 0;
 		if (!left)
 			return ETIMEDOUT;
+		if (held && *sfd < 0)
+			*sfd = own_new(syscall(SYS_signalfd4, -1, &mask, 8, SFD_CLOEXEC | SFD_NONBLOCK));
+		if (held)
+			p[0] = (struct pollfd){ .fd = *sfd, .events = POLLIN };
+		nap = (thread_conn || (held && *sfd < 0)) && (left < 0 || left > 20000000);
 		sig_quiet = mask;
-		k = wait_fds(p, 1, nap ? 20000000 : left);
+		k = wait_fds(p, 2, nap ? 20000000 : left);
 		sig_quiet = 0;
 		if (k < 0)
 			return -k;
@@ -3231,6 +3501,14 @@ static int do_sigwait(uint64_t mask, int64_t ns, struct note *n)
 				left = 0;
 		}
 	}
+}
+
+static int do_sigwait(uint64_t mask, int64_t ns, struct note *n, int held)
+{
+	int fd = -1, e = await_signal(mask, ns, n, held, &fd);
+
+	own_close(fd);
+	return e;
 }
 
 /*
@@ -3449,9 +3727,6 @@ static int do_ppoll(struct req *r, struct buf *out)
 			k = wait_list(p, n, ns >> 62 ? -1 : (int64_t)ns);
 		}
 		kmask(SIG_SETMASK, old);
-		/* The host knows of what came before the reply. */
-		if (sig_mine() && !thread_conn)
-			send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
 	}
 	if (k >= 0) {
 		bu32(out, k);
@@ -3568,13 +3843,19 @@ static int forked(uint64_t blocked)
 	size_t count;
 	int e;
 
-	/* It is the program's own thread now, whichever asked. */
+	/* It is the program's own thread now, whichever asked: with the process's schedule, which the kernel gave to the parent's first one. */
+	if (thread_conn)
+		schedule(&(struct plan){ 0 }, getppid());
 	thread_conn = 0;
 	threaded = 0;
 	/* Signals that came for the parent. */
 	sig_pending = sig_new = 0;
 	sig_quiet = by_kernel = 0;
 	n_notes = 0;
+	/* The kernel's are the parent's alone too. */
+	memset(timers, 0, sizeof(timers));
+	cpu_timers = 0;
+	process_cpu = 0;
 	threads_forked(blocked);
 	ipc_forked();
 	/* The parent's connections, which are not to outlive it here, and what its threads wait with. */
@@ -3696,6 +3977,242 @@ static int do_fork(struct buf *out)
 	return e;
 }
 
+/* --------------------------- timers and clocks ---------------------------- */
+
+static struct thread *thread_of(int tid);
+
+static uint64_t clock_ns(clockid_t id)
+{
+	struct timespec ts;
+
+	clock_gettime(id, &ts);
+	return ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+static struct timespec duration(uint64_t ns)
+{
+	return (struct timespec){ .tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000 };
+}
+
+/* R_TIMER_CREATE: `clock` is WASI's (0 to 3), or 0x80000000 and a thread's number. */
+static int timer_new(uint32_t clock, uint32_t sig, int32_t value, uint32_t *id)
+{
+	pid_t tid = clock == 3 ? gettid() : (pid_t)(clock & INT32_MAX);
+	int thread = clock >= 3, i, e = 0;
+	uint64_t old;
+
+	if (clock > 3 && !(clock >> 31))
+		return EINVAL;
+	/* The thread ends after this, which then sees the timer (thread_over()), or it has ended. */
+	pthread_mutex_lock(&threads_lock);
+	if (thread && !thread_of(tid)) {
+		pthread_mutex_unlock(&threads_lock);
+		return EINVAL;
+	}
+	old = hold();
+	for (i = 0; i < TIMERS_MAX && timers[i].used; i++)
+		;
+	if (i < TIMERS_MAX)
+		timers[i] = (struct timer){ .used = 1, .kid = -1, .real = !clock, .gen = timers[i].gen + 1, .sig = sig, .value = value, .thread = thread, .tid = thread ? tid : 0 };
+	if (i < TIMERS_MAX && clock < 2) {
+		struct sigevent ev = { .sigev_notify = sig ? SIGEV_SIGNAL : SIGEV_NONE, .sigev_signo = sig, .sigev_value.sival_int = timer_mark(i) };
+
+		if (syscall(SYS_timer_create, clock ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ev, &timers[i].kid) < 0) {
+			e = errno;
+			timers[i].used = 0;
+		}
+	}
+	let_go(old);
+	pthread_mutex_unlock(&threads_lock);
+	if (i == TIMERS_MAX)
+		return EAGAIN;
+	if (!e && clock >= 2)
+		cpu_timers++;
+	*id = i;
+	return e;
+}
+
+/* R_TIMER_DELETE. A signal of it that was noted stays, as one of no timer. */
+static int timer_end(uint32_t id)
+{
+	uint64_t old = hold();
+	struct timer *t = id < TIMERS_MAX && timers[id].used ? &timers[id] : NULL;
+
+	if (t) {
+		if (t->kid >= 0)
+			syscall(SYS_timer_delete, t->kid);
+		else
+			cpu_timers--;
+		t->used = 0;
+		for (int i = 0; i < n_notes; i++)
+			if (notes[i].timer == (int)id) {
+				notes[i].timer = -1;
+				notes[i].overrun = 0;
+			}
+	}
+	let_go(old);
+	return t ? 0 : EINVAL;
+}
+
+/* Has the thread ended by whose CPU time `t` goes (thread_over())? */
+static int timer_dead(const struct timer *t)
+{
+	return t->thread && t->tid < 0;
+}
+
+/* What is left of `t` and its interval, 0 and 0 if it is not going. */
+static void timer_left(struct timer *t, uint64_t left[2])
+{
+	left[0] = left[1] = 0;
+	if (t->kid >= 0) {
+		struct itimerspec it = { 0 };
+
+		syscall(SYS_timer_gettime, t->kid, &it);
+		left[0] = it.it_value.tv_sec * 1000000000ull + it.it_value.tv_nsec;
+		/* Put off (went_off()). */
+		if (t->skipped && left[0] > t->every)
+			left[0] = (left[0] - 1) % t->every + 1;
+	} else if (t->at && !timer_dead(t)) {
+		left[0] = t->fresh ? t->at : t->at > t->now ? t->at - t->now : 1;
+	}
+	if (left[0])
+		left[1] = t->every;
+}
+
+/* The timer `t` by CPU time, whose clock says `now`: the signal if it goes off. With hold(). */
+static void timer_ring(struct timer *t, uint64_t now)
+{
+	uint64_t times = 1, pending = 0;
+	siginfo_t si = { .si_signo = t->sig, .si_code = SI_CPUTIMER };
+	int i = t - timers;
+
+	t->now = now;
+	if (t->fresh) {
+		t->fresh = 0;
+		t->at = t->at < ~now ? t->at + now : ~0ull;
+	}
+	if (!t->at || now < t->at)
+		return;
+	if (t->every)
+		times += (now - t->at) / t->every;
+	t->at = t->every ? t->at + times * t->every : 0;
+	if (!t->sig)
+		return;
+	/* One that was sent and is neither here nor held back was ignored. */
+	syscall(SYS_rt_sigpending, &pending, 8);
+	if (t->sent && (timer_noted(i) || (pending & BIT(t->sig)))) {
+		t->unheard = add_overrun(t->unheard, times);
+		return;
+	}
+	si.si_pid = getpid();
+	si.si_uid = getuid();
+	si.si_value.sival_int = timer_mark(i);
+	t->unheard = add_overrun(0, times - 1);
+	t->sent = !syscall(SYS_rt_sigqueueinfo, getpid(), t->sig, &si);
+}
+
+/*
+ * R_TIMER_SET. A moment of the program's clock is one of this machine's by how
+ * far off it is (`now`: the program's wall clock and its monotonic one), as they lag it
+ * a little (the top): the timer is not to go off before the program's clock says so.
+ */
+static int timer_set(uint32_t id, uint32_t abs, uint64_t ns, uint64_t every, const uint64_t now[2], uint64_t left[2])
+{
+	uint64_t old = hold();
+	struct timer *t = id < TIMERS_MAX && timers[id].used ? &timers[id] : NULL;
+	int e = !t ? EINVAL : timer_dead(t) ? ESRCH : 0;
+
+	if (e) {
+		let_go(old);
+		return e;
+	}
+	timer_left(t, left);
+	t->every = ns ? every : 0;
+	t->skipped = 0;
+	t->last = 0;
+	if (t->kid >= 0) {
+		struct itimerspec it = { .it_interval = duration(t->every) };
+
+		if (abs && ns) {
+			int64_t at = (ns >> 62 ? 1ull << 62 : ns) - now[!t->real] + clock_ns(t->real ? CLOCK_REALTIME : CLOCK_MONOTONIC);
+
+			ns = at > 0 ? at : 1;
+		}
+		it.it_value = duration(ns);
+		if (syscall(SYS_timer_settime, t->kid, abs ? TIMER_ABSTIME : 0, &it, NULL) < 0)
+			e = errno;
+	} else {
+		/* Of another thread it is not known what its clock says now, but once it calls. */
+		t->fresh = ns && !abs && t->thread && t->tid != gettid();
+		t->at = !ns || abs || t->fresh ? ns : ns < ~t->now ? t->now + ns : ~0ull;
+		if (t->at && !t->fresh)
+			timer_ring(t, t->now);
+	}
+	let_go(old);
+	return e;
+}
+
+static int timer_get(uint32_t id, uint64_t left[2])
+{
+	uint64_t old = hold();
+	int e = id < TIMERS_MAX && timers[id].used ? 0 : EINVAL;
+
+	if (!e)
+		timer_left(&timers[id], left);
+	let_go(old);
+	return e;
+}
+
+/* R_CPU: the clocks of the process and of this thread, by what the host counts of them (`all`: with what was done here). */
+static void do_cpu(uint64_t cpu[2], int all)
+{
+	uint64_t old;
+
+	if (!all) {
+		cpu[0] += clock_ns(CLOCK_PROCESS_CPUTIME_ID);
+		cpu[1] += clock_ns(CLOCK_THREAD_CPUTIME_ID);
+	}
+	if (!cpu_timers)
+		return;
+	old = hold();
+	/* Threads may differ in what the others have spent. */
+	if (cpu[0] > process_cpu)
+		process_cpu = cpu[0];
+	for (int i = 0; i < TIMERS_MAX; i++)
+		if (timers[i].used && timers[i].kid < 0 && (!timers[i].thread || timers[i].tid == gettid()))
+			timer_ring(&timers[i], timers[i].thread ? cpu[1] : process_cpu);
+	let_go(old);
+}
+
+/* R_CLOCK_SET. */
+static int set_clock(uint64_t ns, uint64_t *ahead)
+{
+	struct timespec ts = duration(ns);
+
+	if (clock_settime(CLOCK_REALTIME, &ts) < 0)
+		return errno;
+	*ahead = clock_ns(CLOCK_REALTIME) - clock_ns(CLOCK_MONOTONIC);
+	return 0;
+}
+
+/* wait_fds() of p[0, n) that also ends at a moment of the wall clock, `left` from now, wherever that is set meanwhile: *due. p has room for one more. */
+static int wait_wall(struct pollfd *p, int n, int64_t ns, int64_t left, uint32_t *due)
+{
+	int64_t at = (int64_t)clock_ns(CLOCK_REALTIME) + left;
+	struct itimerspec it = { .it_value = duration(at > 0 ? at : 1) };
+	int fd = own_new(timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK)), k;
+
+	if (fd < 0 || timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL) < 0) {
+		k = -errno;
+	} else {
+		p[n] = (struct pollfd){ .fd = fd, .events = POLLIN };
+		k = wait_fds(p, n + 1, ns);
+		*due = !!p[n].revents;
+	}
+	own_close(fd);
+	return k;
+}
+
 /* -------------------------------- threads --------------------------------- */
 
 /* How many wakes there were for a word (do_thread_wait()). */
@@ -3723,12 +4240,14 @@ static void thread_begin(void)
  * It is one no more (R_THREAD_END, lost()), whose number is ESRCH from now on.
  * Its pthread stays until the host closes its connection, or the first one's as long as the
  * process, but blocks every signal: what is sent to the process is another's
- * to hear of. So is what it has heard of itself and nobody has taken.
+ * to hear of. So is what it has heard of itself and nobody has taken. A timer
+ * by its CPU time goes off no more.
  */
 static void thread_over(void)
 {
-	uint64_t left;
+	uint64_t left, fresh;
 
+	me->over = 1;
 	pthread_mutex_lock(&threads_lock);
 	for (struct thread **t = &threads;; t = &(*t)->next) {
 		if (!*t) {
@@ -3749,8 +4268,16 @@ static void thread_over(void)
 			*t = me->next;
 			break;
 		}
-	left = *sig_fresh() & sig_pending;
-	*sig_fresh() = 0;
+	left = me->heard & sig_pending;
+	fresh = *sig_fresh() & sig_pending;
+	*sig_fresh() = me->heard = 0;
+	me->untold = 0;
+	/* Its number is another's one day. */
+	notes_lock();
+	for (int i = 0; i < TIMERS_MAX; i++)
+		if (timers[i].thread && timers[i].tid == me->tid)
+			timers[i].tid = -1;
+	notes_unlock();
 	if (left && threads) {
 		struct thread *heir = threads;
 
@@ -3758,7 +4285,9 @@ static void thread_over(void)
 			if (t == &first_thread)
 				heir = t;
 		notes_lock();
-		*(heir == &first_thread ? &sig_new : &heir->fresh) |= left;
+		*(heir == &first_thread ? &sig_new : &heir->fresh) |= fresh;
+		heir->heard |= left;
+		heir->untold |= UNTOLD_NOTED | UNTOLD_HEARD;
 		notes_unlock();
 		thread_ring(heir);
 	}
@@ -3874,16 +4403,16 @@ static int do_thread_sched(int tid, int set, int *policy, int *priority)
 	return e;
 }
 
-/* The CPU time of the program's calls: a thread's, whose clock's number is Linux's CPUCLOCK_PERTHREAD | CPUCLOCK_SCHED, or the process's. */
+/* The CPU time of a thread's calls, whose clock's number is Linux's CPUCLOCK_PERTHREAD | CPUCLOCK_SCHED. The caller's own and the process's: do_cpu(). */
 static int do_thread_cpu(int tid, uint64_t *ns)
 {
 	struct timespec ts = { 0 };
 	int e = 0;
 
 	pthread_mutex_lock(&threads_lock);
-	if (tid && !thread_of(tid))
+	if (!thread_of(tid))
 		e = ESRCH;
-	else if (clock_gettime(!tid ? CLOCK_PROCESS_CPUTIME_ID : (clockid_t)(~(unsigned int)tid << 3 | 6), &ts) < 0)
+	else if (clock_gettime((clockid_t)(~(unsigned int)tid << 3 | 6), &ts) < 0)
 		e = errno;
 	pthread_mutex_unlock(&threads_lock);
 	*ns = ts.tv_sec * 1000000000ull + ts.tv_nsec;
@@ -5696,12 +6225,13 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		e = r->bad ? EINVAL : do_sigqueue(pid, sig, value);
 		break;
 	}
-	case R_SIGWAIT: {
+	case R_SIGWAIT:
+	case R_SIGACCEPT: {
 		uint64_t mask = ru64(r), ns = ru64(r);
 		struct note n;
 
 		/* 146 years are for ever. */
-		e = r->bad ? EINVAL : do_sigwait(mask, ns >> 62 ? -1 : (int64_t)ns, &n);
+		e = r->bad ? EINVAL : do_sigwait(mask, ns >> 62 ? -1 : (int64_t)ns, &n, op == R_SIGACCEPT);
 		if (!e)
 			bput(out, &n, sizeof(n));
 		break;
@@ -5782,6 +6312,87 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	case R_LISTENERS:
 		e = do_listeners(out);
 		break;
+	/* Processes. */
+	case R_SIGHEARD:
+		bu32(out, me->heard != 0);
+		break;
+	case R_TIMER_CREATE: {
+		uint32_t clock = ru32(r), sig = ru32(r), value = ru32(r), id;
+
+		e = r->bad ? EINVAL : timer_new(clock, sig, value, &id);
+		if (!e)
+			bu32(out, id);
+		break;
+	}
+	case R_TIMER_DELETE: {
+		uint32_t id = ru32(r);
+
+		e = r->bad ? EINVAL : timer_end(id);
+		break;
+	}
+	case R_TIMER_SET:
+	case R_TIMER_GET: {
+		uint32_t id = ru32(r), abs = op == R_TIMER_SET ? ru32(r) : 0;
+		uint64_t v[4] = { 0 }, left[2];
+
+		for (int i = 0; op == R_TIMER_SET && i < 4; i++)
+			v[i] = ru64(r);
+		e = r->bad ? EINVAL : op == R_TIMER_SET ? timer_set(id, abs, v[0], v[1], v + 2, left) : timer_get(id, left);
+		if (!e)
+			bput(out, left, sizeof(left));
+		break;
+	}
+	case R_TIMER_OVERRUN: {
+		uint32_t id = ru32(r);
+
+		if (r->bad || id >= TIMERS_MAX || !timers[id].used)
+			return EINVAL;
+		bu32(out, timers[id].last);
+		break;
+	}
+	case R_CPU: {
+		uint64_t cpu[2];
+		uint32_t all;
+
+		cpu[0] = ru64(r);
+		cpu[1] = ru64(r);
+		all = ru32(r);
+		if (r->bad)
+			return EINVAL;
+		do_cpu(cpu, all);
+		bput(out, cpu, sizeof(cpu));
+		break;
+	}
+	case R_CLOCK_SET: {
+		uint64_t ns = ru64(r), ahead;
+
+		e = r->bad ? EINVAL : set_clock(ns, &ahead);
+		if (!e)
+			bu64(out, ahead);
+		break;
+	}
+	case R_POLL_WALL: {
+		int64_t ns = ru64(r), left = ru64(r);
+		uint32_t n = ru32(r), due = 0;
+		struct pollfd *p;
+
+		if (r->bad || n > 4096)
+			return EINVAL;
+		p = calloc(n + 3, sizeof(*p)); /* with wait_wall()'s and wait_fds()'s */
+		for (uint32_t i = 0; i < n; i++) {
+			p[i].fd = poll_fd(ru32(r));
+			p[i].events = ru32(r);
+		}
+		int k = wait_wall(p, n, ns, left, &due);
+
+		if (k < 0)
+			e = -k;
+		bu32(out, due);
+		for (uint32_t i = 0; i < n; i++)
+			bu32(out, p[i].revents);
+		free(p);
+		break;
+	}
 	/* Threads. */
 	case R_THREAD_KILL: {
 		int tid = ru32(r);
@@ -6330,6 +6941,9 @@ static _Noreturn void serve_requests(void)
 		if (e)
 			out.len = HDR + 4; /* the errno alone */
 		memcpy(out.p + HDR, &e, 4);
+		/* A signal that came during the call, or by it (the program's own kill(), a mask), is known to the host before the reply. */
+		if (!host_spoke)
+			tell();
 		if (!host_spoke)
 			send_frame(OP_REPLY, &out);
 		host_spoke = 0;

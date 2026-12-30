@@ -56,6 +56,8 @@ int main(int argc, char **argv)
 		"has", "POSIX_FOREVER",
 		"exec", "limit", "kill", "wait", "getsid", "getppid", "PP_SPAWN_SETUMASK", "PP_SPAWN_SETCTTY", "PP_OPEN", "PP_BLOCKING", "PP_FCHDIR",
 		"PP_WAIT_EXITED", "PP_COREDUMP", "PP_SA_NOCLDWAIT", "PP_LIMIT_MEMORY", "exec.isolated",
+		"sigpending", "sigaccept", "timer_create", "timer_delete", "timer_settime", "timer_gettime", "timer_getoverrun", "clock_settime", "cputime", "getscheduler", "setscheduler",
+		"PP_LIMIT_TIMERS", "PP_SPAWN_SETSCHEDULER", "PP_SPAWN_SETSCHEDPARAM", "PP_TIMER_ABSTIME", "PP_SCHED_RR",
 		"stat", "lock", "getlock", "sync", "PF_CREATE", "PF_NONBLOCK", "PF_NOCTTY", "PF_EXEC", "PF_SEARCH", "PF_RDONLY", "PF_NOSUID", "PF_LOCK_OFD", "PF_TIME_OMIT", "path.unconfined",
 		"pipe", "dup2", "getfd", "setfd", "PD_FD_CLOFORK", "poll", "getown", "setown", "PD_POLLPRI", "PD_POLLNVAL", "PD_POLLWRBAND", "PD_OWNER_PGRP",
 		"tcgetattr", "tcgetsid", "openpt", "PT_IXANY", "PT_FLUSH_IN", "PT_FFDLY", "open.setctty",

@@ -90,6 +90,8 @@ export const OP_EXTEND = 8;
 /** @internal OP_EXTEND's flag: WASI's paths are from "/", without a guess. */
 export const EXTEND_PATHS = 1;
 export const EV_SIGNAL = 9;
+/** @internal ... and one that another thread than this connection's hears of. */
+export const EV_NOTED = 11;
 export const OP_FORKED = 10;
 /** @internal The token in MODULE and THREAD frames (kwwasi.c TOKEN). */
 export const WASI_TOKEN_BYTES = 16;
@@ -170,6 +172,16 @@ const R_SOCK_RECV = 99;
 const R_SOCK_MARK = 100;
 const R_SOCK_BACKLOG = 101;
 const R_INTERFACES = 102;
+const R_SIGACCEPT = 112;
+const R_TIMER_CREATE = 113;
+const R_TIMER_DELETE = 114;
+const R_TIMER_SET = 115;
+const R_TIMER_GET = 116;
+const R_TIMER_OVERRUN = 117;
+const R_CPU = 118;
+const R_CLOCK_SET = 119;
+const R_POLL_WALL = 120;
+const R_SIGHEARD = 121;
 const R_FORK = 126;
 const R_PPOLL = 128;
 const R_LISTENERS = 129;
@@ -218,6 +230,8 @@ export const POSIX_SECTIONS: Record<"processes" | "files" | "descriptors" | "ter
 			"limit", "uname", "start_info", "start_cwd", "start_exe", "getppid", "chdir", "fchdir", "getcwd", "getids", "setuid", "setgid", "setresuid",
 			"setresgid", "getgroups", "setgroups", "setsid", "setpgid", "getpgid", "getsid", "spawn", "exec", "fork", "wait", "sigaction", "sigmask", "kill", "sigqueue",
 			"sigtake", "sigwait", "sigfd", "alarm", "getrusage", "getrlimit", "setrlimit", "getpriority", "setpriority",
+			"sigpending", "sigaccept", "sigword", "timer_create", "timer_delete", "timer_settime", "timer_gettime", "timer_getoverrun", "clock_settime",
+			"cputime", "getscheduler", "setscheduler",
 		],
 		names: "exec.isolated PP_LIMIT_PATH PP_LIMIT_ARGS PP_LIMIT_GROUPS PP_LIMIT_SIGRTMIN PP_LIMIT_SIGRTMAX PP_LIMIT_SIGQUEUE PP_LIMIT_PROCESSES PP_LIMIT_PROCESSORS " +
 			"PP_LIMIT_MEMORY PP_KEEP PP_SPAWN_SEARCH PP_SPAWN_SETSID PP_SPAWN_SETPGROUP PP_SPAWN_SETUID PP_SPAWN_SETGID PP_SPAWN_SETGROUPS PP_SPAWN_SEARCH_ENV " +
@@ -225,7 +239,8 @@ export const POSIX_SECTIONS: Record<"processes" | "files" | "descriptors" | "ter
 			"PP_WAIT_NOHANG PP_WAIT_STOPPED PP_WAIT_CONTINUED PP_WAIT_EXITED PP_WAIT_NOWAIT PP_EXITED PP_KILLED PP_STOPPED PP_CONTINUED PP_COREDUMP PP_SIG_DFL " +
 			"PP_SIG_IGN PP_SIG_CATCH PP_SA_NOCLDSTOP PP_SA_NOCLDWAIT PP_SIG_ALL PP_SIG_BLOCK PP_SIG_UNBLOCK PP_SIG_SETMASK PP_SI_OTHER PP_SI_USER PP_SI_QUEUE " +
 			"PP_SI_TIMER PP_SI_CHILD PP_SI_MESGQ PP_ALARM_KEEP PP_RUSAGE_SELF PP_RUSAGE_CHILDREN PP_RLIMIT_CORE PP_RLIMIT_CPU PP_RLIMIT_DATA PP_RLIMIT_FSIZE PP_RLIMIT_NOFILE " +
-			"PP_RLIMIT_STACK PP_RLIMIT_AS PP_RLIM_INFINITY PP_PRIO_PROCESS PP_PRIO_PGRP PP_PRIO_USER",
+			"PP_RLIMIT_STACK PP_RLIMIT_AS PP_RLIM_INFINITY PP_PRIO_PROCESS PP_PRIO_PGRP PP_PRIO_USER PP_LIMIT_TIMERS PP_SPAWN_SETSCHEDULER " +
+			"PP_SPAWN_SETSCHEDPARAM PP_TIMER_ABSTIME PP_SCHED_OTHER PP_SCHED_FIFO PP_SCHED_RR",
 	},
 	files: {
 		functions: [
@@ -334,6 +349,7 @@ const LINUX_MAX = 1 << 20;
 /** arm64's numbers of the system calls that this side makes or looks at. */
 const SYS_dup3 = 24, SYS_fcntl = 25, SYS_close = 57, SYS_pipe2 = 59, SYS_kill = 129, SYS_getresuid = 148, SYS_getresgid = 150, SYS_setpgid = 154, SYS_getpgid = 155, SYS_getsid = 156,
 	SYS_setsid = 157, SYS_getgroups = 158, SYS_uname = 160, SYS_getppid = 173, SYS_getcwd = 17, SYS_chdir = 49, SYS_fchdir = 50, SYS_getitimer = 102, SYS_setitimer = 103, SYS_setpriority = 140, SYS_getpriority = 141,
+	SYS_clock_gettime = 113, SYS_sched_setscheduler = 119, SYS_sched_getscheduler = 120, SYS_sched_getparam = 121, SYS_rt_sigpending = 136,
 	SYS_getrusage = 165, SYS_sendmsg = 211, SYS_recvmsg = 212;
 const F_DUPFD_CLOEXEC = 1030, F_SETOWN_EX = 15, F_GETOWN_EX = 16;
 /** struct pd_pollfd's `events`: all that there are, and PD_POLLRDBAND, never told; and more elements than Linux lets a process have descriptors (fs.nr_open). */
@@ -398,18 +414,23 @@ const IOV_MAX = 1024, NAME_MAX = 128;
 /**
  * struct pp_spawn's size and flags (R_SPAWN_PROC's and R_EXEC's too, kwwasi.c
  * SP_*): all that are done here, those of the session, process group and terminal (not for
- * exec), the session, its controlling terminal, those that use `tty`, those
+ * exec), the session, its controlling terminal, those that use `tty`, those that use `priority` and `policy`, those
  * that give the process a uid, gid or groups, the groups, the umask; and
  * those requests' own flag for no `envp` (kwwasi's environment); the most
  * groups (kwwasi.c GROUPS_MAX).
  */
-const SPAWN_SIZE = 80, SPAWN_FLAGS = 1023, SPAWN_JOB = 2 | 4 | 256 | 512, SPAWN_SETSID = 2, SPAWN_SETCTTY = 256, SPAWN_TTY = 256 | 512, SPAWN_IDS = 8 | 16 | 32, SPAWN_GROUPS = 32, SPAWN_UMASK = 128, SPAWN_INHERIT_ENV = 0x80000000, GROUPS_MAX = 65536;
+const SPAWN_SIZE = 80, SPAWN_FLAGS = 4095, SPAWN_JOB = 2 | 4 | 256 | 512, SPAWN_SETSID = 2, SPAWN_SETCTTY = 256, SPAWN_TTY = 256 | 512, SPAWN_SCHED = 1024 | 2048, SPAWN_SCHEDULER = 1024, SPAWN_IDS = 8 | 16 | 32, SPAWN_GROUPS = 32, SPAWN_UMASK = 128, SPAWN_INHERIT_ENV = 0x80000000, GROUPS_MAX = 65536;
 /** The highest signal; those from 32 up to SIGRTMIN are libc's in every process; struct pp_start_info's and pp_siginfo's sizes. */
 const SIGNALS = 64, SIGRTMIN = 35, START_INFO_SIZE = 48, SIGINFO_SIZE = 36;
-/** pp_limit()'s, by PP_LIMIT_*: the longest path, a spawn's bytes, groups, the real-time signals (kwwasi's libc has 32 to 34), and how many of those are kept (kwwasi.c NOTES_MAX). From LIMITS_ASKED to LIMITS_END it is kwwasi that tells (R_LIMIT). */
-const LIMITS = [PATH_MAX, LINUX_MAX, GROUPS_MAX, SIGRTMIN, SIGNALS, 128], LIMITS_ASKED = 7, LIMITS_END = 10;
+/** pp_limit()'s, by PP_LIMIT_*: the longest path, a spawn's bytes, groups, the real-time signals (kwwasi's libc has 32 to 34), how many of those are kept (kwwasi.c NOTES_MAX), and timers (TIMERS_MAX). From LIMITS_ASKED to LIMITS_END it is kwwasi that tells (R_LIMIT). */
+const LIMITS = [PATH_MAX, LINUX_MAX, GROUPS_MAX, SIGRTMIN, SIGNALS, 128, 256], LIMITS_ASKED = 7, LIMITS_END = 10;
 /** Linux's RLIMIT_* by PP_RLIMIT_*, and struct rusage's and struct itimerval's sizes. */
 const RLIMITS = [4, 0, 2, 1, 7, 3, 9], RUSAGE = 144, ITIMERVAL = 32;
+/** The policies (PP_SCHED_*, Linux's numbers), which pp_setscheduler() takes with a priority of 0 for the first, else 1 to 99; Linux's flag beside one, and its others are the first to a program. */
+const SCHED_POLICIES = 3, SCHED_RESET_ON_FORK = 0x40000000;
+const schedulable = (policy: number, priority: number): boolean => policy >>> 0 < SCHED_POLICIES && (policy ? priority >= 1 && priority <= 99 : priority === 0);
+/** WASI's clocks of CPU time (2 the process's, 3 the thread's) and PH_CLOCK()'s numbers, and the most ns that a request has for a wait (146 years). */
+const CLOCK_CPU = 2, CLOCK_THREAD = 3, CLOCK_OF_THREAD = 0x80000000, NS_MAX = 1n << 62n;
 /** struct utsname's fields (Linux's, 65 bytes each) and struct pp_utsname's. */
 const UTS_FIELDS = 5, UTS_LINUX = 65, UTS_FIELD = 256;
 /** struct pp_action's ops that have a path, the last op, and the flag of pf_open() that makes a file. */
@@ -425,7 +446,7 @@ const IPC_CREAT = 0o1000, IPC_EXCL = 0o2000, IPC_NOWAIT = 0o4000, MSG_NOERROR = 
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 /** Those that the POSIX module's look at. */
-const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENOMEM = 12, ENODEV = 19, ENOTTY = 25, ENOSPC = 28, EPIPE = 32, EDOM = 33, ERANGE = 34, ENOPROTOOPT = 92, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95, EAFNOSUPPORT = 97, ENOBUFS = 105, ETIMEDOUT = 110;
+const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENOMEM = 12, ENODEV = 19, ENOTTY = 25, ENOSPC = 28, EDOM = 33, ERANGE = 34, ENOPROTOOPT = 92, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95, EAFNOSUPPORT = 97, ENOBUFS = 105, ETIMEDOUT = 110;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -449,13 +470,16 @@ const WASM_PAGE = 65536;
  * reads them for WasiExecStats.busyMs: the worker knows when it waits, the
  * owner only once its event loop takes the request, which on a busy thread
  * is much later. CH_SIGNAL, an Int32 index (bytes 16-19): the owner sets it
- * to 1 on kwwasi's EV_SIGNAL (a signal the program catches has come).
+ * to 1 on kwwasi's EV_SIGNAL and EV_NOTED (a signal the program catches has come).
  * CH_SPAWNED, an Int32 index (bytes 20-23): how many thread-spawns of this
  * thread have returned a tid, written by the worker as the last thing before
  * each returns (after its "spawned", which can take long: it wakes the owner).
+ * CH_WORD, an Int32 index (bytes 56-59): where in the program's memory the word
+ * is that this thread gave to pp_sigword() (0: none), which the owner sets to
+ * 1 with CH_SIGNAL, after it.
  */
 export const CH_REQ = 0, CH_REP = 1, CH_LEN = 2, CH_SLEEP = 3, CH_CPU0 = 4, CH_WAITED = 5, CH_WAITING = 6;
-export const CH_SIGNAL = 4, CH_SPAWNED = 5;
+export const CH_SIGNAL = 4, CH_SPAWNED = 5, CH_WORD = 14;
 /**
  * @internal A request on the channel that the owner answers itself, never
  * sent to kwwasi (no payload): the CPU time of the program's threads but
@@ -469,13 +493,20 @@ export const H_THREAD_CPU = 257;
  * BigInt64 CPU_DONE, the CPU time of its threads that returned (ns), and
  * Int32 CPU_LIVE, how many of its threads run (the main one too). The owner
  * adds a thread to CPU_LIVE before its worker starts, and on its "done"
- * adds its time to CPU_DONE, then takes it from CPU_LIVE. Then two that the
+ * adds its time to CPU_DONE, then takes it from CPU_LIVE. Int32 CPU_TIMERS is 1
+ * once one of its threads has made a timer by CPU time (pp_timer_create()). Then two that the
  * threads change alone, for thread_wait and thread_wake (#threadCalls()):
  * Int32 WORD_WAKES, how many wakes there were, and WORD_WAITERS, how many
  * threads wait, or look whether they have to.
  */
-export const CPU_DONE = 0, CPU_LIVE = 2, CPU_BYTES = 24;
-const WORD_WAKES = 3, WORD_WAITERS = 4;
+export const CPU_DONE = 0, CPU_LIVE = 2, CPU_TIMERS = 3, CPU_BYTES = 24;
+const WORD_WAKES = 4, WORD_WAITERS = 5;
+/**
+ * @internal The wall clock's words, for all programs of an owner on the shared
+ * path (ProgramClock's `wall`, 16 bytes): Int32 WALL_SET, how often one of them
+ * has set it, and BigInt64 WALL_AHEAD, how far it was ahead of the guest's monotonic clock then (ns).
+ */
+export const WALL_SET = 0, WALL_AHEAD = 1, WALL_BYTES = 16;
 /**
  * How long a thread reuses the owner's answer to H_CPU (ms) before it asks
  * again: a process clock read while other threads run costs a round trip
@@ -527,12 +558,15 @@ export function hostClockNs(): bigint {
  * and CLOCK_MONOTONIC as offsets from hostClockNs() (kwwasi read them just
  * before it sent START, so they lag the guest's by its delivery), and the
  * host's clock when START came (the process CPU clock where the engine
- * has no thread CPU time).
+ * has no thread CPU time). A program that sets the guest's wall clock tells the others: through `wall`
+ * (WALL_*; `set`: WALL_SET before START came), or by messages ("clock").
  */
 export interface ProgramClock {
 	real: bigint;
 	mono: bigint;
 	start: bigint;
+	wall?: SharedArrayBuffer;
+	set?: number;
 }
 /**
  * This thread's CPU time (us), where the engine tells it: Node's
@@ -793,18 +827,22 @@ export type WasiToProgram =
 		/** A forked child: go on from its parent's call. */
 		fork?: WasiForkState;
 	}
+	/** Another program has set the guest's wall clock, which is `ahead` of its monotonic one (ns) now; without `wall`. */
+	| { t: "clock"; ahead: bigint }
 	/** kwwasi's REPLY to the last request: i32 Linux errno, then the result. */
 	| { t: "reply"; body: Uint8Array };
 
 /** Where in the program a fork was called: what its child's worker needs beside the memory's shared kind, which is its "start"'s. */
 export interface WasiForkState {
-	/** A copy of the memory, undefined for a shared one. */
+	/** A copy of the memory, undefined for a shared one that the owner made. */
 	memory?: ArrayBuffer;
 	/** The values of the exported globals that can be set, by name. */
 	globals: Array<[string, number | bigint]>;
 	/** pp_fork()'s `stack`, and its `pid`. */
 	stack: number;
 	out: number;
+	/** The caller's word for signals (pp_sigword(), 0: none). */
+	word: number;
 	/** The wasm thread that called, if it is not the program's own: the child's one thread has its frames. */
 	thread?: { tid: number; arg: number };
 }
@@ -822,6 +860,10 @@ export type WasiFromProgram =
 	| { t: "spawned"; tid: number; n: number }
 	/** This thread forked kwwasi, whose child is `pid`: the program's state for it (`memory`: a shared one, copied), and the preopens it has now. */
 	| { t: "forked"; pid: number; state: WasiForkState; memory?: WebAssembly.Memory; preopens: Array<[number, Uint8Array]>; preopen: number }
+	/** The program's own memory, a shared one, in which this thread has a word for the owner to set (CH_WORD). */
+	| { t: "memory"; memory: WebAssembly.Memory }
+	/** The program has set the guest's wall clock (WasiToProgram's "clock"). */
+	| { t: "clock"; ahead: bigint }
 	| { t: "log"; msg: string };
 
 /** What an embedder's import module (WasiExecOptions.imports) is made with. */
@@ -878,6 +920,8 @@ export function serveWasiProgram(port: WasiProgramPort): void {
 			});
 		} else if (msg.t === "reply") {
 			prog?.reply(msg.body);
+		} else if (msg.t === "clock") {
+			prog?.wallSet(msg.ahead);
 		}
 	});
 }
@@ -948,8 +992,19 @@ class Program {
 	#asleep = false;
 	/** A fork in progress. */
 	#fork: Forking | undefined;
-	/** This thread sees kwwasi's EV_SIGNAL in CH_SIGNAL (the shared path, the program's own thread); else #sigtake() asks. */
+	/** This thread sees kwwasi's EV_SIGNAL and EV_NOTED in CH_SIGNAL (the shared path, the program's own thread); else #sigtake() asks. */
 	#sigHint = false;
+	/** The word for signals (pp_sigword(), 0: none), and that the owner has the program's memory for it. */
+	#word = 0;
+	#memoryTold = false;
+	/** The memory is the owner's shared one, not the module's own. */
+	#ownersMemory = false;
+	/** 1 once there is a timer by CPU time (CPU_TIMERS): kwwasi is told the CPU times before each request (#cpu()). */
+	#cpuTimers: Int32Array = new Int32Array(1);
+	/** ProgramClock's `wall` and `set`, as this thread saw it last. */
+	#wall: SharedArrayBuffer | undefined;
+	#wallWords: Int32Array | undefined;
+	#wallSeen = 0;
 
 	constructor(port: WasiProgramPort, args: Uint8Array[], env: Uint8Array[], preopens: Map<number, Uint8Array>, channel?: SharedArrayBuffer) {
 		this.#port = port;
@@ -1001,18 +1056,23 @@ class Program {
 		this.#clock = start.clock;
 		this.#realBase = originNs + start.clock.real;
 		this.#monoBase = Number(originNs + start.clock.mono);
+		this.#wall = start.clock.wall;
+		this.#wallWords = this.#wall && new Int32Array(this.#wall, 0, 1);
+		this.#wallSeen = start.clock.set ?? 0;
 		this.#runStart = hostClockNs();
 		this.#cpu0 = Math.round(threadCpuUs?.() ?? 0);
 		if (start.cpu) {
 			this.#cpuDone = new BigInt64Array(start.cpu, 0, 1);
 			this.#cpuLive = new Int32Array(start.cpu, CPU_LIVE * 4, 1);
 			this.#words = new Int32Array(start.cpu);
+			this.#cpuTimers = new Int32Array(start.cpu, CPU_TIMERS * 4, 1);
 			// The owner's samples of this worker's CPU time count from here (threads run on the shared path only).
 			if (this.#ch && threadCpuUs) Atomics.store(new BigInt64Array(this.#ch, 0, CH_DATA / 8), CH_CPU0, BigInt(this.#cpu0));
 		}
 		let instance: WebAssembly.Instance;
 		try {
 			// env.memory: the owner's shared one, or one of this program's own.
+			this.#ownersMemory = !!start.memory;
 			this.memory = start.memory ?? (start.memoryType && new WebAssembly.Memory(start.memoryType));
 			const imports = this.imports(module);
 			for (const [mod, url] of Object.entries(start.imports ?? {})) imports[mod] = await this.#embedderModule(mod, url, module, name, thread?.tid ?? 0);
@@ -1061,6 +1121,8 @@ class Program {
 		if (!this.#cpuLive) return this.#exit(0);
 		// Threads run on the shared path only, so none of these is a promise.
 		if (this.#posix) {
+			// Its word for signals is no more once somebody may know that it is over.
+			Atomics.store(this.#ctl!, CH_WORD, 0);
 			this.#call(R_THREAD_END, new Enc());
 			this.#orphan();
 			if (word) {
@@ -1123,7 +1185,7 @@ class Program {
 	 */
 	#forked(f: Forking): Maybe<void> {
 		this.#asyncify("asyncify_stop_unwind");
-		const state: WasiForkState = { globals: this.#globals().map(([name, g]) => [name, g.value as number | bigint]), stack: f.stack, out: f.out, thread: this.#thread };
+		const state: WasiForkState = { globals: this.#globals().map(([name, g]) => [name, g.value as number | bigint]), stack: f.stack, out: f.out, thread: this.#thread, word: this.#word };
 		let memory: WebAssembly.Memory | undefined;
 		const answer = (err: number, pid = 0) => {
 			f.err = err;
@@ -1133,7 +1195,7 @@ class Program {
 		try {
 			const from = this.#u8;
 			// Other threads may go on writing to it, as those of a native program do.
-			if (typeof SharedArrayBuffer !== "undefined" && from.buffer as ArrayBufferLike instanceof SharedArrayBuffer) {
+			if (this.#ownersMemory) {
 				memory = new WebAssembly.Memory({ initial: from.length / WASM_PAGE, maximum: this.#maximum, shared: true } as WebAssembly.MemoryDescriptor);
 				new Uint8Array(memory.buffer).set(from);
 			} else state.memory = from.slice().buffer;
@@ -1156,6 +1218,7 @@ class Program {
 		}
 		const globals = new Map(this.#globals());
 		for (const [name, v] of f.globals) globals.get(name)!.value = v;
+		if (f.word) this.#setWord(f.word);
 		this.#fork = { stack: f.stack, out: f.out, err: 0, pid: 0 };
 		this.#asyncify("asyncify_start_rewind", f.stack);
 	}
@@ -1185,6 +1248,15 @@ class Program {
 	 * once, into the channel or the frame.
 	 */
 	#call(op: number, req: Enc, tail?: Uint8Array[]): Maybe<Reply> {
+		// With timers by CPU time: they go off now, if they are to.
+		return this.#timed() && op !== H_CPU ? then(this.#cpu(), () => this.#ask(op, req, tail)) : this.#ask(op, req, tail);
+	}
+	/** Is there a timer by CPU time? */
+	#timed(): boolean {
+		return Atomics.load(this.#cpuTimers, 0) !== 0;
+	}
+	/** #call() alone. */
+	#ask(op: number, req: Enc, tail?: Uint8Array[]): Maybe<Reply> {
 		const toReply = (body: Uint8Array): Reply => {
 			const err = new DataView(body.buffer, body.byteOffset, body.byteLength).getInt32(0, true);
 			return { err: err ? wasiErrno(err) : 0, linux: err, data: body.subarray(4) };
@@ -1389,12 +1461,34 @@ class Program {
 	#now(id: number): bigint | undefined {
 		switch (id) {
 			// hostClockNs() plus the offset, with one BigInt made (clock calls are hot).
-			case 0: return BigInt(Math.round(performance.now() * 1e6)) + this.#realBase;
+			case 0:
+				if (this.#wallWords && Atomics.load(this.#wallWords, WALL_SET) !== this.#wallSeen) {
+					this.#wallSeen = Atomics.load(this.#wallWords, WALL_SET);
+					this.wallSet(Atomics.load(new BigInt64Array(this.#wall!), WALL_AHEAD));
+				}
+				return BigInt(Math.round(performance.now() * 1e6)) + this.#realBase;
 			case 1: return BigInt(Math.round(performance.now() * 1e6 + this.#monoBase));
 			case 2: return this.#processCpu();
 			case 3: return this.#threadCpu();
 		}
 		return undefined;
+	}
+	/** The guest's wall clock was set: it is `ahead` of its monotonic one now (ns). */
+	wallSet(ahead: bigint): void {
+		this.#realBase = BigInt(Math.round(this.#monoBase)) + ahead;
+	}
+	/**
+	 * The CPU time (ns) of the process and of this thread: what the program computed, known here, and
+	 * what kwwasi did for it, which is told the first and has its timers by these clocks go off.
+	 */
+	#cpu(): Maybe<[process: bigint, thread: bigint]> {
+		const process = this.#processCpu(), thread = this.#threadCpu();
+		// Without threadCpuUs both are the time that went by, which has the calls in it.
+		return then(this.#ask(R_CPU, new Enc().u64(process).u64(thread).u32(threadCpuUs ? 0 : 1)), (r) => {
+			if (r.err) return [process, thread];
+			const v = new DataView(r.data.buffer, r.data.byteOffset, 16);
+			return [v.getBigUint64(0, true), v.getBigUint64(8, true)];
+		});
 	}
 	#threadCpu(): bigint {
 		return threadCpuUs ? BigInt(Math.round((threadCpuUs() - this.#cpu0) * 1000)) : hostClockNs() - this.#runStart;
@@ -1405,12 +1499,10 @@ class Program {
 	 * the engine tells no CPU time, this thread's and the process's are real time, with the calls in it.
 	 */
 	#cpuTime(tid: number): Maybe<bigint | number> {
-		if (!threadCpuUs && (!tid || tid === this.#tid)) return tid ? this.#threadCpu() : this.#processCpu();
+		if (!tid || tid === this.#tid) return then(this.#cpu(), (ns) => ns[tid ? 1 : 0]);
 		return then(this.#call(R_THREAD_CPU, new Enc().u32(tid)), (r) => {
 			if (r.err) return r.err;
 			const calls = this.#u64(r);
-			if (!tid) return calls + this.#processCpu();
-			if (tid === this.#tid) return calls + this.#threadCpu();
 			return then(this.#call(H_THREAD_CPU, new Enc().u32(tid === this.#posix!.ids[0] ? 0 : tid)), (r) => r.err || calls + this.#u64(r));
 		});
 	}
@@ -1456,7 +1548,8 @@ class Program {
 		if (nsubs === 0) return E.INVAL;
 		const dv = this.#dv;
 		const size = p0 ? 56 : 48, clock = p0 ? 24 : 16;
-		interface Sub { userdata: bigint; tag: number; fd: number; timeout: number }
+		/** `until`: a moment of the wall clock that the program waits for, wherever that is set meanwhile (one with the POSIX module). */
+		interface Sub { userdata: bigint; tag: number; fd: number; timeout: number; until?: bigint }
 		const subs: Sub[] = [];
 		const events: Array<{ sub: Sub; flags: number; error: number }> = [];
 		for (let i = 0; i < nsubs; i++) {
@@ -1471,7 +1564,10 @@ class Program {
 					events.push({ sub, flags: 0, error: E.INVAL });
 					continue;
 				}
-				if (dv.getUint16(p + clock + 24, true) & 1) t = t > now ? t - now : 0n;
+				if (dv.getUint16(p + clock + 24, true) & 1) {
+					if (id === 0 && this.#posix) sub.until = t;
+					t = t > now ? t - now : 0n;
+				}
 				sub.timeout = Number(t) / 1e6;
 			} else {
 				sub.fd = dv.getUint32(p + 16, true);
@@ -1496,6 +1592,30 @@ class Program {
 			out.setUint32(neventsPtr, events.length, true);
 			return E.SUCCESS;
 		};
+		const ready = (data: Uint8Array) => {
+			const rv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+			fdSubs.forEach((s, i) => {
+				const revents = rv.getUint32(i * 4, true);
+				if (revents & 0x8) events.push({ sub: s, flags: 0, error: E.IO }); // POLLERR
+				else if (revents & 0x20) events.push({ sub: s, flags: 0, error: E.BADF }); // POLLNVAL
+				else if (revents) events.push({ sub: s, flags: revents & 0x10 ? 1 : 0, error: 0 }); // POLLHUP
+			});
+		};
+		const walls = subs.filter((s) => s.until !== undefined);
+		if (walls.length && min > 0) {
+			const until = walls.reduce((t, s) => s.until! < t ? s.until! : t, walls[0]!.until!), left = until - this.#now(0)!;
+			const rest = Math.min(...subs.filter((s) => s.until === undefined).map((s) => s.timeout));
+			const ns = rest === Infinity ? -1n : BigInt(Math.ceil(Math.min(rest * 1e6, Number(NS_MAX))));
+			const req = new Enc().u64(ns).u64(left < NS_MAX ? left : NS_MAX).u32(fdSubs.length);
+			for (const s of fdSubs) req.u32(s.fd).u32(s.tag === 1 ? 1 : 4); // POLLIN, POLLOUT
+			return then(this.#call(R_POLL_WALL, req), (r) => {
+				if (r.err) return r.err;
+				const due = this.#u32(r) !== 0;
+				ready(r.data.subarray(4));
+				if (!events.length) for (const s of subs) if (s.tag === 0 && (s.until === undefined ? !due && s.timeout <= rest : due && s.until === until)) events.push({ sub: s, flags: 0, error: 0 });
+				return finish();
+			});
+		}
 		// A program that may catch signals sleeps in kwwasi, where one ends the sleep (EINTR).
 		if (fdSubs.length || (this.#posix && min > 0 && !events.length)) {
 			// kwwasi's timeout is an i32 of ms: a longer one takes several requests.
@@ -1506,18 +1626,9 @@ class Program {
 				return then(this.#call(R_POLL, req), (r) => {
 					if (r.err) return r.err;
 					if (left > ms && r.data.every((b) => !b)) return wait(left - ms);
-					return ready(r);
+					ready(r.data);
+					return finish();
 				});
-			};
-			const ready = (r: Reply) => {
-				const rv = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
-				fdSubs.forEach((s, i) => {
-					const revents = rv.getUint32(i * 4, true);
-					if (revents & 0x8) events.push({ sub: s, flags: 0, error: E.IO }); // POLLERR
-					else if (revents & 0x20) events.push({ sub: s, flags: 0, error: E.BADF }); // POLLNVAL
-					else if (revents) events.push({ sub: s, flags: revents & 0x10 ? 1 : 0, error: 0 }); // POLLHUP
-				});
-				return finish();
 			};
 			return wait(min);
 		}
@@ -1583,14 +1694,22 @@ class Program {
 		return WASI_MODULES.includes(module) || HOST_FUNCTIONS.has(module) || this.#embedded.includes(module) || (module === WASI_THREAD_SPAWN.module && !!this.#ch);
 	}
 
+	/**
+	 * Can the owner set a word of the program's memory while the program computes (sigword)? In a shared memory: that of a program with
+	 * threads, or one of its own where it imports sigword (wasi-exec.ts, shareMemory()). Not on the message path, which is where there is none.
+	 */
+	#reachable(): boolean {
+		return !!this.#ctl && typeof SharedArrayBuffer !== "undefined" && (this.memory?.buffer as ArrayBufferLike) instanceof SharedArrayBuffer;
+	}
+
 	/** `has` of a HOST_NAMES module: (const char *name, u32 *has: 1 or 0). */
 	#has(module: string) {
 		return (ptr: number, out: number): number => {
 			const s = this.#cstr(ptr >>>= 0, NAME_ASKED);
 			if ((!s && !this.#inside(ptr, NAME_ASKED)) || !this.#inside(out >>>= 0, 4)) return E.FAULT;
 			const name = s ? new TextDecoder().decode(s.subarray(0, -1)) : "";
-			// Only a program that is made for it can fork.
-			const can = this.#forks || (name !== "fork" && name !== "PP_FORK_SHARED");
+			// Only a program that is made for it can fork, and only one whose memory the owner can write has a word for signals.
+			const can = name === "sigword" ? this.#reachable() : this.#forks || (name !== "fork" && name !== "PP_FORK_SHARED");
 			this.#dv.setUint32(out, can && (HOST_FUNCTIONS.get(module)!.includes(name) || HOST_NAMES.get(module)!.has(name) || this.#serves(name)) ? 1 : 0, true);
 			return E.SUCCESS;
 		};
@@ -1708,6 +1827,16 @@ class Program {
 		const failed = (r: Reply) => r.err;
 		/** One to send, or 0 for none. */
 		const signal = (sig: number) => sig >>> 0 < 32 || (sig >= SIGRTMIN && sig <= SIGNALS);
+		/** One caught signal in `mask` as struct pp_siginfo: u32 signal, code, i32 pid, u32 uid, i32 value, u32 state, status, i32 timer, u32 overrun, as kwwasi has them. */
+		const signalled = (op: number) => (mask: bigint, ns: bigint, out: number, size: number, known: number) =>
+			this.#struct(out, size, known, SIGINFO_SIZE, () => this.#call(op, new Enc().u64(mask).u64(ns)), (r, _dv, b) => b.set(r.data.subarray(0, SIGINFO_SIZE)));
+		/** `pid`, or this process, whichever thread asks. */
+		const process = (pid: number) => pid || this.#posix!.ids[0]!;
+		/** What is left of a timer and its interval at `out`, if that is not 0. */
+		const left = (out: number) => (r: Reply) => {
+			if (!r.err && out) this.#u8.set(r.data.subarray(0, 16), out);
+			return r.err;
+		};
 		return {
 			// (u32 which, u64 *value)
 			limit: (which: number, out: number) => {
@@ -1846,12 +1975,16 @@ class Program {
 			sigtake: (mask: bigint, out: number) => this.#sigtake(mask, out >>> 0),
 			// (i32 *fd)
 			sigfd: (out: number) => this.#result(out >>>= 0, 4, () => this.#call(R_SIGFD, new Enc()), (r) => this.#put32(out, this.#u32(r))),
-			// (u64 mask, u64 ns: ~0 for ever, struct pp_siginfo *, u32 size, u32 *known): u32 signal, code, i32 pid, u32 uid, i32 value, u32 state, status, i32 timer, u32 overrun, as kwwasi has them
-			sigwait: (mask: bigint, ns: bigint, out: number, size: number, known: number) => this.#struct(out, size, known, SIGINFO_SIZE, () => this.#call(R_SIGWAIT, new Enc().u64(mask).u64(ns)), (r, _dv, b) => {
-				b.set(r.data.subarray(0, SIGINFO_SIZE));
-				// Others may have come before it whose EV_SIGNAL is still to come: the next #sigtake() asks.
-				if (this.#sigHint) Atomics.store(this.#ctl!, CH_SIGNAL, 1);
+			// (u64 mask, u64 ns: ~0 for ever, struct pp_siginfo *, u32 size, u32 *known), and the same of one that this thread holds back
+			sigwait: signalled(R_SIGWAIT),
+			sigaccept: signalled(R_SIGACCEPT),
+			// (u64 *set)
+			sigpending: (out: number) => this.#result(out >>>= 0, 8, () => this.#sys(SYS_rt_sigpending, [[OUT, 8], 8]), (r) => {
+				this.#u8.set(r.data.subarray(12, 20), out);
+				return E.SUCCESS;
 			}),
+			// (u32 *word)
+			sigword: (ptr: number) => this.#sigword(ptr >>> 0),
 			// (u64 ns: 0 none, ~0 as it is, u64 interval, u64 old[2]). struct itimerval is i64 s, us of the interval, then of the time left; ITIMER_REAL is 0.
 			alarm: (ns: bigint, interval: bigint, out: number) => this.#result(out >>>= 0, 16, () => {
 				ns = BigInt.asUintN(64, ns), interval = BigInt.asUintN(64, interval);
@@ -1864,7 +1997,86 @@ class Program {
 				dv.setBigUint64(out + 8, every, true);
 				return E.SUCCESS;
 			}),
+			// (u32 clock, u32 signal: 0 none, i32 value, i32 *timer)
+			timer_create: (clock: number, sig: number, value: number, out: number) => this.#result(out >>>= 0, 4,
+				() => ((clock >>>= 0) > CLOCK_THREAD && clock < CLOCK_OF_THREAD) || !signal(sig) ? E.INVAL : this.#call(R_TIMER_CREATE, new Enc().u32(clock).u32(sig).u32(value)), (r) => {
+					if (clock >= CLOCK_CPU) Atomics.store(this.#cpuTimers, 0, 1);
+					return this.#put32(out, this.#u32(r));
+				}),
+			// (i32 timer)
+			timer_delete: (timer: number) => this.#simple(R_TIMER_DELETE, new Enc().u32(timer)),
+			// (i32 timer, u32 flags: 1 a moment, u64 ns, u64 interval, u64 old[2] or 0)
+			timer_settime: (timer: number, flags: number, ns: bigint, every: bigint, out: number) =>
+				(out >>>= 0) && !this.#inside(out, 16) ? E.FAULT : flags & ~1 ? E.INVAL :
+					then(this.#call(R_TIMER_SET, new Enc(40).u32(timer).u32(flags).u64(ns).u64(every).u64(this.#now(0)!).u64(this.#now(1)!)), left(out)),
+			// (i32 timer, u64 left[2])
+			timer_gettime: (timer: number, out: number) => this.#result(out >>>= 0, 16, () => this.#call(R_TIMER_GET, new Enc().u32(timer)), left(out)),
+			// (i32 timer, u32 *count)
+			timer_getoverrun: (timer: number, out: number) => this.#result(out >>>= 0, 4, () => this.#call(R_TIMER_OVERRUN, new Enc().u32(timer)), (r) => this.#put32(out, this.#u32(r))),
+			// (u32 clock: 0, u64 ns). The other programs' clocks are set with it (ProgramClock).
+			clock_settime: (clock: number, ns: bigint) => clock ? E.INVAL : then(this.#call(R_CLOCK_SET, new Enc().u64(ns)), (r) => {
+				if (r.err) return r.err;
+				const ahead = BigInt.asIntN(64, this.#u64(r));
+				this.wallSet(ahead);
+				if (!this.#wall) this.#port.post({ t: "clock", ahead });
+				else {
+					Atomics.store(new BigInt64Array(this.#wall), WALL_AHEAD, ahead);
+					this.#wallSeen = Atomics.add(this.#wallWords!, WALL_SET, 1) + 1;
+				}
+				return E.SUCCESS;
+			}),
+			// (i32 pid, u64 *ns). Linux's clock of another process: ~pid << 3, and 2 for all that it spent.
+			cputime: (pid: number, out: number) => {
+				if (!this.#inside(out >>>= 0, 8)) return E.FAULT;
+				const put = (ns: bigint) => {
+					this.#dv.setBigUint64(out, ns, true);
+					return E.SUCCESS;
+				};
+				if (process(pid) === this.#posix!.ids[0]) return then(this.#cpu(), ([ns]) => put(ns));
+				if (pid < 0 || pid >= 1 << 28) return wasiErrno(ESRCH);
+				return then(this.#sys(SYS_clock_gettime, [(~pid << 3) | 2, [OUT, 16]]), (r) => {
+					if (r.err) return r.linux === EINVAL ? wasiErrno(ESRCH) : r.err;
+					const v = new DataView(r.data.buffer, r.data.byteOffset + 12, 16);
+					return put(v.getBigInt64(0, true) * 1000000000n + v.getBigInt64(8, true));
+				});
+			},
+			// (i32 pid, u32 *policy: 0 other, 1 FIFO, 2 round robin, i32 *priority), (i32 pid, u32 policy, i32 priority)
+			getscheduler: (pid: number, policy: number, priority: number) => {
+				policy >>>= 0, priority >>>= 0;
+				if (!this.#inside(policy, 4) || !this.#inside(priority, 4)) return E.FAULT;
+				return then(this.#sys(SYS_sched_getscheduler, [process(pid)]), (r) => {
+					if (r.err) return r.err;
+					const p = this.#u32(r) & ~SCHED_RESET_ON_FORK;
+					return then(this.#sys(SYS_sched_getparam, [process(pid), [OUT, 4]]), (r) => {
+						if (r.err) return r.err;
+						this.#u8.set(r.data.subarray(12, 16), priority);
+						return this.#put32(policy, p < SCHED_POLICIES ? p : 0);
+					});
+				});
+			},
+			setscheduler: (pid: number, policy: number, priority: number) => !schedulable(policy, priority) ? E.INVAL :
+				then(this.#sys(SYS_sched_setscheduler, [process(pid), policy, [IN, 4]], [new Uint8Array(new Int32Array([priority]).buffer)]), failed),
 		};
+	}
+
+	/** pp_sigword(): the owner sets the word (CH_WORD), which must have the memory for that. */
+	#setWord(ptr: number): void {
+		this.#word = ptr;
+		Atomics.store(this.#ctl!, CH_WORD, ptr);
+		if (ptr && !this.#memoryTold) this.#port.post({ t: "memory", memory: this.memory! });
+		this.#memoryTold ||= ptr !== 0;
+	}
+	#sigword(ptr: number): Maybe<number> {
+		if (!this.#reachable()) return E.NOSYS;
+		if (ptr && !this.#inside(ptr, 4)) return E.FAULT;
+		if (ptr & 3) return E.INVAL;
+		this.#setWord(ptr);
+		if (!ptr) return E.SUCCESS;
+		// One that came before.
+		return then(this.#call(R_SIGHEARD, new Enc()), (r) => {
+			if (!r.err && this.#u32(r)) Atomics.store(this.#i32, ptr >>> 2, 1);
+			return r.err;
+		});
 	}
 
 	/**
@@ -2330,11 +2542,7 @@ class Program {
 			// (i32 *tid)
 			thread_self: (out: number) => this.#inside(out >>>= 0, 4) ? this.#put32(out, this.#tid) : E.FAULT,
 			// (i32 tid, u32 signal)
-			thread_kill: (tid: number, sig: number) => !signal(sig) ? E.INVAL : then(this.#simple(R_THREAD_KILL, new Enc().u32(tid).u32(sig)), (err) => {
-				// One to itself has come, and its EV_SIGNAL may not have.
-				if (!err && this.#sigHint) Atomics.store(this.#ctl!, CH_SIGNAL, 1);
-				return err;
-			}),
+			thread_kill: (tid: number, sig: number) => !signal(sig) ? E.INVAL : this.#simple(R_THREAD_KILL, new Enc().u32(tid).u32(sig)),
 			// (i32 tid)
 			thread_interrupt: (tid: number) => this.#simple(R_THREAD_INTERRUPT, new Enc().u32(tid)),
 			// (const u32 *word, u32 value, u64 ns: ~0 for ever)
@@ -2778,8 +2986,6 @@ class Program {
 			}
 			const u8 = this.#u8;
 			return then(this.#call(R_SOCK_SEND, req, this.#part(iovs, done, n).map(([p, l]) => u8.subarray(p, p + l))), (r) => {
-				// SIGPIPE may have come with it, whose EV_SIGNAL is still to come: the next #sigtake() asks.
-				if (r.linux === EPIPE && this.#sigHint) Atomics.store(this.#ctl!, CH_SIGNAL, 1);
 				if (r.err) return r.err;
 				const sent = this.#u32(r);
 				return sent === n && done + n < total ? step(done + n) : this.#put32(out, done + sent);
@@ -2963,7 +3169,7 @@ class Program {
 	 *
 	 * u32 path, argv, envp (0: the program's own), cwd (0: the same), actions,
 	 * n_actions, flags (1 $PATH, 2 setsid, 4 setpgroup, 8 uid, 16 gid, 32
-	 * groups, 64 envp's $PATH, 128 umask, 256 controlling terminal, 512 foreground), pgroup, u64 sigmask, u64 sigdefault,
+	 * groups, 64 envp's $PATH, 128 umask, 256 controlling terminal, 512 foreground, 1024 policy and priority, 2048 priority), pgroup, u64 sigmask, u64 sigdefault,
 	 * u32 uid, gid, groups, n_groups, umask, tty, policy, i32 priority; an action is u32 op, fd, arg,
 	 * mode, path.
 	 */
@@ -3000,7 +3206,8 @@ class Program {
 		vector(u32(1));
 		if (envp) vector(envp);
 		else req.u32(0);
-		let bad = this.#more(ptr, size, SPAWN_SIZE) || (flags & ~SPAWN_FLAGS) !== 0 || (out === undefined && (flags & SPAWN_JOB) !== 0) || (flags & (SPAWN_SETCTTY | SPAWN_SETSID)) === SPAWN_SETCTTY || (umask & ~0o777) !== 0 || ngroups > GROUPS_MAX;
+		let bad = this.#more(ptr, size, SPAWN_SIZE) || (flags & ~SPAWN_FLAGS) !== 0 || (out === undefined && (flags & SPAWN_JOB) !== 0) || (flags & (SPAWN_SETCTTY | SPAWN_SETSID)) === SPAWN_SETCTTY || (umask & ~0o777) !== 0 || ngroups > GROUPS_MAX ||
+			((flags & SPAWN_SCHEDULER) !== 0 && !schedulable(u32(18), u32(19) | 0));
 		req.u32(nact);
 		for (let i = 0; i < nact && !fault; i++) {
 			const f = (j: number) => dv.getUint32(acts + i * 20 + j * 4, true), op = f(0), open = op === ACTION_OPEN;
@@ -3014,6 +3221,7 @@ class Program {
 		if (bad) return E.INVAL;
 		if (room - ngroups * 4 <= 0) return E.TOOBIG;
 		if (flags & SPAWN_TTY) req.u32(u32(17));
+		if (flags & SPAWN_SCHED) req.u32(u32(18)).u32(u32(19));
 		if (flags & SPAWN_IDS) req.u32(u32(12)).u32(u32(13)).u32(ngroups).bytes(this.#bytes(groups, ngroups * 4));
 		return out === undefined ? this.#simple(R_EXEC, req) : this.#scalar(R_SPAWN_PROC, req, out, false);
 	}
@@ -3028,6 +3236,11 @@ class Program {
 	 */
 	#sigtake(mask: bigint, out: number): Maybe<number> {
 		if (!this.#inside(out, 8)) return E.FAULT;
+		// A timer by CPU time may go off now, which CH_SIGNAL tells once kwwasi has replied.
+		if (this.#sigHint && this.#timed()) return then(this.#cpu(), () => this.#takeHinted(mask, out));
+		return this.#takeHinted(mask, out);
+	}
+	#takeHinted(mask: bigint, out: number): Maybe<number> {
 		if (this.#sigHint && !Atomics.exchange(this.#ctl!, CH_SIGNAL, 0)) {
 			this.#dv.setBigUint64(out, 0n, true);
 			return E.SUCCESS;
@@ -3201,7 +3414,7 @@ class Program {
 				self.#dv.setBigUint64(out, id >= 2 && threadCpuUs ? 1000n : nowResolution(), true);
 				return E.SUCCESS;
 			},
-			clock_time_get(id: number, _precision: bigint, out: number) {
+			clock_time_get(id: number, _precision: bigint, out: number): Maybe<number> {
 				const tid = self.#cpuClock(id);
 				if (tid !== undefined) {
 					return then(self.#cpuTime(tid), (ns) => {
