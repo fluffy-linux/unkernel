@@ -11,9 +11,9 @@ svc #0), which mm/sigpage.c maps into every process at exec.
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/kernel/signal.c | 327 ++++++++++++++++++++++++++++++++++++++
+ arch/wasm/kernel/signal.c | 337 ++++++++++++++++++++++++++++++++++++++
  arch/wasm/mm/sigpage.c    |  76 +++++++++
- 2 files changed, 403 insertions(+)
+ 2 files changed, 413 insertions(+)
  create mode 100644 arch/wasm/kernel/signal.c
  create mode 100644 arch/wasm/mm/sigpage.c
 
@@ -21,7 +21,7 @@ diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/signal.c
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,337 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Signal delivery with arm64's rt_sigframe. Based on
@@ -29,10 +29,11 @@ new file mode 100644
 + *
 + * The frame: siginfo, then a ucontext whose sigcontext holds x0..x30, sp,
 + * pc and pstate (NZCV, EL0t) and, in __reserved[], an fpsimd_context record
-+ * (FPSR, FPCR, V0..V31) followed by the null terminator; above the frame a
-+ * frame record {x29, x30} that the handler's x29 points to. There is no SVE,
-+ * SME, GCS, POE, TPIDR2 or FPMR state, and no ESR record (kwemu reports no
-+ * syndrome). With nothing else in __reserved[] the frame has a fixed size.
++ * (FPSR, FPCR, V0..V31), after a fault that raised a signal an ESR record
++ * with its syndrome (Wine and FEX tell a store from a load by its WnR bit),
++ * and the null terminator; above the frame a frame record {x29, x30} that
++ * the handler's x29 points to. There is no SVE, SME, GCS, POE, TPIDR2 or
++ * FPMR state, so the frame has a fixed size.
 + *
 + * There is no vDSO: a handler returns (x30) to sa_restorer when SA_RESTORER
 + * is set (musl always sets it, glibc only passes on the caller's), else to
@@ -63,8 +64,8 @@ new file mode 100644
 +	u64 lr;
 +};
 +
-+/* Records in uc.uc_mcontext.__reserved[]: FPSIMD at 0, then the terminator. */
-+#define KW_SIG_END_OFFSET	round_up(sizeof(struct fpsimd_context), 16)
++/* Records in uc.uc_mcontext.__reserved[]: FPSIMD at 0, ESR if any, the terminator. */
++#define KW_SIG_ESR_OFFSET	round_up(sizeof(struct fpsimd_context), 16)
 +
 +unsigned long signal_minsigstksz __ro_after_init;
 +
@@ -211,7 +212,7 @@ new file mode 100644
 +	struct fpsimd_context __user *fpsimd =
 +		(struct fpsimd_context __user *)&sc->__reserved;
 +	struct _aarch64_ctx __user *end =
-+		(struct _aarch64_ctx __user *)(sc->__reserved + KW_SIG_END_OFFSET);
++		(struct _aarch64_ctx __user *)(sc->__reserved + KW_SIG_ESR_OFFSET);
 +	int err = 0;
 +
 +	err |= __copy_to_user(sc->regs, regs->user.x, sizeof(sc->regs));
@@ -230,6 +231,15 @@ new file mode 100644
 +	err |= __put_user(regs->user.fpsr, &fpsimd->fpsr);
 +	err |= __put_user(regs->user.fpcr, &fpsimd->fpcr);
 +	err |= __copy_to_user(fpsimd->vregs, regs->user.v, sizeof(regs->user.v));
++
++	if (current->thread.fault_code) {
++		struct esr_context __user *esr = (struct esr_context __user *)end;
++
++		err |= __put_user(ESR_MAGIC, &esr->head.magic);
++		err |= __put_user(sizeof(*esr), &esr->head.size);
++		err |= __put_user(current->thread.fault_code, &esr->esr);
++		end = (struct _aarch64_ctx __user *)(esr + 1);
++	}
 +
 +	err |= __put_user(0, &end->magic);
 +	err |= __put_user(0, &end->size);

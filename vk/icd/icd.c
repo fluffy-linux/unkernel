@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -186,6 +187,9 @@ static const VkExtensionProperties dev_exts[] = {
 	 * in the image's format, logged) */
 	{VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME, 1},
 	{VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME, 1},
+	/* Wine maps the memory of 32-bit programs below 4 GiB with these */
+	{VK_KHR_MAP_MEMORY_2_EXTENSION_NAME, 1},
+	{VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME, 1},
 };
 
 static VkResult fill_props(const VkExtensionProperties *src, uint32_t n, uint32_t *count, VkExtensionProperties *out)
@@ -213,7 +217,7 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	if (layer)
 		return VK_ERROR_LAYER_NOT_PRESENT;
 	enum { N = sizeof dev_exts / sizeof *dev_exts };
-	VkExtensionProperties all[N + 5];
+	VkExtensionProperties all[N + 7];
 	uint32_t n = N;
 	memcpy(all, dev_exts, sizeof dev_exts);
 	all[n++] = (VkExtensionProperties){VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME, 1};
@@ -223,6 +227,9 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	all[n++] = (VkExtensionProperties){VK_KHR_8BIT_STORAGE_EXTENSION_NAME, 1};
 	if (PD(pd)->vertex_layer)
 		all[n++] = (VkExtensionProperties){VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, 1};
+	all[n++] = (VkExtensionProperties){VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, 12};
+	if (PD(pd)->dxvk)
+		all[n++] = (VkExtensionProperties){VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, 1};
 	return fill_props(all, n, count, out);
 }
 
@@ -261,7 +268,7 @@ static uint32_t kw_subgroup_request(void)
 }
 
 /* wgpu: the app's engine is wgpu-hal (VkApplicationInfo's pEngineName) */
-static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgpu)
+static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgpu, int dxvk)
 {
 	const char *L = js_get(rep->json, "limits");
 	VkPhysicalDeviceProperties *p = &pd->props;
@@ -402,7 +409,7 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	 * one by one (js/core/vk-exec.ts), so any count works; 2^16 - 1 is the
 	 * least the spec allows with the feature */
 	l->maxDrawIndirectCount = 65535;
-	l->maxSamplerLodBias = 0;
+	l->maxSamplerLodBias = 15; /* in the shader (js/core/vk-sampler.ts), as border colours are */
 	l->maxSamplerAnisotropy = 16;
 	l->maxViewports = 1;
 	l->maxViewportDimensions[0] = l->maxViewportDimensions[1] = t2;
@@ -479,11 +486,45 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	f->shaderSampledImageArrayDynamicIndexing = 1;
 	f->shaderUniformBufferArrayDynamicIndexing = 1;
 	f->shaderStorageBufferArrayDynamicIndexing = 1;
+	/* the host narrows vertex buffers and WGSL's accesses are in bounds */
+	f->robustBufferAccess = 1;
+	/* a pipeline variant per format of the bound view (Conn.storageVariant) */
+	f->shaderStorageImageWriteWithoutFormat = 1;
+	f->fillModeNonSolid = 1;
+	f->shaderImageGatherExtended = 1;
+	/* DXVK makes no Direct3D 10 or 11 device without these, which most
+	 * programs never use: it is told they are there, and their use is
+	 * refused or approximated where it happens (vk/PROTOCOL.md, Amendments,
+	 * "Features for DXVK") */
+	pd->dxvk = dxvk;
+	if (dxvk) {
+		f->geometryShader = 1;
+		f->tessellationShader = 1;
+		f->multiViewport = 1;
+		f->shaderCullDistance = 1;
+		f->occlusionQueryPrecise = 1;
+		l->maxViewports = 16;
+		l->maxTessellationGenerationLevel = 64;
+		l->maxTessellationPatchSize = 32;
+		l->maxTessellationControlPerVertexInputComponents = 128;
+		l->maxTessellationControlPerVertexOutputComponents = 128;
+		l->maxTessellationControlPerPatchOutputComponents = 120;
+		l->maxTessellationControlTotalOutputComponents = 4096;
+		l->maxTessellationEvaluationInputComponents = 128;
+		l->maxTessellationEvaluationOutputComponents = 128;
+		l->maxGeometryShaderInvocations = 32;
+		l->maxGeometryInputComponents = 128;
+		l->maxGeometryOutputComponents = 128;
+		l->maxGeometryOutputVertices = 1024;
+		l->maxGeometryTotalOutputComponents = 4096;
+	}
 #undef HAS
 	if (f->dualSrcBlend)
 		l->maxFragmentDualSrcAttachments = 1;
 	if (f->shaderClipDistance)
 		l->maxClipDistances = l->maxCombinedClipAndCullDistances = 8;
+	if (f->shaderCullDistance)
+		l->maxCullDistances = 8;
 
 	const char *fm = js_get(rep->json, "formats"), *k, *v, *q = fm;
 	size_t kl;
@@ -564,7 +605,9 @@ static API VkResult CALL kw_vkCreateInstance(const VkInstanceCreateInfo *ci, con
 	set_loader_magic_value(&inst->pd);
 	inst->link = l;
 	inst->pd.inst = inst;
-	pd_init(&inst->pd, rep, ai && ai->pEngineName && !strcmp(ai->pEngineName, "wgpu-hal"));
+	/* KWVK_DXVK_FEATURES=0 or 1: whatever the engine is */
+	const char *en = ai && ai->pEngineName ? ai->pEngineName : "", *dx = getenv("KWVK_DXVK_FEATURES");
+	pd_init(&inst->pd, rep, !strcmp(en, "wgpu-hal"), dx && *dx ? *dx != '0' : !strcmp(en, "DXVK"));
 	reply_free(rep);
 	*out = (VkInstance)inst;
 	return VK_SUCCESS;
@@ -695,6 +738,10 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	    ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(c & 32)) ||
 	    ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) && !(c & 1)))
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	/* a 1D image is a 2D one of height 1 on the host, too low for a
+	   block-compressed format (BC, ETC2, EAC, ASTC) */
+	if (type == VK_IMAGE_TYPE_1D && fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK)
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	const VkPhysicalDeviceLimits *l = &pd->props.limits;
 	uint32_t dim = type == VK_IMAGE_TYPE_1D ? l->maxImageDimension1D : type == VK_IMAGE_TYPE_3D ? l->maxImageDimension3D : l->maxImageDimension2D;
 	out->maxExtent.width = dim;
@@ -704,10 +751,7 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	while ((dim >> mips) > 0)
 		mips++;
 	out->maxMipLevels = mips;
-	/* WebGPU has no 1D arrays (nor 1D mip chains) */
-	out->maxArrayLayers = type == VK_IMAGE_TYPE_3D || type == VK_IMAGE_TYPE_1D ? 1 : l->maxImageArrayLayers;
-	if (type == VK_IMAGE_TYPE_1D)
-		out->maxMipLevels = 1;
+	out->maxArrayLayers = type == VK_IMAGE_TYPE_3D ? 1 : l->maxImageArrayLayers;
 	out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
 	if (type == VK_IMAGE_TYPE_2D && (c & (4 | 16)) && !(c & KW_CAP_ONE_SAMPLE) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
 		out->sampleCounts |= VK_SAMPLE_COUNT_4_BIT;
@@ -726,9 +770,12 @@ static API void CALL kw_vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysica
 
 static API VkResult CALL kw_vkCreateDevice(VkPhysicalDevice pdh, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out)
 {
-	(void)ci, (void)a;
+	(void)a;
 	struct kw_physical_device *pd = PD(pdh);
 	struct kw_device *d = calloc(1, sizeof *d);
+	for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext)
+		if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT)
+			d->map_placed = ((const VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *)s)->memoryMapPlaced;
 	set_loader_magic_value(d);
 	d->pd = pd;
 	d->link = pd->inst->link;
@@ -808,6 +855,61 @@ static API void CALL kw_vkGetDeviceQueue(VkDevice dh, uint32_t fam, uint32_t idx
 
 /* ---- memory ---- */
 
+static size_t kw_page(void) { return (size_t)sysconf(_SC_PAGESIZE); }
+static size_t page_up(uint64_t n) { return (size_t)((n + kw_page() - 1) & ~(uint64_t)(kw_page() - 1)); }
+
+/*
+ * A host-visible allocation's shadow, zeroed and page-aligned (more than
+ * minMemoryMapAlignment, 64, which ggml asserts on), with a word past its
+ * end. A device with memoryMapPlaced gets a shared mapping, whose pages
+ * map_place() can also show at an address of the app's; the ICD keeps
+ * using them at m->shadow.
+ */
+static int shadow_alloc(struct kw_device *d, struct kw_memory *m)
+{
+	size_t n = round4(m->size) + 4;
+	void *p = NULL;
+	if (d->map_placed) {
+		p = mmap(NULL, page_up(n), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		if (p == MAP_FAILED)
+			return 0;
+		m->maplen = page_up(n);
+	} else if (posix_memalign(&p, 4096, n) == 0) {
+		memset(p, 0, n);
+	} else {
+		return 0;
+	}
+	m->shadow = p;
+	return 1;
+}
+
+/* a second mapping of the shadow's pages over [at, at + the allocation's
+ * size in whole pages), replacing what is there: mremap of an old size of 0
+ * duplicates a shared mapping */
+static int map_place(struct kw_memory *m, void *at)
+{
+	if (!m->maplen || ((uintptr_t)at & (kw_page() - 1)))
+		return 0;
+	if (mremap(m->shadow, 0, page_up(m->size), MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED)
+		return 0;
+	m->placed = at;
+	return 1;
+}
+
+/* reserve: the addresses stay taken (VK_MEMORY_UNMAP_RESERVE_BIT_EXT) */
+static int map_unplace(struct kw_memory *m, int reserve)
+{
+	size_t n = page_up(m->size);
+	if (!m->placed)
+		return 1;
+	if (reserve && mmap(m->placed, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+		return 0;
+	if (!reserve)
+		munmap(m->placed, n);
+	m->placed = NULL;
+	return 1;
+}
+
 static API VkResult CALL kw_vkAllocateMemory(VkDevice dh, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out)
 {
 	(void)a;
@@ -823,19 +925,9 @@ static API VkResult CALL kw_vkAllocateMemory(VkDevice dh, const VkMemoryAllocate
 		free(m);
 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	}
-	if (m->type != 0) {
-		/* mapped pointers are aligned to minMemoryMapAlignment (64; ggml
-		 * asserts on it) and more: a page */
-		void *p = NULL;
-		if (posix_memalign(&p, 4096, round4(m->size) + 4) == 0)
-			memset(p, 0, round4(m->size) + 4);
-		else
-			p = NULL;
-		m->shadow = p;
-		if (!m->shadow) {
-			free(m);
-			return VK_ERROR_OUT_OF_HOST_MEMORY;
-		}
+	if (m->type != 0 && !shadow_alloc(d, m)) {
+		free(m);
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
 	}
 	pthread_mutex_lock(&d->mu);
 	m->next = d->mems;
@@ -865,16 +957,18 @@ static API void CALL kw_vkFreeMemory(VkDevice dh, VkDeviceMemory mh, const VkAll
 		if (b->mem == m)
 			b->mem = NULL;
 	pthread_mutex_unlock(&d->mu);
-	free(m->shadow);
+	map_unplace(m, 0);
+	if (m->maplen)
+		munmap(m->shadow, m->maplen);
+	else
+		free(m->shadow);
 	free(m->sent);
 	free(m);
 }
 
-static API VkResult CALL kw_vkMapMemory(VkDevice dh, VkDeviceMemory mh, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags fl, void **pp)
+/* at: where to put the whole of the memory (VK_EXT_map_memory_placed), or NULL */
+static VkResult map_memory(struct kw_device *d, struct kw_memory *m, VkDeviceSize off, void *at, void **pp)
 {
-	(void)size, (void)fl;
-	struct kw_device *d = DEV(dh);
-	struct kw_memory *m = HANDLE(struct kw_memory, mh);
 	if (!m->shadow)
 		return VK_ERROR_MEMORY_MAP_FAILED;
 	kw_readback(d, m);
@@ -898,23 +992,55 @@ static API VkResult CALL kw_vkMapMemory(VkDevice dh, VkDeviceMemory mh, VkDevice
 				b->fresh = 0;
 			}
 	}
+	if (at && !map_place(m, at)) {
+		free(m->sent);
+		m->sent = NULL;
+		pthread_mutex_unlock(&d->mu);
+		return VK_ERROR_MEMORY_MAP_FAILED;
+	}
 	m->mapped = m->touched = 1;
 	pthread_mutex_unlock(&d->mu);
-	*pp = m->shadow + off;
+	*pp = (at ? (uint8_t *)at : m->shadow) + off;
 	return VK_SUCCESS;
 }
 
-static API void CALL kw_vkUnmapMemory(VkDevice dh, VkDeviceMemory mh)
+static API VkResult CALL kw_vkMapMemory(VkDevice dh, VkDeviceMemory mh, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags fl, void **pp)
 {
-	struct kw_device *d = DEV(dh);
-	struct kw_memory *m = HANDLE(struct kw_memory, mh);
+	(void)size, (void)fl;
+	return map_memory(DEV(dh), HANDLE(struct kw_memory, mh), off, NULL, pp);
+}
+
+static API VkResult CALL kw_vkMapMemory2(VkDevice dh, const VkMemoryMapInfo *mi, void **pp)
+{
+	void *at = NULL;
+	if (mi->flags & VK_MEMORY_MAP_PLACED_BIT_EXT)
+		for (const VkBaseInStructure *s = mi->pNext; s; s = s->pNext)
+			if (s->sType == VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT)
+				at = ((const VkMemoryMapPlacedInfoEXT *)s)->pPlacedAddress;
+	return map_memory(DEV(dh), HANDLE(struct kw_memory, mi->memory), mi->offset, at, pp);
+}
+
+static VkResult unmap_memory(struct kw_device *d, struct kw_memory *m, int reserve)
+{
 	kw_flush_writes(d, m);
 	pthread_mutex_lock(&d->mu);
+	if (!map_unplace(m, reserve)) { /* still mapped */
+		pthread_mutex_unlock(&d->mu);
+		return VK_ERROR_MEMORY_MAP_FAILED;
+	}
 	m->mapped = 0;
 	m->touched = 0;
 	free(m->sent); /* rebuilt from the shadow at the next map */
 	m->sent = NULL;
 	pthread_mutex_unlock(&d->mu);
+	return VK_SUCCESS;
+}
+
+static API void CALL kw_vkUnmapMemory(VkDevice dh, VkDeviceMemory mh) { unmap_memory(DEV(dh), HANDLE(struct kw_memory, mh), 0); }
+
+static API VkResult CALL kw_vkUnmapMemory2(VkDevice dh, const VkMemoryUnmapInfo *ui)
+{
+	return unmap_memory(DEV(dh), HANDLE(struct kw_memory, ui->memory), !!(ui->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
 }
 
 static API VkResult CALL kw_vkFlushMappedMemoryRanges(VkDevice dh, uint32_t n, const VkMappedMemoryRange *r)
@@ -1560,7 +1686,13 @@ static API VkResult CALL kw_vkCreateSampler(VkDevice dh, const VkSamplerCreateIn
 	jb_float(&j, ci->minLod);
 	JS(&j, ",\"maxLod\":");
 	jb_float(&j, ci->maxLod);
-	jb_printf(&j, ",\"borderColor\":%u,\"unnormalizedCoordinates\":%u}", ci->borderColor, ci->unnormalizedCoordinates);
+	jb_printf(&j, ",\"borderColor\":%u,\"unnormalizedCoordinates\":%u", ci->borderColor, ci->unnormalizedCoordinates);
+	for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext)
+		if (s->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT && ci->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
+			JS(&j, ",\"customBorderColor\":");
+			j_floats(&j, ((const VkSamplerCustomBorderColorCreateInfoEXT *)s)->customBorderColor.float32, 4);
+		}
+	JS(&j, "}");
 	send_msg(d, &j, NULL, 0);
 	*out = (VkSampler)(uintptr_t)o;
 	return VK_SUCCESS;
@@ -1576,7 +1708,6 @@ static API VkResult CALL kw_vkCreateShaderModule(VkDevice dh, const VkShaderModu
 	struct kw_shader *o = calloc(1, sizeof *o + (nw > 0 ? nw : 0) * sizeof(uint32_t));
 	o->id = link_id(d->link);
 	o->nw = nw;
-	o->base = kw_spirv_base(ci->pCode, ci->codeSize / 4);
 	if (nw > 0)
 		memcpy(o->w, tmp, nw * sizeof(uint32_t));
 	struct jb j = {0};
@@ -1611,11 +1742,6 @@ static struct kw_pipe *new_pipe(struct kw_device *d, const VkPipelineShaderStage
 	struct kw_pipe *p = calloc(1, sizeof *p + (total > 0 ? total : 0) * sizeof(uint32_t));
 	p->id = link_id(d->link);
 	p->nw = total;
-	for (uint32_t i = 0; i < n; i++) {
-		struct kw_shader *m = HANDLE(struct kw_shader, st[i].module);
-		if (m && m->base)
-			p->base = 1;
-	}
 	if (total > 0) {
 		int k = 0;
 		for (uint32_t i = 0; i < n; i++) {
@@ -2950,7 +3076,8 @@ static API VkResult CALL kw_vkGetQueryPoolResults(VkDevice dh, VkQueryPool qh, u
 		return VK_ERROR_DEVICE_LOST;
 	}
 	/* statistics queries have one value per enabled statistic */
-	uint32_t nvals = q->type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? (uint32_t)__builtin_popcount(q->stats) : 1;
+	uint32_t nvals = q->type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? (uint32_t)__builtin_popcount(q->stats)
+		: q->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 2 : 1; /* primitives written, needed */
 	size_t vsize = (fl & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
 	const char *av = js_get(rep->json, "available");
 	VkResult res = VK_SUCCESS;
@@ -3391,25 +3518,13 @@ static API void CALL kw_vkCmdSetStencilReference(VkCommandBuffer c, VkStencilFac
 	jb_printf(cmd(c, "vkCmdSetStencilReference"), ",\"faceMask\":%u,\"reference\":%u}", f, r);
 }
 
-/* BaseVertex/BaseInstance read 0 on WebGPU: rendering approximations are
- * kept (vkd3d needs VK_KHR_shader_draw_parameters), with this warning */
-static void base_warn(VkCommandBuffer c, const char *call, int nonzero)
-{
-	struct kw_pipe *p = CB(c)->pipe[0];
-	if (nonzero && p && p->base)
-		kw_err("%s: the pipeline's shaders read BaseVertex/BaseInstance, which read 0 on WebGPU: wrong values with a non-zero "
-		       "first vertex, vertex offset or first instance", call);
-}
-
 static API void CALL kw_vkCmdDraw(VkCommandBuffer c, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi)
 {
-	base_warn(c, "vkCmdDraw", fv || fi);
 	mark_written(c, 0);
 	jb_printf(cmd(c, "vkCmdDraw"), ",\"vertexCount\":%u,\"instanceCount\":%u,\"firstVertex\":%u,\"firstInstance\":%u}", vc, ic, fv, fi);
 }
 static API void CALL kw_vkCmdDrawIndexed(VkCommandBuffer c, uint32_t n, uint32_t ic, uint32_t fi, int32_t vo, uint32_t finst)
 {
-	base_warn(c, "vkCmdDrawIndexed", vo || finst);
 	mark_written(c, 0);
 	jb_printf(cmd(c, "vkCmdDrawIndexed"), ",\"indexCount\":%u,\"instanceCount\":%u,\"firstIndex\":%u,\"vertexOffset\":%d,\"firstInstance\":%u}",
 		  n, ic, fi, vo, finst);
@@ -3703,13 +3818,48 @@ static API void CALL kw_vkCmdWaitEvents(VkCommandBuffer c, uint32_t n, const VkE
 	(void)c, (void)n, (void)e, (void)s, (void)d, (void)a, (void)b, (void)bc, (void)bb, (void)ic, (void)ib;
 }
 #define QID(h) (HANDLE(struct kw_qpool, h) ? HANDLE(struct kw_qpool, h)->id : 0)
+/* Transform feedback (a DXVK device's stream output, kw_physical_device's
+ * dxvk): a pipeline whose shaders capture is refused by the host, so these
+ * record nothing; a draw of the captured vertices draws none. */
+static API void CALL kw_vkCmdBindTransformFeedbackBuffersEXT(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *b,
+	const VkDeviceSize *off, const VkDeviceSize *sz)
+{
+	(void)c, (void)first, (void)n, (void)b, (void)off, (void)sz;
+}
+static API void CALL kw_vkCmdBeginTransformFeedbackEXT(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off)
+{
+	(void)c, (void)first, (void)n, (void)b, (void)off;
+}
+static API void CALL kw_vkCmdEndTransformFeedbackEXT(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off)
+{
+	(void)c, (void)first, (void)n, (void)b, (void)off;
+}
+static API void CALL kw_vkCmdDrawIndirectByteCountEXT(VkCommandBuffer c, uint32_t inst, uint32_t first, VkBuffer b, VkDeviceSize off,
+	uint32_t counter, uint32_t stride)
+{
+	(void)c, (void)inst, (void)first, (void)b, (void)off, (void)counter, (void)stride;
+	static int said;
+	if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+		kw_err("vkCmdDrawIndirectByteCountEXT: transform feedback is not supported: the draw is skipped (logged once)");
+}
+
 static API void CALL kw_vkCmdBeginQuery(VkCommandBuffer c, VkQueryPool q, uint32_t i, VkQueryControlFlags f)
 {
 	jb_printf(cmd(c, "vkCmdBeginQuery"), ",\"queryPool\":%u,\"query\":%u,\"flags\":%u}", QID(q), i, f);
 }
+static API void CALL kw_vkCmdBeginQueryIndexedEXT(VkCommandBuffer c, VkQueryPool q, uint32_t i, VkQueryControlFlags f, uint32_t index)
+{
+	(void)index;
+	kw_vkCmdBeginQuery(c, q, i, f);
+}
 static API void CALL kw_vkCmdEndQuery(VkCommandBuffer c, VkQueryPool q, uint32_t i)
 {
 	jb_printf(cmd(c, "vkCmdEndQuery"), ",\"queryPool\":%u,\"query\":%u}", QID(q), i);
+}
+static API void CALL kw_vkCmdEndQueryIndexedEXT(VkCommandBuffer c, VkQueryPool q, uint32_t i, uint32_t index)
+{
+	(void)index;
+	kw_vkCmdEndQuery(c, q, i);
 }
 static API void CALL kw_vkCmdResetQueryPool(VkCommandBuffer c, VkQueryPool q, uint32_t f, uint32_t n)
 {
@@ -4266,6 +4416,12 @@ static API void CALL kw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhys
 			ZBODY(s, VkPhysicalDevice16BitStorageFeatures);
 			((VkPhysicalDevice16BitStorageFeatures *)s)->storageBuffer16BitAccess = VK_TRUE;
 			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT: {
+			VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *x = (void *)s;
+			x->memoryMapPlaced = x->memoryUnmapReserve = VK_TRUE;
+			x->memoryMapRangePlaced = VK_FALSE;
+			break;
+		}
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES:
 			ZBODY(s, VkPhysicalDeviceMultiviewFeatures);
 			break;
@@ -4279,9 +4435,17 @@ static API void CALL kw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhys
 			ZBODY(s, VkPhysicalDeviceSamplerYcbcrConversionFeatures);
 			break;
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
-			/* the capability is accepted (vkd3d requires it); BaseVertex and
-			 * BaseInstance read 0 (a draw with non-zero bases warns) */
+			/* the capability is accepted (vkd3d requires it); the host
+			 * writes the bases per draw, 0 for an indirect one) */
 			((VkPhysicalDeviceShaderDrawParametersFeatures *)s)->shaderDrawParameters = VK_TRUE;
+			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT:
+			((VkPhysicalDeviceCustomBorderColorFeaturesEXT *)s)->customBorderColors = VK_TRUE;
+			((VkPhysicalDeviceCustomBorderColorFeaturesEXT *)s)->customBorderColorWithoutFormat = VK_TRUE;
+			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT:
+			ZBODY(s, VkPhysicalDeviceTransformFeedbackFeaturesEXT);
+			((VkPhysicalDeviceTransformFeedbackFeaturesEXT *)s)->transformFeedback = PD(pd)->dxvk;
 			break;
 		default:
 			break;
@@ -4304,6 +4468,23 @@ static API void CALL kw_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pdh, VkP
 	p->properties = pd->props;
 	for (VkBaseOutStructure *s = (VkBaseOutStructure *)p->pNext; s; s = s->pNext) {
 		switch (s->sType) {
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT:
+			((VkPhysicalDeviceCustomBorderColorPropertiesEXT *)s)->maxCustomBorderColorSamplers = pd->props.limits.maxSamplerAllocationCount;
+			break;
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT: {
+			VkPhysicalDeviceTransformFeedbackPropertiesEXT *x = (void *)s;
+			ZBODY(x, VkPhysicalDeviceTransformFeedbackPropertiesEXT);
+			if (!pd->dxvk)
+				break;
+			x->maxTransformFeedbackStreams = 1;
+			x->maxTransformFeedbackBuffers = 4;
+			x->maxTransformFeedbackBufferSize = pd->max_alloc;
+			x->maxTransformFeedbackStreamDataSize = 512;
+			x->maxTransformFeedbackBufferDataSize = 512;
+			x->maxTransformFeedbackBufferDataStride = 2048;
+			x->transformFeedbackQueries = VK_TRUE;
+			break;
+		}
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
 			VkPhysicalDeviceIDProperties *x = (void *)s;
 			ZBODY(x, VkPhysicalDeviceIDProperties);
@@ -4355,6 +4536,9 @@ static API void CALL kw_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pdh, VkP
 			x->quadOperationsInAllStages = VK_FALSE;
 			break;
 		}
+		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT:
+			((VkPhysicalDeviceMapMemoryPlacedPropertiesEXT *)s)->minPlacedMemoryMapAlignment = kw_page();
+			break;
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES:
 			((VkPhysicalDevicePointClippingProperties *)s)->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
 			break;
@@ -4895,7 +5079,7 @@ static const struct {
 	E(vkGetPhysicalDeviceFormatProperties2), E(vkGetPhysicalDeviceImageFormatProperties2),
 	E(vkGetPhysicalDeviceQueueFamilyProperties2), E(vkGetPhysicalDeviceSparseImageFormatProperties2),
 	E(vkCreateDevice), E(vkDestroyDevice), E(vkGetDeviceQueue),
-	E(vkAllocateMemory), E(vkFreeMemory), E(vkMapMemory), E(vkUnmapMemory), E(vkFlushMappedMemoryRanges),
+	E(vkAllocateMemory), E(vkFreeMemory), E(vkMapMemory), E(vkUnmapMemory), E(vkMapMemory2), E(vkUnmapMemory2), E(vkFlushMappedMemoryRanges),
 	E(vkInvalidateMappedMemoryRanges), E(vkGetDeviceMemoryCommitment),
 	E(vkCreateBuffer), E(vkDestroyBuffer), E(vkGetBufferMemoryRequirements), E(vkBindBufferMemory),
 	E(vkCreateImage), E(vkDestroyImage), E(vkGetImageMemoryRequirements), E(vkBindImageMemory),
@@ -4926,6 +5110,8 @@ static const struct {
 	E(vkCmdUpdateBuffer), E(vkCmdFillBuffer), E(vkCmdClearColorImage), E(vkCmdClearDepthStencilImage),
 	E(vkCmdClearAttachments), E(vkCmdResolveImage), E(vkCmdPushConstants), E(vkCmdExecuteCommands),
 	E(vkCmdPipelineBarrier), E(vkCmdSetEvent), E(vkCmdResetEvent), E(vkCmdWaitEvents),
+	E(vkCmdBindTransformFeedbackBuffersEXT), E(vkCmdBeginTransformFeedbackEXT), E(vkCmdEndTransformFeedbackEXT),
+	E(vkCmdDrawIndirectByteCountEXT), E(vkCmdBeginQueryIndexedEXT), E(vkCmdEndQueryIndexedEXT),
 	E(vkCmdBeginQuery), E(vkCmdEndQuery), E(vkCmdResetQueryPool), E(vkCmdWriteTimestamp), E(vkCmdCopyQueryPoolResults),
 	E(vkQueueSubmit), E(vkQueueWaitIdle), E(vkDeviceWaitIdle), E(vkQueueBindSparse),
 	E(vkGetBufferMemoryRequirements2), E(vkGetImageMemoryRequirements2), E(vkGetImageSparseMemoryRequirements2),

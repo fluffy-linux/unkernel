@@ -27,6 +27,7 @@ while read -r name sum url; do
 	fetch_verified "$url" "$f" "$sum"
 	mkdir -p "$work/r/$name"
 	tar -xf "$f" -C "$work/r/$name" --strip-components=1 "${ex[@]}"
+	wine_fix "$name" "$work/r/$name"
 done <<<"$WINE_PINS"
 mb=$(($(du -sm --apparent-size "$work/r" | cut -f1) * 11 / 10 + 256))
 truncate -s "${mb}M" "$out.tmp"

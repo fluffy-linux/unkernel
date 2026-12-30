@@ -84,6 +84,7 @@ for n in $names; do
 	mkdir "/opt/wine/$n.part"
 	tar -xf "$f" -C "/opt/wine/$n.part" --strip-components=1 "${ex[@]}"
 	rm "$f"
+	wine_fix "$n" "/opt/wine/$n.part"
 	mv "/opt/wine/$n.part" "/opt/wine/$n"
 done
 for t in kw-wine kw-wine-env kw-dxvk; do install -m 755 "$here/$t" /usr/local/bin/$t; done

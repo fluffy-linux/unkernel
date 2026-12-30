@@ -1,0 +1,88 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+; Core instructions on operands of the other signedness, which SPIR-V
+; allows and vkd3d's DXBC compiler makes for every raw buffer address
+; (a signed zero, shifted right): their results.
+;
+;   i = -16 (read from the buffer, stored again: OpStore is no definition)
+;   v[1] = i >>> 2, v[2] = u >> 2 (arithmetic), v[3] = u's bits 28..31
+;   extracted signed
+;   v[4] = i << 1 as unsigned, v[5] = i's bits 28..31, extracted
+;   unsigned
+;   v[6] = uint(-float(u read as signed)), v[7] = float(i read as
+;   unsigned) / 2^28
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpName %main "main"
+               OpName %b "b"
+               OpDecorate %arr ArrayStride 4
+               OpDecorate %B BufferBlock
+               OpMemberDecorate %B 0 Offset 0
+               OpDecorate %b DescriptorSet 0
+               OpDecorate %b Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+      %float = OpTypeFloat 32
+        %arr = OpTypeRuntimeArray %uint
+          %B = OpTypeStruct %arr
+      %ptr_B = OpTypePointer Uniform %B
+      %ptr_u = OpTypePointer Uniform %uint
+      %ptr_p = OpTypePointer Function %int
+          %b = OpVariable %ptr_B Uniform
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+      %int_3 = OpConstant %int 3
+      %int_4 = OpConstant %int 4
+      %int_5 = OpConstant %int 5
+      %int_6 = OpConstant %int 6
+      %int_7 = OpConstant %int 7
+      %int_8 = OpConstant %int 8
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+     %int_28 = OpConstant %int 28
+      %scale = OpConstant %float 0x1p-28
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+        %var = OpVariable %ptr_p Function
+         %p0 = OpAccessChain %ptr_u %b %int_0 %int_0
+          %u = OpLoad %uint %p0
+          %i = OpBitcast %int %u
+               OpStore %var %i
+         %r1 = OpShiftRightLogical %uint %i %uint_2
+         %s2 = OpShiftRightArithmetic %int %u %int_2
+         %r2 = OpBitcast %uint %s2
+         %r3 = OpBitFieldSExtract %uint %u %int_28 %int_4
+         %r4 = OpShiftLeftLogical %uint %i %int_1
+         %s5 = OpBitFieldUExtract %int %i %int_28 %int_4
+         %r5 = OpBitcast %uint %s5
+         %f6 = OpConvertSToF %float %u
+         %n6 = OpFNegate %float %f6
+         %r6 = OpConvertFToU %uint %n6
+         %f7 = OpConvertUToF %float %i
+         %g7 = OpFMul %float %f7 %scale
+         %r7 = OpConvertFToU %uint %g7
+         %z8 = OpShiftRightLogical %uint %int_0 %uint_2
+         %r8 = OpIAdd %uint %z8 %uint_3
+         %p1 = OpAccessChain %ptr_u %b %int_0 %int_1
+               OpStore %p1 %r1
+         %p2 = OpAccessChain %ptr_u %b %int_0 %int_2
+               OpStore %p2 %r2
+         %p3 = OpAccessChain %ptr_u %b %int_0 %int_3
+               OpStore %p3 %r3
+         %p4 = OpAccessChain %ptr_u %b %int_0 %int_4
+               OpStore %p4 %r4
+         %p5 = OpAccessChain %ptr_u %b %int_0 %int_5
+               OpStore %p5 %r5
+         %p6 = OpAccessChain %ptr_u %b %int_0 %int_6
+               OpStore %p6 %r6
+         %p7 = OpAccessChain %ptr_u %b %int_0 %int_7
+               OpStore %p7 %r7
+         %p8 = OpAccessChain %ptr_u %b %int_0 %int_8
+               OpStore %p8 %r8
+               OpReturn
+               OpFunctionEnd

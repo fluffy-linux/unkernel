@@ -7,7 +7,8 @@
 //
 // <dir> holds the release's assets (the release workflow's out/):
 // unkernel.wasm and distros.json, optionally virgl.mjs and virgl.wasm (the
-// GL renderer) and kwvk-naga.wasm (the Vulkan translator). It adds:
+// GL renderer), kwvk-naga.wasm (the Vulkan translator) and wine-arm64.erofs
+// (the launcher's Wine image). It adds:
 //   unkernel-up.wasm   the UP kernel the page boots: the base bundle without
 //                      its SMP patch section (byte for byte the bundle when
 //                      it has none)
@@ -22,7 +23,7 @@
 //   page.json          what a page build needs without downloading any of
 //                      them: the tag, the kwemu ABI, the base id, the Linux
 //                      release (the bundle's banner), the files (kernel,
-//                      kernelSmp, gl, vk; null where there is none), each
+//                      kernelSmp, gl, vk, wine; null where there is none), each
 //                      with its name, size and sha256 and those of its .gz
 //                      (`gz`, where there is one), and distros.json's entries
 // The images stay as they are: the page reads them with Range requests, and
@@ -33,7 +34,7 @@ import { createHash } from "node:crypto";
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { constants, gunzipSync, gzipSync } from "node:zlib";
-import { GL_FILES, VK_FILE, banner, baseSplit, bundleInfo } from "./kernel.ts";
+import { GL_FILES, VK_FILE, WINE_FILE, banner, baseSplit, bundleInfo } from "./kernel.ts";
 
 interface FileEntry { file: string; size: number; sha256: string; gz?: { file: string; size: number; sha256: string } }
 
@@ -88,9 +89,11 @@ if (haveGl.some(Boolean) && !haveGl.every(Boolean)) die(`only some of ${GL_FILES
 const gl = haveGl.every(Boolean) ? await Promise.all(GL_FILES.map((f) => entry(f))) : null;
 const vk = (await exists(path.join(dir, VK_FILE))) ? await entry(VK_FILE) : null;
 
-const page = { tag: tag ?? null, abi: info.abi, base: info.base, linux, kernel, kernelSmp, gl, vk, distros: index.distros };
+const wine = (await exists(path.join(dir, WINE_FILE))) ? await entry(WINE_FILE) : null;
+
+const page = { tag: tag ?? null, abi: info.abi, base: info.base, linux, kernel, kernelSmp, gl, vk, wine, distros: index.distros };
 await writeFile(path.join(dir, "page.json"), `${JSON.stringify(page, null, "\t")}\n`);
 console.log(`page-assets: ${tag ?? "(no tag)"}, Linux ${linux}, ABI ${info.abi}, base ${info.base ?? "?"}: ` +
 	`${kernel.file} ${kernel.size} bytes, ${kernelSmp ? `${kernelSmp.file} ${kernelSmp.size} bytes` : "no SMP kernel"}, ` +
-	`GL renderer: ${gl ? "yes" : "none"}, Vulkan translator: ${vk ? "yes" : "none"}; ` +
+	`GL renderer: ${gl ? "yes" : "none"}, Vulkan translator: ${vk ? "yes" : "none"}, Wine image: ${wine ? `${wine.size} bytes` : "none"}; ` +
 	`gzipped: ${[...gzipped].map(([f, g]) => `${f} ${g.size} bytes`).join(", ")}`);

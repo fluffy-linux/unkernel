@@ -3,8 +3,7 @@
 Wine runs Windows programs in the Debian guest, in six flavours. Direct3D
 goes through wined3d on guest GL (gl.md), or DXVK, vkd3d and vkd3d-proton on
 guest Vulkan (vk.md). State as of 2026-12-30. Everything here was run unless
-it says "inferred". Not tried: the page's own desktop (wland, Xwayland with
-DRI3, Wine's Wayland driver), audio, SMP, Wine on Alpine, SwiftShader.
+it says "inferred". Not tried: audio, SMP, Wine on Alpine, SwiftShader.
 
 ## Setup
 
@@ -61,6 +60,68 @@ and Vulkan; `--gpu` uses the host's GPU, without it SwiftShader. Probes are
 `vulkaninfo`. The layer of one probe stays in the prefix for the next in the
 same run: give a plain `d3d11` before the `@` ones, and one layer per run. Logs and screenshots go to `vendor/build/wine/out*` (`--out`).
 
+## On the page
+
+The launcher's Windows folder (web.md) runs `proton-arm64` from one file,
+the Wine image (`guest/wine/build.sh`): GE-Proton11-20 without its x86-64
+half (its arm64 DLLs are ARM64X, x86-64 programs load them), Gecko, Mono,
+media and DLLs that nothing kept imports, with DXVK 1.10.3, our sanity and
+cube programs, Dear ImGui, and a prefix ready made: 101,761,024 bytes (97
+MiB; erofs, zstd), against 683 MB for the GE-Proton archive and about 1.7 GB
+unpacked. It is mounted, not unpacked; the prefix links into it and is
+copied to `~/.kw-wine/proton-arm64` (6.6 MB, 0.3 s).
+
+```sh
+test/wine/apps/build.sh && test/wine/apps/build-apps.sh && guest/wine/build.sh
+node test/wine/page-check.mjs --gpu --port N --shots DIR   # the real page, every tile
+```
+
+- **X is the default** (`winex11.drv`; the relay's Xwayland, `DISPLAY=:1`):
+  pixels, typing, menus and dialogs are right, and Direct3D gets DRI3.
+  `winewayland.drv` (`WSI=wayland ./wine.sh`) maps windows and takes keys,
+  but draws Notepad at about 510x311 in its 571x400 window, the rest blank,
+  and has no GL for wined3d (`D3D11CreateDevice` and `CreateDXGIFactory1`
+  fail with 0x887a0004, `Direct3DCreate9` too, and so Direct3D 12). Vulkan
+  works there and is faster: x86-64, frames/s on X and on Wayland: `cubevk`
+  28 to 32 and 91 to 134, `cube9` on DXVK 20 and 35 (a loaded host). One
+  Wine session has one driver: with a program of the other running, a new
+  one ends in `no driver could be loaded` (`wineserver -k` first).
+- `wine.sh` puts DXVK beside the program (`DXVK=1`) rather than in the
+  prefix as `kw-dxvk` does, so the apps share one prefix; without `DXVK` it
+  removes them, as Wine loads a program's own DLLs first and its Direct3D 12
+  then fails on DXVK's dxgi (`D3D12CreateDevice`: 0x80004002).
+- `KW_WINE_VIRGL=1` is needed: guest GL there is virgl on `/dev/dri`.
+- In shells, source `kw-wine-env` from bash: dash gives a sourced file no
+  arguments.
+- An erofs file on the overlay root mounts only through a loop device.
+
+`page-check.mjs` clicks each app of the folder, compares the window's pixels
+and runs its program again with `--frames 60` (compared with a software
+renderer). 2026-12-30, headless Chromium, the host's GPU, one guest CPU, on a
+host with up to four times more work than CPUs, so the frame rates are
+low and vary; "alone" is the program without a tile on a quieter host:
+
+| App | Program | Path | Result | Title, frames/s | `--frames 60` | alone |
+| --- | --- | --- | --- | --- | --- | --- |
+| Direct3D 8 (32-bit) | i386 | wined3d, GL | ok | 39 to 60 | 14 to 24 | 35 |
+| Direct3D 9 | x86-64 | wined3d, GL | ok | 45 to 61 | 22 to 223 | - |
+| Direct3D 9 (DXVK) | x86-64 | DXVK 1.10.3, kwvk | ok | 16 to 112 | 8 to 60 | - |
+| Direct3D 11 | x86-64 | wined3d, GL, level 10_0 | ok | 54 to 60 | 56 to 79 | 267 |
+| Direct3D 11 (DXVK) | x86-64 | DXVK 1.10.3, kwvk, level 11_0 | ok | 30 to 53 | 15 to 27 | - |
+| Direct3D 12 | x86-64 | Wine's vkd3d, kwvk | ok | 13 to 83 | 17 to 58 | 116 |
+
+The i386 builds of cube9 and cube11 on DXVK and of cube12 and cubevk pass the
+same comparison, as does cube10 (x86-64) on both.
+
+Chocolate Doom 3.1.1 (x86-64) plays on SDL's `direct3d` (wined3d) and starts
+with `opengl` and `software`. With `direct3d11` it dies as its first frame
+is drawn: `Unhandled page fault on read access to 0000000005C60C70 at address
+00006FFFF94CBC70`, wined3d.dll + 0x21BC70 (three of three runs; the cause is
+not known, `cube11` and Dear ImGui are fine there). With DXVK's it runs on.
+
+Wine's first window came 46 to 166 s after the click (load again), about 35 s
+of it apt; an app after that takes 11 to 50 s.
+
 ## Matrix
 
 Backends: Node columns, llvmpipe and no GPU. The others, Chromium on an AMD
@@ -77,11 +138,11 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | GL on virgl | ok | ok | ok | ok | ok | ok, 32-bit ok |
 | wined3d on virgl, d3d11 (FL 10_0) | ok | ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | wined3d on virgl, d3d9 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 |
-| wined3d Vulkan renderer | - | gap 9 | - | - | - | - |
+| wined3d Vulkan renderer | - | d3d9 ok, d3d11 gap 9 | - | - | - | - |
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
-| d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit gap 10 |
-| DXVK 1.10.3 d3d9 | n/a (1) | ok, 32-bit gap 2 | ok, 32-bit ok | ok | ok, 32-bit ok (2) | ok, 32-bit gap 2 |
-| DXVK 1.10.3 d3d11 | n/a (1) | gap 1 | - | gap 1 | - | gap 1 |
+| d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit ok |
+| DXVK 1.10.3 d3d9 | n/a (1) | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok (2) | ok, 32-bit ok |
+| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (1) | ok, 32-bit ok | - | ok | - | ok, 32-bit ok |
 | DXVK 2.7.1 (3.2.1 on `wow64` only) | n/a (1) | gap 7 | - | gap 7 | - | gap 7 |
 | vkd3d-proton 3.2 | n/a (1) | gap 7 | - | - | - | - |
 
@@ -111,41 +172,37 @@ uses the base layer's.
 ## Gaps
 
 `W` stands for `node test/wine/browser-check.mjs --gpu --flavour`. Sizes: S
-under a day, M days, L more (estimates).
+under a day, M days, L more (estimates). A closed gap's number is not used
+again.
+
+32-bit programs in the new WoW64 (`wow64`, `proton-arm64`) run in 64-bit
+Unix processes, where win32u must map Vulkan memory below 4 GiB. It does so
+with `VK_EXT_map_memory_placed` and `VK_KHR_map_memory2`, which the ICD has
+(vk.md, Device memory); without them it asks for
+`VK_EXT_external_memory_host`, then for a plain `vkMapMemory`, whose pointer
+above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 
 ### Blocks everything on a path
 
-1. **D3D10 and D3D11 on DXVK 1.10.3: features kwvk lacks.**
-   `W wow64 --probes d3d11@dxvk-1`: `D3D11CoreCreateDevice: Requested feature
-   level not supported`, at every level from 11_0 to 9_1. Its source asks
-   for these, which `vulkaninfo` shows false:
-   - any level: `geometryShader`, `robustBufferAccess`,
-     `shaderStorageImageWriteWithoutFormat`, `fillModeNonSolid`,
-     `shaderCullDistance`
-   - 9_2: `occlusionQueryPrecise`; 9_3: `multiViewport`
-   - 10_0: `shaderImageGatherExtended`, `VK_EXT_transform_feedback` with
-     `geometryStreams`
-   - 11_0: `tessellationShader`; 11_1: `logicOp`, `variableMultisampleRate`,
-     `vertexPipelineStoresAndAtomics`
+1. **D3D10 and D3D11 on DXVK 1.10.3: the stages WebGPU lacks.** Devices are
+   made at feature level 11_0 and draw correctly (2026-12-30: cube10 and
+   cube11 0.00% of pixels off, imgui-dx10 and imgui-dx11 run; probe11 56 of
+   67 tests pass, 6 are skipped).
+   The ICD reports features WebGPU has no equivalent of to DXVK only
+   (vk.md); a program that uses one gets a refused pipeline, named on the
+   guest's stderr and in the host's log, and those draws are missing. The
+   five tests that fail:
+   - `geometry_shader`, `geometry_layers`: `geometry shaders are
+     unsupported, but for a pass-through that only selects gl_Layer`. L:
+     emulation as a compute pass before the draw.
+   - `stream_output`: refused for the same reason (DXVK makes a geometry
+     stage for it). M, after that compute pass.
+   - `tessellation`: `tessellation shaders are unsupported`. L.
+   - `query_pipeline_statistics`: reads 0. WebGPU has no such query.
 
-   WebGPU has no geometry or tessellation stage, stream output, polygon
-   mode or second viewport. Two steps: report what can be done or honestly
-   approximated (robust access is WebGPU's rule; formatless storage writes
-   and cull distance in the translator), M; then emulate or refuse at
-   pipeline creation the stages it cannot have, so that devices are made and
-   programs that never use them run, M, emulation L. Fix in `vk/icd/icd.c`
-   (features), `js/core/vk-host.ts`, `vk/naga`. Unblocks most.
-2. **32-bit programs in the new WoW64 cannot map Vulkan memory.**
-   `W wow64 --bits 32 --probes d3d9@dxvk-1` (also `proton-arm64`):
-   `DxvkMemoryAllocator: Mapping memory failed with
-   VK_ERROR_OUT_OF_HOST_MEMORY`. `vkMapMemory` returns the ICD's malloc'd
-   shadow, above 4 GiB. Wine's win32u maps below it with
-   `VK_EXT_map_memory_placed` (`memoryMapPlaced`, `memoryUnmapReserve`) and
-   `VK_KHR_map_memory2`, or `VK_EXT_external_memory_host`. Fix in
-   `vk/icd/icd.c`: put the shadow in page-aligned mmap memory that
-   `vkMapMemory2` can move to the address given. S to M. Until then 32-bit
-   Vulkan works in the classic flavours, `i386`, `amd64` and
-   `proton-x86_64`, with the i386 ICD.
+   11_1 needs `logicOp`, `variableMultisampleRate` and
+   `vertexPipelineStoresAndAtomics`, which are not reported.
+
 3. **One prefix creation failure, not seen again.** 1 of about 14 early
    `wow64` prefixes failed: in a 32-bit rundll32, `register_fake_dll failed
    to register tapi32.dll: 800703e6`, then every copy with error 998
@@ -200,35 +257,46 @@ under a day, M days, L more (estimates).
 
 8. **Wine 11's EGL with the vtest link**: `libEGL warning: Not allowed to
    force software rendering when API explicitly selects a hardware device`,
-   then no pixel format. Use GLX as above; the page's DRI3 path does not set
-   the variable (untested). S, in the launcher's setup.
-9. **wined3d's Vulkan renderer.** `W wow64 --probes d3d9:vulkan`:
-   `vkCreateGraphicsPipelines: vertex stage of shader module 38: validation:
-   Entry point main at Vertex is invalid: Bindings for [5] conflict with other
-   resource`, and nothing is drawn. `d3d11:vulkan` has feature level 9_1 and
+   then no pixel format. Use GLX as above. The page's DRI3 path does not set
+   the variable and works.
+9. **wined3d's Vulkan renderer.** `W wow64 --probes d3d9:vulkan` passes
+   (2026-12-30), but `cube9.exe` lacks its cube: Wine 11.0's vkd3d-shader
+   refuses the shaders (`E9000: ... Input mask 0xf reads components not
+   written in output mask 0x3`; this machine's Wine 11.23 with RADV passes).
+   `d3d11:vulkan` has feature level 9_1 and
    `CreateVertexShader` fails (80070057); above 9_1 it needs
    `occlusionQueryPrecise`, for 10_0 also `geometryShader`,
-   `pipelineStatisticsQuery` and `VK_EXT_vertex_attribute_divisor`. First
-   part in `vk/naga`, S to M. Low value next to DXVK.
-10. **Wine's vkd3d**: two UAV clear pipelines cannot be made, `WGSL 7:10:
-    unresolved type 'texture_storage_1d_array'`, and using them loses the
-    device; WebGPU has no such type, use a 2D array in `vk/naga`. S. In
-    `proton-arm64 --bits 32` the d3d12 probe dies on a null read inside
-    kwd3d.exe after `ID3D12Resource_Map` succeeds: probably a null pointer
-    from gap 2 (inferred).
-11. **DXVK 1.10.3 d3d9 approximations** (host notes, the probe passes):
-    `CLAMP_TO_BORDER` as clamp to edge, `unnormalizedCoordinates` ignored,
-    an r32float view of an r32uint image. `js/core/vk-host.ts`. S each
-    except the border, M.
+   `pipelineStatisticsQuery` and `VK_EXT_vertex_attribute_divisor`. Low
+   value next to DXVK.
+10. **Wine's vkd3d**: `probe12.exe` (test/wine/apps, 64-bit) passes 12 of
+    its tests, skips 4 and fails 6 on `wow64` (2026-12-30, on a GPU);
+    `cube12.exe` draws its DXBC and DXIL cubes right. Two failures are
+    kwvk's, `geometry_shader` (gap 1) and `tessellation` (WebGPU has no
+    hull and domain stages: L). The other four fail the same way on this
+    machine's Wine 11.23 with RADV, so they are vkd3d's: root constants in
+    ExecuteIndirect, bundles, `GetCachedBlob` (E_NOTIMPL) and
+    `BeginRenderPass`' clear.
+11. **DXVK 1.10.3 d3d9**: cube9 draws correctly and 29 of probe9's 31 tests
+    pass (2026-12-30; one is skipped). `ff_point_sprite` fails: WebGPU's
+    points are one pixel; needs points drawn as quads, M. An r32float view
+    of an r32uint image uses the image's format. S.
 
 ### Performance
 
 12. **Startup**: a first prefix takes 8 to 29 s (by load) on Wine 11, a program after
     a cold start 5 to 7 s. Ship prefixes ready made, as `disk.mjs --prefixes`
-    does.
+    and the page's Wine image do.
 13. **Frame rates** of a clear and present loop are 90 to 300 frames/s with
     any backend, DXVK's 90 to 140. These time presentation under Xvfb, not
-    drawing; no real program was measured.
+    drawing. The cubes on DXVK 1.10.3, 300 frames, two runs each
+    (2026-12-30; load averages of 40 to 120 on the shared 32-core machine,
+    so read them as a lower bound):
+
+    | | cube9 | cube10 | cube11 |
+    | --- | --- | --- | --- |
+    | wow64 | 63, 76 | 60, 109 | 62, 110 |
+    | i386 | 26, 56 | 41, 46 | 33, 83 |
+    | proton-arm64 | 13, 34 | 25, 32 | 26, 35 |
 
 Harmless noise: `ZwLoadDriver failed ... winebth`, `do_file_copyW Unsupported
 style(s) 0x10`, `winemenubuilder.exe` not found.

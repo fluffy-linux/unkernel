@@ -5,7 +5,7 @@
 # (default ~/.kw-wine/FLAVOUR), WINEARCH, the Vulkan ICDs of the flavour's
 # architectures, and mounts the kwwine disk when it is attached.
 f=${1:-${KW_WINE:-wow64}}
-if [ ! -d /opt/wine/lost+found ] && d=$(sudo -n blkid -L kwwine 2>/dev/null) && ! mountpoint -q /opt/wine; then
+if [ ! -d /opt/wine/lost+found ] && ! mountpoint -q /opt/wine && d=$(sudo -n blkid -L kwwine 2>/dev/null); then
 	sudo -n mount -o ro "$d" /opt/wine
 fi
 export KW_WINE="$f" WINEPREFIX="${WINEPREFIX:-$HOME/.kw-wine/$f}"
@@ -43,12 +43,34 @@ if [ "$GALLIUM_DRIVER" = virpipe ] || [ -n "$KW_WINE_VIRGL" ]; then
 	export MESA_EXTENSION_OVERRIDE="${MESA_EXTENSION_OVERRIDE--GL_ARB_texture_multisample +GL_ARB_framebuffer_sRGB +GL_EXT_framebuffer_sRGB}"
 fi
 mkdir -p "$(dirname "$WINEPREFIX")" # wine makes the last directory only
+# The guest's sound card (kwsnd) plays one stream at a time, and Wine opens
+# one per program and API: mix them (dmix), or the second gets "device in
+# use". KW_WINE_SOUND=null without a card gives programs that crash without
+# sound a device that swallows it (faster than real time); =0: leave ALSA be.
+if [ -z "$ALSA_CONFIG_PATH" ] && [ "$KW_WINE_SOUND" != 0 ] && [ ! -e /etc/asound.conf ] && [ ! -e "$HOME/.asoundrc" ]; then
+	c=
+	if [ -e /dev/snd/pcmC0D0p ]; then
+		c='pcm.kwmix { type dmix ipc_key 1802985 ipc_perm 0600
+	slave { pcm "hw:0,0" format S16_LE rate 48000 channels 2 period_size 480 buffer_size 3840 } }
+pcm.!default { type plug slave.pcm "kwmix" }'
+	elif [ "$KW_WINE_SOUND" = null ]; then
+		c='pcm.!default { type null }'
+	fi
+	if [ -n "$c" ]; then
+		mkdir -p "$HOME/.kw-wine"
+		export ALSA_CONFIG_PATH="$HOME/.kw-wine/asound.conf"
+		printf '</usr/share/alsa/alsa.conf>\n%s\n' "$c" >"$ALSA_CONFIG_PATH"
+	fi
+fi
 # A Proton prefix starts as a copy of Proton's own (its script's copy_pfx:
 # the DLLs are links into the build), stamped so that Wine does not update
 # it, with DXVK and vkd3d-proton as the Direct3D DLLs (kw-dxvk changes it).
 case $f in
 proton-*)
-	if [ ! -e "$WINEPREFIX" ]; then
+	if [ ! -e "$WINEPREFIX" ] && [ -d "/opt/wine/$f/prefix" ]; then
+		# the page's image has it with the links made (guest/wine/build.sh)
+		cp -r --no-preserve=mode,ownership "/opt/wine/$f/prefix" "$WINEPREFIX.part" && mv "$WINEPREFIX.part" "$WINEPREFIX"
+	elif [ ! -e "$WINEPREFIX" ]; then
 		p=/opt/wine/$f/files
 		d=$p/share/default_pfx
 		[ -d "$d" ] || d=$p/share/default_pfx_arm64

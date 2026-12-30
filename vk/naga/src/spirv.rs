@@ -10,7 +10,7 @@
 // of combined samplers (naga then rejects).
 // Output interface blocks also get per-member Locations here.
 
-use crate::HashMap;
+use crate::{HashMap, HashSet};
 
 const OP_NAME: u32 = 5;
 const OP_ENTRY_POINT: u32 = 15;
@@ -40,6 +40,11 @@ struct Combined {
 
 fn inst(op: u32, operands: &[u32]) -> impl Iterator<Item = u32> + '_ {
 	std::iter::once(((operands.len() as u32 + 1) << 16) | op).chain(operands.iter().copied())
+}
+
+/// Whether an instruction starts with a result type and a result id.
+pub fn typed_result(o: u32) -> bool {
+	!(19..=39).contains(&o) && !matches!(o, 0 | 2..=11 | 13..=17 | 56 | 62..=64 | 71..=76 | 99 | 218..=225 | 228 | 246..=257 | 317 | 319 | 331 | 332 | 400)
 }
 
 fn string_words(s: &str) -> Vec<u32> {
@@ -74,6 +79,10 @@ pub fn check(words: &[u32]) -> Result<(), String> {
 		let n = (words[i] >> 16) as usize;
 		if n == 0 || i + n > words.len() {
 			return Err(format!("SPIR-V: bad instruction length at word {}", i));
+		}
+		// OpDecorate %variable BuiltIn CullDistance (a member of gl_PerVertex, which glslang always declares, is fine)
+		if words[i] == (4 << 16 | 71) && words[i + 2] == 11 && words[i + 3] == 4 {
+			return Err("a CullDistance variable (SV_CullDistance): WebGPU has no cull distances".into());
 		}
 		i += n;
 	}
@@ -855,6 +864,20 @@ pub fn fold_spec_ops(words: Vec<u32>) -> Vec<u32> {
 					114 => sa as u64,        // SConvert: sign-extended
 					126 => sa.wrapping_neg() as u64,
 					200 => !a,
+					// Bit fields: offset and count may have any integer type.
+					202 | 203 => {
+						let (o, c) = (b()?, arg(2)?.1);
+						if c == 0 {
+							0
+						} else if o + c > w0 as u64 {
+							return None;
+						} else if sop == 202 {
+							sext((a >> o) & mask(c as u32), c as u32) as u64
+						} else {
+							(a >> o) & mask(c as u32)
+						}
+					}
+					205 => a.count_ones() as u64,
 					128 => a.wrapping_add(b()?),
 					130 => a.wrapping_sub(b()?),
 					132 => a.wrapping_mul(b()?),
@@ -1069,6 +1092,373 @@ pub fn fold_spec_ops(words: Vec<u32>) -> Vec<u32> {
 		i += n;
 	}
 	out[3] = bound;
+	out
+}
+
+// OpBitcast to float of a constant whose bits are a NaN or an infinity
+// (integers live in float registers in Direct3D bytecode: -1 is one): WGSL
+// evaluates it when it compiles and refuses the value, so the bits are read
+// from a private variable.
+pub fn nonfinite_bitcasts(words: Vec<u32>) -> Vec<u32> {
+	const OP_TYPE_FLOAT: u32 = 22;
+	const OP_TYPE_VECTOR: u32 = 23;
+	const OP_CONSTANT: u32 = 43;
+	const OP_CONSTANT_COMPOSITE: u32 = 44;
+	const OP_FUNCTION: u32 = 54;
+	const OP_LOAD: u32 = 61;
+	const OP_BITCAST: u32 = 124;
+	const SC_PRIVATE: u32 = 6;
+	let mut floats: HashSet<u32> = HashSet::default(); // f32 and its vectors
+	let mut consts: HashMap<u32, (u32, bool)> = HashMap::default(); // constant -> its type, bits of a non-finite float
+	let mut vars: Vec<(u32, u32, u32)> = Vec::new(); // constant, its type, variable
+	let mut bound = words[3];
+	each_inst(&words, |op, a| match op {
+		OP_TYPE_FLOAT if a[1] == 32 => {
+			floats.insert(a[0]);
+		}
+		OP_TYPE_VECTOR if floats.contains(&a[1]) => {
+			floats.insert(a[0]);
+		}
+		OP_CONSTANT if a.len() == 3 => {
+			consts.insert(a[1], (a[0], a[2] & 0x7f80_0000 == 0x7f80_0000));
+		}
+		OP_CONSTANT_COMPOSITE => {
+			let any = a[2..].iter().any(|c| consts.get(c).is_some_and(|c| c.1));
+			consts.insert(a[1], (a[0], any));
+		}
+		OP_BITCAST if floats.contains(&a[0]) => {
+			if let Some(&(ty, true)) = consts.get(&a[2]) {
+				if !vars.iter().any(|v| v.0 == a[2]) {
+					vars.push((a[2], ty, bound));
+					bound += 1;
+				}
+			}
+		}
+		_ => {}
+	});
+	if vars.is_empty() {
+		return words;
+	}
+	let mut out = words[..5].to_vec();
+	let mut declared = false;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let (op, a) = (words[i] & 0xffff, &words[i + 1..i + n]);
+		if op == OP_FUNCTION && !declared {
+			declared = true;
+			for &(c, ty, v) in &vars {
+				out.extend(inst(OP_TYPE_POINTER, &[bound, SC_PRIVATE, ty]));
+				out.extend(inst(OP_VARIABLE, &[bound, v, SC_PRIVATE, c]));
+				bound += 1;
+			}
+		}
+		match vars.iter().find(|v| op == OP_BITCAST && floats.contains(&a[0]) && v.0 == a[2]) {
+			Some(&(_, ty, v)) => {
+				out.extend(inst(OP_LOAD, &[ty, bound, v]));
+				out.extend(inst(OP_BITCAST, &[a[0], a[1], bound]));
+				bound += 1;
+			}
+			None => out.extend_from_slice(&words[i..i + n]),
+		}
+		i += n;
+	}
+	out[3] = bound;
+	out
+}
+
+// Float constants that are a NaN or an infinity, which naga and WGSL refuse
+// too (spirv-opt makes them of the bitcasts above): built from their bits
+// where a function that uses one starts.
+pub fn nonfinite_constants(words: Vec<u32>) -> Vec<u32> {
+	const OP_TYPE_INT: u32 = 21;
+	const OP_TYPE_FLOAT: u32 = 22;
+	const OP_CONSTANT: u32 = 43;
+	const OP_CONSTANT_COMPOSITE: u32 = 44;
+	const OP_FUNCTION: u32 = 54;
+	const OP_FUNCTION_END: u32 = 56;
+	const OP_LOAD: u32 = 61;
+	const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+	const OP_BITCAST: u32 = 124;
+	const OP_LABEL: u32 = 248;
+	const SC_PRIVATE: u32 = 6;
+	let mut float = 0;
+	let mut bad: HashMap<u32, Vec<u32>> = HashMap::default(); // constant -> type, then its bits or parts
+	let mut scalars: Vec<(u32, u32)> = Vec::new(); // scalar constant, its bits
+	each_inst(&words, |op, a| match op {
+		OP_TYPE_FLOAT if a[1] == 32 => float = a[0],
+		OP_CONSTANT if a.len() == 3 && a[0] == float && a[2] & 0x7f80_0000 == 0x7f80_0000 => {
+			bad.insert(a[1], vec![a[0], a[2]]);
+			scalars.push((a[1], a[2]));
+		}
+		OP_CONSTANT_COMPOSITE if a[2..].iter().any(|c| bad.contains_key(c)) => {
+			let mut v = vec![a[0]];
+			v.extend(&a[2..]);
+			bad.insert(a[1], v);
+		}
+		_ => {}
+	});
+	if bad.is_empty() {
+		return words;
+	}
+	let mut bound = words[3];
+	let mut id = || {
+		bound += 1;
+		bound - 1
+	};
+	let (uint, ptr) = (id(), id());
+	let vars: HashMap<u32, u32> = scalars.iter().map(|&(c, _)| (c, id())).collect();
+	// the instructions that build constant c, and its new id
+	fn build(c: u32, bad: &HashMap<u32, Vec<u32>>, vars: &HashMap<u32, u32>, uint: u32, id: &mut dyn FnMut() -> u32, made: &mut HashMap<u32, u32>, out: &mut Vec<u32>) -> u32 {
+		if let Some(&m) = made.get(&c) {
+			return m;
+		}
+		let Some(d) = bad.get(&c) else { return c };
+		let r = id();
+		if let Some(&v) = vars.get(&c) {
+			let l = id();
+			out.extend(inst(OP_LOAD, &[uint, l, v]));
+			out.extend(inst(OP_BITCAST, &[d[0], r, l]));
+		} else {
+			let mut x = vec![d[0], r];
+			for &p in &d[1..] {
+				x.push(build(p, bad, vars, uint, id, made, out));
+			}
+			out.extend(inst(OP_COMPOSITE_CONSTRUCT, &x));
+		}
+		made.insert(c, r);
+		r
+	}
+	let mut out = words[..5].to_vec();
+	let mut declared = false;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		if words[i] & 0xffff != OP_FUNCTION {
+			// the constants go: nothing outside functions may use them but each other
+			let a = &words[i + 1..i + n];
+			if !(matches!(words[i] & 0xffff, OP_CONSTANT | OP_CONSTANT_COMPOSITE) && bad.contains_key(&a[1])) {
+				out.extend_from_slice(&words[i..i + n]);
+			}
+			i += n;
+			continue;
+		}
+		if !declared {
+			declared = true;
+			out.extend(inst(OP_TYPE_INT, &[uint, 32, 0]));
+			out.extend(inst(OP_TYPE_POINTER, &[ptr, SC_PRIVATE, uint]));
+			for (c, bits) in &scalars {
+				let b = id();
+				out.extend(inst(OP_CONSTANT, &[uint, b, *bits]));
+				out.extend(inst(OP_VARIABLE, &[ptr, vars[c], SC_PRIVATE, b]));
+			}
+		}
+		// the function: its uses replaced, what they need built after its first block's variables
+		let mut made: HashMap<u32, u32> = HashMap::default();
+		let mut pre: Vec<u32> = Vec::new();
+		let mut body: Vec<u32> = Vec::new();
+		let (mut labels, mut at) = (0, None);
+		loop {
+			let n = (words[i] >> 16) as usize;
+			let op = words[i] & 0xffff;
+			let start = body.len();
+			body.extend_from_slice(&words[i..i + n]);
+			let a = &words[i + 1..i + n];
+			if labels == 1 && at.is_none() && op != OP_VARIABLE {
+				at = Some(start);
+			}
+			labels += (op == OP_LABEL) as u32;
+			let ids = crate::subgroup::id_words(op, a).len();
+			for (k, &w) in a.iter().enumerate() {
+				// the ids, and what OpExtInst has after its instruction number
+				if (if op == 12 { k > 3 } else { k < ids && op != OP_VARIABLE }) && bad.contains_key(&w) {
+					body[start + 1 + k] = build(w, &bad, &vars, uint, &mut id, &mut made, &mut pre);
+				}
+			}
+			i += n;
+			if op == OP_FUNCTION_END {
+				break;
+			}
+		}
+		let at = at.unwrap_or(body.len());
+		out.extend_from_slice(&body[..at]);
+		out.extend(pre);
+		out.extend_from_slice(&body[at..]);
+	}
+	out[3] = bound;
+	out
+}
+
+/// Calls f with the opcode and operands of every instruction.
+fn each_inst(words: &[u32], mut f: impl FnMut(u32, &[u32])) {
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		f(words[i] & 0xffff, &words[i + 1..i + n]);
+		i += n;
+	}
+}
+
+/// Where the draw's BaseVertex, BaseInstance and DrawIndex are in the push constant block (js/core/vk-exec.ts drawParams).
+pub const DRAW_PARAMS_OFFSET: u32 = 240;
+
+// BaseVertex, BaseInstance and DrawIndex, which WGSL has not: three words the
+// host writes past the push constants (a block of its own when the module has
+// none), read into private variables where the entry point starts. DXVK takes
+// both from gl_VertexIndex and gl_InstanceIndex for SV_VertexID and
+// SV_InstanceID, which start at 0 in every Direct3D draw.
+pub fn draw_parameters(words: Vec<u32>) -> Vec<u32> {
+	const OP_ENTRY_POINT: u32 = 15;
+	const OP_TYPE_INT: u32 = 21;
+	const OP_CONSTANT: u32 = 43;
+	const OP_FUNCTION: u32 = 54;
+	const OP_LOAD: u32 = 61;
+	const OP_STORE: u32 = 62;
+	const OP_ACCESS_CHAIN: u32 = 65;
+	const OP_MEMBER_DECORATE: u32 = 72;
+	const OP_BITCAST: u32 = 124;
+	const OP_LABEL: u32 = 248;
+	const SC_INPUT: u32 = 1;
+	const SC_PRIVATE: u32 = 6;
+	const SC_PUSH: u32 = 9;
+	const DEC_BLOCK: u32 = 2;
+	const DEC_OFFSET: u32 = 35;
+	let mut vars: HashMap<u32, u32> = HashMap::default(); // variable -> which
+	let mut pointers: HashMap<u32, (u32, u32)> = HashMap::default();
+	let mut structs: HashMap<u32, u32> = HashMap::default(); // struct -> members
+	let mut entries: HashSet<u32> = HashSet::default();
+	let mut push: Option<(u32, u32)> = None; // the push constant block's struct, variable
+	let mut inputs: Vec<(u32, u32, u32)> = Vec::new(); // variable, its type, which
+	each_inst(&words, |op, a| match op {
+		OP_ENTRY_POINT => {
+			entries.insert(a[1]);
+		}
+		OP_DECORATE if a.len() >= 3 && a[1] == DEC_BUILTIN && (4424..=4426).contains(&a[2]) => {
+			vars.insert(a[0], a[2] - 4424);
+		}
+		OP_TYPE_POINTER => {
+			pointers.insert(a[0], (a[1], a[2]));
+		}
+		OP_TYPE_STRUCT => {
+			structs.insert(a[0], a.len() as u32 - 1);
+		}
+		OP_VARIABLE if a[2] == SC_PUSH => push = pointers.get(&a[0]).map(|p| (p.1, a[1])),
+		OP_VARIABLE if a[2] == SC_INPUT => {
+			if let (Some(&k), Some(p)) = (vars.get(&a[1]), pointers.get(&a[0])) {
+				inputs.push((a[1], p.1, k));
+			}
+		}
+		_ => {}
+	});
+	if inputs.is_empty() {
+		return words;
+	}
+	let mut bound = words[3];
+	let mut id = || {
+		bound += 1;
+		bound - 1
+	};
+	let (uint, puint) = (id(), id());
+	let own = push.is_none().then(|| (id(), id()));
+	let (block, var) = push.or(own).unwrap();
+	let base = structs.get(&block).copied().unwrap_or(0);
+	let index: Vec<u32> = (0..3).map(|_| id()).collect();
+	let mut out = words[..5].to_vec();
+	let (mut decorated, mut declared, mut entry, mut pending) = (false, false, false, false);
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let (op, a) = (words[i] & 0xffff, &words[i + 1..i + n]);
+		if pending && op != OP_VARIABLE && op != OP_LABEL && op != 8 && op != 317 {
+			for &(v, ty, k) in &inputs {
+				let (p, x, y) = (id(), id(), id());
+				out.extend(inst(OP_ACCESS_CHAIN, &[puint, p, var, index[k as usize]]));
+				out.extend(inst(OP_LOAD, &[uint, x, p]));
+				out.extend(inst(OP_BITCAST, &[ty, y, x]));
+				out.extend(inst(OP_STORE, &[v, y]));
+			}
+			pending = false;
+		}
+		match op {
+			OP_DECORATE if vars.contains_key(&a[0]) => {
+				if !decorated {
+					decorated = true;
+					for k in 0..3 {
+						out.extend(inst(OP_MEMBER_DECORATE, &[block, base + k, DEC_OFFSET, DRAW_PARAMS_OFFSET + 4 * k]));
+					}
+					if own.is_some() {
+						out.extend(inst(OP_DECORATE, &[block, DEC_BLOCK]));
+					}
+				}
+			}
+			OP_TYPE_STRUCT if a[0] == block => {
+				out.extend(inst(OP_TYPE_INT, &[uint, 32, 0]));
+				let mut m = a.to_vec();
+				m.extend([uint; 3]);
+				out.extend(inst(OP_TYPE_STRUCT, &m));
+			}
+			OP_VARIABLE if a[2] == SC_INPUT && inputs.iter().any(|x| x.0 == a[1]) => {
+				let p = id();
+				out.extend(inst(OP_TYPE_POINTER, &[p, SC_PRIVATE, pointers[&a[0]].1]));
+				out.extend(inst(OP_VARIABLE, &[p, a[1], SC_PRIVATE]));
+			}
+			OP_FUNCTION => {
+				if !declared {
+					declared = true;
+					if own.is_some() {
+						let p = id();
+						out.extend(inst(OP_TYPE_INT, &[uint, 32, 0]));
+						out.extend(inst(OP_TYPE_STRUCT, &[block, uint, uint, uint]));
+						out.extend(inst(OP_TYPE_POINTER, &[p, SC_PUSH, block]));
+						out.extend(inst(OP_VARIABLE, &[p, var, SC_PUSH]));
+					}
+					out.extend(inst(OP_TYPE_POINTER, &[puint, SC_PUSH, uint]));
+					for (k, c) in index.iter().enumerate() {
+						out.extend(inst(OP_CONSTANT, &[uint, *c, base + k as u32]));
+					}
+				}
+				entry = entries.contains(&a[1]);
+				out.extend_from_slice(&words[i..i + n]);
+			}
+			OP_LABEL => {
+				pending = entry;
+				entry = false;
+				out.extend_from_slice(&words[i..i + n]);
+			}
+			_ => out.extend_from_slice(&words[i..i + n]),
+		}
+		i += n;
+	}
+	out[3] = bound;
+	out
+}
+
+// OpSwitch cases that go to the default's block: dropped, the default takes
+// them. spv-in makes each an empty case that falls through to the next in
+// its order, which need not be the default (DXVK's d3d9 fog and sampler
+// type switches: 0 and the default are one block, 0 ran 1's).
+pub fn default_switch_cases(words: Vec<u32>) -> Vec<u32> {
+	const OP_SWITCH: u32 = 251;
+	const OP_TYPE_INT: u32 = 21;
+	// literals take as many words as the selector's type: 64-bit selectors are left alone
+	let mut wide = false;
+	let mut out = words[..5].to_vec();
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let a = &words[i + 1..i + n];
+		wide |= words[i] & 0xffff == OP_TYPE_INT && a[1] > 32;
+		if words[i] & 0xffff == OP_SWITCH && !wide {
+			let mut x = a[..2].to_vec();
+			for c in a[2..].chunks_exact(2).filter(|c| c[1] != a[1]) {
+				x.extend(c);
+			}
+			out.extend(inst(OP_SWITCH, &x));
+		} else {
+			out.extend_from_slice(&words[i..i + n]);
+		}
+		i += n;
+	}
 	out
 }
 
@@ -1590,7 +1980,8 @@ pub fn strip_google_hlsl(words: Vec<u32>) -> Vec<u32> {
 // Constructs naga's spv-in rejects that have a WGSL-compatible meaning:
 // - NonSemantic.* extended instructions (DebugPrintf, ...): dropped.
 // - gl_PointCoord (no WGSL builtin; points are 1 px): a private vec2(0.5).
-// - BaseVertex, BaseInstance, DrawIndex (shader draw parameters): 0.
+// - BaseVertex, BaseInstance, DrawIndex (shader draw parameters), where
+//   draw_parameters did not take them: 0.
 // - OpDemoteToHelperInvocation: OpKill (WGSL's discard demotes), followed
 //   by a fresh block label for the instructions after it.
 // - OpCopyLogical (SPIR-V 1.4+, copies between same-shaped types with
@@ -2976,9 +3367,12 @@ fn hoist_undefs(words: Vec<u32>) -> Vec<u32> {
 
 // Dual-source blending (`layout(location = 0, index = 1) out`): WGSL needs
 // @blend_src on both outputs, so the other location-0 output gets Index 0.
+// Without an output of index 1, Index 0 (the default; DXVK writes it on
+// every output of a D3D9 pixel shader) goes: naga takes it for a
+// @blend_src, which WGSL refuses on a lone output.
 fn dual_source_index(words: Vec<u32>) -> Vec<u32> {
 	const DEC_INDEX: u32 = 32;
-	let mut indexed: Vec<u32> = Vec::new();
+	let mut index: HashMap<u32, u32> = HashMap::default();
 	let mut loc0: Vec<u32> = Vec::new();
 	let mut outputs: Vec<u32> = Vec::new();
 	let mut i = 5;
@@ -2986,32 +3380,38 @@ fn dual_source_index(words: Vec<u32>) -> Vec<u32> {
 		let n = (words[i] >> 16) as usize;
 		if words[i] & 0xffff == OP_DECORATE && n >= 4 {
 			match (words[i + 2], words[i + 3]) {
-				(DEC_INDEX, _) => indexed.push(words[i + 1]),
+				(DEC_INDEX, x) => {
+					index.insert(words[i + 1], x);
+				}
 				(DEC_LOCATION, 0) => loc0.push(words[i + 1]),
 				_ => {}
 			}
 		}
-		if words[i] & 0xffff == OP_VARIABLE && n >= 4 && words[i + 3] == 3 {
+		if words[i] & 0xffff == OP_VARIABLE && n >= 4 && words[i + 3] == SC_OUTPUT {
 			outputs.push(words[i + 2]);
 		}
 		i += n;
 	}
-	if indexed.is_empty() {
+	if index.is_empty() {
 		return words;
 	}
-	let mut extra = Vec::new();
-	for v in loc0 {
-		if !indexed.contains(&v) && outputs.contains(&v) {
-			extra.extend(inst(OP_DECORATE, &[v, DEC_INDEX, 0]));
-		}
-	}
-	let mut out = words;
+	let dual = index.values().any(|&x| x != 0);
+	let mut out: Vec<u32> = Vec::with_capacity(words.len() + 4);
+	out.extend_from_slice(&words[..5]);
+	let mut first = true;
 	let mut i = 5;
-	while i < out.len() {
-		let n = (out[i] >> 16) as usize;
-		if out[i] & 0xffff == OP_DECORATE {
-			out.splice(i..i, extra);
-			break;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let decoration = words[i] & 0xffff == OP_DECORATE;
+		if decoration && dual && std::mem::take(&mut first) {
+			for &v in &loc0 {
+				if !index.contains_key(&v) && outputs.contains(&v) {
+					out.extend(inst(OP_DECORATE, &[v, DEC_INDEX, 0]));
+				}
+			}
+		}
+		if dual || !(decoration && words[i + 2] == DEC_INDEX) {
+			out.extend_from_slice(&words[i..i + n]);
 		}
 		i += n;
 	}
@@ -3185,7 +3585,7 @@ pub fn lower_isinf_isnan(words: Vec<u32>) -> Vec<u32> {
 			_ => {}
 		}
 		// Result-typed instructions: (type, id) first.
-		if n >= 3 && !(19..=39).contains(&o) && !matches!(o, 5 | 6 | 7 | 10 | 11 | 15 | 16 | 17 | 71 | 72 | 331 | 332) {
+		if n >= 3 && typed_result(o) {
 			val_ty.insert(a[1], a[0]);
 		}
 		i += n;
@@ -3376,7 +3776,12 @@ pub fn lower_umul_extended(words: Vec<u32>) -> Vec<u32> {
 // validation (min(i32, u32)) and signed ones become a signed min that no
 // longer clamps negative values. 32-bit operands of the other signedness
 // are bitcast to the opcode's, and the result back to its declared type.
-pub fn int_ext_inst_signedness(words: Vec<u32>) -> Vec<u32> {
+//
+// The same for the core instructions whose signedness spv-in takes from an
+// operand: shifts and bit field extracts (their base; vkd3d's DXBC compiler
+// shifts a signed constant for every raw buffer address) and the integer to
+// float conversions.
+pub fn int_inst_signedness(words: Vec<u32>) -> Vec<u32> {
 	const OP_EXT_INST_IMPORT: u32 = 11;
 	const OP_EXT_INST: u32 = 12;
 	const OP_TYPE_INT: u32 = 21;
@@ -3387,6 +3792,17 @@ pub fn int_ext_inst_signedness(words: Vec<u32>) -> Vec<u32> {
 	let signed_op = |x: u32| match x {
 		5 | 7 | 39 | 42 | 45 | 74 => Some(true), // SAbs SSign SMin SMax SClamp FindSMsb
 		38 | 41 | 44 | 75 => Some(false),        // UMin UMax UClamp FindUMsb
+		_ => None,
+	};
+	// core instruction -> (signed, operands from, to); None: the result's
+	let core = |o: u32| match o {
+		194 => Some((Some(false), 2, 3)), // OpShiftRightLogical
+		195 => Some((Some(true), 2, 3)),  // OpShiftRightArithmetic
+		196 => Some((None, 2, 3)),        // OpShiftLeftLogical
+		202 => Some((Some(true), 2, 3)),  // OpBitFieldSExtract
+		203 => Some((Some(false), 2, 3)), // OpBitFieldUExtract
+		111 => Some((Some(true), 2, 3)),  // OpConvertSToF
+		112 => Some((Some(false), 2, 3)), // OpConvertUToF
 		_ => None,
 	};
 	let mut glsl = None;
@@ -3408,10 +3824,11 @@ pub fn int_ext_inst_signedness(words: Vec<u32>) -> Vec<u32> {
 				vectors.insert(a[0], (a[1], a[2]));
 			}
 			OP_EXT_INST if a.len() >= 5 && Some(a[2]) == glsl && signed_op(a[3]).is_some() => cands = true,
+			_ if core(o).is_some() => cands = true,
 			_ => {}
 		}
 		// Result-typed instructions: (type, id) first.
-		if n >= 3 && !(19..=39).contains(&o) && !matches!(o, 5 | 6 | 7 | 10 | 11 | 15 | 16 | 17 | 71 | 72 | 331 | 332) {
+		if n >= 3 && typed_result(o) {
 			val_ty.insert(a[1], a[0]);
 		}
 		i += n;
@@ -3427,19 +3844,24 @@ pub fn int_ext_inst_signedness(words: Vec<u32>) -> Vec<u32> {
 		let &(c, k) = vectors.get(&t)?;
 		ints.get(&c).map(|&s| (s, k))
 	};
-	// The instructions to rewrite: (index, signed, count), all operands and
-	// the result of the same component count.
-	let mut todo: Vec<(usize, bool, u32)> = Vec::new();
+	// The instructions to rewrite: (index, signed, count, operands from,
+	// to), those operands and an integer result of one component count.
+	let mut todo: Vec<(usize, bool, u32, usize, usize)> = Vec::new();
 	let mut i = 5;
 	while i < words.len() {
 		let n = (words[i] >> 16) as usize;
+		let o = words[i] & 0xffff;
 		let a = &words[i + 1..i + n];
-		if words[i] & 0xffff == OP_EXT_INST && a.len() >= 5 && Some(a[2]) == glsl {
-			if let (Some(s), Some((rs, k))) = (signed_op(a[3]), shape(a[0])) {
-				let ops: Option<Vec<_>> = a[4..].iter().map(|x| val_ty.get(x).and_then(|&t| shape(t))).collect();
-				if let Some(ops) = ops {
-					if ops.iter().all(|&(_, ok)| ok == k) && (rs != s || ops.iter().any(|&(os, _)| os != s)) {
-						todo.push((i, s, k));
+		let want = if o == OP_EXT_INST && a.len() >= 5 && Some(a[2]) == glsl { signed_op(a[3]).map(|s| (Some(s), 4, a.len())) } else { core(o) };
+		if let Some((s, from, to)) = want {
+			let ops: Option<Vec<_>> = a.get(from..to).and_then(|x| x.iter().map(|x| val_ty.get(x).and_then(|&t| shape(t))).collect());
+			// a float result (conversions) is as it was
+			let res = shape(a[0]);
+			if let (Some(ops), true) = (ops, res.is_some() || matches!(o, 111 | 112)) {
+				let k = ops[0].1;
+				if let Some(s) = s.or(res.map(|(rs, _)| rs)) {
+					if ops.iter().all(|&(_, ok)| ok == k) && res.map_or(true, |(_, rk)| rk == k) && (res.map_or(false, |(rs, _)| rs != s) || ops.iter().any(|&(os, _)| os != s)) {
+						todo.push((i, s, k, from, to));
 					}
 				}
 			}
@@ -3462,7 +3884,7 @@ pub fn int_ext_inst_signedness(words: Vec<u32>) -> Vec<u32> {
 		vector.entry(key).and_modify(|x| *x = (*x).min(t)).or_insert(t);
 	}
 	let mut ty: HashMap<(bool, u32), u32> = HashMap::default();
-	for &(_, s, k) in &todo {
+	for &(_, s, k, ..) in &todo {
 		if ty.contains_key(&(s, k)) {
 			continue;
 		}
@@ -3495,26 +3917,24 @@ pub fn int_ext_inst_signedness(words: Vec<u32>) -> Vec<u32> {
 			out.extend_from_slice(&decls);
 		}
 		match todo.peek() {
-			Some(&(at, s, k)) if at == i => {
+			Some(&(at, s, k, from, to)) if at == i => {
 				todo.next();
+				let o = words[i] & 0xffff;
 				let t = ty[&(s, k)];
-				let mut e = vec![t, a[1], a[2], a[3]];
-				for &x in &a[4..] {
-					if shape(val_ty[&x]).map(|(os, _)| os) == Some(s) {
-						e.push(x);
-					} else {
+				let mut e = a.to_vec();
+				for x in &mut e[from..to] {
+					if shape(val_ty[x]).map(|(os, _)| os) != Some(s) {
 						bound += 1;
-						out.extend(inst(OP_BITCAST, &[t, bound - 1, x]));
-						e.push(bound - 1);
+						out.extend(inst(OP_BITCAST, &[t, bound - 1, *x]));
+						*x = bound - 1;
 					}
 				}
-				if a[0] == t || shape(a[0]).map(|(rs, _)| rs) == Some(s) {
-					e[0] = a[0];
-					out.extend(inst(OP_EXT_INST, &e));
+				if shape(a[0]).map_or(true, |(rs, _)| rs == s) {
+					out.extend(inst(o, &e));
 				} else {
 					bound += 1;
-					e[1] = bound - 1;
-					out.extend(inst(OP_EXT_INST, &e));
+					(e[0], e[1]) = (t, bound - 1);
+					out.extend(inst(o, &e));
 					out.extend(inst(OP_BITCAST, &[a[0], a[1], bound - 1]));
 				}
 			}
@@ -3838,7 +4258,7 @@ pub fn localize_subgroup_operands(words: Vec<u32>) -> Vec<u32> {
 	while i < words.len() {
 		let n = (words[i] >> 16) as usize;
 		let o = words[i] & 0xffff;
-		if n >= 3 && !(19..=39).contains(&o) && !matches!(o, 5 | 6 | 71 | 72 | 15 | 16 | 17 | 10 | 11) {
+		if n >= 3 && typed_result(o) {
 			val_ty.insert(words[i + 2], words[i + 1]);
 		}
 		if (333..=366).contains(&o) || atomic_value(o) {
@@ -4004,4 +4424,386 @@ pub fn refuse_image_atomics(words: &[u32]) -> Result<(), String> {
 		_ => String::new(),
 	};
 	Err(format!("image atomics on storage image {}({} {}){}: WebGPU has no atomics on storage textures", name, dim, format, at))
+}
+
+/// Size queries of arrayed images: naga's spv-in makes them a
+/// textureDimensions, which lacks the layers the result's last component
+/// is. The dimensions are queried alone, and the layers by an
+/// OpImageQuerySamples, which no arrayed image has in WGSL and
+/// array_layer_queries makes the number of layers after the parse.
+pub fn array_image_sizes(words: Vec<u32>) -> Vec<u32> {
+	const OP_TYPE_INT: u32 = 21;
+	const OP_TYPE_VECTOR: u32 = 23;
+	const OP_TYPE_IMAGE: u32 = 25;
+	const OP_FUNCTION: u32 = 54;
+	const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+	const OP_COMPOSITE_EXTRACT: u32 = 81;
+	const OP_IMAGE_QUERY_SAMPLES: u32 = 107;
+	let mut arrayed: Vec<u32> = Vec::new();
+	let mut ints: Vec<u32> = Vec::new();
+	let mut vectors: HashMap<u32, (u32, u32)> = HashMap::default(); // vector type -> (component, count)
+	let mut images: crate::HashSet<u32> = Default::default(); // values that are arrayed images
+	let mut bound = words[3];
+	let mut types: Vec<u32> = Vec::new();
+	let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64);
+	out.extend_from_slice(&words[..5]);
+	let mut functions = None;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let o = words[i] & 0xffff;
+		let a = &words[i + 1..i + n];
+		match o {
+			OP_TYPE_INT => ints.push(a[0]),
+			OP_TYPE_VECTOR => {
+				vectors.insert(a[0], (a[1], a[2]));
+			}
+			OP_TYPE_IMAGE if a[4] != 0 => arrayed.push(a[0]),
+			OP_FUNCTION if functions.is_none() => {
+				if arrayed.is_empty() {
+					return words;
+				}
+				functions = Some(out.len());
+			}
+			// OpImageQuerySizeLod OpImageQuerySize
+			103 | 104 if images.contains(&a[2]) => {
+				if let Some(&(c, 3)) = vectors.get(&a[0]).filter(|(c, _)| ints.contains(c)) {
+					let v2 = match vectors.iter().filter(|(_, &v)| v == (c, 2)).map(|(&t, _)| t).min() {
+						Some(t) => t,
+						None => {
+							bound += 1;
+							types.extend(inst(OP_TYPE_VECTOR, &[bound - 1, c, 2]));
+							vectors.insert(bound - 1, (c, 2));
+							bound - 1
+						}
+					};
+					let (q, w, h, l) = (bound, bound + 1, bound + 2, bound + 3);
+					bound += 4;
+					let mut e = a.to_vec();
+					(e[0], e[1]) = (v2, q);
+					out.extend(inst(o, &e));
+					out.extend(inst(OP_COMPOSITE_EXTRACT, &[c, w, q, 0]));
+					out.extend(inst(OP_COMPOSITE_EXTRACT, &[c, h, q, 1]));
+					out.extend(inst(OP_IMAGE_QUERY_SAMPLES, &[c, l, a[2]]));
+					out.extend(inst(OP_COMPOSITE_CONSTRUCT, &[a[0], a[1], w, h, l]));
+					i += n;
+					continue;
+				}
+			}
+			_ => {}
+		}
+		if n >= 3 && typed_result(o) && arrayed.contains(&a[0]) {
+			images.insert(a[1]);
+		}
+		out.extend_from_slice(&words[i..i + n]);
+		i += n;
+	}
+	if let Some(at) = functions {
+		out.splice(at..at, types);
+	}
+	out[3] = bound;
+	out
+}
+
+/// texelFetchOffset, HLSL's Load with an offset: naga's spv-in drops the
+/// offset of an OpImageFetch, which WGSL's textureLoad does not have, so it
+/// is added to the coordinate (not to its layer).
+pub fn fetch_offsets(words: Vec<u32>) -> Vec<u32> {
+	const OP_TYPE_VECTOR: u32 = 23;
+	const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+	const OP_COMPOSITE_EXTRACT: u32 = 81;
+	const OP_IMAGE_FETCH: u32 = 95;
+	const OP_IADD: u32 = 128;
+	const OFFSETS: u32 = 0x18; // ConstOffset | Offset
+	let mut vectors: HashMap<u32, (u32, u32)> = HashMap::default(); // vector type -> (component, count)
+	let mut val_ty: HashMap<u32, u32> = HashMap::default();
+	let mut any = false;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let o = words[i] & 0xffff;
+		let a = &words[i + 1..i + n];
+		if o == OP_TYPE_VECTOR {
+			vectors.insert(a[0], (a[1], a[2]));
+		}
+		if n >= 3 && typed_result(o) {
+			val_ty.insert(a[1], a[0]);
+		}
+		any |= o == OP_IMAGE_FETCH && a.get(4).is_some_and(|m| m & OFFSETS != 0);
+		i += n;
+	}
+	if !any {
+		return words;
+	}
+	let mut bound = words[3];
+	let mut id = || {
+		bound += 1;
+		bound - 1
+	};
+	let mut out: Vec<u32> = Vec::with_capacity(words.len() + 128);
+	out.extend_from_slice(&words[..5]);
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let o = words[i] & 0xffff;
+		let a = &words[i + 1..i + n];
+		if o == OP_IMAGE_FETCH && a.get(4).is_some_and(|m| m & OFFSETS != 0) {
+			// after the mask: Bias 1, Lod 2 (an id each), Grad 4 (two), then the offset
+			let at = 5 + (a[4] & 3).count_ones() as usize + if a[4] & 4 != 0 { 2 } else { 0 };
+			let shape = |x: u32| val_ty.get(&x).map(|&t| vectors.get(&t).copied().unwrap_or((t, 1)));
+			if let (Some((c, k)), Some((oc, ok))) = (shape(a[3]), shape(a[at])) {
+				let sum: Vec<u32> = (0..k)
+					.map(|j| {
+						let mut part = |x: u32, t: u32, count: u32| {
+							if count == 1 {
+								return x;
+							}
+							let p = id();
+							out.extend(inst(OP_COMPOSITE_EXTRACT, &[t, p, x, j]));
+							p
+						};
+						let x = part(a[3], c, k);
+						if j >= ok {
+							return x;
+						}
+						let y = part(a[at], oc, ok);
+						let r = id();
+						out.extend(inst(OP_IADD, &[c, r, x, y]));
+						r
+					})
+					.collect();
+				let coord = if k == 1 {
+					sum[0]
+				} else {
+					let r = id();
+					out.extend(inst(OP_COMPOSITE_CONSTRUCT, &[&[val_ty[&a[3]], r], &sum[..]].concat()));
+					r
+				};
+				let mut e = a.to_vec();
+				e[3] = coord;
+				e[4] &= !OFFSETS;
+				e.remove(at);
+				if e[4] == 0 {
+					e.truncate(4);
+				}
+				out.extend(inst(o, &e));
+				i += n;
+				continue;
+			}
+		}
+		out.extend_from_slice(&words[i..i + n]);
+		i += n;
+	}
+	out[3] = bound;
+	out
+}
+
+/// The Centroid and Sample decorations of a fragment stage's inputs (a
+/// vertex stage's outputs) without an interpolation decoration, as entries
+/// of Opts.link: naga's spv-in makes a location without one perspective and
+/// center, whatever its sampling (DXVK's D3D9 colours are Centroid alone).
+pub fn auxiliary_sampling(words: &[u32], fragment: bool) -> Vec<(u32, String, String)> {
+	let mut location: HashMap<u32, u32> = HashMap::default();
+	let mut sampling: Vec<(u32, &str)> = Vec::new();
+	let mut interpolated: Vec<u32> = Vec::new();
+	let mut ours: Vec<u32> = Vec::new();
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let a = &words[i + 1..i + n];
+		match words[i] & 0xffff {
+			OP_DECORATE => match a[1] {
+				DEC_LOCATION => {
+					location.insert(a[0], a[2]);
+				}
+				13 | 14 => interpolated.push(a[0]), // NoPerspective Flat
+				16 => sampling.push((a[0], "centroid")),
+				17 => sampling.push((a[0], "sample")),
+				_ => {}
+			},
+			OP_VARIABLE if a[2] == if fragment { 1 } else { SC_OUTPUT } => ours.push(a[1]),
+			54 => break,
+			_ => {}
+		}
+		i += n;
+	}
+	sampling.retain(|(v, _)| ours.contains(v) && !interpolated.contains(v));
+	sampling.iter().filter_map(|&(v, s)| Some((*location.get(&v)?, "perspective".into(), s.into()))).collect()
+}
+
+/// Uniform blocks at one binding, each with other members at offsets of its
+/// own: vkd3d-shader declares a block per parameter it takes from one
+/// buffer (wined3d's Vulkan renderer: point size, fog and light constants),
+/// where WGSL has one variable per binding. They become one block with all
+/// members, in the order of their offsets.
+pub fn merge_uniform_blocks(words: Vec<u32>) -> Vec<u32> {
+	const OP_TYPE_INT: u32 = 21;
+	const OP_CONSTANT: u32 = 43;
+	const DEC_BLOCK: u32 = 2;
+	const DEC_OFFSET: u32 = 35;
+	const SC_UNIFORM: u32 = 2;
+	let mut structs: HashMap<u32, &[u32]> = HashMap::default();
+	let mut pointers: HashMap<u32, u32> = HashMap::default(); // Uniform pointer -> pointee
+	let mut blocks: Vec<u32> = Vec::new();
+	let mut offsets: HashMap<(u32, u32), u32> = HashMap::default();
+	let mut slot: HashMap<u32, (u32, u32)> = HashMap::default(); // variable -> (set, binding)
+	let mut vars: Vec<(u32, u32)> = Vec::new(); // (variable, block type)
+	let mut consts: HashMap<u32, u32> = HashMap::default();
+	// variables used otherwise than by an access chain with a constant member
+	let mut whole: Vec<u32> = Vec::new();
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let o = words[i] & 0xffff;
+		let a = &words[i + 1..i + n];
+		match o {
+			OP_DECORATE if a[1] == DEC_BLOCK => blocks.push(a[0]),
+			OP_DECORATE if a[1] == DEC_DESCRIPTOR_SET => slot.entry(a[0]).or_default().0 = a[2],
+			OP_DECORATE if a[1] == DEC_BINDING => slot.entry(a[0]).or_default().1 = a[2],
+			OP_MEMBER_DECORATE if a[2] == DEC_OFFSET => {
+				offsets.insert((a[0], a[1]), a[3]);
+			}
+			OP_CONSTANT if a.len() == 3 => {
+				consts.insert(a[1], a[2]);
+			}
+			OP_TYPE_STRUCT => {
+				structs.insert(a[0], &a[1..]);
+			}
+			OP_TYPE_POINTER if a[1] == SC_UNIFORM => {
+				pointers.insert(a[0], a[2]);
+			}
+			OP_VARIABLE if a[2] == SC_UNIFORM => {
+				if let Some(&t) = pointers.get(&a[0]).filter(|t| blocks.contains(t)) {
+					vars.push((a[1], t));
+				}
+			}
+			OP_NAME | OP_DECORATE | OP_ENTRY_POINT => {}
+			65 | 66 if a.len() > 3 && consts.contains_key(&a[3]) => {}
+			_ if vars.is_empty() => {}
+			_ => whole.extend(a.iter().filter(|x| vars.iter().any(|(v, _)| v == *x))),
+		}
+		i += n;
+	}
+	// (type, variable, its members in order: (offset, block type, member))
+	struct Merged {
+		block: u32,
+		pointer: u32,
+		var: u32,
+		slot: (u32, u32),
+		members: Vec<(u32, u32, u32)>,
+	}
+	let mut merged: Vec<Merged> = Vec::new();
+	let mut of: HashMap<u32, (usize, u32)> = HashMap::default(); // replaced variable -> (merged, block type)
+	let mut last: HashMap<u32, usize> = HashMap::default(); // the last variable of a group, where the merged one goes
+	let mut bound = words[3];
+	for (k, &(v, _)) in vars.iter().enumerate() {
+		let Some(&at) = slot.get(&v) else { continue };
+		let group: Vec<(u32, u32)> = vars.iter().filter(|(w, _)| slot.get(w) == Some(&at)).copied().collect();
+		if group.len() < 2 || group[0] != vars[k] || group.iter().any(|(w, _)| whole.contains(w)) {
+			continue;
+		}
+		let mut members: Vec<(u32, u32, u32)> = Vec::new();
+		for &(_, t) in &group {
+			for m in 0..structs[&t].len() as u32 {
+				members.push((offsets.get(&(t, m)).copied().unwrap_or(0), t, m));
+			}
+		}
+		members.sort();
+		let ty = |&(_, t, m): &(u32, u32, u32)| structs[&t][m as usize];
+		// one member seen by two blocks once; two types at one offset are not covered
+		if members.windows(2).any(|w| w[0].0 == w[1].0 && ty(&w[0]) != ty(&w[1])) {
+			continue;
+		}
+		for &(w, t) in &group {
+			of.insert(w, (merged.len(), t));
+		}
+		last.insert(group[group.len() - 1].0, merged.len());
+		merged.push(Merged { block: bound, pointer: bound + 1, var: bound + 2, slot: at, members });
+		bound += 3;
+	}
+	if merged.is_empty() {
+		return words;
+	}
+	// a merged block's members once each (by offset): the member's index
+	let index = |m: &Merged, of: (u32, u32)| {
+		let at = m.members.iter().find(|x| (x.1, x.2) == of).unwrap().0;
+		let mut offs: Vec<u32> = m.members.iter().map(|x| x.0).collect();
+		offs.dedup();
+		offs.iter().position(|&o| o == at).unwrap() as u32
+	};
+	let mut kept: Vec<Vec<(u32, u32)>> = Vec::new(); // per merged block: the (block type, member) kept
+	for m in &merged {
+		let mut v = m.members.clone();
+		v.dedup_by_key(|x| x.0);
+		kept.push(v.into_iter().map(|x| (x.1, x.2)).collect());
+	}
+	let t_uint = bound;
+	bound += 1;
+	let first_const = bound; // uint constants 0..
+	let most = kept.iter().map(|k| k.len()).max().unwrap_or(0) as u32;
+	bound += most;
+	let mut out: Vec<u32> = Vec::with_capacity(words.len() + 128);
+	out.extend_from_slice(&words[..5]);
+	let mut decorated = false;
+	let mut made = false;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let o = words[i] & 0xffff;
+		let a = &words[i + 1..i + n];
+		if matches!(o, OP_DECORATE | OP_MEMBER_DECORATE) && !std::mem::replace(&mut decorated, true) {
+			for (m, kept) in merged.iter().zip(&kept) {
+				out.extend(inst(OP_DECORATE, &[m.block, DEC_BLOCK]));
+				out.extend(inst(OP_DECORATE, &[m.var, DEC_DESCRIPTOR_SET, m.slot.0]));
+				out.extend(inst(OP_DECORATE, &[m.var, DEC_BINDING, m.slot.1]));
+				// every decoration of the members: offsets, matrix strides
+				let mut j = 5;
+				while j < words.len() && words[j] & 0xffff != 54 {
+					let n = (words[j] >> 16) as usize;
+					if words[j] & 0xffff == OP_MEMBER_DECORATE {
+						let d = &words[j + 1..j + n];
+						if let Some(k) = kept.iter().position(|&x| x == (d[0], d[1])) {
+							out.extend(inst(OP_MEMBER_DECORATE, &[&[m.block, k as u32], &d[2..]].concat()));
+						}
+					}
+					j += n;
+				}
+			}
+		}
+		match o {
+			OP_DECORATE | OP_NAME if of.contains_key(&a[0]) => {}
+			OP_ENTRY_POINT => {
+				let k = entry_interface(a);
+				let ops: Vec<u32> = a[..k].iter().copied().chain(a[k..].iter().copied().filter(|x| !of.contains_key(x))).collect();
+				out.extend(inst(o, &ops));
+			}
+			OP_VARIABLE if of.contains_key(&a[1]) => {
+				if !std::mem::replace(&mut made, true) {
+					// a type of its own: the module's may come after this variable
+					out.extend(inst(OP_TYPE_INT, &[t_uint, 32, 0]));
+					for k in 0..most {
+						out.extend(inst(OP_CONSTANT, &[t_uint, first_const + k, k]));
+					}
+				}
+				if let Some(&g) = last.get(&a[1]) {
+					let m = &merged[g];
+					let types: Vec<u32> = kept[g].iter().map(|&(t, k)| structs[&t][k as usize]).collect();
+					out.extend(inst(OP_TYPE_STRUCT, &[&[m.block], &types[..]].concat()));
+					out.extend(inst(OP_TYPE_POINTER, &[m.pointer, SC_UNIFORM, m.block]));
+					out.extend(inst(OP_VARIABLE, &[m.pointer, m.var, SC_UNIFORM]));
+				}
+			}
+			65 | 66 if of.contains_key(&a[2]) => {
+				let (g, t) = of[&a[2]];
+				let mut e = a.to_vec();
+				e[2] = merged[g].var;
+				e[3] = first_const + index(&merged[g], (t, consts[&a[3]]));
+				out.extend(inst(o, &e));
+			}
+			_ => out.extend_from_slice(&words[i..i + n]),
+		}
+		i += n;
+	}
+	out[3] = bound;
+	out
 }
