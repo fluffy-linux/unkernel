@@ -8,7 +8,7 @@
 //
 //   node test/wine/run-set.mjs --gpu [--flavour F,...] [--arch A,...]
 //        [--layer L,...] [--suite S,...] [--only PROGRAM,...] [--jobs N]
-//        [--timeout S] [--out DIR] [--port N] [--sound] [--fresh]
+//        [--timeout S] [--out DIR] [--port N] [--no-sound] [--fresh]
 //        [--env NAME=VALUE]... [--disk FILE] [--kernel FILE]
 //   node test/wine/run-set.mjs --table [--out DIR]     the table again
 //   node test/wine/run-set.mjs --list                  programs and layers
@@ -292,7 +292,8 @@ wineserver -w; wineserver -p900; wine cmd /c ver`;
 		writeFileSync(join(vm, "steps.json"), JSON.stringify({ files: Object.assign({}, ...todo.map((x) => x.c.files)), steps }));
 		const argv = [join(here, "browser-check.mjs"), "--flavour", cell.flavour, "--steps-file", join(vm, "steps.json"), "--out", vm, "--port", String(port)];
 		if (cell.arch === "i686") argv.push("--bits", "32");
-		for (const a of ["--gpu", "--sound", "--capture-shaders"]) if (args.includes(a)) argv.push(a);
+		for (const a of ["--gpu", "--capture-shaders"]) if (args.includes(a)) argv.push(a);
+		if (!args.includes("--no-sound")) argv.push("--sound");
 		for (const a of ["--mem", "--cpus", "--disk", "--kernel"]) if (opt(a)) argv.push(a, opt(a));
 		for (const e of all("--env")) argv.push("--env", e);
 		await new Promise((r) => {
