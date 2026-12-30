@@ -1,9 +1,9 @@
-#!/bin/sh
+#!/bin/bash
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # kw-wine FLAVOUR PROGRAM.exe [ARGS...]: run a Windows program with one of
 # setup.sh's Wines, in that flavour's own prefix (kw-wine-env).
 f=$1
 shift
-. /usr/local/bin/kw-wine-env "$f" || exit
+. "$(dirname "$(realpath "$0")")/kw-wine-env" "$f" || exit
 exec wine "$@"

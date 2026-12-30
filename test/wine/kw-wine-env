@@ -5,7 +5,7 @@
 # (default ~/.kw-wine/FLAVOUR), WINEARCH, the Vulkan ICDs of the flavour's
 # architectures, and mounts the kwwine disk when it is attached.
 f=${1:-${KW_WINE:-wow64}}
-if [ ! -d /opt/wine/lost+found ] && d=$(sudo -n blkid -L kwwine 2>/dev/null) && ! mountpoint -q /opt/wine; then
+if [ ! -d /opt/wine/lost+found ] && ! mountpoint -q /opt/wine && d=$(sudo -n blkid -L kwwine 2>/dev/null); then
 	sudo -n mount -o ro "$d" /opt/wine
 fi
 export KW_WINE="$f" WINEPREFIX="${WINEPREFIX:-$HOME/.kw-wine/$f}"
@@ -48,7 +48,10 @@ mkdir -p "$(dirname "$WINEPREFIX")" # wine makes the last directory only
 # it, with DXVK and vkd3d-proton as the Direct3D DLLs (kw-dxvk changes it).
 case $f in
 proton-*)
-	if [ ! -e "$WINEPREFIX" ]; then
+	if [ ! -e "$WINEPREFIX" ] && [ -d "/opt/wine/$f/prefix" ]; then
+		# the page's image has it with the links made (guest/wine/build.sh)
+		cp -r --no-preserve=mode,ownership "/opt/wine/$f/prefix" "$WINEPREFIX.part" && mv "$WINEPREFIX.part" "$WINEPREFIX"
+	elif [ ! -e "$WINEPREFIX" ]; then
 		p=/opt/wine/$f/files
 		d=$p/share/default_pfx
 		[ -d "$d" ] || d=$p/share/default_pfx_arm64

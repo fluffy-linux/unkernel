@@ -314,7 +314,7 @@ export default defineConfig({
 					await rm(dir, { recursive: true, force: true });
 					if (s.remote) return console.log(`[kernel] distro images: on the release mirror, none in the output`);
 					await mkdir(dir, { recursive: true });
-					for (const d of s.distros) {
+					for (const d of [...s.distros, ...(s.wine?.file ? [s.wine] : [])]) {
 						const to = path.join(dir, servedName(d));
 						await copyFile(d.file, to);
 						const st = await stat(d.file);

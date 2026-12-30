@@ -11,6 +11,7 @@
 //   kernelSmpUrl  its SMP kernel the same way, or null (no SMP patch, or `smp: false`)
 //   glUrl         the guest GL renderer (virgl.mjs), or null (none, or `gl: false`)
 //   vkShaderUrl   the guest Vulkan translator (kwvk-naga.wasm), or null (none, or `vk: false`)
+//   wineImage     the launcher's Wine image { url, size, sha256 }, or null (none)
 //   distros       the images: { name, url, size, imageId? }
 //   kernelFrom    why this kernel (pageSource()'s `why`)
 //
@@ -64,7 +65,7 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
 			// A new base bundle: split it again. A rebuilt image: the list is read again on the next page load.
 			void pageSource(true).then((s) => {
 				if (s.remote) return; // the mirror's files: nothing to watch
-				const images = s.distros.map((d) => d.file);
+				const images = [...s.distros, ...(s.wine ? [s.wine] : [])].map((d) => d.file).filter(Boolean);
 				server.watcher.add([s.base, ...images]);
 				const invalidate = () => {
 					const mod = server.environments.client.moduleGraph.getModuleById(resolved);
@@ -127,11 +128,14 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
 			}
 			const images = dev ? await (devImages ??= rescanImages(s)) : buildImages || s.remote ? s.distros : [];
 			const distros = images.map(({ name, url, size, imageId }) => ({ name, url, size, ...(imageId ? { imageId } : {}) }));
+			// Hashed again in dev: the image may have been rebuilt in place.
+			const wine = dev && s.wine?.file ? (await rescanImages({ ...s, distros: [s.wine] }))[0]! : s.wine;
 			return [
 				`export const kernelUrl = ${up};`,
 				`export const kernelSmpUrl = ${smp};`,
 				`export const glUrl = ${gl};`,
 				`export const vkShaderUrl = ${vk};`,
+				`export const wineImage = ${JSON.stringify(wine && { url: wine.url, size: wine.size, sha256: wine.sha256 })};`,
 				`export const distros = ${JSON.stringify(distros)};`,
 				`export const kernelFrom = ${JSON.stringify(s.why)};`,
 			].join("\n");
@@ -179,7 +183,7 @@ function serveGl(req: IncomingMessage, res: ServerResponse, next: () => void): v
 
 /**
  * The dev server's /distros/<name>.erofs: the image of that name in the
- * page's list, answered by server/range.ts's distroReply() (one range per
+ * page's list (or its Wine image), answered by server/range.ts's distroReply() (one range per
  * request, uncompressed, revalidated with a strong ETag from size and
  * mtime, the isolation headers). Anything else under /distros/ is a 404.
  */
@@ -189,7 +193,7 @@ function serveDistros(req: IncomingMessage, res: ServerResponse, next: () => voi
 	let name = url.slice("/distros/".length);
 	try { name = decodeURIComponent(name); } catch {}
 	void pageSource(true).then((s) => {
-		const file = s.distros.find((d) => d.url === url)?.file ?? null;
+		const file = [...s.distros, ...(s.wine ? [s.wine] : [])].find((d) => d.url === url)?.file || null;
 		const r = distroReply(file, name, req.method ?? "GET", (h) => {
 			const v = req.headers[h];
 			return Array.isArray(v) ? v.join(", ") : v;

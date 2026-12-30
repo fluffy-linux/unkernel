@@ -11,7 +11,7 @@ import { createKernelOn } from "../../js/core/create-kernel.ts";
 import type { CreateKernelOptions, KernelHandle, KernelInstance, WorkerOption } from "../../js/core/instance.ts";
 import type { WorkerKernel } from "../../js/core/worker-host.ts";
 import { webPlatform } from "../../js/web/platform.ts";
-import { glUrl, kernelSmpUrl, kernelUrl, vkShaderUrl } from "virtual:unkernel-kernel";
+import { glUrl, kernelSmpUrl, kernelUrl, vkShaderUrl, wineImage } from "virtual:unkernel-kernel";
 
 export * from "../../js/core/index.ts";
 export { jitTransfer } from "../../js/core/jit.ts";
@@ -55,6 +55,9 @@ export { glUrl };
  * (chunks of their own), only at the guest's first Vulkan instance.
  */
 export { vkShaderUrl };
+
+/** The launcher's Wine image (guest/wine/build.sh, apps/wine.ts), or null when the page's build has none. */
+export { wineImage };
 
 const platform = webPlatform(kernelUrl, glUrl ? { module: glUrl } : undefined, vkShaderUrl ? {
 	shaderWasm: vkShaderUrl,
