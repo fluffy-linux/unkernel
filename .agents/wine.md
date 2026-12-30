@@ -58,7 +58,8 @@ node test/wine/browser-check.mjs --gpu --flavour F --cmd 'wine ...'     # anythi
 `browser-check.mjs` is a headless Chromium with guest GL (vtest under Xvfb)
 and Vulkan; `--gpu` uses the host's GPU, without it SwiftShader. Probes are
 `API@LAYER` (`d3d11@dxvk-1`), `API:vulkan` (wined3d's Vulkan renderer) and
-`vulkaninfo`. Logs and screenshots go to `vendor/build/wine/out*` (`--out`).
+`vulkaninfo`. The layer of one probe stays in the prefix for the next in the
+same run: give a plain `d3d11` before the `@` ones, and one layer per run. Logs and screenshots go to `vendor/build/wine/out*` (`--out`).
 
 ## Matrix
 
@@ -74,20 +75,22 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | window, notepad (Node) | ok | ok | ok | ok | ok (1) | ok |
 | wined3d, llvmpipe (Node): gl, d3d9, d3d11 | ok | ok | gap 3 | ok | ok | ok |
 | GL on virgl | ok | ok | ok | ok | ok | ok, 32-bit ok |
-| wined3d on virgl, d3d11 (FL 10_0) | ok | ok | ok | ok | ok | ok, 32-bit ok |
+| wined3d on virgl, d3d11 (FL 10_0) | ok | ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | wined3d on virgl, d3d9 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 |
 | wined3d Vulkan renderer | - | gap 9 | - | - | - | - |
-| Vulkan (kwvk) | ok | ok, 32-bit ok | ok | ok | ok | ok, 32-bit ok |
+| Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit gap 10 |
-| DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit gap 2 | ok | ok | ok | ok, 32-bit gap 2 |
-| DXVK 1.10.3 d3d11 | n/a (2) | gap 1 | - | - | - | gap 1 |
-| DXVK 2.7.1, 3.2.1 | n/a (2) | gap 7 | - | - | - | - |
+| DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit gap 2 | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit gap 2 |
+| DXVK 1.10.3 d3d11 | n/a (2) | gap 1 | - | gap 1 | - | gap 1 |
+| DXVK 2.7.1 (3.2.1 on `wow64` only) | n/a (2) | gap 7 | - | gap 7 | - | gap 7 |
 | vkd3d-proton 3.2 | n/a (2) | gap 7 | - | - | - | - |
 
 (1) In one of three runs no notepad window appeared within 70 s; cause not
 looked into.
 (2) DXVK and vkd3d-proton releases have x86 DLLs only; an arm64 Wine without
 FEX cannot load them (`no Direct3DCreate9`).
+(3) 52 s, most of it in Proton's start, which looks for OpenXR; a 45 s limit
+cut it off once.
 
 The d3d12 probe clears and reads back; it does not draw. A `-` under DXVK is
 expected to match `wow64` (inferred: the features come from the host).
@@ -143,7 +146,8 @@ under a day, M days, L more (estimates).
    `VK_KHR_map_memory2`, or `VK_EXT_external_memory_host`. Fix in
    `vk/icd/icd.c`: put the shadow in page-aligned mmap memory that
    `vkMapMemory2` can move to the address given. S to M. Until then 32-bit
-   Vulkan works in `i386` (classic, i386 ICD).
+   Vulkan works in the classic flavours, `i386`, `amd64` and
+   `proton-x86_64`, with the i386 ICD.
 3. **Random crashes of x86-64 Wine, so far only with the JIT.** Each run a
    new VM, `node test/wine/smoke.mjs --flavour amd64 --steps
    prefix,cmd,pe64,pe32,gl`: 9 of 26 runs failed with the JIT, 0 of 8 with
