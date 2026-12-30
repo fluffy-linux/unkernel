@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The terminal module (posix-tty.h) with the process module's children and
-// signals (posix-proc.h): SIGWINCH, job control, what waits for output, controlling
-// terminals and a program on a pseudoterminal of this one's, one check per mode
-// (argv[1]), run and judged by test/wasi-binfmt.ts, on a terminal of
-// test/wasi/pty.c, or for `drain` a serial port. posix-tty.c is without the process module.
-// This host's, not the module's: that a call which waits for output ends with EINTR for a caught signal
-// (`bg` and `drain`; another may only note it), and the controlling terminal that opening one gives ("open.setctty").
+// The terminals of posix.h with its children and signals: SIGWINCH, job
+// control, what waits for output, controlling terminals and a program on a
+// pseudoterminal of this one's, one check per mode (argv[1]), run and judged by
+// test/wasi-binfmt.ts, on a terminal of test/wasi/pty.c, or for `drain` a
+// serial port. posix-tty.c is without its processes. This host's, not the
+// header's: that a call which waits for output ends with EINTR for a caught
+// signal (`bg` and `drain`; another may only note it), and the controlling
+// terminal that opening one gives ("open.setctty").
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -16,8 +17,7 @@
 #include <unistd.h>
 #define _WASI_EMULATED_SIGNAL // its numbers only
 #include <signal.h>
-#include "posix-proc.h"
-#include "posix-tty.h"
+#include "posix.h"
 
 static int fails;
 static uint32_t known;
@@ -48,14 +48,14 @@ static int32_t job(const char *cmd)
 	int32_t pid = -1;
 
 	fflush(stdout);
-	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .flags = PP_SPAWN_SEARCH | PP_SPAWN_SETPGROUP }, &pid), 0);
+	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .flags = PP_SPAWN_SEARCH | PP_SPAWN_SETPGROUP }, sizeof(struct pp_spawn), &pid), 0);
 	return pid;
 }
 static void ends(const char *what, int32_t pid, uint32_t state, uint32_t value)
 {
 	struct pp_status st = { 0 };
 
-	want(what, pp_wait(pid, PP_WAIT_STOPPED, &st, sizeof(st), &(uint32_t){ 0 }), 0);
+	want(what, pp_wait(PP_P_PID, pid, PP_WAIT_EXITED | PP_WAIT_STOPPED, &st, sizeof(st), &(uint32_t){ 0 }), 0);
 	want(what, st.state, state);
 	want(what, st.value, value);
 }
@@ -68,7 +68,7 @@ static int do_winch(void)
 	int32_t fd = -1;
 
 	want("SIGWINCH", SIGWINCH, 28);
-	want("catch", pp_sigaction(SIGWINCH, PP_SIG_CATCH), 0);
+	want("catch", pp_sigaction(SIGWINCH, PP_SIG_CATCH, 0), 0);
 	want("sigfd", pp_sigfd(&fd), 0);
 	want("setwinsize", pt_setwinsize(0, &(struct pt_winsize){ 30, 100, 0, 0 }, sizeof(struct pt_winsize)), 0);
 	want("noticed", poll(&(struct pollfd){ .fd = fd, .events = POLLIN }, 1, 5000), 1);
@@ -81,7 +81,7 @@ static int do_winch(void)
 	char c;
 	const char *argv[] = { "sh", "-c", "sleep 0.3; stty rows 40 cols 120", 0 };
 	int32_t pid = -1;
-	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .flags = PP_SPAWN_SEARCH }, &pid), 0);
+	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .flags = PP_SPAWN_SEARCH }, sizeof(struct pp_spawn), &pid), 0);
 	want("read", read(0, &c, 1), -1);
 	want("EINTR", errno, EINTR);
 	want("sigtake", pp_sigtake(PP_SIGBIT(SIGWINCH), &taken), 0);
@@ -109,14 +109,14 @@ static int do_jobs(void)
 	want("continue", pp_kill(-pid, SIGCONT), 0);
 	ends("the job", pid, PP_EXITED, 0);
 	// This program is in the background now: SIGTTOU caught is EINTR, ignored the call is done.
-	want("catch", pp_sigaction(SIGTTOU, PP_SIG_CATCH), 0);
+	want("catch", pp_sigaction(SIGTTOU, PP_SIG_CATCH, 0), 0);
 	want("setattr in the background", pt_setattr(0, PT_NOW, &t, sizeof(t)), EINTR);
 	want("sigtake", pp_sigtake(PP_SIG_ALL, &taken), 0);
 	want("taken", taken, PP_SIGBIT(SIGTTOU));
 	want("setpgrp in the background", pt_setpgrp(0, own), EINTR);
 	want("drain in the background", pt_drain(0), EINTR);
 	want("flush in the background", pt_flush(0, PT_FLUSH_IN), EINTR);
-	want("ignore", pp_sigaction(SIGTTOU, PP_SIG_IGN), 0);
+	want("ignore", pp_sigaction(SIGTTOU, PP_SIG_IGN, 0), 0);
 	want("setpgrp back", pt_setpgrp(0, own), 0);
 	want("the foreground", foreground(), own);
 	struct pt_termios t1;
@@ -152,24 +152,24 @@ static int do_background(void)
 	char c = 0;
 
 	want("getattr", pt_getattr(0, &t0, sizeof(t0), &known), 0);
-	want("ignore SIGTTOU", pp_sigaction(SIGTTOU, PP_SIG_IGN), 0);
-	want("catch SIGTTIN", pp_sigaction(SIGTTIN, PP_SIG_CATCH), 0);
+	want("ignore SIGTTOU", pp_sigaction(SIGTTOU, PP_SIG_IGN, 0), 0);
+	want("catch SIGTTIN", pp_sigaction(SIGTTIN, PP_SIG_CATCH, 0), 0);
 	want("setpgrp to the job", pt_setpgrp(0, pid), 0);
 	for (int i = 0; i < 4; i++) { // without input, then with some
 		interrupted("read in the background", read(0, &c, 1), SIGTTIN);
 		if (i == 1)
 			type_line();
 	}
-	want("ignore SIGTTIN", pp_sigaction(SIGTTIN, PP_SIG_IGN), 0);
+	want("ignore SIGTTIN", pp_sigaction(SIGTTIN, PP_SIG_IGN, 0), 0);
 	want("read, SIGTTIN ignored", read(0, &c, 1), -1);
 	want("read, SIGTTIN ignored", errno, EIO);
 	t = t0;
 	t.lflag |= PT_TOSTOP;
 	want("tostop", pt_setattr(0, PT_NOW, &t, sizeof(t)), 0);
-	want("catch SIGTTOU", pp_sigaction(SIGTTOU, PP_SIG_CATCH), 0);
+	want("catch SIGTTOU", pp_sigaction(SIGTTOU, PP_SIG_CATCH, 0), 0);
 	for (int i = 0; i < 3; i++)
 		interrupted("write in the background", write(1, "nothing\n", 8), SIGTTOU);
-	want("ignore SIGTTOU", pp_sigaction(SIGTTOU, PP_SIG_IGN), 0);
+	want("ignore SIGTTOU", pp_sigaction(SIGTTOU, PP_SIG_IGN, 0), 0);
 	want("write, SIGTTOU ignored", write(1, "", 0), 0);
 	want("setattr back", pt_setattr(0, PT_NOW, &t0, sizeof(t0)), 0);
 	want("setpgrp back", pt_setpgrp(0, own), 0);
@@ -186,7 +186,7 @@ static int32_t helper(const char *cmd)
 	const char *argv[] = { "sh", "-c", cmd, 0 };
 	int32_t pid = -1;
 
-	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .flags = PP_SPAWN_SEARCH }, &pid), 0);
+	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .flags = PP_SPAWN_SEARCH }, sizeof(struct pp_spawn), &pid), 0);
 	return pid;
 }
 static int64_t now_ms(void)
@@ -205,7 +205,7 @@ static int do_drain(void)
 	uint64_t taken;
 
 	want("getattr", pt_getattr(0, &t, sizeof(t), &known), 0);
-	want("catch", pp_sigaction(SIGUSR1, PP_SIG_CATCH), 0);
+	want("catch", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0), 0);
 	for (int i = 0; i < 4; i++) {
 		int64_t at = now_ms();
 		int32_t off = helper("/root/work/pty flow off"), child, on, r;
@@ -234,7 +234,7 @@ static int do_drain(void)
 		want(calls[i], i == 0 ? pt_drain(0) : pt_sendbreak(0, 0), EINTR);
 		want("kill", pp_kill(child, SIGKILL), 0);
 		struct pp_status st;
-		while (pp_wait(child, 0, &st, sizeof(st), &(uint32_t){ 0 }) == EINTR)
+		while (pp_wait(PP_P_PID, child, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 }) == EINTR)
 			;
 		taken = 0;
 		want("sigtake", pp_sigtake(PP_SIG_ALL, &taken), 0);
@@ -288,9 +288,9 @@ static int do_emulate(void)
 	size_t n = 0;
 	ssize_t r;
 
-	const struct pp_action a[] = { { .op = PP_OPEN, .fd = 0, .arg = PP_READ | PP_WRITE, .path = name }, { .op = PP_DUP2, .fd = 1, .arg = 0 }, { .op = PP_DUP2, .fd = 2, .arg = 0 } };
+	const struct pp_action a[] = { { .op = PP_OPEN, .fd = 0, .arg = PF_READ | PF_WRITE, .path = name }, { .op = PP_DUP2, .fd = 1, .arg = 0 }, { .op = PP_DUP2, .fd = 2, .arg = 0 } };
 	want("setwinsize", pt_setwinsize(m, &(struct pt_winsize){ 30, 100, 0, 0 }, sizeof(struct pt_winsize)), 0);
-	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .actions = a, .n_actions = 3, .flags = PP_SPAWN_SEARCH | PP_SPAWN_SETSID }, &pid), 0);
+	want("spawn", pp_spawn(&(struct pp_spawn){ .path = "sh", .argv = argv, .actions = a, .n_actions = 3, .flags = PP_SPAWN_SEARCH | PP_SPAWN_SETSID }, sizeof(struct pp_spawn), &pid), 0);
 	want("type", write(m, "a line\r", 7), 7);
 	while (n < sizeof(out) - 1 && (r = read(m, out + n, sizeof(out) - 1 - n)) > 0)
 		n += r;
@@ -331,9 +331,9 @@ static int64_t spawned(const char *cmd, struct pp_spawn sp)
 		sp.path = "/bin/sh";
 	sp.argv = argv;
 	fflush(stdout);
-	if ((e = pp_spawn(&sp, &pid)))
+	if ((e = pp_spawn(&sp, sizeof(struct pp_spawn), &pid)))
 		return -e;
-	want("wait", pp_wait(pid, 0, &st, sizeof(st), &known), 0);
+	want("wait", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &known), 0);
 	return st.state == PP_EXITED ? st.value : 1000 + st.value;
 }
 
@@ -345,10 +345,10 @@ static int do_spawnctty(void)
 	char name[64], c = 0;
 	int32_t m = openpt(name), tty = open(name, O_RDWR | O_NOCTTY), own = foreground(), p[2];
 	const uint32_t both = PP_SPAWN_SETSID | PP_SPAWN_SETCTTY;
-	const struct pp_action quiet = { .op = PP_OPEN, .fd = 9, .arg = PP_READ | PP_WRITE | PP_NOCTTY, .path = name }, plain = { .op = PP_OPEN, .fd = 9, .arg = PP_READ | PP_WRITE, .path = name };
+	const struct pp_action quiet = { .op = PP_OPEN, .fd = 9, .arg = PF_READ | PF_WRITE | PF_NOCTTY, .path = name }, plain = { .op = PP_OPEN, .fd = 9, .arg = PF_READ | PF_WRITE, .path = name };
 
 	want("a session has none", spawned(cmd, (struct pp_spawn){ .flags = PP_SPAWN_SETSID, .tty = tty }), 3);
-	want("... nor by PP_NOCTTY", spawned(cmd, (struct pp_spawn){ .flags = PP_SPAWN_SETSID, .actions = &quiet, .n_actions = 1 }), 3);
+	want("... nor by PF_NOCTTY", spawned(cmd, (struct pp_spawn){ .flags = PP_SPAWN_SETSID, .actions = &quiet, .n_actions = 1 }), 3);
 	want("... but by PP_OPEN", spawned(cmd, (struct pp_spawn){ .flags = PP_SPAWN_SETSID, .actions = &plain, .n_actions = 1 }), 0);
 	want("x", read(m, &c, 1) == 1 && c == 'x', 1);
 	c = 0;
@@ -361,7 +361,7 @@ static int do_spawnctty(void)
 	want("... beside another", spawned(":", (struct pp_spawn){ .flags = both, .actions = &plain, .n_actions = 1, .tty = 0 }), -EPERM);
 	want("this session's", spawned(":", (struct pp_spawn){ .flags = both, .tty = 0 }), -EPERM);
 	want("no session", spawned(":", (struct pp_spawn){ .flags = PP_SPAWN_SETCTTY, .tty = tty }), -EINVAL);
-	want("no terminal", pp_pipe(p, 0) || spawned(":", (struct pp_spawn){ .flags = both, .tty = p[0] }) != -ENOTTY, 0);
+	want("no terminal", pd_pipe(p, 0) || spawned(":", (struct pp_spawn){ .flags = both, .tty = p[0] }) != -ENOTTY, 0);
 	want("not open", spawned(":", (struct pp_spawn){ .flags = both, .tty = 99 }), -EBADF);
 	want("negative", spawned(":", (struct pp_spawn){ .flags = both, .tty = -1 }), -EBADF);
 	want("the host's own", spawned(":", (struct pp_spawn){ .flags = both, .tty = 512 }), -EBADF);
@@ -391,7 +391,7 @@ static int do_spawnfg(void)
 	want("a job", spawned(cmd, (struct pp_spawn){ .flags = job_, .tty = 0 }), 0);
 	want("the foreground was given", foreground() != own, 1);
 	// This program is in the background now.
-	want("sleep", pp_spawn(&(struct pp_spawn){ .path = "sleep", .argv = argv, .flags = job_ | PP_SPAWN_SEARCH, .tty = 0 }, &pid), 0);
+	want("sleep", pp_spawn(&(struct pp_spawn){ .path = "sleep", .argv = argv, .flags = job_ | PP_SPAWN_SEARCH, .tty = 0 }, sizeof(struct pp_spawn), &pid), 0);
 	want("... from the background", foreground(), pid);
 	want("no program", spawned(cmd, (struct pp_spawn){ .path = "/nope", .flags = job_, .tty = 0 }), -ENOENT);
 	want("... and it is back", foreground(), pid);

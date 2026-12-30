@@ -13,7 +13,7 @@
  * a program found through $PATH, the shell's full path; a symlink's own
  * name, not its target). START tells the host ARGV0 as it is, and PATH
  * beside it. The program's argv[0] is ARGV0; but one that does not import the
- * process module (below), so cannot ask for its file, sees PATH, absolute, if
+ * POSIX module (below), so cannot ask for its file, sees PATH, absolute, if
  * ARGV0 is only PATH's last part: a shell passes that for a program found
  * through $PATH, and one that finds its files from argv[0] (CPython's stdlib)
  * works so. The host side is js/core/wasi-exec.ts. This process stays the
@@ -81,28 +81,25 @@
  * thread-local, so a program without threads pays nothing for them: no
  * locks and no other system calls.
  *
- * The process, file, terminal and Linux modules: preview 1 cannot spawn,
- * signal, change a mode, set a terminal or make a socket, and tells neither
- * the cwd nor a pid. A program can import modules for that, any of them:
+ * The POSIX and the Linux module: preview 1 cannot spawn, signal, change a
+ * mode, set a terminal or make a socket, and tells neither the cwd nor a pid.
+ * A program can import modules for that, either or both:
  *
- *   posix_proc_v0 (test/wasi/posix-proc.h): processes, signals, pipes, dup,
- *   its signals, limits, cwd, and who the program is and becomes, with WASI's errnos and results through pointers.
- *   Nothing in it is Linux's: the host (wasi-program.ts) makes it from the
- *   requests here, and turns errnos and wait statuses into its own.
- *   posix_fs_v0 (test/wasi/posix-fs.h): file modes, owners, access, the
- *   umask, file systems, FIFOs, locks, and WASI's path calls for any path,
- *   also from the cwd, in the same way.
- *   posix_tty_v0 (test/wasi/posix-tty.h): terminals and pseudoterminals, by
- *   the same rules; the host makes it from R_SYSCALL's ioctls, and a
- *   terminal's name from /proc/self/fd.
- *   unkernel_linux_v0 (test/wasi/unkernel-linux.h): this kernel's system
- *   calls, with arm64's numbers and structs and negative errnos.
+ *   posix_v0 (test/wasi/posix.h): what POSIX has and preview 1 lacks, in
+ *   sections: processes, files, descriptors, terminals, threads, ipc and
+ *   sockets, with WASI's errnos and results through pointers. Nothing in it
+ *   is Linux's: the host (wasi-program.ts) makes it from the requests here,
+ *   many of them R_SYSCALLs, and turns errnos into its own. What it does not
+ *   have yet is ENOSYS, without a request.
+ *   linux_v0 (test/wasi/linux.h): this kernel's system calls, with arm64's
+ *   numbers and structs and negative errnos.
  *
  * For a program that imports any of them the host sends EXTEND, and then
- * takes the requests from R_SYSCALL on, but R_SPAWN and R_ALLOCATE, for it: one mode here, one set of descriptors and one state of
- * signals. None of this is there for a program that imports none. One
- * without the process module cannot catch a signal, so none of what is
- * said of those below happens to it.
+ * takes the requests from R_SYSCALL on, but R_SPAWN and R_ALLOCATE, for it:
+ * one mode here, one set of descriptors and one state of signals. None of
+ * this is there for a program that imports none. One without the POSIX
+ * module cannot catch a signal, so none of what is said of those below
+ * happens to it.
  *
  * - System calls run here, in this process, which is not the program's
  *   alone: it has threads, connections to the host, a heap. So there is a
@@ -147,26 +144,30 @@
  *   fd_read, fd_write and poll_oneoff, and a WASI one in a system call. This
  *   process's own (own[]) are EBADF there, for WASI's calls (with or without
  *   these modules), and as a child's. Descriptors that WASI makes are close-on-exec,
- *   and so are the process module's, but one put at 0, 1 or 2. Those of a
- *   system call are if it asked, so without O_CLOEXEC a child has them too.
+ *   and so are the POSIX module's, wherever they are; what a renumber or
+ *   pd_dup2() puts at 0, 1 or 2 is not. Those of a system call are if it
+ *   asked, so without O_CLOEXEC a child has them too. R_FDFLAGS reads and
+ *   sets that flag, and close-on-fork, which Linux does not have: clofork[]
+ *   keeps it until the descriptor is closed or replaced.
  * - "/" is the lowest descriptor from 3 on that was not inherited (preopen_fd),
  *   so 3 as well if it was open: a shell's `prog 3< file` works. START says
  *   which, extend() does it, and the host answers fd_prestat_get for
  *   those below with a type that is no directory, and fd_prestat_dir_name with
  *   "fd:3" and so on, which the searches from 3 on of wasi-libc and zig's std
  *   go past (BADF would end them). A program without these modules
- *   has "/" at 3, and so has one with the terminal module alone (below).
+ *   has "/" at 3.
  * - Paths: every path on that descriptor is from "/", and KWWASI_CWD
  *   does not apply: no guess, as the program can learn its cwd (START told
- *   the process module's start_cwd, and there is getcwd()) or name it (the
- *   file module's PF_CWD), against which it
- *   makes a relative path absolute (wasi-libc: chdir(cwd) first).
- *   The terminal module has neither, so a program that imports it alone keeps
- *   its paths and its "/" as they are without a module: EXTEND says which.
+ *   the POSIX module's start_cwd, and there is getcwd()) or name it (PF_CWD),
+ *   against which it makes a relative path absolute (wasi-libc: chdir(cwd)
+ *   first). Only the processes' and the files' section have these, so a
+ *   program that imports a function of neither, nor the Linux module, keeps
+ *   its paths as they are without a module, on the descriptor where "/" is
+ *   then: EXTEND says which.
  *   As a WASI call's directory or a system call's, AT_FDCWD (-100) is this
  *   process's cwd, which chdir() changes, and which a child starts in.
  * - A call that blocks (accept4, connect, recvfrom, sendto, recvmsg, sendmsg,
- *   ppoll, epoll_pwait, wait4, flock, fcntl's F_SETLKW and F_OFD_SETLKW)
+ *   ppoll, epoll_pwait, wait4, R_WAIT's waitid, flock, fcntl's F_SETLKW and F_OFD_SETLKW)
  *   holds up its connection, so its thread, as a WASI read does. It does
  *   not block in the kernel (but an accept4 whose connection another process
  *   takes first): each waits in wait_fds(), a poll() that also
@@ -206,10 +207,11 @@
  *   with EINTR every time (tty_signal()). A program with an event loop, or a thread that waits for
  *   signals, polls the descriptor R_SIGFD gives instead: an eventfd that is
  *   readable while a caught signal is not taken (sig_sync()). That holds for the program's own thread; other wasm
- *   threads are not interrupted. SIGCHLD has a handler (for wait4) unless it
+ *   threads are not interrupted. SIGCHLD has a handler (for wait4 and waitid) unless it
  *   is ignored, by the program or from its start: then the kernel reaps the
- *   children, and wait4 looks every 20 ms whether any are left. So it does
- *   while SIGCHLD is blocked. The signals of a fault (SIGSEGV...) can be
+ *   children, and a wait looks every 20 ms whether any are left. So it does
+ *   while SIGCHLD is blocked, and for what does not come with one
+ *   (PP_SA_NOCLDSTOP, PP_SA_NOCLDWAIT, which are the handler's SA_ flags). The signals of a fault (SIGSEGV...) can be
  *   neither caught nor ignored.
  * - The signal mask (R_SIGMASK) is the kernel's of the thread that serves the
  *   calling wasm thread, which starts with its creator's: what
@@ -249,6 +251,10 @@
  *   gives back. Not posix_spawn() itself, which has no
  *   umask, no way to clear O_NONBLOCK, and a child that failed is one that
  *   another thread's wait4 and SIGCHLD see.
+ * - A program at a descriptor ("/proc/self/fd/N", for fexecve()) is run by its
+ *   own path where that still names the file (exec_found()): the descriptor is
+ *   most often close-on-exec, and a script's interpreter, or kwwasi for a
+ *   wasm program, opens the path only after the exec.
  * - An exec (do_exec()) is this process's own execve(), so the new program has
  *   its pid, parent, children, group and session, and what is not
  *   close-on-exec: 0, 1, 2 and the descriptors it inherited. A thread made for
@@ -266,11 +272,11 @@
  *   and no call here is made by the host. What a guest process can reach on
  *   the host (its vsock ports, its network), this one can.
  *
- * Protocol (version 10): frames both ways, u32 op, u32 payload length, then
+ * Protocol (version 11): frames both ways, u32 op, u32 payload length, then
  * the payload; integers little-endian. Strings are a u32 length and bytes.
  * Requests go one at a time on each connection.
  *
- *   guest -> host  1 START    u32 version (10), u32 argc, u32 envc, u32
+ *   guest -> host  1 START    u32 version (11), u32 argc, u32 envc, u32
  *                             preopens, the module's identity, u64
  *                             CLOCK_REALTIME, u64 CLOCK_MONOTONIC (ns, read
  *                             just before START is sent), u32 pid, ppid,
@@ -278,8 +284,7 @@
  *                             strings, preopens x (u32 fd, string name),
  *                             string cwd ("" when it cannot be told),
  *                             string the program's file (absolute, or ""),
- *                             u32 the preopen's fd after EXTEND with
- *                             EXTEND_PATHS
+ *                             u32 the preopen's fd after EXTEND
  *                  7 THREAD   the first frame of a wasm thread's
  *                             connection: u32 version, the program's
  *                             token (TOKEN bytes), u32 tid, u32 start
@@ -301,8 +306,10 @@
  *                             (may be empty); the guest exits with status
  *                  8 EXTEND   u32 flags; the program imports one of the
  *                             modules above; before its first
- *                             request. 1 (EXTEND_PATHS): one other than the
- *                             terminal module, so its paths are from "/"
+ *                             request. "/" goes where START said. 1
+ *                             (EXTEND_PATHS): the Linux module, or a function
+ *                             of the POSIX module's processes or files, so
+ *                             its paths are from "/"
  *                  16.. requests, one at a time, each answered by REPLY;
  *                             the ops and their layouts are the R_ values
  *                             below (wasi-program.ts has the same table)
@@ -375,6 +382,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -385,7 +393,7 @@
 #include <linux/vm_sockets.h>
 
 #define KWWASI_PORT 1021
-#define KWWASI_VERSION 10
+#define KWWASI_VERSION 11
 #define MAX_FRAME (64u << 20)
 #define CHUNK (256u << 10)
 #define SETTLE_NS 2000000000ull
@@ -457,10 +465,10 @@ enum {
 	R_SHUTDOWN = 42,  /* u32 fd, u32 WASI sdflags (1 read, 2 write) */
 	R_SPAWN = 43,     /* u32 start argument -> u32 tid (its THREAD came on a connection of its own) */
 	R_ALLOCATE = 44,  /* u32 fd, u64 offset, u64 len (posix_fallocate: fallocate mode 0) */
-	/* Only after OP_EXTEND (the process, terminal and Linux modules), else ENOSYS. */
+	/* Only after OP_EXTEND (the POSIX and Linux modules), else ENOSYS. */
 	R_SYSCALL = 45,   /* u32 nr, u32 n, n x (u32 kind, u32 len, u64 value; kind 0 with a len: a NULL buffer), the in and inout bytes -> i64 result, per out and inout u32 len, bytes */
 	R_SPAWN_PROC = 46, /* a process (not R_SPAWN's thread): read_plan(), do_spawn_proc() -> u32 pid */
-	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
+	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch, u32 PP_SA_* */
 	R_SIGTAKE = 48,   /* u64 mask -> u64 the caught signals in it that were not taken (bit n-1: signal n), u64 those left */
 	R_SIGFD = 49,     /* -> u32 fd, readable while a caught signal is not taken */
 	R_HAS_SYSCALL = 50, /* u32 nr, u32 cmd (an ioctl's or fcntl's) -> nothing, or ENOSYS: R_SYSCALL does not do it */
@@ -469,8 +477,13 @@ enum {
 	R_SIGMASK = 53,   /* u32 how (0 block, 1 unblock, 2 set), u64 mask -> u64 this thread's mask before */
 	R_START_SIGNALS = 54, /* -> u64 the signals that were blocked at the start, u64 those that were ignored */
 	R_SIGQUEUE = 55,  /* i32 pid, u32 signal, i32 value */
-	R_SIGWAIT = 56,   /* u64 mask, u64 ns (~0: for ever) -> one caught signal in it: u32 signal, u32 PP_SI_*, i32 pid, u32 uid, i32 value; EAGAIN when the time is up */
+	R_SIGWAIT = 56,   /* u64 mask, u64 ns (~0: for ever) -> one caught signal in it (struct note, which is struct pp_siginfo); ETIMEDOUT when the time is up */
 	R_RLIMIT = 57,    /* u32 a limit of Linux's (RLIMIT_*), u32 1: set it to u64 soft, u64 hard -> u64 soft, u64 hard */
+	R_WAIT = 58,      /* u32 PP_P_*, i32 id, u32 PP_WAIT_* -> struct status (struct pp_status) */
+	R_OPEN = 59,      /* u32 dirfd, u32 flags (this architecture's; O_PATH: open_file()), u32 mode, path with its NUL -> u32 fd */
+	R_FDFLAGS = 60,   /* u32 fd, u32 1: set them to u32 PD_FD_* -> u32 the flags */
+	R_LIMIT = 61,     /* u32 PP_LIMIT_PROCESSES, _PROCESSORS or _MEMORY -> u64 */
+	/* From here on, numbers by section of posix.h: 64 to 79 threads, 80 to 95 ipc, 96 to 111 sockets, 112 to 127 processes, 128 to 143 descriptors. */
 };
 
 /*
@@ -506,12 +519,16 @@ static int poll_fd(int fd)
 	return own_fd(fd) ? INT32_MAX : fd;
 }
 
-/* The program imports the process, the terminal or the Linux module (OP_EXTEND). */
+/* The program imports the POSIX or the Linux module (OP_EXTEND). */
 static int extended;
 /* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
 static _Atomic int threaded, sig_on;
-/* SIGCHLD has no handler to wake do_wait4(): it is ignored (then the kernel reaps the children), or blocked in this thread. */
-static _Atomic int chld_ignored;
+/*
+ * SIGCHLD does not wake a wait for a child (chld_nap()): it is ignored, or the
+ * kernel reaps the children (PP_SA_NOCLDWAIT); none comes for one that stops
+ * (PP_SA_NOCLDSTOP); or it is blocked in this thread.
+ */
+static _Atomic int chld_ignored, chld_nostop;
 static __thread int chld_blocked;
 /* The signals that were blocked when this process started (extend()). */
 static uint64_t mask0;
@@ -529,15 +546,19 @@ static __thread uint64_t sig_quiet;
  * held, which on_signal() takes too: with every signal blocked, so that no
  * handler waits for the thread that it interrupted.
  */
-static struct note {
+static struct note { /* struct pp_siginfo */
 	uint32_t sig, code;
 	int32_t pid;
 	uint32_t uid;
 	int32_t value;
+	uint32_t state, status;
+	int32_t timer;
+	uint32_t overrun;
 } notes[64 + NOTES_MAX];
 static int n_notes;
 static atomic_flag notes_busy = ATOMIC_FLAG_INIT;
 enum { SI_IS_OTHER, SI_IS_USER, SI_IS_QUEUE, SI_IS_TIMER, SI_IS_CHILD }; /* struct pp_siginfo's code */
+enum { CHILD_EXITED = 1, CHILD_KILLED, CHILD_STOPPED, CHILD_CONTINUED }; /* PP_EXITED ... */
 /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
 static int sig_ev = -1;
 /* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
@@ -761,10 +782,16 @@ static void notes_unlock(void)
 #define CALL_SIGS (1ull << (SIGXFSZ - 1) | 1ull << (SIGPIPE - 1))
 static __thread volatile uint64_t by_kernel;
 
+/* A CLD_* as struct pp_status and pp_siginfo have it. */
+static uint32_t child_state(int code)
+{
+	return code == CLD_EXITED ? CHILD_EXITED : code == CLD_KILLED || code == CLD_DUMPED ? CHILD_KILLED : code == CLD_CONTINUED ? CHILD_CONTINUED : CHILD_STOPPED;
+}
+
 /* What a signal's siginfo says, as struct pp_siginfo has it. */
 static struct note note_of(int sig, const siginfo_t *si)
 {
-	struct note n = { .sig = sig };
+	struct note n = { .sig = sig, .timer = -1 };
 
 	if (sig == SIGCHLD && si->si_code > 0 && si->si_code != SI_KERNEL)
 		n.code = SI_IS_CHILD;
@@ -782,6 +809,10 @@ static struct note note_of(int sig, const siginfo_t *si)
 	}
 	if (n.code == SI_IS_QUEUE)
 		n.value = si->si_value.sival_int;
+	if (n.code == SI_IS_CHILD) {
+		n.state = child_state(si->si_code);
+		n.status = si->si_status;
+	}
 	return n;
 }
 
@@ -952,7 +983,7 @@ static int tty_signal(void)
  * blocking pipe, tty or socket), wait until fd is ready (wait_fds()).
  * Returns 0 to go on with the operation, else the errno to answer. Or -1:
  * a read of a terminal that a program with one of the modules has in raw
- * mode with VMIN 0 (posix_tty_v0's setattr) has nothing after VTIME, which
+ * mode with VMIN 0 (tcsetattr()) has nothing after VTIME, which
  * poll() does not tell, and ends so. Nor does poll() tell that such a
  * program is in the background of its terminal, where a read is SIGTTIN (or
  * EIO) at once, with input or without: a read of no bytes is that alone.
@@ -994,11 +1025,16 @@ static int wait_ready(int fd, short events)
 enum { KIND_UNKNOWN, KIND_NEVER, KIND_MAY, KIND_SOCK };
 #define KINDS 512 /* kwwasi's own descriptors are at 512 and above */
 static uint8_t kind[KINDS];
+/* The descriptors that are close-on-fork (R_FDFLAGS): the flag is kept here alone. One above these has it not. */
+static _Atomic uint8_t clofork[OWN_MAX];
 
+/* The descriptor was closed, or is another file's now. */
 static void forget_kind(int fd)
 {
 	if (fd >= 0 && fd < KINDS)
 		kind[fd] = KIND_UNKNOWN;
+	if (fd >= 0 && fd < OWN_MAX && clofork[fd])
+		clofork[fd] = 0;
 }
 
 /*
@@ -1514,6 +1550,7 @@ static const struct syscall_rule {
 	{ SYS_ioctl, 3, 0, FIONBIO, { F, I, IN(4) } },
 	{ SYS_ioctl, 3, 0, SIOCGIFINDEX, { F, I, INOUT(40) } },
 	/* Files, where WASI has no call or says less (st_mode, modes, a FIFO, the cwd). */
+	{ SYS_sync, 0, 0, ANY, { I } },
 	{ SYS_openat, 4, 0, ANY, { F, S, I, I } },
 	{ SYS_fstat, 2, 0, ANY, { F, OUT(128) } },
 	{ SYS_newfstatat, 4, 0, ANY, { F, S, OUT(128), I } },
@@ -1680,25 +1717,76 @@ static long do_connect(int fd, const void *addr, socklen_t n)
 }
 
 /*
- * wait4() that waits in wait_fds(): a child's end writes sig_ev (SIGCHLD),
- * which the program's own thread watches; others, and that one while SIGCHLD
- * is ignored or blocked, look again every 20 ms.
+ * Wait in wait_fds() for something of a child, `stops` also that one stops or
+ * goes on: SIGCHLD writes sig_ev, which the program's own thread watches;
+ * others, and that one where none comes, look again every 20 ms.
  */
+static int chld_nap(int stops)
+{
+	/* sig_ev also as a descriptor of the call's own, so that its event ends the wait. */
+	struct pollfd p[3] = { { .fd = sig_ev, .events = POLLIN } };
+
+	return thread_conn || chld_ignored || chld_blocked || (stops && chld_nostop) ? wait_fds(p, 0, 20000000) : wait_fds(p, 1, -1);
+}
+
+/* wait4() that waits in chld_nap(). */
 static long do_wait4(pid_t pid, int *status, int options, void *usage)
 {
 	if (options & ~(WNOHANG | WUNTRACED | WCONTINUED))
 		return -EINVAL;
 	for (;;) {
-		/* sig_ev also as a descriptor of the call's own, so that its event ends the wait. */
-		struct pollfd p[3] = { { .fd = sig_ev, .events = POLLIN } };
 		long r = raw(syscall(SYS_wait4, pid, status, options | WNOHANG, usage));
 		int k;
 
 		if (r || (options & WNOHANG))
 			return r;
-		k = thread_conn || chld_ignored || chld_blocked ? wait_fds(p, 0, 20000000) : wait_fds(p, 1, -1);
+		k = chld_nap(options & (WUNTRACED | WCONTINUED));
 		if (k < 0)
 			return k;
+	}
+}
+
+/* struct pp_status. */
+struct status {
+	int32_t pid;
+	uint32_t state, value, detail;
+	uint64_t user, system;
+};
+
+static uint64_t tv_ns(struct timeval t)
+{
+	return (t.tv_sec * 1000000ull + t.tv_usec) * 1000;
+}
+
+/* R_WAIT: waitid(), whose ids are pp_wait()'s, that waits in chld_nap(). An errno, or ECANCELED (wait_fds()). */
+static int do_wait(uint32_t which, int32_t id, uint32_t flags, struct status *st)
+{
+	enum { NOHANG = 1, STOPPED = 2, CONTINUED = 4, EXITED = 8, NOWAIT = 16 };
+	int options = WNOHANG | (flags & STOPPED ? WSTOPPED : 0) | (flags & CONTINUED ? WCONTINUED : 0) | (flags & EXITED ? WEXITED : 0) | (flags & NOWAIT ? WNOWAIT : 0);
+
+	*st = (struct status){ 0 };
+	if (which > P_PGID || (flags & ~31u) || !(flags & (STOPPED | CONTINUED | EXITED)) || (which == P_PID && id <= 0) || (which == P_PGID && id < 0))
+		return EINVAL;
+	for (;;) {
+		siginfo_t si = { 0 };
+		struct rusage ru = { 0 };
+		int k;
+
+		if (syscall(SYS_waitid, which, which == P_ALL ? 0 : id, &si, options, &ru) < 0)
+			return errno;
+		if (si.si_pid) {
+			st->pid = si.si_pid;
+			st->state = child_state(si.si_code);
+			st->value = st->state == CHILD_CONTINUED ? 0 : si.si_status;
+			st->detail = si.si_code == CLD_DUMPED;
+			st->user = tv_ns(ru.ru_utime);
+			st->system = tv_ns(ru.ru_stime);
+		}
+		if (si.si_pid || (flags & NOHANG))
+			return 0;
+		k = chld_nap(flags & (STOPPED | CONTINUED));
+		if (k < 0)
+			return -k;
 	}
 }
 
@@ -2151,7 +2239,7 @@ enum { SP_PATH = 1, SP_SETSID = 2, SP_SETPGROUP = 4, SP_SETUID = 8, SP_SETGID = 
 #define SP_TTY (SP_SETCTTY | SP_FOREGROUND)
 #define SP_IDS (SP_SETUID | SP_SETGID | SP_SETGROUPS)
 
-/* A file action: 1 `arg` at `fd`, 2 close `fd`, 3 open `path` there with the flags `arg` and `mode`, 4 clear O_NONBLOCK of `fd`. */
+/* A file action: 1 `arg` at `fd`, 2 close `fd`, 3 open `path` there with the flags `arg` and `mode`, 4 clear O_NONBLOCK of `fd`, 5 change to the directory `path`, 6 to that at `fd`. */
 struct action {
 	uint32_t op, fd, arg, mode;
 	const char *path;
@@ -2171,6 +2259,7 @@ struct plan {
 	char **shell;     /* sh's argv for a file that is no program, or NULL: that is an error */
 	struct rlimit lim[RLIM_NLIMITS]; /* those in `lims`, to put in force (do_rlimit()) */
 	uint32_t lims;
+	char link[40], real[4096]; /* by_descriptor()'s */
 	int err;          /* why it failed */
 };
 
@@ -2317,13 +2406,36 @@ static void exec_file(const struct plan *p, const char *file)
 	errno = ENOEXEC;
 }
 
+/*
+ * The path to run for `path`: itself, but for "/proc/self/fd/N" the file's own
+ * (the top), or if it has none any more, that descriptor of this thread, whose
+ * descriptors may be another set than the process's (exec_thread()).
+ */
+static const char *by_descriptor(struct plan *p, const char *path)
+{
+	static const char self[] = "/proc/self/fd/", thread[] = "/proc/thread-self/fd/";
+	const char *n = path + sizeof(self) - 1;
+	struct stat a, b;
+	ssize_t len;
+
+	if (strncmp(path, self, sizeof(self) - 1) || !*n || n[strspn(n, "0123456789")] || strlen(n) >= sizeof(p->link) - sizeof(thread))
+		return path;
+	strcpy(p->link, thread);
+	strcat(p->link, n);
+	len = readlink(p->link, p->real, sizeof(p->real) - 1);
+	if (len <= 0)
+		return p->link;
+	p->real[len] = 0;
+	return !stat(p->link, &a) && !stat(p->real, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino ? p->real : p->link;
+}
+
 /* exec_file() of the program, the first in p->dirs if there are any (an empty one is the cwd): why it failed. */
-static int exec_found(const struct plan *p)
+static int exec_found(struct plan *p)
 {
 	int denied = 0;
 
 	if (!p->dirs) {
-		exec_file(p, p->path);
+		exec_file(p, by_descriptor(p, p->path));
 		return errno;
 	}
 	for (const char *d = p->dirs;; d++) {
@@ -2344,6 +2456,33 @@ static int exec_found(const struct plan *p)
 	return denied ? EACCES : ENOENT;
 }
 
+/*
+ * openat(), close-on-exec, for pf_open() and PP_OPEN: with O_PATH, for a file to
+ * run (PF_EXEC), or with O_DIRECTORY too for paths to start from (PF_SEARCH),
+ * which is EACCES for who may not. -1 with errno.
+ */
+static int open_file(int dirfd, const char *path, int flags, mode_t mode)
+{
+	int fd = openat(dirfd, path, flags | O_CLOEXEC, mode), e = 0;
+	struct stat st;
+
+	if (fd < 0 || !(flags & O_PATH))
+		return fd;
+	if (fstat(fd, &st) < 0)
+		e = errno;
+	else if (S_ISLNK(st.st_mode)) /* with O_NOFOLLOW */
+		e = ELOOP;
+	else if (!(flags & O_DIRECTORY) && !S_ISREG(st.st_mode))
+		e = S_ISDIR(st.st_mode) ? EISDIR : EACCES;
+	else if (syscall(SYS_faccessat2, fd, "", X_OK, AT_EMPTY_PATH | AT_EACCESS) < 0)
+		e = errno;
+	if (!e)
+		return fd;
+	close(fd);
+	errno = e;
+	return -1;
+}
+
 /* One file action, in become(): an errno. */
 static int act(struct action *a)
 {
@@ -2357,7 +2496,7 @@ static int act(struct action *a)
 		close(a->fd);
 		return 0;
 	case 3:
-		fd = open(a->path, a->arg, a->mode);
+		fd = open_file(AT_FDCWD, a->path, a->arg, a->mode);
 		if (fd < 0)
 			return errno;
 		if (fd != (int)a->fd) {
@@ -2366,7 +2505,11 @@ static int act(struct action *a)
 			close(fd);
 			return e;
 		}
-		return 0;
+		return fcntl(fd, F_SETFD, 0) < 0 ? errno : 0;
+	case 5:
+		return chdir(a->path) < 0 ? errno : 0;
+	case 6:
+		return fchdir(a->fd) < 0 ? errno : 0;
 	default:
 		fl = fcntl(a->fd, F_GETFL);
 		if (fl < 0)
@@ -2477,9 +2620,9 @@ static int read_plan(struct req *r, struct plan *p)
 		a->arg = ru32(r);
 		a->mode = ru32(r);
 		a->path = rcstr(r);
-		if (r->bad || a->op < 1 || a->op > 4)
+		if (r->bad || a->op < 1 || a->op > 6)
 			return EINVAL;
-		if (a->fd > INT32_MAX || (a->op == 1 && a->arg > INT32_MAX))
+		if ((a->op != 5 && a->fd > INT32_MAX) || (a->op == 1 && a->arg > INT32_MAX))
 			return EBADF;
 	}
 	p->n_actions = n;
@@ -2755,13 +2898,13 @@ static int take_one(uint64_t mask, struct note *out)
 	return at >= 0;
 }
 
-/* R_SIGACTION: what a signal does: its default, nothing, or a bit that R_SIGTAKE gives. */
-static int do_sigaction(uint32_t sig, uint32_t how)
+/* R_SIGACTION: what a signal does: its default, nothing, or a bit that R_SIGTAKE gives; `sa`: PP_SA_NOCLDSTOP (1) and PP_SA_NOCLDWAIT (2). */
+static int do_sigaction(uint32_t sig, uint32_t how, uint32_t sa)
 {
-	int flags = SA_RESTART;
+	int flags = SA_RESTART | (sa & 1 ? SA_NOCLDSTOP : 0) | (sa & 2 ? SA_NOCLDWAIT : 0);
 	uint64_t bit, old;
 
-	if (!sig || sig > 64 || how > 2)
+	if (!sig || sig > 64 || (LIBC_SIGS & BIT(sig)) || sig == SIGKILL || sig == SIGSTOP || how > 2 || sa > (sig == SIGCHLD ? 3 : 0))
 		return EINVAL;
 	/* A fault here is kwwasi's, not the program's, and returning from its handler would repeat it. */
 	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
@@ -2771,9 +2914,11 @@ static int do_sigaction(uint32_t sig, uint32_t how)
 	/* The kernel sends them for a terminal's read, write or ioctl from the background, which would send them again for ever: EINTR, as POSIX has it. */
 	if (sig == SIGTTIN || sig == SIGTTOU)
 		flags = 0;
-	/* SIGCHLD's default is a handler here too (do_wait4()). Ignored, the kernel reaps the children, and wait4() ends with ECHILD. */
-	if (sig == SIGCHLD)
-		chld_ignored = how == 1;
+	/* SIGCHLD's default is a handler here too (chld_nap()). Ignored, or with SA_NOCLDWAIT, the kernel reaps the children, and a wait ends with ECHILD. */
+	if (sig == SIGCHLD) {
+		chld_ignored = how == 1 || (sa & 2);
+		chld_nostop = sa & 1;
+	}
 	if (how == 2) {
 		sig_caught |= bit;
 		sig_on = 1;
@@ -2799,20 +2944,20 @@ static int do_sigqueue(int32_t pid, uint32_t sig, int32_t value)
 	return sigqueue(pid, sig, (union sigval){ .sival_int = value }) < 0 ? errno : 0;
 }
 
-/* R_SIGWAIT: one caught signal in `mask`, waiting `ns` (-1: for ever) for it: 0, EAGAIN, EINTR for another, or ECANCELED (wait_fds()). */
+/* R_SIGWAIT: one caught signal in `mask`, waiting `ns` (-1: for ever) for it: 0, ETIMEDOUT, EINTR for another, or ECANCELED (wait_fds()). */
 static int do_sigwait(uint64_t mask, int64_t ns, struct note *n)
 {
 	int64_t end = ns > 0 ? mono_ns() + ns : 0, left = ns;
 
 	for (;;) {
-		/* As do_wait4(): sig_ev's event ends the wait, in the program's own thread. */
+		/* As chld_nap(): sig_ev's event ends the wait, in the program's own thread. */
 		struct pollfd p[3] = { { .fd = sig_ev, .events = POLLIN } };
 		int k, nap = thread_conn && (left < 0 || left > 20000000);
 
 		if (take_one(mask, n))
 			return 0;
 		if (!left)
-			return EAGAIN;
+			return ETIMEDOUT;
 		sig_quiet = mask;
 		k = wait_fds(p, !thread_conn, nap ? 20000000 : left);
 		sig_quiet = 0;
@@ -2858,10 +3003,9 @@ static int do_sigfd(int *fd)
 static int kept_fd = -1, preopen_fd = 3;
 
 /*
- * OP_EXTEND: the program imports the process, file, terminal or Linux module.
- * With EXTEND_PATHS (not for the terminal module alone) its "/" is the root,
- * with no guess at what a path meant (KWWASI_CWD), and at preopen_fd: it has
- * every descriptor that was inherited.
+ * OP_EXTEND: the program imports the POSIX or the Linux module. It has every
+ * descriptor that was inherited, and its "/" at preopen_fd: with EXTEND_PATHS
+ * the root, with no guess at what a path meant (KWWASI_CWD), else as preopen() made it.
  */
 static void extend(uint32_t flags)
 {
@@ -2870,20 +3014,21 @@ static void extend(uint32_t flags)
 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
 	own[sig_ev] = 1;
 	extended = 1;
-	if (flags & EXTEND_PATHS) {
+	if (flags & EXTEND_PATHS)
 		virt_fd = -1;
-		if (kept_fd >= 0) {
-			if (dup3(kept_fd, 3, 0) < 0)
-				die("dup3");
-			own[kept_fd] = 0;
-			close(kept_fd);
-			kept_fd = -1;
-		}
-		if (dup3(root_fd, preopen_fd, O_CLOEXEC) < 0)
+	if (flags & EXTEND_PATHS ? dup3(root_fd, preopen_fd, O_CLOEXEC) < 0 : preopen_fd != 3 && dup3(3, preopen_fd, O_CLOEXEC) < 0)
+		die("dup3");
+	if (virt_fd >= 0)
+		virt_fd = preopen_fd;
+	if (kept_fd >= 0) {
+		if (dup3(kept_fd, 3, 0) < 0)
 			die("dup3");
-		forget_kind(3);
-		forget_kind(preopen_fd);
+		own[kept_fd] = 0;
+		close(kept_fd);
+		kept_fd = -1;
 	}
+	forget_kind(3);
+	forget_kind(preopen_fd);
 	ksigaction(SIGCHLD, NULL, &chld);
 	chld_ignored = chld.handler == SIG_IGN;
 	if (!chld_ignored)
@@ -2891,6 +3036,65 @@ static void extend(uint32_t flags)
 	mask0 = kmask(SIG_UNBLOCK, LIBC_SIGS);
 	chld_blocked = !!(mask0 & BIT(SIGCHLD));
 }
+
+/*
+ * R_FDFLAGS: a descriptor's own flags, PD_FD_CLOEXEC (1), the kernel's, and
+ * PD_FD_CLOFORK (2, clofork[]).
+ */
+static int do_fdflags(int fd, int set, uint32_t *flags)
+{
+	int now = own_fd(fd) ? -1 : fcntl(fd, F_GETFD);
+
+	if (now < 0)
+		return EBADF;
+	if (set) {
+		if (*flags > 3)
+			return EINVAL;
+		if (fcntl(fd, F_SETFD, *flags & 1 ? FD_CLOEXEC : 0) < 0)
+			return errno;
+		if (fd < OWN_MAX)
+			clofork[fd] = *flags >> 1;
+	} else {
+		*flags = (now & FD_CLOEXEC ? 1 : 0) | (fd < OWN_MAX && clofork[fd] ? 2 : 0);
+	}
+	return 0;
+}
+
+/* R_LIMIT: PP_LIMIT_PROCESSES (7), PP_LIMIT_PROCESSORS (8) and PP_LIMIT_MEMORY (9), ~0 where it cannot be told. */
+static int do_limit(uint32_t which, uint64_t *value)
+{
+	*value = ~0ull;
+	if (which == 7) {
+		FILE *f = fopen("/proc/sys/kernel/pid_max", "re");
+		unsigned long max;
+
+		if (f && fscanf(f, "%lu", &max) == 1)
+			*value = max;
+		if (f)
+			fclose(f);
+	} else if (which == 8) {
+		long n = sysconf(_SC_NPROCESSORS_ONLN);
+
+		if (n > 0)
+			*value = n;
+	} else if (which == 9) {
+		struct sysinfo si;
+
+		if (!sysinfo(&si))
+			*value = (uint64_t)si.totalram * si.mem_unit;
+	} else {
+		return EINVAL;
+	}
+	return 0;
+}
+
+/* -------------------------------- threads --------------------------------- */
+
+/* ---------------------------------- ipc ----------------------------------- */
+
+/* -------------------------------- sockets --------------------------------- */
+
+/* ------------------------------ the requests ------------------------------ */
 
 /* Does a WASI request name a descriptor of kwwasi's own? It is the first word of all but some, the second too of those with two. R_POLL has a list (poll_fd()). */
 static int names_own(uint32_t op, struct req r)
@@ -3294,9 +3498,9 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		bu64(out, started_ignored());
 		break;
 	case R_SIGACTION: {
-		uint32_t sig = ru32(r), how = ru32(r);
+		uint32_t sig = ru32(r), how = ru32(r), sa = ru32(r);
 
-		e = r->bad ? EINVAL : do_sigaction(sig, how);
+		e = r->bad ? EINVAL : do_sigaction(sig, how, sa);
 		break;
 	}
 	case R_SIGTAKE: {
@@ -3347,6 +3551,57 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		}
 		break;
 	}
+	case R_WAIT: {
+		uint32_t which = ru32(r);
+		int32_t id = ru32(r);
+		uint32_t flags = ru32(r);
+		struct status st;
+
+		e = r->bad ? EINVAL : do_wait(which, id, flags, &st);
+		if (!e)
+			bput(out, &st, sizeof(st));
+		break;
+	}
+	case R_LIMIT: {
+		uint32_t which = ru32(r);
+		uint64_t value;
+
+		e = r->bad ? EINVAL : do_limit(which, &value);
+		if (!e)
+			bu64(out, value);
+		break;
+	}
+	/* Files. */
+	case R_OPEN: {
+		int dirfd = ru32(r), fl = ru32(r), fd;
+		uint32_t mode = ru32(r);
+
+		if (r->bad || r->p == r->end || r->end[-1])
+			return EINVAL;
+		if (own_fd(dirfd))
+			return EBADF;
+		fd = open_file(dirfd, (const char *)r->p, fl, mode);
+		if (fd < 0) {
+			e = errno;
+		} else {
+			forget_kind(fd);
+			bu32(out, fd);
+		}
+		break;
+	}
+	/* Descriptors. */
+	case R_FDFLAGS: {
+		int fd = ru32(r), set = ru32(r);
+		uint32_t flags = ru32(r);
+
+		e = r->bad ? EINVAL : do_fdflags(fd, set, &flags);
+		if (!e)
+			bu32(out, flags);
+		break;
+	}
+	/* Threads. */
+	/* Ipc. */
+	/* Sockets. */
 	default:
 		e = ENOSYS;
 	}
@@ -3593,7 +3848,7 @@ static _Noreturn void serve_requests(void)
 			continue;
 		}
 		if (kept_fd >= 0 && !thread_conn) {
-			/* No EXTEND_PATHS before the first request: the inherited 3 is replaced. */
+			/* No EXTEND before the first request: the inherited 3 is replaced. */
 			own[kept_fd] = 0;
 			close(kept_fd);
 			kept_fd = -1;

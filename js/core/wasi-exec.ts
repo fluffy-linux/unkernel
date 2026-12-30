@@ -28,8 +28,8 @@
 // the owner's, not the kernel worker's, because the connection is here: a
 // request crosses one thread boundary, not two.
 //
-// Imports: WASI preview 1 and 0, the process, file, terminal and Linux modules
-// (POSIX_MODULE: processes, signals and pipes; POSIX_FS_MODULE: file modes, owners and FIFOs; POSIX_TTY_MODULE: terminals; LINUX_MODULE: system calls of
+// Imports: WASI preview 1 and 0, the POSIX and Linux modules
+// (POSIX_MODULE: what POSIX has and preview 1 lacks; LINUX_MODULE: system calls of
 // the guest; kwwasi.c's top), the embedder's (WasiExecOptions.imports), and for wasi-threads
 // wasi.thread-spawn and env.memory. A shared env.memory is made here, with
 // the limits read from the module's import section (importedMemory();
@@ -64,7 +64,7 @@
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
 	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
-	absentModule, EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, POSIX_TTY_MODULE, type ProgramClock, R_EXEC, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	absentModule, EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, settlesPaths, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
@@ -102,7 +102,7 @@ export interface WasiExecOptions {
 	 * functions are called there, synchronously and with the program's memory
 	 * at hand; so it shares nothing with this thread but what it arranges
 	 * itself. A program that imports any other module exits 126, but for one
-	 * named as the portable modules are (posix_NAME_vN): its functions are
+	 * named as the POSIX module is (posix_vN, posix_NAME_vN): its functions are
 	 * ENOSYS when they are called. These
 	 * functions run on the host with the host's rights, on behalf of any
 	 * guest program that imports them.
@@ -608,7 +608,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	};
 	let args: Uint8Array[], env: Uint8Array[], identity: Uint8Array, size: number, unsettled: boolean, clock: ProgramClock;
 	const preopens: Array<[number, Uint8Array]> = [];
-	/** pid, ppid, uid, euid, gid, egid, the cwd, the program's file, and the preopen's descriptor after OP_EXTEND with EXTEND_PATHS. */
+	/** pid, ppid, uid, euid, gid, egid, the cwd, the program's file, and the preopen's descriptor after OP_EXTEND. */
 	let ids: number[], cwd: Uint8Array, exe: Uint8Array, extendedFd: number;
 	try {
 		const version = u32();
@@ -672,7 +672,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		}
 	}
 	const { module } = compiled;
-	let threads = false, memoryImport = false, extended = false, posix = false;
+	let threads = false, memoryImport = false, extended = false, posix = false, paths = false;
 	const imports: Record<string, string> = {};
 	for (const imp of WebAssembly.Module.imports(module)) {
 		// A function that preview 1, 0 or a module of HOST_NAMES lacks here is ENOSYS (wasi-program.ts, imports()),
@@ -683,6 +683,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		else if ((HOST_NAMES.has(imp.module) || HOST_FUNCTIONS.get(imp.module)?.includes(imp.name)) && imp.kind === "function") {
 			extended = true;
 			posix ||= imp.module === POSIX_MODULE;
+			paths ||= settlesPaths(imp.module, imp.name);
 		}
 		else if (ctx.imports.has(imp.module) && imp.kind === "function") imports[imp.module] = ctx.imports.get(imp.module)!;
 		// Not `extended`: what such a module says of paths and of "/" cannot be known here, so alone it changes nothing for the program.
@@ -715,14 +716,12 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		}
 	}
 	if (extended) {
-		// The terminal module alone leaves WASI's paths and the preopen as a program without a module has them.
-		const paths = WebAssembly.Module.imports(module).some((i) => HOST_FUNCTIONS.has(i.module) && i.module !== POSIX_TTY_MODULE);
 		link.send(new Enc().u32(paths ? EXTEND_PATHS : 0).frame(OP_EXTEND));
-		if (paths) preopens[0]![0] = extendedFd;
+		preopens[0]![0] = extendedFd;
 	}
 	// A shell gives a program that it found through $PATH its bare name, from which one that looks for its files beside
 	// argv[0] (CPython's stdlib) would not find them, and WASI has no call that tells the file: it sees the file's path.
-	// With the process module there is start_exe(), and argv[0] is what the parent passed.
+	// With the POSIX module there is start_exe(), and argv[0] is what the parent passed.
 	if (!posix && file && !argv0.includes("/") && file.endsWith(`/${argv0}`)) args[0] = exe;
 	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, embedded: [...ctx.imports.keys()], posix: posix ? { ids, cwd, exe } : undefined }, memory);
 	prog.run(link);
@@ -898,7 +897,7 @@ class Link {
 			return { h, len: op === OP_REPLY ? len : -1 };
 		}
 	}
-	/** The next REPLY's header, read ahead: for the program's own connection when it imports the process module, as its signals come between requests too. */
+	/** The next REPLY's header, read ahead: for the program's own connection when it imports the POSIX module, as its signals come between requests too. */
 	#next: Promise<{ h: boolean; len: number }> | undefined;
 	watch(): void {
 		this.#next = this.#head();

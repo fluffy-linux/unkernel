@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The process module (posix-proc.h) from a WASI program that imports nothing
-// else but WASI: one check per mode (argv[1]), run and judged by
+// The processes, signals and descriptors of posix.h from a WASI program that
+// imports nothing else but WASI: one check per mode (argv[1]), run and judged by
 // test/wasi-binfmt.ts.
-// Some of what it expects is this host's and not the module's; another host's
+// Some of what it expects is this host's and not the header's; another host's
 // tests have their own values for it: in `limits`, that this program goes on
 // beyond a limit of descriptors, that root may go beyond what the system gave,
 // and that a WASI child then ends with 126 (no "setrlimit.self"); in
@@ -23,7 +23,7 @@
 #include <wasi/api.h>
 #define _WASI_EMULATED_SIGNAL // its numbers only
 #include <signal.h>
-#include "posix-proc.h"
+#include "posix.h"
 
 static int fails;
 static void want(const char *what, int64_t got, int64_t expect)
@@ -53,14 +53,14 @@ static char cwd0[4096]; // the cwd at the start
 /* pp_exec() with the signals blocked that were at the start. */
 static int exec_as(const char *path, const char *const *argv, const char *const *envp, const char *cwd, uint32_t flags)
 {
-	return pp_exec(&(struct pp_spawn){ .path = path, .argv = argv, .envp = envp, .cwd = cwd, .flags = flags, .sigmask = info.sigmask });
+	return pp_exec(&(struct pp_spawn){ .path = path, .argv = argv, .envp = envp, .cwd = cwd, .flags = flags, .sigmask = info.sigmask }, sizeof(struct pp_spawn));
 }
 
 /* A child's end: its exit code, or 1000 and the signal that killed it, or minus the errno. */
 static int reap(int pid)
 {
 	struct pp_status st = { -1, 9, 9 };
-	int e = pp_wait(pid, 0, &st, sizeof(st), &(uint32_t){ 0 });
+	int e = pp_wait(pid < 0 ? PP_P_ALL : PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 });
 
 	if (e)
 		return -e;
@@ -77,7 +77,7 @@ static int start(const char *const *argv, struct pp_spawn sp)
 	sp.argv = argv;
 	sp.flags |= PP_SPAWN_SEARCH;
 	fflush(stdout);
-	int e = pp_spawn(&sp, &pid);
+	int e = pp_spawn(&sp, sizeof(struct pp_spawn), &pid);
 	want("a pid with success only", pid > 0, !e);
 	return e ? -e : pid;
 }
@@ -97,7 +97,7 @@ static int run(const char *const *argv, struct pp_spawn sp, int in)
 	ssize_t n;
 	struct pp_action a[2] = { { .op = PP_DUP2, .fd = 1 }, { .op = PP_DUP2, .fd = 0, .arg = (uint32_t)in } };
 
-	want("pipe", pp_pipe(p, 0), 0);
+	want("pipe", pd_pipe(p, 0), 0);
 	a[0].arg = p[1];
 	if (!sp.actions) {
 		sp.actions = a;
@@ -145,25 +145,25 @@ static int opened(const char *cmd, const char *path, uint32_t flags, const struc
 		a[1 + i] = more[i];
 	return run((const char *[]){ "sh", "-c", cmd, 0 }, (struct pp_spawn){ .actions = a, .n_actions = 1 + n }, -1);
 }
-/* PP_OPEN's flags that it shares with posix_fs_v0's pf_open(). */
+/* PP_OPEN's flags that it shares with posix.h's pf_open(). */
 static void open_flags(void)
 {
 	const char *fifo = "/tmp/w/spawn.fifo", *link = "/tmp/w/spawn.link";
-	const struct pp_action both[] = { { .op = PP_OPEN, .fd = 6, .arg = PP_WRITE, .path = fifo }, { .op = PP_BLOCKING, .fd = 5 } };
+	const struct pp_action both[] = { { .op = PP_OPEN, .fd = 6, .arg = PF_WRITE, .path = fifo }, { .op = PP_BLOCKING, .fd = 5 } };
 
 	want("a FIFO and a link", run((const char *[]){ "sh", "-c", "mkfifo /tmp/w/spawn.fifo && ln -s /etc/hostname /tmp/w/spawn.link", 0 }, (struct pp_spawn){ 0 }, -1), 0);
-	want("a link followed", opened("cat <&5 | cmp - /etc/hostname", link, PP_READ, 0, 0), 0);
-	want("PP_NOFOLLOW", opened(":", link, PP_READ | PP_NOFOLLOW, 0, 0), -ELOOP);
-	want("... on a file", opened("cat <&5 | cmp - /etc/hostname", "/etc/hostname", PP_READ | PP_NOFOLLOW, 0, 0), 0);
-	want("PP_DIRECTORY", opened(":", "/etc/hostname", PP_READ | PP_DIRECTORY, 0, 0), -ENOTDIR);
-	want("... on one", opened("[ -e /proc/self/fd/5/hostname ]", "/etc", PP_READ | PP_DIRECTORY, 0, 0), 0);
-	want("PP_NONBLOCK, nobody reads", opened(":", fifo, PP_WRITE | PP_NONBLOCK, 0, 0), -ENXIO);
-	want("PP_NONBLOCK, nobody writes", opened(":", fifo, PP_READ | PP_NONBLOCK, 0, 0), 0);
-	want("... a read does not wait", opened("cat <&5 2> /dev/null", fifo, PP_READ | PP_NONBLOCK, both, 1), 1);
-	want("... but after PP_BLOCKING", opened("(sleep 0.2; echo x >&6) & read a <&5; [ \"$a\" = x ]", fifo, PP_READ | PP_NONBLOCK, both, 2), 0);
+	want("a link followed", opened("cat <&5 | cmp - /etc/hostname", link, PF_READ, 0, 0), 0);
+	want("PF_NOFOLLOW", opened(":", link, PF_READ | PF_NOFOLLOW, 0, 0), -ELOOP);
+	want("... on a file", opened("cat <&5 | cmp - /etc/hostname", "/etc/hostname", PF_READ | PF_NOFOLLOW, 0, 0), 0);
+	want("PF_DIRECTORY", opened(":", "/etc/hostname", PF_READ | PF_DIRECTORY, 0, 0), -ENOTDIR);
+	want("... on one", opened("[ -e /proc/self/fd/5/hostname ]", "/etc", PF_READ | PF_DIRECTORY, 0, 0), 0);
+	want("PF_NONBLOCK, nobody reads", opened(":", fifo, PF_WRITE | PF_NONBLOCK, 0, 0), -ENXIO);
+	want("PF_NONBLOCK, nobody writes", opened(":", fifo, PF_READ | PF_NONBLOCK, 0, 0), 0);
+	want("... a read does not wait", opened("cat <&5 2> /dev/null", fifo, PF_READ | PF_NONBLOCK, both, 1), 1);
+	want("... but after PP_BLOCKING", opened("(sleep 0.2; echo x >&6) & read a <&5; [ \"$a\" = x ]", fifo, PF_READ | PF_NONBLOCK, both, 2), 0);
 	// O_DSYNC, then O_SYNC, in octal with O_WRONLY and O_LARGEFILE; O_NOCTTY is not kept.
-	want("PP_DSYNC, PP_NOCTTY", opened("grep -q '^flags:[[:space:]]*0*410001$' /proc/$$/fdinfo/5", "/dev/null", PP_WRITE | PP_DSYNC | PP_NOCTTY, 0, 0), 0);
-	want("PP_SYNC", opened("grep -q '^flags:[[:space:]]*0*4410001$' /proc/$$/fdinfo/5", "/dev/null", PP_WRITE | PP_SYNC, 0, 0), 0);
+	want("PF_DSYNC, PF_NOCTTY", opened("grep -q '^flags:[[:space:]]*0*410001$' /proc/$$/fdinfo/5", "/dev/null", PF_WRITE | PF_DSYNC | PF_NOCTTY, 0, 0), 0);
+	want("PF_SYNC", opened("grep -q '^flags:[[:space:]]*0*4410001$' /proc/$$/fdinfo/5", "/dev/null", PF_WRITE | PF_SYNC, 0, 0), 0);
 	want("clean up", run((const char *[]){ "rm", fifo, link, 0 }, (struct pp_spawn){ 0 }, -1), 0);
 }
 
@@ -177,40 +177,40 @@ static int do_spawn(void)
 	int32_t f = open("/etc/hostname", O_RDONLY), copy = -1;
 	const char *fds[] = { "sh", "-c", "echo $KW_INHERITED; cd /proc/self/fd && echo *", 0 };
 	want("a file is open", f > 3, 1);
-	want("dup", pp_dup(f, 0, &copy), 0);
-	want("dup2", pp_dup2(f, 30), 0);
+	want("dup", pd_dup(f, 0, &copy), 0);
+	want("dup2", pd_dup2(f, 30), 0);
 	want("descriptors", run(fds, (struct pp_spawn){ 0 }, -1), 0);
 	want("close", close(copy) | close(30), 0);
 	// stdin from a pipe this program writes.
 	int32_t in[2];
-	want("pipe", pp_pipe(in, 0), 0);
+	want("pipe", pd_pipe(in, 0), 0);
 	want("write", write(in[1], "through cat\n", 12), 12);
 	close(in[1]);
 	const char *cat[] = { "cat", 0 };
 	want("cat", run(cat, (struct pp_spawn){ 0 }, in[0]), 0);
 	close(in[0]);
 	// Actions in order, relative to the child's cwd: open, dup2 onto itself (which passes it on), close.
-	struct pp_action acts[] = { { PP_OPEN, 5, PP_WRITE | PP_CREATE | PP_TRUNC, 0600, "spawn.out" }, { PP_DUP2, 1, 5, 0, 0 }, { PP_DUP2, (uint32_t)f, (uint32_t)f, 0, 0 }, { PP_CLOSE, 5, 0, 0, 0 } };
+	struct pp_action acts[] = { { PP_OPEN, 5, PF_WRITE | PF_CREATE | PF_TRUNC, 0600, "spawn.out" }, { PP_DUP2, 1, 5, 0, 0 }, { PP_DUP2, (uint32_t)f, (uint32_t)f, 0, 0 }, { PP_CLOSE, 5, 0, 0, 0 } };
 	char cmd[128];
 	snprintf(cmd, sizeof(cmd), "[ -e /proc/self/fd/%d ] && [ ! -e /proc/self/fd/5 ] && echo to a file", f);
 	const char *sh2[] = { "sh", "-c", cmd, 0 };
 	want("open, dup2, close", run(sh2, (struct pp_spawn){ .actions = acts, .n_actions = 4, .cwd = "/tmp/w" }, -1), 0);
 	// The other flags: append, read and write, exclusive.
 	const char *sh3[] = { "sh", "-c", "echo more; cat <&5 >&6", 0 };
-	struct pp_action more[] = { { PP_OPEN, 1, PP_WRITE | PP_APPEND, 0, "/tmp/w/spawn.out" }, { PP_OPEN, 5, PP_READ, 0, "/etc/hostname" }, { PP_OPEN, 6, PP_READ | PP_WRITE | PP_APPEND, 0, "/tmp/w/spawn.out" } };
+	struct pp_action more[] = { { PP_OPEN, 1, PF_WRITE | PF_APPEND, 0, "/tmp/w/spawn.out" }, { PP_OPEN, 5, PF_READ, 0, "/etc/hostname" }, { PP_OPEN, 6, PF_READ | PF_WRITE | PF_APPEND, 0, "/tmp/w/spawn.out" } };
 	want("append", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 3 }, -1), 0);
 	const char *show[] = { "cat", "/tmp/w/spawn.out", 0 };
 	want("its file", run(show, (struct pp_spawn){ 0 }, -1), 0);
-	more[0].arg = PP_WRITE | PP_CREATE | PP_EXCL;
+	more[0].arg = PF_WRITE | PF_CREATE | PF_EXCL;
 	want("a file that is there", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EEXIST);
-	const uint32_t bad[] = { 0, 512 | PP_READ, 8192 | PP_READ, PP_CREATE, PP_NOCTTY, PP_WRITE | PP_EXCL, PP_READ | PP_TRUNC, PP_READ | PP_CREATE | PP_TRUNC, PP_WRITE | PP_CREATE | PP_DIRECTORY };
+	const uint32_t bad[] = { 0, 512 | PF_READ, 8192 | PF_READ, PF_CREATE, PF_NOCTTY, PF_WRITE | PF_EXCL, PF_READ | PF_TRUNC, PF_READ | PF_CREATE | PF_TRUNC, PF_WRITE | PF_CREATE | PF_DIRECTORY };
 	for (int i = 0; i < 9; i++) {
 		more[0].arg = bad[i];
 		want("flags that are none", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EINVAL);
 	}
-	more[0] = (struct pp_action){ PP_OPEN, 1, PP_WRITE | PP_CREATE, 01000, "/tmp/w/none" };
+	more[0] = (struct pp_action){ PP_OPEN, 1, PF_WRITE | PF_CREATE, 01000, "/tmp/w/none" };
 	want("a mode that is none", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EINVAL);
-	more[0].op = 5;
+	more[0].op = 7;
 	want("an action that is none", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EINVAL);
 	more[0] = (struct pp_action){ PP_DUP2, 5, 99, 0, 0 };
 	want("a closed descriptor", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EBADF);
@@ -218,7 +218,7 @@ static int do_spawn(void)
 	want("a negative one", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EBADF);
 	// Of any action: that is no descriptor, and nothing was done, not the action before it either. One that is only not open is nothing to close.
 	for (uint32_t op = PP_DUP2; op <= PP_BLOCKING; op++) {
-		struct pp_action none_[] = { { PP_OPEN, 1, PP_WRITE | PP_CREATE, 0600, "/tmp/w/none" }, { op, -1, op == PP_OPEN ? PP_READ : 1, 0, "/dev/null" } };
+		struct pp_action none_[] = { { PP_OPEN, 1, PF_WRITE | PF_CREATE, 0600, "/tmp/w/none" }, { op, -1, op == PP_OPEN ? PF_READ : 1, 0, "/dev/null" } };
 		want("an action on -1", run(sh3, (struct pp_spawn){ .actions = none_, .n_actions = 2 }, -1), -EBADF);
 		none_[1] = (struct pp_action){ op, 5, -1, 0, "/dev/null" };
 		if (op == PP_DUP2)
@@ -231,14 +231,14 @@ static int do_spawn(void)
 	want("a closed descriptor's mode", run(sh3, (struct pp_spawn){ .actions = more, .n_actions = 1 }, -1), -EBADF);
 	// The umask, of the child's files and PP_OPEN's.
 	const char *mask[] = { "sh", "-c", "umask; stat -c %a /tmp/w/masked; rm /tmp/w/masked", 0 };
-	more[0] = (struct pp_action){ PP_OPEN, 5, PP_WRITE | PP_CREATE, 0666, "/tmp/w/masked" };
+	more[0] = (struct pp_action){ PP_OPEN, 5, PF_WRITE | PF_CREATE, 0666, "/tmp/w/masked" };
 	want("a umask", reap(start(mask, (struct pp_spawn){ .actions = more, .n_actions = 1, .flags = PP_SPAWN_SETUMASK, .umask = 027 })), 0);
 	want("a umask that is none", run(mask, (struct pp_spawn){ .flags = PP_SPAWN_SETUMASK, .umask = 01000 }, -1), -EINVAL);
 	want("... not read without its flag", run(uname, (struct pp_spawn){ .umask = 01000 }, -1), 0);
 	// Actions at the number that the host might use to hear of the child's exec: the first free ones.
 	struct pp_action low[8];
 	for (int i = 0; i < 8; i++)
-		low[i] = (struct pp_action){ PP_OPEN, (uint32_t)(4 + i), PP_READ, 0, "/dev/null" };
+		low[i] = (struct pp_action){ PP_OPEN, (uint32_t)(4 + i), PF_READ, 0, "/dev/null" };
 	want("all low numbers taken, no program", run(none, (struct pp_spawn){ .actions = low, .n_actions = 8 }, -1), -ENOENT);
 	want("all low numbers taken", run(uname, (struct pp_spawn){ .actions = low, .n_actions = 8 }, -1), 0);
 	// A session of its own: its pid is its sid (stat's field 6); a process group (field 5).
@@ -268,7 +268,7 @@ static int do_status(void)
 	want("before", pp_getrusage(PP_RUSAGE_CHILDREN, &u0, sizeof(u0), &n), 0);
 	want("known", n, sizeof(u));
 	int pid = start(busy, (struct pp_spawn){ 0 });
-	want("wait", pp_wait(pid, 0, &st, sizeof(st), &n), 0);
+	want("wait", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &n), 0);
 	want("known", n, sizeof(st));
 	want("ended", st.pid == pid && st.state == PP_EXITED && st.value == 3 && !st.detail, 1);
 	want("its CPU time", st.user + st.system > 1000000 && st.user + st.system < 60000000000ull, 1);
@@ -276,10 +276,10 @@ static int do_status(void)
 	// A program of an older header, and one of a newer.
 	memset(w, 0xff, sizeof(w));
 	pid = start(busy, (struct pp_spawn){ 0 });
-	want("a short status", pp_wait(pid, 0, (void *)w, 12, &n), 0);
+	want("a short status", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, (void *)w, 12, &n), 0);
 	want("its part", n == sizeof(st) && w[0] == (uint32_t)pid && w[1] == PP_EXITED && w[2] == 3 && w[3] == ~0u, 1);
 	pid = start(busy, (struct pp_spawn){ 0 });
-	want("a long one", pp_wait(pid, 0, (void *)w, 40, &n), 0);
+	want("a long one", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, (void *)w, 40, &n), 0);
 	want("0 after what is known", n == sizeof(st) && w[0] == (uint32_t)pid && w[4] && !w[8] && !w[9] && w[10] == ~0u, 1);
 	memset(w, 0xff, sizeof(w));
 	want("short ids", pp_getids((void *)w, 8, &n) || n != sizeof(struct pp_ids) || w[0] != info.uid || w[1] != info.euid || w[2] != ~0u, 0);
@@ -385,8 +385,8 @@ static int do_limits(int root)
 	want("no program", start((const char *[]){ "/nope", 0 }, (struct pp_spawn){ 0 }), -ENOENT);
 	// This program goes on beyond a limit of descriptors and memory, but not of a file's size.
 	int32_t fd;
-	want("dup", pp_dup(0, 300, &fd), 0);
-	want("ignore SIGXFSZ", pp_sigaction(SIGXFSZ, PP_SIG_IGN), 0);
+	want("dup", pd_dup(0, 300, &fd), 0);
+	want("ignore SIGXFSZ", pp_sigaction(SIGXFSZ, PP_SIG_IGN, 0), 0);
 	int file = open("/tmp/limited", O_WRONLY | O_CREAT | O_TRUNC, 0600), k = 0;
 	while (k < 100 && write(file, data, sizeof(data)) == sizeof(data))
 		k++;
@@ -414,27 +414,28 @@ static int do_waits(void)
 	struct pp_status st = { -1, 9, 9 };
 	int pid = start(nap, (struct pp_spawn){ .flags = PP_SPAWN_SETPGROUP });
 
-	want("still running", pp_wait(pid, PP_WAIT_NOHANG, &st, sizeof(st), &(uint32_t){ 0 }), 0);
+	want("still running", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED | PP_WAIT_NOHANG, &st, sizeof(st), &(uint32_t){ 0 }), 0);
 	want("nothing to tell", !st.pid && !st.state && !st.value, 1);
 	want("stop it", pp_kill(pid, SIGSTOP), 0);
-	want("wait for that", pp_wait(-1, PP_WAIT_STOPPED, &st, sizeof(st), &(uint32_t){ 0 }), 0);
+	want("wait for that", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED | PP_WAIT_STOPPED, &st, sizeof(st), &(uint32_t){ 0 }), 0);
 	want("stopped", st.pid == pid && st.state == PP_STOPPED && st.value == SIGSTOP, 1);
 	want("continue it", pp_kill(pid, SIGCONT), 0);
-	want("wait for that", pp_wait(pid, PP_WAIT_CONTINUED, &st, sizeof(st), &(uint32_t){ 0 }), 0);
+	want("wait for that", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED | PP_WAIT_CONTINUED, &st, sizeof(st), &(uint32_t){ 0 }), 0);
 	want("continued", st.pid == pid && st.state == PP_CONTINUED && !st.value, 1);
 	want("is it there", pp_kill(pid, 0), 0);
 	want("kill its group", pp_kill(-pid, SIGKILL), 0);
-	want("wait for the group", pp_wait(-pid, 0, &st, sizeof(st), &(uint32_t){ 0 }), 0);
+	want("wait for the group", pp_wait(PP_P_PGID, pid, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 }), 0);
 	want("killed", st.pid == pid && st.state == PP_KILLED && st.value == SIGKILL, 1);
 	want("no such process", pp_kill(pid, 0), ESRCH);
-	want("not a child", pp_wait(pid, 0, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
-	want("not a child, not waited for", pp_wait(-1, PP_WAIT_NOHANG, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
+	want("not a child", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
+	want("not a child, not waited for", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED | PP_WAIT_NOHANG, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
 	want("an exit code", reap(start(sh, (struct pp_spawn){ 0 })), 200);
 	want("no such signal", pp_kill(info.pid, 65), EINVAL);
-	want("a flag that is none", pp_wait(-1, 8, &st, sizeof(st), &(uint32_t){ 0 }), EINVAL);
+	want("nothing asked for", pp_wait(PP_P_ALL, 0, PP_WAIT_NOHANG, &st, sizeof(st), &(uint32_t){ 0 }), EINVAL);
+	want("a flag that is none", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED | 32, &st, sizeof(st), &(uint32_t){ 0 }), EINVAL);
 	// A child that never ran is no child, nor a caught signal.
 	uint64_t got = 1;
-	want("catch SIGCHLD", pp_sigaction(SIGCHLD, PP_SIG_CATCH), 0);
+	want("catch SIGCHLD", pp_sigaction(SIGCHLD, PP_SIG_CATCH, 0), 0);
 	want("no program", start((const char *[]){ "/nope", 0 }, (struct pp_spawn){ 0 }), -ENOENT);
 	want("nor a signal", pp_sigtake(PP_SIG_ALL, &got) || got, 0);
 	return done("waits");
@@ -447,36 +448,36 @@ static int do_fds(void)
 	char buf[8];
 	__wasi_prestat_t pre;
 
-	want("pipe", pp_pipe(p, 0), 0);
+	want("pipe", pd_pipe(p, 0), 0);
 	want("two descriptors", p[0] > 3 && p[1] > 3 && p[0] != p[1], 1);
-	want("dup", pp_dup(p[1], 0, &d), 0);
+	want("dup", pd_dup(p[1], 0, &d), 0);
 	want("another", d > 3 && d != p[1], 1);
 	want("close", close(p[1]), 0);
 	want("write", write(d, "ab", 2), 2);
-	want("dup2", pp_dup2(d, 40), 0);
-	want("onto itself", pp_dup2(40, 40), 0);
+	want("dup2", pd_dup2(d, 40), 0);
+	want("onto itself", pd_dup2(40, 40), 0);
 	want("close", close(d), 0);
 	want("write", write(40, "cd", 2), 2);
 	want("read", read(p[0], buf, 8) == 4 && !memcmp(buf, "abcd", 4), 1);
 	// What was at the number is closed: the pipe's last writing end.
-	want("onto an open one", pp_dup2(p[0], 40), 0);
+	want("onto an open one", pd_dup2(p[0], 40), 0);
 	want("its end", read(p[0], buf, 8), 0);
-	want("a closed one", pp_dup2(41, 42), EBADF);
-	want("a closed one onto itself", pp_dup2(41, 41), EBADF);
-	want("a closed one", pp_dup(41, 0, &d), EBADF);
-	want("a negative number", pp_dup2(40, -1), EBADF);
-	want("dup from a number on", pp_dup(40, 100, &d), 0);
+	want("a closed one", pd_dup2(41, 42), EBADF);
+	want("a closed one onto itself", pd_dup2(41, 41), EBADF);
+	want("a closed one", pd_dup(41, 0, &d), EBADF);
+	want("a negative number", pd_dup2(40, -1), EBADF);
+	want("dup from a number on", pd_dup(40, 100, &d), 0);
 	want("it", d, 100);
-	want("again", pp_dup(40, 100, &d), 0);
+	want("again", pd_dup(40, 100, &d), 0);
 	want("the next", d, 101);
 	close(100);
-	want("again", pp_dup(40, 99, &d), 0);
+	want("again", pd_dup(40, 99, &d), 0);
 	want("the lowest free", d, 99);
-	want("a negative minimum", pp_dup(40, -1, &d), EINVAL);
-	want("one beyond all", pp_dup(40, 0x7fffffff, &d), EINVAL);
+	want("a negative minimum", pd_dup(40, -1, &d), EINVAL);
+	want("one beyond all", pd_dup(40, 0x7fffffff, &d), EINVAL);
 	close(99);
 	close(101);
-	want("a pipe that does not block", pp_pipe(p, PP_NONBLOCK), 0);
+	want("a pipe that does not block", pd_pipe(p, PF_NONBLOCK), 0);
 	want("empty", read(p[0], buf, 1) < 0 && errno == EAGAIN, 1);
 	static char full[65536];
 	want("filled", write(p[1], full, sizeof(full)), sizeof(full));
@@ -498,12 +499,12 @@ static int do_fds(void)
 	close(p[0]);
 	// At 1 it is a child's stdout, without an action.
 	const char *echo[] = { "echo", "by the child", 0 };
-	want("pipe", pp_pipe(p, 0), 0);
+	want("pipe", pd_pipe(p, 0), 0);
 	fflush(stdout);
-	want("keep stdout", pp_dup(1, 0, &out), 0);
-	want("replace it", pp_dup2(p[1], 1), 0);
+	want("keep stdout", pd_dup(1, 0, &out), 0);
+	want("replace it", pd_dup2(p[1], 1), 0);
 	int pid = start(echo, (struct pp_spawn){ 0 });
-	want("put it back", pp_dup2(out, 1), 0);
+	want("put it back", pd_dup2(out, 1), 0);
 	want("the child", reap(pid), 0);
 	close(p[1]);
 	char line[32];
@@ -512,8 +513,8 @@ static int do_fds(void)
 	// The host's own (from 512 on) are nobody's.
 	int own = 0;
 	for (int fd = 512; fd < 640; fd++) {
-		want("dup of an fd that is not the program's", pp_dup(fd, 0, &d), EBADF);
-		if (pp_dup2(p[0], fd))
+		want("dup of an fd that is not the program's", pd_dup(fd, 0, &d), EBADF);
+		if (pd_dup2(p[0], fd))
 			own++;
 		else
 			close(fd);
@@ -521,7 +522,7 @@ static int do_fds(void)
 	want("the host's own", own >= 3, 1);
 	// The preopened directory is one like any other.
 	want("a preopen", __wasi_fd_prestat_get(3, &pre), 0);
-	want("replace it", pp_dup2(p[0], 3), 0);
+	want("replace it", pd_dup2(p[0], 3), 0);
 	want("no preopen", __wasi_fd_prestat_get(3, &pre), EBADF);
 	return done("fds");
 }
@@ -549,12 +550,12 @@ static int do_signal(const char *mode)
 	int32_t p[2];
 	char c;
 
-	want("SIGKILL cannot be caught", pp_sigaction(SIGKILL, PP_SIG_CATCH), EINVAL);
-	want("nor SIGSEGV here", pp_sigaction(SIGSEGV, PP_SIG_CATCH), EINVAL);
-	want("nor is 3 anything to do", pp_sigaction(SIGUSR1, 3), EINVAL);
-	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH), 0);
+	want("SIGKILL cannot be caught", pp_sigaction(SIGKILL, PP_SIG_CATCH, 0), EINVAL);
+	want("nor SIGSEGV here", pp_sigaction(SIGSEGV, PP_SIG_CATCH, 0), EINVAL);
+	want("nor is 3 anything to do", pp_sigaction(SIGUSR1, 3, 0), EINVAL);
+	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0), 0);
 	want("none yet", take(PP_SIG_ALL), 0);
-	want("pipe", pp_pipe(p, 0), 0);
+	want("pipe", pd_pipe(p, 0), 0);
 	printf("ready %d\n", info.pid);
 	fflush(stdout);
 	if (!strcmp(mode, "compute")) {
@@ -576,11 +577,11 @@ static int do_signal(const char *mode)
 		} else if (!strcmp(mode, "wait")) {
 			struct pp_status st;
 			int pid = start(nap, (struct pp_spawn){ 0 });
-			e = pp_wait(pid, 0, &st, sizeof(st), &(uint32_t){ 0 });
+			e = pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 });
 			want("kill", pp_kill(pid, SIGKILL), 0);
 			// Not taken yet: a call whose answer is there goes on, one that would wait does not.
 			do
-				want("wait", pp_wait(pid, PP_WAIT_NOHANG, &st, sizeof(st), &(uint32_t){ 0 }), 0);
+				want("wait", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED | PP_WAIT_NOHANG, &st, sizeof(st), &(uint32_t){ 0 }), 0);
 			while (!fails && !st.pid);
 			want("reaped", st.pid == pid && st.state == PP_KILLED && st.value == SIGKILL, 1);
 		}
@@ -610,13 +611,13 @@ static int do_signal(const char *mode)
 	// Its own signal; then ignored; a child's end; a write to a closed pipe.
 	want("kill itself", pp_kill(info.pid, SIGUSR1), 0);
 	want("its own signal", await_any(), usr1);
-	want("ignore SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_IGN), 0);
+	want("ignore SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_IGN, 0), 0);
 	want("kill itself, ignored", pp_kill(info.pid, SIGUSR1), 0);
-	want("catch SIGCHLD", pp_sigaction(SIGCHLD, PP_SIG_CATCH), 0);
+	want("catch SIGCHLD", pp_sigaction(SIGCHLD, PP_SIG_CATCH, 0), 0);
 	int pid = start(t, (struct pp_spawn){ 0 });
 	want("SIGCHLD", await_any(), PP_SIGBIT(SIGCHLD));
 	want("its child", reap(pid), 0);
-	want("ignore SIGPIPE", pp_sigaction(SIGPIPE, PP_SIG_IGN), 0);
+	want("ignore SIGPIPE", pp_sigaction(SIGPIPE, PP_SIG_IGN, 0), 0);
 	close(p[0]);
 	want("EPIPE", write(p[1], "x", 1) < 0 && errno == EPIPE, 1);
 	return done(mode);
@@ -641,7 +642,7 @@ static int do_longsleep(void)
 
 	sub.u.u.clock.id = __WASI_CLOCKID_MONOTONIC;
 	sub.u.u.clock.timeout = ((1ull << 32) + 50) * 1000000;
-	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH), 0);
+	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0), 0);
 	start(sh, (struct pp_spawn){ 0 });
 	want("a sleep of 49 days", __wasi_poll_oneoff(&sub, &ev, 1, &n), EINTR);
 	want("the signal", take(PP_SIG_ALL), PP_SIGBIT(SIGUSR1));
@@ -663,7 +664,7 @@ static int do_sigfd(void)
 	const uint64_t one = PP_SIGBIT(SIGUSR1), two = PP_SIGBIT(SIGUSR2);
 	int32_t fd = -1, fd2 = -1, p[2];
 
-	want("catch", pp_sigaction(SIGUSR1, PP_SIG_CATCH) | pp_sigaction(SIGUSR2, PP_SIG_CATCH), 0);
+	want("catch", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0) | pp_sigaction(SIGUSR2, PP_SIG_CATCH, 0), 0);
 	// One that came before the descriptor.
 	want("kill itself", pp_kill(info.pid, SIGUSR1), 0);
 	want("sigfd", pp_sigfd(&fd), 0);
@@ -687,13 +688,13 @@ static int do_sigfd(void)
 	want("no EINTR after", poll(0, 0, 50), 0);
 	// Ignored before it was taken.
 	want("kill itself", pp_kill(info.pid, SIGUSR2), 0);
-	want("ignore it", pp_sigaction(SIGUSR2, PP_SIG_IGN), 0);
+	want("ignore it", pp_sigaction(SIGUSR2, PP_SIG_IGN, 0), 0);
 	want("not readable", readable(fd, 0), 0);
 	// Closed: its number is another file's, which signals do not touch; a second descriptor goes on.
 	want("another", pp_sigfd(&fd2), 0);
 	want("its number", fd2 > 3 && fd2 != fd, 1);
 	want("close", close(fd), 0);
-	want("pipe", pp_pipe(p, 0), 0);
+	want("pipe", pd_pipe(p, 0), 0);
 	want("the number again", p[0], fd);
 	want("kill itself", pp_kill(info.pid, SIGUSR1), 0);
 	want("the other file", readable(fd, 0), 0);
@@ -734,17 +735,17 @@ static int do_queue(void)
 	int64_t t0;
 
 	for (int sig = rt; sig <= 41; sig++)
-		want("catch", pp_sigaction(sig, PP_SIG_CATCH), 0);
-	want("catch", pp_sigaction(SIGUSR1, PP_SIG_CATCH) | pp_sigaction(SIGUSR2, PP_SIG_CATCH), 0);
-	want("none", sigwait_for(PP_SIG_ALL, 0), EAGAIN);
+		want("catch", pp_sigaction(sig, PP_SIG_CATCH, 0), 0);
+	want("catch", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0) | pp_sigaction(SIGUSR2, PP_SIG_CATCH, 0), 0);
+	want("none", sigwait_for(PP_SIG_ALL, 0), ETIMEDOUT);
 	t0 = now_ms();
-	want("none in time", sigwait_for(PP_SIG_ALL, 100 * ms), EAGAIN);
+	want("none in time", sigwait_for(PP_SIG_ALL, 100 * ms), ETIMEDOUT);
 	want("its time", now_ms() - t0 >= 99, 1);
 	want("ask only", pp_sigqueue(me, 0, 1), 0);
-	want("nothing sent", sigwait_for(PP_SIG_ALL, 0), EAGAIN);
+	want("nothing sent", sigwait_for(PP_SIG_ALL, 0), ETIMEDOUT);
 	// By kill(), by sigqueue(), and by a child, which is another process.
 	want("kill", pp_kill(me, SIGUSR1), 0);
-	want("one", sigwait_for(usr1, PP_SIG_FOREVER) || !is(SIGUSR1, PP_SI_USER, me, uid, 0), 0);
+	want("one", sigwait_for(usr1, POSIX_FOREVER) || !is(SIGUSR1, PP_SI_USER, me, uid, 0), 0);
 	want("sigqueue", pp_sigqueue(me, SIGUSR1, -77), 0);
 	want("one", sigwait_for(usr1, 5000 * ms) || !is(SIGUSR1, PP_SI_QUEUE, me, uid, -77), 0);
 	want("taken", take(PP_SIG_ALL), 0);
@@ -760,12 +761,12 @@ static int do_queue(void)
 	for (int i = 0; i < 5; i++)
 		want("sigqueue", pp_sigqueue(me, rt, i) | pp_sigqueue(me, SIGUSR2, i), 0);
 	want("the first of them", sigwait_for(usr2, 0) || !is(SIGUSR2, PP_SI_QUEUE, me, uid, 0), 0);
-	want("no more", sigwait_for(usr2, 0), EAGAIN);
+	want("no more", sigwait_for(usr2, 0), ETIMEDOUT);
 	for (int i = 0; i < 3; i++)
 		want("in order", sigwait_for(PP_SIG_ALL, 0) || !is(rt, PP_SI_QUEUE, me, uid, i), 0);
 	want("some are left", readable(fd, 0), 1);
 	want("taken all at once", take(PP_SIGBIT(rt)), PP_SIGBIT(rt));
-	want("no more of it", sigwait_for(PP_SIGBIT(rt), 0), EAGAIN);
+	want("no more of it", sigwait_for(PP_SIGBIT(rt), 0), ETIMEDOUT);
 	want("the other", sigwait_for(PP_SIG_ALL, 0) || !is(rt + 1, PP_SI_QUEUE, me, uid, 100), 0);
 	want("none left", readable(fd, 0), 0);
 	// More than there is room for, and room again.
@@ -784,21 +785,21 @@ static int do_queue(void)
 	// Held back while blocked, and by the system then. Ignored: gone.
 	want("block", pp_sigmask(PP_SIG_BLOCK, PP_SIGBIT(rt), &old), 0);
 	want("sigqueue", pp_sigqueue(me, rt, 1) | pp_sigqueue(me, rt, 2), 0);
-	want("blocked", sigwait_for(PP_SIG_ALL, 20 * ms), EAGAIN);
+	want("blocked", sigwait_for(PP_SIG_ALL, 20 * ms), ETIMEDOUT);
 	want("unblock", pp_sigmask(PP_SIG_SETMASK, old, &old), 0);
 	want("both", sigwait_for(PP_SIG_ALL, 0) || si.value != 1 || sigwait_for(PP_SIG_ALL, 0) || si.value != 2, 0);
-	want("sigqueue", pp_sigqueue(me, rt, 1) | pp_sigaction(rt, PP_SIG_IGN) | pp_sigaction(rt, PP_SIG_CATCH), 0);
-	want("ignored", sigwait_for(PP_SIG_ALL, 0), EAGAIN);
+	want("sigqueue", pp_sigqueue(me, rt, 1) | pp_sigaction(rt, PP_SIG_IGN, 0) | pp_sigaction(rt, PP_SIG_CATCH, 0), 0);
+	want("ignored", sigwait_for(PP_SIG_ALL, 0), ETIMEDOUT);
 	// A child's end.
-	want("catch SIGCHLD", pp_sigaction(SIGCHLD, PP_SIG_CATCH), 0);
+	want("catch SIGCHLD", pp_sigaction(SIGCHLD, PP_SIG_CATCH, 0), 0);
 	pid = start((const char *[]){ "true", 0 }, (struct pp_spawn){ 0 });
 	want("its end", sigwait_for(PP_SIGBIT(SIGCHLD), 10000 * ms) || !is(SIGCHLD, PP_SI_CHILD, pid, uid, 0), 0);
 	want("the child", reap(pid), 0);
 	// Of an older program, and a newer one.
-	uint32_t w[8], n;
+	uint32_t w[12], n;
 	memset(w, 0xff, sizeof(w));
 	want("a short one", pp_kill(me, SIGUSR1) || pp_sigwait(PP_SIG_ALL, 0, (void *)w, 4, &n) || n != sizeof(si) || w[0] != SIGUSR1 || w[1] != ~0u, 0);
-	want("a long one", pp_kill(me, SIGUSR1) || pp_sigwait(PP_SIG_ALL, 0, (void *)w, 28, &n) || w[2] != (uint32_t)me || w[5] || w[6] || w[7] != ~0u, 0);
+	want("a long one", pp_kill(me, SIGUSR1) || pp_sigwait(PP_SIG_ALL, 0, (void *)w, 44, &n) || w[2] != (uint32_t)me || w[5] || w[6] || w[7] != ~0u || w[8] || w[9] || w[10] || w[11] != ~0u, 0);
 	// None is lost beside others that sigtake finds.
 	want("two", pp_kill(me, SIGUSR1) | pp_kill(me, SIGUSR2) | sigwait_for(usr1, 0), 0);
 	want("the other", take(PP_SIG_ALL), usr2);
@@ -814,14 +815,14 @@ static int do_raised(void)
 	int32_t p[2];
 	int f = open("/tmp/w/raised", O_WRONLY | O_CREAT | O_TRUNC, 0600);
 
-	want("catch", pp_sigaction(SIGXFSZ, PP_SIG_CATCH) | pp_sigaction(SIGPIPE, PP_SIG_CATCH), 0);
+	want("catch", pp_sigaction(SIGXFSZ, PP_SIG_CATCH, 0) | pp_sigaction(SIGPIPE, PP_SIG_CATCH, 0), 0);
 	want("limit", pp_setrlimit(PP_RLIMIT_FSIZE, sizeof(data), PP_RLIM_INFINITY), 0);
-	want("pipe", pp_pipe(p, 0) || close(p[0]), 0);
+	want("pipe", pd_pipe(p, 0) || close(p[0]), 0);
 	for (int blocked = 0; blocked < 2; blocked++) {
 		want("up to the limit", pwrite(f, data, sizeof(data), 0), sizeof(data));
 		want("block", blocked ? pp_sigmask(PP_SIG_BLOCK, both, &old) : 0, 0);
 		want("a write beyond it", pwrite(f, data, 1, sizeof(data)) < 0 && errno == EFBIG, 1);
-		want("... blocked", blocked ? sigwait_for(both, 0) : EAGAIN, EAGAIN);
+		want("... blocked", blocked ? sigwait_for(both, 0) : ETIMEDOUT, ETIMEDOUT);
 		want("unblock", blocked ? pp_sigmask(PP_SIG_UNBLOCK, both, &old) : 0, 0);
 		want("SIGXFSZ", sigwait_for(both, 0) || !is(SIGXFSZ, PP_SI_OTHER, 0, 0, 0), 0);
 		want("ftruncate", ftruncate(f, 2 * sizeof(data)) < 0 && errno == EFBIG, 1);
@@ -836,7 +837,7 @@ static int do_raised(void)
 		want("SIGPIPE from itself", sigwait_for(both, 0) || !is(SIGPIPE, PP_SI_USER, info.pid, info.uid, 0), 0);
 		want("SIGXFSZ from itself", sigwait_for(both, 0) || !is(SIGXFSZ, PP_SI_USER, info.pid, info.uid, 0), 0);
 	}
-	want("no more", sigwait_for(PP_SIG_ALL, 0), EAGAIN);
+	want("no more", sigwait_for(PP_SIG_ALL, 0), ETIMEDOUT);
 	want("unlink", unlink("/tmp/w/raised"), 0);
 	return done("raised");
 }
@@ -854,12 +855,12 @@ static int do_alarm(const char *mode)
 		return fails ? 99 : exec_as("sleep", (const char *[]){ "sleep", "10", 0 }, 0, 0, PP_SPAWN_SEARCH);
 	}
 	want("none", pp_alarm(PP_ALARM_KEEP, 0, old) || old[0] || old[1], 0);
-	want("catch", pp_sigaction(SIGALRM, PP_SIG_CATCH), 0);
+	want("catch", pp_sigaction(SIGALRM, PP_SIG_CATCH, 0), 0);
 	want("alarm", pp_alarm(200 * ms, 0, old) || old[0] || old[1], 0);
 	want("it ends a call", poll(0, 0, 10000) < 0 ? errno : 0, EINTR);
 	want("its time", now_ms() - t0 >= 199 && now_ms() - t0 < 5000, 1);
 	want("whose", sigwait_for(alrm, 0) || !is(SIGALRM, PP_SI_TIMER, 0, 0, 0), 0);
-	want("once", sigwait_for(alrm, 100 * ms), EAGAIN);
+	want("once", sigwait_for(alrm, 100 * ms), ETIMEDOUT);
 	want("a long one", pp_alarm(100 * s, 3 * s, old) || old[0], 0);
 	want("as it is", pp_alarm(PP_ALARM_KEEP, 5, old), 0);
 	want("what is left", old[0] > 90 * s && old[0] <= 100 * s && old[1] == 3 * s, 1);
@@ -869,7 +870,7 @@ static int do_alarm(const char *mode)
 		want("each", sigwait_for(alrm, 10 * s) || si.code != PP_SI_TIMER, 0);
 	want("stop", pp_alarm(0, 7, old) || old[1] != 50 * ms, 0);
 	take(alrm);
-	want("stopped", sigwait_for(alrm, 120 * ms), EAGAIN);
+	want("stopped", sigwait_for(alrm, 120 * ms), ETIMEDOUT);
 	want("none", pp_alarm(PP_ALARM_KEEP, 0, old) || old[0], 0);
 	return done("alarm");
 }
@@ -889,7 +890,7 @@ static int do_ids(int root)
 		want("a gid alone", reap(start(id, sp)), 0);
 		// The ids are the new user's before the exec, and the actions this program's: a file of root's, open for the child.
 		const char *sh[] = { "sh", "-c", "wc -l <&5 | grep -q '[1-9]' && ! cat /etc/shadow 2>/dev/null && echo as nobody", 0 };
-		struct pp_action act = { PP_OPEN, 5, PP_READ, 0, "/etc/shadow" };
+		struct pp_action act = { PP_OPEN, 5, PF_READ, 0, "/etc/shadow" };
 		want("a file opened before", reap(start(sh, (struct pp_spawn){ .flags = all, .uid = 65534, .gid = 65534, .actions = &act, .n_actions = 1 })), 0);
 		const char *priv[] = { "/tmp/w/rootonly", 0 };
 		want("a program that only root may run", start(priv, (struct pp_spawn){ .flags = PP_SPAWN_SETUID, .uid = 65534 }), -EACCES);
@@ -1013,13 +1014,13 @@ static int do_search(void)
 	int32_t pid;
 	struct pp_spawn sp = { .path = "kw-tool", .argv = tool, .envp = path, .flags = PP_SPAWN_SEARCH };
 
-	want("this program's $PATH", pp_spawn(&sp, &pid), ENOENT);
+	want("this program's $PATH", pp_spawn(&sp, sizeof(struct pp_spawn), &pid), ENOENT);
 	want("the child's", run(tool, (struct pp_spawn){ .envp = path, .flags = PP_SPAWN_SEARCH_ENV }, -1), 9);
 	sp.flags = PP_SPAWN_SEARCH_ENV;
-	want("that flag alone", pp_spawn(&sp, &pid), 0);
+	want("that flag alone", pp_spawn(&sp, sizeof(struct pp_spawn), &pid), 0);
 	want("it ran", reap(pid), 9);
 	sp.path = "/kw-tool";
-	want("a path with a slash", pp_spawn(&sp, &pid), ENOENT);
+	want("a path with a slash", pp_spawn(&sp, sizeof(struct pp_spawn), &pid), ENOENT);
 	want("not in the child's", run(t, (struct pp_spawn){ .envp = path, .flags = PP_SPAWN_SEARCH_ENV }, -1), -ENOENT);
 	want("none there: the default path", run(t, (struct pp_spawn){ .envp = nopath, .flags = PP_SPAWN_SEARCH_ENV }, -1), 0);
 	want("not this program's", run((const char *[]){ "kw-mine", 0 }, (struct pp_spawn){ .envp = nopath, .flags = PP_SPAWN_SEARCH_ENV }, -1), -ENOENT);
@@ -1029,13 +1030,13 @@ static int do_search(void)
 	const char *plain[] = { "kw-plain", "one", "two words", 0 };
 	want("a script without #!", run(plain, (struct pp_spawn){ .envp = path, .flags = PP_SPAWN_SEARCH_ENV }, -1), 5);
 	sp = (struct pp_spawn){ .path = "/tmp/w/bin/kw-plain", .argv = plain, .flags = PP_SPAWN_SEARCH };
-	want("by its path", pp_spawn(&sp, &pid), 0);
+	want("by its path", pp_spawn(&sp, sizeof(struct pp_spawn), &pid), 0);
 	want("it ran", reap(pid), 5);
 	sp.argv = plain + 3;
-	want("without any argument", pp_spawn(&sp, &pid), 0);
+	want("without any argument", pp_spawn(&sp, sizeof(struct pp_spawn), &pid), 0);
 	want("it ran", reap(pid), 5);
 	sp.flags = 0;
-	want("... without a search", pp_spawn(&sp, &pid), ENOEXEC);
+	want("... without a search", pp_spawn(&sp, sizeof(struct pp_spawn), &pid), ENOEXEC);
 	want("... nor by exec", exec_as("/tmp/w/bin/kw-plain", plain, 0, 0, 0), ENOEXEC);
 	want("no envp: this program's", run(t, (struct pp_spawn){ .flags = PP_SPAWN_SEARCH_ENV }, -1), 0);
 	want("an empty element: the cwd", run(tool, (struct pp_spawn){ .envp = empty, .cwd = "/tmp/w/bin", .flags = PP_SPAWN_SEARCH_ENV }, -1), 9);
@@ -1064,7 +1065,7 @@ static int do_noexec(void)
 	want("no such cwd", exec_as("true", t, 0, "/nope", PP_SPAWN_SEARCH), ENOENT);
 	want("nor in the cwd", exec_as("./nope", t, 0, "/etc", 0), ENOENT);
 	want("the cwd is what it was", run(pwd, (struct pp_spawn){ 0 }, -1), 0);
-	want("a flag that is none", exec_as("true", t, 0, 0, 1024) & exec_as("true", t, 0, 0, 1u << 31), EINVAL);
+	want("a flag that is none", exec_as("true", t, 0, 0, 4096) & exec_as("true", t, 0, 0, 1u << 31), EINVAL);
 	want("a session", exec_as("true", t, 0, 0, PP_SPAWN_SETSID), EINVAL);
 	want("a process group", exec_as("true", t, 0, 0, PP_SPAWN_SETPGROUP), EINVAL);
 	want("a controlling terminal", exec_as("true", t, 0, 0, PP_SPAWN_SETCTTY), EINVAL);
@@ -1082,13 +1083,13 @@ static int do_noexec(void)
 	char c = 0;
 	struct pp_ids ids, now;
 	want("ids", pp_getids(&ids, sizeof(ids), &(uint32_t){ 0 }), 0);
-	want("a pipe", pp_pipe(q, PP_NONBLOCK), 0);
-	want("ignore SIGUSR2", pp_sigaction(SIGUSR2, PP_SIG_IGN), 0);
-	struct pp_action acts[] = { { PP_DUP2, 1, (uint32_t)q[1], 0, 0 }, { PP_BLOCKING, (uint32_t)q[0], 0, 0, 0 }, { PP_CLOSE, 0, 0, 0, 0 }, { PP_OPEN, 60, PP_READ, 0, "hostname" }, { PP_CLOSE, 3, 0, 0, 0 } };
+	want("a pipe", pd_pipe(q, PF_NONBLOCK), 0);
+	want("ignore SIGUSR2", pp_sigaction(SIGUSR2, PP_SIG_IGN, 0), 0);
+	struct pp_action acts[] = { { PP_DUP2, 1, (uint32_t)q[1], 0, 0 }, { PP_BLOCKING, (uint32_t)q[0], 0, 0, 0 }, { PP_CLOSE, 0, 0, 0, 0 }, { PP_OPEN, 60, PF_READ, 0, "hostname" }, { PP_CLOSE, 3, 0, 0, 0 } };
 	const uint32_t group = 7;
 	want("one with everything", pp_exec(&(struct pp_spawn){ .path = "/nope", .argv = t + 1, .cwd = "/etc", .actions = acts, .n_actions = 5, .sigmask = PP_SIG_ALL, .sigdefault = PP_SIG_ALL,
-		.flags = PP_SPAWN_SETUID | PP_SPAWN_SETGID | PP_SPAWN_SETGROUPS | PP_SPAWN_SETUMASK, .uid = 1000, .gid = 1000, .groups = &group, .n_groups = 1, .umask = 077 }), ENOENT);
-	want("a later action", pp_exec(&(struct pp_spawn){ .path = "true", .argv = t + 1, .cwd = "/", .actions = acts, .n_actions = 5, .flags = PP_SPAWN_SEARCH }), ENOENT);
+		.flags = PP_SPAWN_SETUID | PP_SPAWN_SETGID | PP_SPAWN_SETGROUPS | PP_SPAWN_SETUMASK, .uid = 1000, .gid = 1000, .groups = &group, .n_groups = 1, .umask = 077 }, sizeof(struct pp_spawn)), ENOENT);
+	want("a later action", pp_exec(&(struct pp_spawn){ .path = "true", .argv = t + 1, .cwd = "/", .actions = acts, .n_actions = 5, .flags = PP_SPAWN_SEARCH }, sizeof(struct pp_spawn)), ENOENT);
 	want("ids", pp_getids(&now, sizeof(now), &(uint32_t){ 0 }), 0);
 	want("the same", memcmp(&ids, &now, sizeof(ids)), 0);
 	want("not blocking", (fcntl(q[0], F_GETFL) & O_NONBLOCK) != 0, 1);
@@ -1098,8 +1099,8 @@ static int do_noexec(void)
 	want("ignored", pp_kill(info.pid, SIGUSR2), 0);
 	want("umask and cwd", run((const char *[]){ "sh", "-c", "pwd; umask; ! id -G | grep -w 7", 0 }, (struct pp_spawn){ 0 }, -1), 0);
 	want("nothing in the pipe", read(q[0], &c, 1) < 0 && errno == EAGAIN, 1);
-	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH), 0);
-	want("pipe", pp_pipe(p, 0), 0);
+	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0), 0);
+	want("pipe", pd_pipe(p, 0), 0);
 	want("again", exec_as("/nope", t + 1, 0, 0, 0), ENOENT);
 	want("kill itself", pp_kill(info.pid, SIGUSR1), 0);
 	want("caught", await_any(), PP_SIGBIT(SIGUSR1));
@@ -1114,13 +1115,13 @@ static int do_exec(char **argv, const char *cwd)
 	int32_t p[2], fd = open("/etc/hostname", O_RDONLY), in[2];
 
 	want("a file", fd > 3, 1);
-	want("pipe", pp_pipe(p, 0), 0);
-	want("dup2", pp_dup2(p[1], 30), 0);
+	want("pipe", pd_pipe(p, 0), 0);
+	want("dup2", pd_dup2(p[1], 30), 0);
 	// Its stdin, put there.
-	want("pipe", pp_pipe(in, 0), 0);
+	want("pipe", pd_pipe(in, 0), 0);
 	want("write", write(in[1], "by exec\n", 8), 8);
-	want("dup2", pp_dup2(in[0], 0), 0);
-	want("signals", pp_sigaction(SIGUSR1, PP_SIG_CATCH) | pp_sigaction(SIGCHLD, PP_SIG_CATCH) | pp_sigaction(SIGUSR2, PP_SIG_IGN), 0);
+	want("dup2", pd_dup2(in[0], 0), 0);
+	want("signals", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0) | pp_sigaction(SIGCHLD, PP_SIG_CATCH, 0) | pp_sigaction(SIGUSR2, PP_SIG_IGN, 0), 0);
 	if (fails)
 		return 99;
 	printf("pid %u\n", info.pid);
@@ -1155,14 +1156,14 @@ static int do_execall(void)
 	int32_t p[2];
 	const uint32_t groups[] = { 100, 200 };
 
-	want("pipe", pp_pipe(p, PP_NONBLOCK), 0);
+	want("pipe", pd_pipe(p, PF_NONBLOCK), 0);
 	want("write", write(p[1], "x\n", 2), 2);
-	want("ignore SIGUSR1, SIGUSR2, SIGCHLD", pp_sigaction(SIGUSR1, PP_SIG_IGN) | pp_sigaction(SIGUSR2, PP_SIG_IGN) | pp_sigaction(SIGCHLD, PP_SIG_IGN), 0);
+	want("ignore SIGUSR1, SIGUSR2, SIGCHLD", pp_sigaction(SIGUSR1, PP_SIG_IGN, 0) | pp_sigaction(SIGUSR2, PP_SIG_IGN, 0) | pp_sigaction(SIGCHLD, PP_SIG_IGN, 0), 0);
 	// The program's own mask is not the new one's.
 	uint64_t old;
 	want("block SIGHUP", pp_sigmask(PP_SIG_BLOCK, PP_SIGBIT(SIGHUP), &old), 0);
-	struct pp_action acts[] = { { PP_OPEN, 5, PP_READ, 0, "hostname" }, { PP_DUP2, 6, (uint32_t)p[0], 0, 0 }, { PP_BLOCKING, 6, 0, 0, 0 }, { PP_DUP2, 40, 5, 0, 0 }, { PP_CLOSE, 40, 0, 0, 0 },
-		{ PP_OPEN, 7, PP_WRITE | PP_CREATE, 0666, "/tmp/w/execed" }, { PP_CLOSE, 7, 0, 0, 0 } };
+	struct pp_action acts[] = { { PP_OPEN, 5, PF_READ, 0, "hostname" }, { PP_DUP2, 6, (uint32_t)p[0], 0, 0 }, { PP_BLOCKING, 6, 0, 0, 0 }, { PP_DUP2, 40, 5, 0, 0 }, { PP_CLOSE, 40, 0, 0, 0 },
+		{ PP_OPEN, 7, PF_WRITE | PF_CREATE, 0666, "/tmp/w/execed" }, { PP_CLOSE, 7, 0, 0, 0 } };
 	const char *sh[] = { "sh", "-c", "[ $$ = $0 ] && cat <&5 && head -n 1 <&6; umask; pwd; ls /proc/self/fd | tr '\\n' ' '; echo; echo $(id -u) $(id -g) $(id -G); stat -c '%a %u' /tmp/w/execed; "
 		"grep -E 'Sig(Blk|Ign)|^Uid' /proc/self/status; exit 8", 0, 0 };
 	char me[16];
@@ -1172,7 +1173,7 @@ static int do_execall(void)
 		return 99;
 	fflush(stdout);
 	want("exec", pp_exec(&(struct pp_spawn){ .path = "sh", .argv = sh, .cwd = "/etc", .actions = acts, .n_actions = 7, .sigmask = PP_SIGBIT(SIGTERM), .sigdefault = PP_SIGBIT(SIGUSR2),
-		.flags = PP_SPAWN_SEARCH | PP_SPAWN_SETUID | PP_SPAWN_SETGID | PP_SPAWN_SETGROUPS | PP_SPAWN_SETUMASK, .uid = 65534, .gid = 1001, .groups = groups, .n_groups = 2, .umask = 027 }), 0);
+		.flags = PP_SPAWN_SEARCH | PP_SPAWN_SETUID | PP_SPAWN_SETGID | PP_SPAWN_SETGROUPS | PP_SPAWN_SETUMASK, .uid = 65534, .gid = 1001, .groups = groups, .n_groups = 2, .umask = 027 }, sizeof(struct pp_spawn)), 0);
 	return 99;
 }
 
@@ -1261,7 +1262,7 @@ static int do_argv0(char **argv)
 	for (int i = 0; i < 5; i++) {
 		int32_t pid = -1;
 		fflush(stdout);
-		want("spawn", pp_spawn(&(struct pp_spawn){ .path = exe, .argv = (const char *[]){ names[i], "argv0", "child", 0 } }, &pid), 0);
+		want("spawn", pp_spawn(&(struct pp_spawn){ .path = exe, .argv = (const char *[]){ names[i], "argv0", "child", 0 } }, sizeof(struct pp_spawn), &pid), 0);
 		want("its end", reap(pid), 0);
 	}
 	fflush(stdout);
@@ -1302,10 +1303,10 @@ static int do_sigmask(int started)
 	if (!started) {
 		const char *self[] = { "/root/work/posix.wasm", "sigmask", "started", 0 };
 		want("nothing blocked", pp_sigmask(PP_SIG_BLOCK, usr1, &old) || old, 0);
-		want("ignore", pp_sigaction(SIGHUP, PP_SIG_IGN) | pp_sigaction(SIGUSR2, PP_SIG_IGN), 0);
+		want("ignore", pp_sigaction(SIGHUP, PP_SIG_IGN, 0) | pp_sigaction(SIGUSR2, PP_SIG_IGN, 0), 0);
 		want("a child", run(self, (struct pp_spawn){ .sigmask = term | chld, .sigdefault = PP_SIGBIT(SIGUSR2) }, -1), 0);
 		// Blocked: not noted, ends no wait, and is there once it is not.
-		want("catch", pp_sigaction(SIGUSR1, PP_SIG_CATCH), 0);
+		want("catch", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0), 0);
 		want("kill itself", pp_kill(info.pid, SIGUSR1), 0);
 		want("a sleep", poll(0, 0, 50), 0);
 		want("nothing", take(PP_SIG_ALL), 0);
@@ -1314,7 +1315,7 @@ static int do_sigmask(int started)
 		want("at once", take(PP_SIG_ALL), usr1);
 		// SIGCHLD too, while a child is waited for.
 		want("block SIGCHLD", pp_sigmask(PP_SIG_SETMASK, chld, &old) || old, 0);
-		want("catch", pp_sigaction(SIGCHLD, PP_SIG_CATCH), 0);
+		want("catch", pp_sigaction(SIGCHLD, PP_SIG_CATCH, 0), 0);
 		want("wait", reap(start((const char *[]){ "sleep", "0.2", 0 }, (struct pp_spawn){ 0 })), 0);
 		want("nothing", take(PP_SIG_ALL), 0);
 		want("unblock all", pp_sigmask(PP_SIG_SETMASK, 0, &old), 0);
@@ -1327,10 +1328,10 @@ static int do_sigmask(int started)
 		uint64_t rtmin = 0;
 		want("limit", pp_limit(PP_LIMIT_SIGRTMIN, &rtmin) || rtmin <= 32, 0);
 		for (uint32_t sig = 32; sig < rtmin; sig++) {
-			want("... to catch or ignore", pp_sigaction(sig, PP_SIG_CATCH) == EINVAL && pp_sigaction(sig, PP_SIG_IGN) == EINVAL, 1);
+			want("... to catch or ignore", pp_sigaction(sig, PP_SIG_CATCH, 0) == EINVAL && pp_sigaction(sig, PP_SIG_IGN, 0) == EINVAL, 1);
 			want("... blocked without effect", (old & PP_SIGBIT(sig)) != 0, 0);
 		}
-		want("the first real-time one", pp_sigaction(rtmin, PP_SIG_CATCH) || !(old & PP_SIGBIT(rtmin)), 0);
+		want("the first real-time one", pp_sigaction(rtmin, PP_SIG_CATCH, 0) || !(old & PP_SIGBIT(rtmin)), 0);
 		want("ids with all blocked", pp_setresuid(PP_KEEP, PP_KEEP, PP_KEEP), 0);
 		return done("sigmask");
 	}
@@ -1338,9 +1339,9 @@ static int do_sigmask(int started)
 	want("ignored: SIGHUP, not SIGUSR2", info.sigignored & (hup | PP_SIGBIT(SIGUSR2) | usr1 | chld), hup);
 	want("SIGTERM, blocked", pp_kill(info.pid, SIGTERM), 0);
 	want("SIGHUP, ignored", pp_kill(info.pid, SIGHUP), 0);
-	want("SIGHUP to its default", pp_sigaction(SIGHUP, PP_SIG_DFL), 0);
+	want("SIGHUP to its default", pp_sigaction(SIGHUP, PP_SIG_DFL, 0), 0);
 	want("the start is what it was", pp_start_info(&info, sizeof(info), &(uint32_t){ 0 }) || !(info.sigignored & hup), 0);
-	want("catch SIGTERM", pp_sigaction(SIGTERM, PP_SIG_CATCH), 0);
+	want("catch SIGTERM", pp_sigaction(SIGTERM, PP_SIG_CATCH, 0), 0);
 	want("unblock it", pp_sigmask(PP_SIG_UNBLOCK, term, &old), 0);
 	want("it was held back", take(PP_SIG_ALL), term);
 	return done("started");
@@ -1355,26 +1356,26 @@ static int do_nochld(int started)
 	if (started)
 		want("ignored at the start", (info.sigignored & PP_SIGBIT(SIGCHLD)) != 0, 1);
 	else
-		want("ignore SIGCHLD", pp_sigaction(SIGCHLD, PP_SIG_IGN), 0);
+		want("ignore SIGCHLD", pp_sigaction(SIGCHLD, PP_SIG_IGN, 0), 0);
 	int64_t t0 = now_ms();
 	int pid = start(nap, (struct pp_spawn){ 0 });
-	want("not ended yet", pp_wait(pid, PP_WAIT_NOHANG, &st, sizeof(st), &(uint32_t){ 0 }) || st.pid, 0);
-	want("wait for it", pp_wait(pid, 0, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
+	want("not ended yet", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED | PP_WAIT_NOHANG, &st, sizeof(st), &(uint32_t){ 0 }) || st.pid, 0);
+	want("wait for it", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
 	want("until it ended", now_ms() - t0 >= 295, 1);
 	want("no program", start((const char *[]){ "/nope", 0 }, (struct pp_spawn){ 0 }), -ENOENT);
 	start(zombies, (struct pp_spawn){ 0 });
-	want("wait for any", pp_wait(-1, 0, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
+	want("wait for any", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
 	// A signal still ends such a wait.
-	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH), 0);
+	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0), 0);
 	start((const char *[]){ "sh", "-c", "sleep 0.2; kill -USR1 $PPID; sleep 0.3", 0 }, (struct pp_spawn){ 0 });
-	want("a signal", pp_wait(-1, 0, &st, sizeof(st), &(uint32_t){ 0 }), EINTR);
+	want("a signal", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 }), EINTR);
 	want("it", take(PP_SIG_ALL), PP_SIGBIT(SIGUSR1));
-	want("again", pp_wait(-1, 0, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
+	want("again", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
 	if (!started)
 		want("a child of this kind", run((const char *[]){ "/root/work/posix.wasm", "nochld", "started", 0 }, (struct pp_spawn){ 0 }, -1), -ECHILD);
-	want("the default again", pp_sigaction(SIGCHLD, PP_SIG_DFL), 0);
+	want("the default again", pp_sigaction(SIGCHLD, PP_SIG_DFL, 0), 0);
 	want("a child's end", reap(start(nap, (struct pp_spawn){ 0 })), 0);
-	want("catch it", pp_sigaction(SIGCHLD, PP_SIG_CATCH), 0);
+	want("catch it", pp_sigaction(SIGCHLD, PP_SIG_CATCH, 0), 0);
 	want("a child's end", reap(start(nap, (struct pp_spawn){ 0 })), 0);
 	want("SIGCHLD", take(PP_SIG_ALL), PP_SIGBIT(SIGCHLD));
 	return done(started ? "started" : "nochld");
@@ -1412,43 +1413,43 @@ static int do_refused(void)
 	want("a NULL start_exe", pp_start_exe((char *)null, 4096, &n), EFAULT);
 	want("start_exe without room", pp_start_exe(few, 2, &n), ERANGE);
 
-	want("a NULL spawn", pp_spawn((void *)null, &v), EFAULT);
-	want("a NULL pid", pp_spawn(&sp, (void *)null), EFAULT);
-	want("a pid outside the memory", pp_spawn(&sp, (int32_t *)((char *)out + 1)), EFAULT);
+	want("a NULL spawn", pp_spawn((void *)null, sizeof(struct pp_spawn), &v), EFAULT);
+	want("a NULL pid", pp_spawn(&sp, sizeof(struct pp_spawn), (void *)null), EFAULT);
+	want("a pid outside the memory", pp_spawn(&sp, sizeof(struct pp_spawn), (int32_t *)((char *)out + 1)), EFAULT);
 	sp.path = null;
-	want("a NULL program", pp_spawn(&sp, &v), EFAULT);
+	want("a NULL program", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EFAULT);
 	sp.path = (const char *)beyond;
-	want("a path outside the memory", pp_spawn(&sp, &v), EFAULT);
+	want("a path outside the memory", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EFAULT);
 	sp.path = "true";
 	sp.argv = beyond;
-	want("an argv outside the memory", pp_spawn(&sp, &v), EFAULT);
+	want("an argv outside the memory", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EFAULT);
 	sp.argv = t;
 	sp.flags = 1u << 31;
-	want("a flag that is none", pp_spawn(&sp, &v), EINVAL);
+	want("a flag that is none", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EINVAL);
 	sp.flags = PP_SPAWN_SETCTTY;
-	want("a terminal without a session", pp_spawn(&sp, &v), EINVAL);
-	sp.flags = 1024;
-	want("the next flag", pp_spawn(&sp, &v), EINVAL);
+	want("a terminal without a session", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EINVAL);
+	sp.flags = 4096;
+	want("the next flag", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EINVAL);
 	// One order: a bad pointer, a value that is none, the call's own errors.
-	want("... and a NULL pid", pp_spawn(&sp, (void *)null), EFAULT);
+	want("... and a NULL pid", pp_spawn(&sp, sizeof(struct pp_spawn), (void *)null), EFAULT);
 	sp.argv = beyond;
-	want("... and an argv outside", pp_spawn(&sp, &v), EFAULT);
+	want("... and an argv outside", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EFAULT);
 	sp.argv = (const char *const *)null;
-	want("... and a NULL argv", pp_spawn(&sp, &v), EFAULT);
+	want("... and a NULL argv", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EFAULT);
 	sp.argv = t;
 	sp.path = "/nope";
-	want("... and no such program", pp_spawn(&sp, &v), EINVAL);
+	want("... and no such program", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EINVAL);
 	sp.path = "true";
-	struct pp_action two[] = { { .op = 9 }, { .op = PP_OPEN, .fd = 5, .arg = PP_READ } };
+	struct pp_action two[] = { { .op = 9 }, { .op = PP_OPEN, .fd = 5, .arg = PF_READ } };
 	sp.flags = 0;
 	sp.actions = two;
 	sp.n_actions = 2;
-	want("an action that is none and a NULL path", pp_spawn(&sp, &v), EFAULT);
+	want("an action that is none and a NULL path", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EFAULT);
 	two[1].path = "/nope";
-	want("... and no such file", pp_spawn(&sp, &v), EINVAL);
+	want("... and no such file", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EINVAL);
 	sp.n_actions = 0;
-	want("wait: nowhere to say what is known", pp_wait(-1, 8, &st, sizeof(st), (void *)null), EFAULT);
-	want("wait: a size that goes outside", pp_wait(-1, 0, &st, ~0u, &n), EFAULT);
+	want("wait: nowhere to say what is known", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED | 32, &st, sizeof(st), (void *)null), EFAULT);
+	want("wait: a size that goes outside", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED, &st, ~0u, &n), EFAULT);
 	want("chdir: NULL", pp_chdir((char *)null), EFAULT);
 	want("chdir: outside", pp_chdir((const char *)beyond), EFAULT);
 	want("getcwd: NULL", pp_getcwd((char *)null, 1, &n), EFAULT);
@@ -1472,59 +1473,241 @@ static int do_refused(void)
 	want("sigwait: NULL", pp_sigwait(PP_SIG_ALL, 0, (void *)null, sizeof(struct pp_siginfo), &n), EFAULT);
 	want("alarm: NULL", pp_alarm(1, 0, (void *)null), EFAULT);
 	want("... and none was set", pp_alarm(PP_ALARM_KEEP, 0, (uint64_t *)more) || more[0] || more[1], 0);
-	want("exec: a NULL struct", pp_exec((void *)null), EFAULT);
+	want("a struct shorter than it ever was", pp_spawn(&sp, sizeof(struct pp_spawn) - 4, &v) | pp_exec(&sp, 0), EINVAL);
+	want("exec: a NULL struct", pp_exec((void *)null, sizeof(struct pp_spawn)), EFAULT);
 	want("exec: a flag that is none and a NULL path", exec_as(null, t, 0, 0, PP_SPAWN_SETSID), EFAULT);
 	want("exec: ... and no such program", exec_as("/nope", t, 0, 0, PP_SPAWN_SETSID), EINVAL);
-	want("wait: a flag that is none and a NULL status", pp_wait(-1, 8, (void *)null, sizeof(st), &n), EFAULT);
-	want("wait: ... and no child", pp_wait(-1, 8, &st, sizeof(st), &(uint32_t){ 0 }), EINVAL);
+	want("wait: a flag that is none and a NULL status", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED | 32, (void *)null, sizeof(st), &n), EFAULT);
+	want("wait: ... and no child", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED | 32, &st, sizeof(st), &(uint32_t){ 0 }), EINVAL);
 	want("kill: no such signal, no such process", pp_kill(0x7ffffff0, 65), EINVAL);
 	want("kill: no such process", pp_kill(0x7ffffff0, 0), ESRCH);
-	want("pipe: a flag that is none", pp_pipe((int32_t *)more, 1) & pp_pipe((int32_t *)more, PP_NONBLOCK | PP_SYNC), EINVAL);
-	want("pipe: ... and NULL", pp_pipe((void *)null, 2), EFAULT);
-	want("dup: closed, a minimum that is none", pp_dup(99, -1, &v), EINVAL);
-	want("dup: ... and NULL", pp_dup(99, -1, (void *)null), EFAULT);
+	want("pipe: a flag that is none", pd_pipe((int32_t *)more, 1) & pd_pipe((int32_t *)more, PF_NONBLOCK | PF_SYNC), EINVAL);
+	want("pipe: ... and NULL", pd_pipe((void *)null, 2), EFAULT);
+	want("dup: closed, a minimum that is none", pd_dup(99, -1, &v), EINVAL);
+	want("dup: ... and NULL", pd_dup(99, -1, (void *)null), EFAULT);
 	want("sigmask: 3", pp_sigmask(3, 0, &bits), EINVAL);
 	want("sigmask: ... and NULL", pp_sigmask(3, 0, (void *)null), EFAULT);
 	want("setgroups: NULL, too many", pp_setgroups((void *)null, 65537), EFAULT);
 	want("getids: NULL", pp_getids((void *)null, sizeof(struct pp_ids), &n), EFAULT);
 	want("getgroups: NULL with a length", pp_getgroups((void *)null, 1, &n), EFAULT);
 	sp.flags = PP_SPAWN_SEARCH;
-	struct pp_action open = { .op = PP_OPEN, .fd = 5, .arg = PP_READ };
+	struct pp_action open = { .op = PP_OPEN, .fd = 5, .arg = PF_READ };
 	sp.actions = &open;
 	sp.n_actions = 1;
-	want("PP_OPEN without a path", pp_spawn(&sp, &v), EFAULT);
+	want("PP_OPEN without a path", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EFAULT);
 	sp.n_actions = 1u << 30;
-	want("2^30 actions", pp_spawn(&sp, &v), EFAULT);
+	want("2^30 actions", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EFAULT);
 	sp.n_actions = 0;
 	static char big[(1 << 20) + 1];
 	memset(big, 'x', sizeof(big) - 1);
 	t[0] = big;
-	want("arguments of more than 1 MiB", pp_spawn(&sp, &v), E2BIG);
-	sp.flags = 1024;
-	want("... and a flag that is none", pp_spawn(&sp, &v), EINVAL);
+	want("arguments of more than 1 MiB", pp_spawn(&sp, sizeof(struct pp_spawn), &v), E2BIG);
+	sp.flags = 4096;
+	want("... and a flag that is none", pp_spawn(&sp, sizeof(struct pp_spawn), &v), EINVAL);
 	sp.flags = PP_SPAWN_SEARCH;
 	t[0] = "true";
 	want("no pid", v, -1);
-	want("and no child", pp_wait(-1, 0, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
+	want("and no child", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 }), ECHILD);
 
 	// A child, a signal and a descriptor are not lost to a bad pointer.
-	want("spawn", pp_spawn(&sp, &v), 0);
-	want("a NULL status", pp_wait(v, 0, (void *)null, sizeof(st), &n), EFAULT);
-	want("a status outside the memory", pp_wait(v, 0, out, sizeof(st), &n), EFAULT);
+	want("spawn", pp_spawn(&sp, sizeof(struct pp_spawn), &v), 0);
+	want("a NULL status", pp_wait(PP_P_PID, v, PP_WAIT_EXITED, (void *)null, sizeof(st), &n), EFAULT);
+	want("a status outside the memory", pp_wait(PP_P_PID, v, PP_WAIT_EXITED, out, sizeof(st), &n), EFAULT);
 	want("the child is still there", reap(v), 0);
-	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH), 0);
+	want("catch SIGUSR1", pp_sigaction(SIGUSR1, PP_SIG_CATCH, 0), 0);
 	want("kill itself", pp_kill(info.pid, SIGUSR1), 0);
 	want("a NULL sigtake", pp_sigtake(PP_SIG_ALL, (void *)null), EFAULT);
 	want("the signal is still there", await_any(), PP_SIGBIT(SIGUSR1));
-	want("a NULL pipe", pp_pipe((void *)null, 0), EFAULT);
-	want("half a pipe", pp_pipe(out, 0), EFAULT);
-	want("a NULL dup", pp_dup(0, 0, (void *)null), EFAULT);
+	want("a NULL pipe", pd_pipe((void *)null, 0), EFAULT);
+	want("half a pipe", pd_pipe(out, 0), EFAULT);
+	want("a NULL dup", pd_dup(0, 0, (void *)null), EFAULT);
 	want("a NULL sigfd", pp_sigfd((void *)null), EFAULT);
-	want("dup", pp_dup(0, 0, &v), 0);
+	want("dup", pd_dup(0, 0, &v), 0);
 	want("none was made before", v, 4);
 	want("nothing written at 0", memcmp(low, null, sizeof(low)), 0);
 	want("sigtake", pp_sigtake(0, &bits) || bits, 0);
 	return done("refused");
+}
+
+
+/* A child of `sp` that says what it told of itself: its state and value, as a child's SIGCHLD has them too. */
+static struct pp_status told(int pid, uint32_t flags)
+{
+	struct pp_status st;
+	uint32_t n = 0;
+
+	memset(&st, 0x55, sizeof(st));
+	want("wait", pp_wait(PP_P_PID, pid, flags, &st, sizeof(st), &n), 0);
+	want("known", n, sizeof(st));
+	return st;
+}
+static int chld(uint32_t state, uint32_t status, int pid)
+{
+	struct pp_siginfo i;
+	uint32_t n;
+	int e = pp_sigwait(PP_SIGBIT(SIGCHLD), 5000000000, &i, sizeof(i), &n);
+
+	if (e)
+		return -e;
+	return i.signal == SIGCHLD && i.code == PP_SI_CHILD && i.pid == pid && i.state == state && i.status == status && !i.value && i.timer == -1 && !i.overrun;
+}
+static const char *const nap30[] = { "sleep", "30", 0 }, *const leave7[] = { "sh", "-c", "exit 7", 0 };
+
+/* pp_wait()'s kinds and flags, SIGCHLD's flags and what it says of the child. */
+static int do_children(void)
+{
+	struct pp_status st, was;
+	struct pp_siginfo si;
+	int32_t me = 0;
+	uint32_t n;
+	int pid;
+
+	want("getppid", pp_getppid(&me) || me != (int32_t)info.ppid, 0);
+	want("getppid at NULL", pp_getppid(0), EFAULT);
+	want("catch SIGCHLD", pp_sigaction(SIGCHLD, PP_SIG_CATCH, 0), 0);
+	pid = start(leave7, (struct pp_spawn){ 0 });
+	want("SIGCHLD of an end", chld(PP_EXITED, 7, pid), 1);
+	was = told(pid, PP_WAIT_EXITED | PP_WAIT_NOWAIT);
+	want("its end", was.pid == pid && was.state == PP_EXITED && was.value == 7 && !was.detail, 1);
+	st = told(pid, PP_WAIT_EXITED | PP_WAIT_NOWAIT | PP_WAIT_NOHANG);
+	want("it stays", memcmp(&st, &was, sizeof(st)), 0);
+	want("none that may still stop", pp_wait(PP_P_ALL, 0, PP_WAIT_STOPPED | PP_WAIT_NOHANG, &st, sizeof(st), &n), ECHILD);
+	st = told(pid, PP_WAIT_EXITED);
+	want("the same", memcmp(&st, &was, sizeof(st)), 0);
+	want("gone", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &n), ECHILD);
+
+	pid = start(nap30, (struct pp_spawn){ .flags = PP_SPAWN_SETPGROUP });
+	want("not of this group", pp_wait(PP_P_PGID, 0, PP_WAIT_EXITED | PP_WAIT_NOHANG, &st, sizeof(st), &n), ECHILD);
+	want("of its own", pp_wait(PP_P_PGID, pid, PP_WAIT_EXITED | PP_WAIT_NOHANG, &st, sizeof(st), &n) || st.pid, 0);
+	want("any, whatever the id", pp_wait(PP_P_ALL, -5, PP_WAIT_EXITED | PP_WAIT_NOHANG, &st, sizeof(st), &n) || st.pid, 0);
+	want("no process 0", pp_wait(PP_P_PID, 0, PP_WAIT_EXITED, &st, sizeof(st), &n), EINVAL);
+	want("no process -1", pp_wait(PP_P_PID, -1, PP_WAIT_EXITED, &st, sizeof(st), &n), EINVAL);
+	want("no group -1", pp_wait(PP_P_PGID, -1, PP_WAIT_EXITED, &st, sizeof(st), &n), EINVAL);
+	want("no such kind", pp_wait(3, pid, PP_WAIT_EXITED, &st, sizeof(st), &n), EINVAL);
+	want("the pointer before the flags", pp_wait(PP_P_ALL, 0, 32, (void *)0xfffffff0u, sizeof(st), &n), EFAULT);
+	want("a struct of no size", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED | PP_WAIT_NOHANG, 0, 0, &n) || n != sizeof(st), 0);
+	want("stop it", pp_kill(pid, SIGSTOP), 0);
+	want("SIGCHLD of a stop", chld(PP_STOPPED, SIGSTOP, pid), 1);
+	st = told(pid, PP_WAIT_STOPPED);
+	want("stopped", st.state == PP_STOPPED && st.value == SIGSTOP, 1);
+	want("go on", pp_kill(pid, SIGCONT), 0);
+	want("SIGCHLD of that", chld(PP_CONTINUED, SIGCONT, pid), 1);
+	st = told(pid, PP_WAIT_CONTINUED);
+	want("goes on", st.state == PP_CONTINUED && !st.value, 1);
+	// Without a SIGCHLD the wait ends all the same.
+	want("NOCLDSTOP", pp_sigaction(SIGCHLD, PP_SIG_CATCH, PP_SA_NOCLDSTOP), 0);
+	want("stop it", pp_kill(pid, SIGSTOP), 0);
+	st = told(pid, PP_WAIT_STOPPED);
+	want("stopped", st.state, PP_STOPPED);
+	want("no SIGCHLD", pp_sigwait(PP_SIG_ALL, 50000000, &si, sizeof(si), &n), ETIMEDOUT);
+	want("kill it", pp_kill(pid, SIGKILL), 0);
+	want("SIGCHLD of an end", chld(PP_KILLED, SIGKILL, pid), 1);
+	st = told(pid, PP_WAIT_EXITED);
+	want("killed", st.state == PP_KILLED && st.value == SIGKILL && !st.detail, 1);
+	want("NOCLDWAIT", pp_sigaction(SIGCHLD, PP_SIG_DFL, PP_SA_NOCLDWAIT), 0);
+	pid = start((const char *[]){ "sleep", "0.2", 0 }, (struct pp_spawn){ 0 });
+	want("nothing is left of it", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &n), ECHILD);
+	want("and it is gone", pp_kill(pid, 0), ESRCH);
+	want("neither any more", pp_sigaction(SIGCHLD, PP_SIG_DFL, 0), 0);
+	want("an exit code", reap(start(leave7, (struct pp_spawn){ 0 })), 7);
+	want("a flag for another signal", pp_sigaction(SIGUSR1, PP_SIG_CATCH, PP_SA_NOCLDSTOP), EINVAL);
+	want("a flag that is none", pp_sigaction(SIGCHLD, PP_SIG_CATCH, 4), EINVAL);
+	for (uint32_t sig = 32; sig <= 65; sig += sig == 34 ? 31 : 1) {
+		want("a C library's, or none", pp_sigaction(sig, PP_SIG_CATCH, 0), EINVAL);
+		want("... to send", pp_kill(info.pid, sig), EINVAL);
+		want("... with a number", pp_sigqueue(info.pid, sig, 1), EINVAL);
+	}
+	return done("children");
+}
+
+/* The actions that change the directory, and the size of struct pp_spawn. */
+static int do_dirs(void)
+{
+	const char *pwd[] = { "pwd", 0 }, *cat[] = { "cat", "hostname", 0 };
+	struct { struct pp_spawn sp; uint32_t more[2]; } big = { .sp = { .path = "/bin/true", .argv = (const char *[]){ "true", 0 } } };
+	int32_t dir = open("/usr", O_RDONLY | O_DIRECTORY), file = open("/etc/hostname", O_RDONLY), pid = -1;
+	char cwd[256];
+	uint32_t n;
+
+	want("run", run(pwd, (struct pp_spawn){ .cwd = "/", .actions = (struct pp_action[]){ { .op = PP_CHDIR, .path = "usr" }, { .op = PP_CHDIR, .path = "lib" } }, .n_actions = 2 }, -1), 0);
+	want("run", run(pwd, (struct pp_spawn){ .actions = (struct pp_action[]){ { .op = PP_CHDIR, .path = "/etc" }, { .op = PP_FCHDIR, .fd = (uint32_t)dir } }, .n_actions = 2 }, -1), 0);
+	// The path of a later action is from there, as the program's own.
+	want("run", run(cat, (struct pp_spawn){ .actions = (struct pp_action[]){ { .op = PP_CHDIR, .fd = 0xffffffff, .path = "/etc" }, { .op = PP_OPEN, .fd = 0, .arg = PF_READ, .path = "hostname" } }, .n_actions = 2 }, -1), 0);
+	want("no such directory", start(pwd, (struct pp_spawn){ .actions = &(struct pp_action){ .op = PP_CHDIR, .path = "/none" }, .n_actions = 1 }), -ENOENT);
+	want("no directory", start(pwd, (struct pp_spawn){ .actions = &(struct pp_action){ .op = PP_CHDIR, .path = "/etc/hostname" }, .n_actions = 1 }), -ENOTDIR);
+	want("no path", start(pwd, (struct pp_spawn){ .actions = &(struct pp_action){ .op = PP_CHDIR }, .n_actions = 1 }), -EFAULT);
+	want("no directory at it", start(pwd, (struct pp_spawn){ .actions = &(struct pp_action){ .op = PP_FCHDIR, .fd = (uint32_t)file }, .n_actions = 1 }), -ENOTDIR);
+	want("nothing at it", start(pwd, (struct pp_spawn){ .actions = &(struct pp_action){ .op = PP_FCHDIR, .fd = 99 }, .n_actions = 1 }), -EBADF);
+	want("-1", start(pwd, (struct pp_spawn){ .actions = &(struct pp_action){ .op = PP_FCHDIR, .fd = 0xffffffff }, .n_actions = 1 }), -EBADF);
+	want("no such action", start(pwd, (struct pp_spawn){ .actions = &(struct pp_action){ .op = 7 }, .n_actions = 1 }), -EINVAL);
+	want("this program's own", pp_getcwd(cwd, sizeof(cwd), &n) || strcmp(cwd, "/tmp"), 0);
+	want("a longer struct", pp_spawn(&big.sp, sizeof(big), &pid), 0);
+	want("its end", reap(pid), 0);
+	big.more[1] = 1;
+	want("one with what is not known", pp_spawn(&big.sp, sizeof(big), &pid), EINVAL);
+	want("... of an exec", pp_exec(&big.sp, sizeof(big)), EINVAL);
+	want("a short one", pp_spawn(&big.sp, sizeof(big.sp) - 4, &pid), EINVAL);
+	want("... whose size is looked at first", pp_spawn(0, 4, 0), EINVAL);
+	want("... of an exec", pp_exec(0, 4), EINVAL);
+	want("the pointers before the flags", pp_spawn(&(struct pp_spawn){ .path = "/bin/true", .flags = 1u << 31 }, sizeof(struct pp_spawn), &pid), EFAULT);
+	return done("dirs");
+}
+
+/* A descriptor's own flags, and who gets it by them. */
+static int do_getfd(void)
+{
+	int32_t p[2], d;
+	uint32_t f = 9;
+	char path[32];
+	const char *is[] = { "test", "-e", path, 0 };
+
+	want("pipe", pd_pipe(p, 0), 0);
+	want("a new one's", pd_getfd(p[0], &f) || f != PD_FD_CLOEXEC, 0);
+	want("stdin's", pd_getfd(0, &f) || f, 0);
+	want("a preopen's", pd_getfd(info.preopen, &f) || f != PD_FD_CLOEXEC, 0);
+	want("a file's", (d = open("/etc/hostname", O_RDONLY)) < 0 || pd_getfd(d, &f) || f != PD_FD_CLOEXEC, 0);
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", d);
+	want("a child has it not", reap(start(is, (struct pp_spawn){ 0 })), 1);
+	want("clear", pd_setfd(d, 0) || pd_getfd(d, &f) || f, 0);
+	want("a child has it", reap(start(is, (struct pp_spawn){ 0 })), 0);
+	want("both", pd_setfd(d, PD_FD_CLOEXEC | PD_FD_CLOFORK) || pd_getfd(d, &f) || f != 3, 0);
+	want("nor now", reap(start(is, (struct pp_spawn){ 0 })), 1);
+	want("onto itself", pd_dup2(d, d) || pd_getfd(d, &f) || f != 3, 0);
+	want("a dup has one", pd_dup(d, 0, &p[1]) || pd_getfd(p[1], &f) || f != PD_FD_CLOEXEC, 0);
+	want("dup2 onto it", pd_dup2(p[0], d) || pd_getfd(d, &f) || f != PD_FD_CLOEXEC, 0);
+	want("only the other", pd_setfd(d, PD_FD_CLOFORK) || pd_getfd(d, &f) || f != PD_FD_CLOFORK, 0);
+	close(d);
+	want("closed", pd_getfd(d, &f), EBADF);
+	want("a new one there", open("/etc/hostname", O_RDONLY) != d || pd_getfd(d, &f) || f != PD_FD_CLOEXEC, 0);
+	want("another flag", pd_setfd(d, 4), EINVAL);
+	want("... before the descriptor", pd_setfd(99, 4), EINVAL);
+	want("none there", pd_setfd(99, 0), EBADF);
+	want("-1", pd_getfd(-1, &f), EBADF);
+	want("NULL", pd_getfd(d, 0), EFAULT);
+	// 0 to 2 are as any other: what is opened there is no child's, what pd_dup2() puts there is.
+	const char *in[] = { "sh", "-c", "[ -e /proc/self/fd/0 ]", 0 };
+	close(0);
+	want("a file at 0", open("/etc/hostname", O_RDONLY), 0);
+	want("its flags", pd_getfd(0, &f) || f != PD_FD_CLOEXEC, 0);
+	want("a child has none", reap(start((const char *[]){ "cat", 0 }, (struct pp_spawn){ 0 })) != 0, 1);
+	want("dup2 onto 0", pd_dup2(d, 0) || pd_getfd(0, &f) || f, 0);
+	want("a child has that", reap(start(in, (struct pp_spawn){ 0 })), 0);
+	return done("getfd");
+}
+
+/* The limits that are the host's to tell, beside the guest's own. */
+static int do_host(void)
+{
+	uint64_t v = 7;
+
+	for (uint32_t which = PP_LIMIT_PROCESSES; which <= PP_LIMIT_MEMORY; which++) {
+		want("limit", pp_limit(which, &v), 0);
+		printf("%llu\n", (unsigned long long)v);
+	}
+	v = 7;
+	want("none such", pp_limit(1000, &v) != EINVAL || v != 7, 0);
+	want("NULL", pp_limit(PP_LIMIT_MEMORY, 0), EFAULT);
+	return done("host");
 }
 
 int main(int argc, char **argv)
@@ -1558,6 +1741,14 @@ int main(int argc, char **argv)
 			return pp_alarm(PP_ALARM_KEEP, 0, old) || old[0];
 		return do_alarm(argc > 2 ? argv[2] : "");
 	}
+	if (!strcmp(mode, "children"))
+		return do_children();
+	if (!strcmp(mode, "dirs"))
+		return do_dirs();
+	if (!strcmp(mode, "getfd"))
+		return do_getfd();
+	if (!strcmp(mode, "host"))
+		return do_host();
 	if (!strcmp(mode, "waits"))
 		return do_waits();
 	if (!strcmp(mode, "fds"))

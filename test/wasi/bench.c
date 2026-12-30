@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// What one call of the Linux module (unkernel-linux.h) and of the process
-// module (posix-proc.h) costs, each beside the nearest WASI call: run by test/wasi-bench.ts, which reads the lines.
+// What one call of the Linux module (linux.h) and of the POSIX module's
+// processes (posix.h) costs, each beside the nearest WASI call: run by
+// test/wasi-bench.ts, which reads the lines.
 //   bench.wasm plain ROUNDS [NAME,...]    no signal caught
 //   bench.wasm caught ROUNDS [NAME,...]   with SIGUSR1 caught, and its latency
 // Every round makes a batch of each operation in turn, so that a slow
@@ -14,8 +15,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <wasi/api.h>
-#include "posix-proc.h"
-#include "unkernel-linux.h"
+#include "posix.h"
+#include "linux.h"
 
 enum {
 	NR_getsockname = 204, NR_fstat = 80, NR_getpid = 172, NR_socket = 198, NR_socketpair = 199, NR_bind = 200, NR_listen = 201,
@@ -34,8 +35,8 @@ static void check(int ok, const char *what)
 	}
 }
 
-static int64_t sendn(int fd, size_t n) { return ul_call(NR_sendto, ul_imm(fd), ul_in(buf, n), ul_imm(n), ul_imm(0), ul_imm(0), ul_imm(0)); }
-static int64_t recvn(int fd, size_t n) { return ul_call(NR_recvfrom, ul_imm(fd), ul_out(buf, n), ul_imm(n), ul_imm(0), ul_imm(0), ul_imm(0)); }
+static int64_t sendn(int fd, size_t n) { return lx_call(NR_sendto, lx_imm(fd), lx_in(buf, n), lx_imm(n), lx_imm(0), lx_imm(0), lx_imm(0)); }
+static int64_t recvn(int fd, size_t n) { return lx_call(NR_recvfrom, lx_imm(fd), lx_out(buf, n), lx_imm(n), lx_imm(0), lx_imm(0), lx_imm(0)); }
 /* n bytes from fd `a` to `b`, by system calls or by WASI's. */
 static void move(int a, int b, size_t n, int wasi)
 {
@@ -59,19 +60,19 @@ static void op_fdstat(void)
 
 	check(!__wasi_fd_fdstat_get(file, &s), "fd_fdstat_get");
 }
-static void op_getpid(void) { check(ul_syscall(NR_getpid, 0, 0) == pid, "getpid"); }
+static void op_getpid(void) { check(lx_syscall(NR_getpid, 0, 0) == pid, "getpid"); }
 static void op_filestat(void)
 {
 	__wasi_filestat_t s;
 
 	check(!__wasi_fd_filestat_get(file, &s), "fd_filestat_get");
 }
-static void op_fstat(void) { check(!ul_call(NR_fstat, ul_imm(file), ul_out(st64, 128)), "fstat"); }
+static void op_fstat(void) { check(!lx_call(NR_fstat, lx_imm(file), lx_out(st64, 128)), "fstat"); }
 static void op_getsockname(void)
 {
 	uint32_t n = 16;
 
-	check(!ul_call(NR_getsockname, ul_imm(tcp[0]), ul_out(st64, 16), ul_inout(&n, 4)), "getsockname");
+	check(!lx_call(NR_getsockname, lx_imm(tcp[0]), lx_out(st64, 16), lx_inout(&n, 4)), "getsockname");
 }
 static void op_pread(void) { check(pread(file, buf, 16, 0) == 16, "pread"); }
 static void op_pwrite(void) { check(pwrite(out, buf, 16, 0) == 16, "pwrite"); }
@@ -90,8 +91,8 @@ static void op_spawn(void)
 	struct pp_status st;
 	int32_t p;
 
-	check(!pp_spawn(&(struct pp_spawn){ .path = "/bin/true", .argv = argv }, &p), "spawn");
-	check(!pp_wait(p, 0, &st, sizeof(st), &(uint32_t){ 0 }) && st.pid == p && st.state == PP_EXITED && !st.value, "wait");
+	check(!pp_spawn(&(struct pp_spawn){ .path = "/bin/true", .argv = argv }, sizeof(struct pp_spawn), &p), "spawn");
+	check(!pp_wait(PP_P_PID, p, PP_WAIT_EXITED, &st, sizeof(st), &(uint32_t){ 0 }) && st.pid == p && st.state == PP_EXITED && !st.value, "wait");
 }
 static uint64_t taken(void)
 {
@@ -163,26 +164,26 @@ static void setup(void)
 {
 	struct { uint16_t family, port; uint8_t addr[4], zero[8]; } a = { 2, 0, { 127, 0, 0, 1 }, { 0 } };
 	uint32_t n = sizeof(a);
-	int s = ul_call(NR_socket, ul_imm(2), ul_imm(1), ul_imm(0)), one = 1;
+	int s = lx_call(NR_socket, lx_imm(2), lx_imm(1), lx_imm(0)), one = 1;
 
-	pid = ul_syscall(NR_getpid, 0, 0);
+	pid = lx_syscall(NR_getpid, 0, 0);
 	out = open("/tmp/bench.out", O_CREAT | O_RDWR | O_TRUNC, 0600);
 	file = open("/tmp/bench.in", O_CREAT | O_RDWR | O_TRUNC, 0600);
 	check(out > 0 && file > 0 && write(file, buf, 4096) == 4096, "open");
-	check(!ul_call(NR_socketpair, ul_imm(1), ul_imm(1), ul_imm(0), ul_out(pair, 8)), "socketpair");
-	check(!ul_call(NR_socketpair, ul_imm(1), ul_imm(1), ul_imm(0), ul_out(echo, 8)), "socketpair");
-	check(!ul_call(NR_bind, ul_imm(s), ul_in(&a, 16), ul_imm(16)) && !ul_call(NR_listen, ul_imm(s), ul_imm(1)), "listen");
-	check(!ul_call(NR_getsockname, ul_imm(s), ul_out(&a, 16), ul_inout(&n, 4)), "getsockname");
-	tcp[0] = ul_call(NR_socket, ul_imm(2), ul_imm(1), ul_imm(0));
-	check(!ul_call(NR_connect, ul_imm(tcp[0]), ul_in(&a, 16), ul_imm(16)), "connect");
-	tcp[1] = ul_call(NR_accept4, ul_imm(s), ul_imm(0), ul_imm(0), ul_imm(0));
+	check(!lx_call(NR_socketpair, lx_imm(1), lx_imm(1), lx_imm(0), lx_out(pair, 8)), "socketpair");
+	check(!lx_call(NR_socketpair, lx_imm(1), lx_imm(1), lx_imm(0), lx_out(echo, 8)), "socketpair");
+	check(!lx_call(NR_bind, lx_imm(s), lx_in(&a, 16), lx_imm(16)) && !lx_call(NR_listen, lx_imm(s), lx_imm(1)), "listen");
+	check(!lx_call(NR_getsockname, lx_imm(s), lx_out(&a, 16), lx_inout(&n, 4)), "getsockname");
+	tcp[0] = lx_call(NR_socket, lx_imm(2), lx_imm(1), lx_imm(0));
+	check(!lx_call(NR_connect, lx_imm(tcp[0]), lx_in(&a, 16), lx_imm(16)), "connect");
+	tcp[1] = lx_call(NR_accept4, lx_imm(s), lx_imm(0), lx_imm(0), lx_imm(0));
 	check(tcp[1] > 0, "accept4");
 	for (int i = 0; i < 2; i++)
-		check(!ul_call(208 /* setsockopt */, ul_imm(tcp[i]), ul_imm(6), ul_imm(1), ul_in(&one, 4), ul_imm(4)), "TCP_NODELAY");
+		check(!lx_call(208 /* setsockopt */, lx_imm(tcp[i]), lx_imm(6), lx_imm(1), lx_in(&one, 4), lx_imm(4)), "TCP_NODELAY");
 	const char *argv[] = { "cat", 0 };
 	struct pp_action act[] = { { PP_DUP2, 0, (uint32_t)echo[1], 0, 0 }, { PP_DUP2, 1, (uint32_t)echo[1], 0, 0 } };
 	int32_t cat;
-	check(!pp_spawn(&(struct pp_spawn){ .path = "/bin/cat", .argv = argv, .actions = act, .n_actions = 2 }, &cat), "cat");
+	check(!pp_spawn(&(struct pp_spawn){ .path = "/bin/cat", .argv = argv, .actions = act, .n_actions = 2 }, sizeof(struct pp_spawn), &cat), "cat");
 }
 
 int main(int argc, char **argv)
@@ -195,7 +196,7 @@ int main(int argc, char **argv)
 		return 2;
 	setup();
 	if (caught)
-		check(!pp_sigaction(10, PP_SIG_CATCH), "sigaction");
+		check(!pp_sigaction(10, PP_SIG_CATCH, 0), "sigaction");
 	// Two rounds first that do not count (compiling, on both sides).
 	for (int r = -2; r < rounds; r++)
 		for (size_t i = 0; i < OPS; i++) {

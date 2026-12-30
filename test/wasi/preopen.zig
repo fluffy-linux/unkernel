@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // A zig program with the ordinary main, whose start looks for the preopened
-// directories, and with a function of the process module (posix-proc.h): with
-// descriptors inherited from 3 on, "/" comes after them, and zig's std has to
-// find it there. Run by test/wasi-binfmt.ts:
+// directories, and with a function of posix.h's processes: with descriptors
+// inherited from 3 on, "/" comes after them, and zig's std has to find it
+// there. Run by test/wasi-binfmt.ts:
 //   preopen.wasm PATH      prints PATH (from "/"), opened through std, then
 //                          "/"'s descriptor
 const std = @import("std");
 
-extern "posix_proc_v0" fn start_info(info: *[12]u32, size: u32, known: *u32) i32;
+extern "posix_v0" fn start_info(info: *[12]u32, size: u32, known: *u32) i32;
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());

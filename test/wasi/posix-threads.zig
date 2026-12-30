@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The process module, and the file and terminal modules, in a wasi-threads
-// program, with a terminal on stdin: threads that ask for files and the
-// terminal's settings at once each get their own answers, a thread blocked in wait()
-// holds up no other, a signal is seen while threads run (it interrupts
-// the program's own thread only), and a thread's exec replaces them all. Built as threads.zig.
+// The processes, files and terminals of posix.h in a wasi-threads program, with
+// a terminal on stdin: threads that ask for files and the terminal's settings
+// at once each get their own answers, a thread blocked in wait() holds up no
+// other, a signal is seen while threads run (it interrupts the program's own
+// thread only), and a thread's exec replaces them all. Built as threads.zig.
 const std = @import("std");
 
 pub const panic = std.debug.no_panic;
@@ -25,34 +25,36 @@ const Spawn = extern struct {
     groups: u32 = 0,
     n_groups: u32 = 0,
     umask: u32 = 0,
-    pad: u32 = 0,
+    tty: u32 = 0,
+    policy: u32 = 0,
+    priority: i32 = 0,
 };
 const Action = extern struct { op: u32, fd: u32, arg: u32, mode: u32 = 0, path: [*:0]const u8 };
 const Status = extern struct { pid: i32 = -1, state: u32 = 0, value: u32 = 0, detail: u32 = 0, user: u64 = 0, system: u64 = 0 };
-const Info = extern struct { signal: u32 = 0, code: u32 = 0, pid: i32 = 0, uid: u32 = 0, value: i32 = 0 };
+const Info = extern struct { signal: u32 = 0, code: u32 = 0, pid: i32 = 0, uid: u32 = 0, value: i32 = 0, state: u32 = 0, status: u32 = 0, timer: i32 = 0, overrun: u32 = 0 };
 const posix = struct {
-    extern "posix_proc_v0" fn start_info(info: *[12]u32, size: u32, known: *u32) i32;
-    extern "posix_proc_v0" fn spawn(sp: *const Spawn, pid: *i32) i32;
-    extern "posix_proc_v0" fn exec(sp: *const Spawn) i32;
-    extern "posix_proc_v0" fn getids(ids: *[6]u32, size: u32, known: *u32) i32;
-    extern "posix_proc_v0" fn setresuid(real: u32, effective: u32, saved: u32) i32;
-    extern "posix_proc_v0" fn setuid(uid: u32) i32;
+    extern "posix_v0" fn start_info(info: *[12]u32, size: u32, known: *u32) i32;
+    extern "posix_v0" fn spawn(sp: *const Spawn, size: u32, pid: *i32) i32;
+    extern "posix_v0" fn exec(sp: *const Spawn, size: u32) i32;
+    extern "posix_v0" fn getids(ids: *[6]u32, size: u32, known: *u32) i32;
+    extern "posix_v0" fn setresuid(real: u32, effective: u32, saved: u32) i32;
+    extern "posix_v0" fn setuid(uid: u32) i32;
 
-    extern "posix_proc_v0" fn wait(pid: i32, flags: u32, status: *Status, size: u32, known: *u32) i32;
-    extern "posix_proc_v0" fn kill(pid: i32, sig: u32) i32;
-    extern "posix_proc_v0" fn sigaction(sig: u32, how: u32) i32;
-    extern "posix_proc_v0" fn sigtake(mask: u64, taken: *u64) i32;
-    extern "posix_proc_v0" fn sigfd(fd: *i32) i32;
-    extern "posix_proc_v0" fn sigqueue(pid: i32, sig: u32, value: i32) i32;
-    extern "posix_proc_v0" fn sigwait(mask: u64, timeout: u64, info: *Info, size: u32, known: *u32) i32;
+    extern "posix_v0" fn wait(kind: u32, id: i32, flags: u32, status: *Status, size: u32, known: *u32) i32;
+    extern "posix_v0" fn kill(pid: i32, sig: u32) i32;
+    extern "posix_v0" fn sigaction(sig: u32, how: u32, flags: u32) i32;
+    extern "posix_v0" fn sigtake(mask: u64, taken: *u64) i32;
+    extern "posix_v0" fn sigfd(fd: *i32) i32;
+    extern "posix_v0" fn sigqueue(pid: i32, sig: u32, value: i32) i32;
+    extern "posix_v0" fn sigwait(mask: u64, timeout: u64, info: *Info, size: u32, known: *u32) i32;
 };
 const FileStat = extern struct { words: [12]u64 = @splat(0) };
 const Termios = extern struct { bytes: [36]u8 = @splat(0) };
 const files = struct {
-    extern "posix_fs_v0" fn stat(dirfd: i32, path: [*:0]const u8, flags: u32, st: *FileStat, size: u32, known: *u32) i32;
+    extern "posix_v0" fn stat(dirfd: i32, path: [*:0]const u8, flags: u32, st: *FileStat, size: u32, known: *u32) i32;
 };
 const tty = struct {
-    extern "posix_tty_v0" fn getattr(fd: i32, t: *Termios, size: u32, known: *u32) i32;
+    extern "posix_v0" fn tcgetattr(fd: i32, t: *Termios, size: u32, known: *u32) i32;
 };
 const wasi = std.os.wasi;
 const usr1 = 10;
@@ -83,7 +85,7 @@ var pid: i32 = 0;
 fn waiter() void {
     var st: Status = .{};
     var known: u32 = 0;
-    const ok = posix.wait(pid, 0, &st, @sizeOf(Status), &known) == 0 and st.pid == pid and st.state == 1 and st.value == 5;
+    const ok = posix.wait(1, pid, 8, &st, @sizeOf(Status), &known) == 0 and st.pid == pid and st.state == 1 and st.value == 5;
     reaped.store(if (ok) 1 else 2, .release);
 }
 
@@ -103,7 +105,7 @@ fn queued() void {
     for (0..50) |i| {
         if (posix.sigwait(1 << (rt - 1), 20 * std.time.ns_per_s, &si, @sizeOf(Info), &known) != 0 or si.value != i) return taken.store(1, .release);
     }
-    if (posix.sigwait(1 << (rt - 1), 30 * std.time.ns_per_ms, &si, @sizeOf(Info), &known) != 6) return taken.store(2, .release);
+    if (posix.sigwait(1 << (rt - 1), 30 * std.time.ns_per_ms, &si, @sizeOf(Info), &known) != 73) return taken.store(2, .release);
     taken.store(50, .release);
 }
 
@@ -114,11 +116,11 @@ fn execer() void {
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", "[ $$ = $0 ] && [ $(id -u) = 65534 ] && read x <&5 && [ $x = five ] && echo posix threads ok; exit 3", @ptrCast(&pid_text) };
     const act = [_]Action{.{ .op = 3, .fd = 5, .arg = 1, .path = "/tmp/w/five" }};
     var sp: Spawn = .{ .path = "/nope", .argv = &argv, .actions = @intFromPtr(&act), .n_actions = 1 };
-    if (posix.exec(&sp) != 44) return write("exec of no program\n");
+    if (posix.exec(&sp, @sizeOf(Spawn)) != 44) return write("exec of no program\n");
     if (wasi.fd_close(5) != .BADF) return write("a failed exec left a descriptor\n");
     sp.path = "sh";
     sp.flags = 1;
-    _ = posix.exec(&sp);
+    _ = posix.exec(&sp, @sizeOf(Spawn));
     write("exec failed\n");
 }
 
@@ -152,7 +154,7 @@ fn asker(own: usize) void {
         const none = own == paths.len - 1;
         if (files.stat(-2, paths[own], 0, &st, @sizeOf(FileStat), &known) != @as(i32, if (none) 44 else 0) or !std.meta.eql(st, first[own])) _ = wrong.fetchAdd(1, .acq_rel);
         // One thread asks for a descriptor that is not open.
-        if (tty.getattr(if (none) 99 else 0, &t, @sizeOf(Termios), &known) != @as(i32, if (none) 8 else 0)) _ = wrong.fetchAdd(1, .acq_rel);
+        if (tty.tcgetattr(if (none) 99 else 0, &t, @sizeOf(Termios), &known) != @as(i32, if (none) 8 else 0)) _ = wrong.fetchAdd(1, .acq_rel);
         if (!none and !std.meta.eql(t, settings)) _ = wrong.fetchAdd(1, .acq_rel);
         if (i % 16 == own) _ = wasi.sched_yield();
     }
@@ -165,7 +167,7 @@ pub fn main() void {
     var fba = std.heap.FixedBufferAllocator.init(&stacks);
     var known: u32 = 0;
     for (paths[0 .. paths.len - 1], first[0 .. paths.len - 1]) |p, *st| if (files.stat(-2, p, 0, st, @sizeOf(FileStat), &known) != 0) return write("stat failed\n");
-    if (tty.getattr(0, &settings, @sizeOf(Termios), &known) != 0) return write("getattr failed\n");
+    if (tty.tcgetattr(0, &settings, @sizeOf(Termios), &known) != 0) return write("tcgetattr failed\n");
     var askers: [paths.len - 1]std.Thread = undefined;
     for (&askers, 1..) |*a, own| a.* = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, asker, .{own}) catch return write("no asking thread\n");
     asker(0);
@@ -174,8 +176,8 @@ pub fn main() void {
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", "sleep 0.5; kill -USR1 $PPID; sleep 0.5; exit 5" };
     var info: [12]u32 = undefined;
     if (posix.start_info(&info, 48, &known) != 0 or known < 48 or info[10] != 3) return write("start_info failed\n");
-    if (posix.sigaction(usr1, 2) != 0) return write("sigaction failed\n");
-    if (posix.spawn(&.{ .path = "sh", .argv = &argv, .flags = 1 }, &pid) != 0) return write("spawn failed\n");
+    if (posix.sigaction(usr1, 2, 0) != 0) return write("sigaction failed\n");
+    if (posix.spawn(&.{ .path = "sh", .argv = &argv, .flags = 1 }, @sizeOf(Spawn), &pid) != 0) return write("spawn failed\n");
     const t = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, waiter, .{}) catch return write("no thread\n");
     // The main thread's calls go on beside it, and end with the signal.
     if (posix.kill(pid, 0) != 0) return write("kill 0 failed\n");
@@ -192,7 +194,7 @@ pub fn main() void {
     w.join();
     if (taken.load(.acquire) != 1 << (usr1 - 1)) return write("the thread did not see SIGUSR1\n");
     if (reaped.load(.acquire) != 1) return write("wait failed\n");
-    if (posix.sigaction(rt, 2) != 0) return write("no real-time signal\n");
+    if (posix.sigaction(rt, 2, 0) != 0) return write("no real-time signal\n");
     const q = std.Thread.spawn(.{ .allocator = fba.allocator(), .stack_size = 64 << 10 }, queued, .{}) catch return write("no waiting thread\n");
     for (0..50) |i| if (posix.sigqueue(@intCast(info[0]), rt, @intCast(i)) != 0) return write("sigqueue failed\n");
     q.join();

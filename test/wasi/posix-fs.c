@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The file module (posix-fs.h) from a WASI program that imports nothing else
-// but WASI: one check per mode (argv[1]), run and judged by
+// The files of posix.h from a WASI program that imports none of its other
+// sections: one check per mode (argv[1]), run and judged by
 // test/wasi-binfmt.ts.
-// This host's, not the module's: that a pipe can be locked (`modes`); that
+// This host's, not the header's: that a pipe can be locked (`modes`); that
 // nothing is looked for when both times are PF_TIME_OMIT (`names`); that a wait for a lock can
 // come up to 20 ms late (`locks`: no "lock.woken"); the file systems' names (`types`) and
 // their limits, which the test compares with the guest's; and "path.unconfined".
@@ -11,6 +11,7 @@
 //   posix-fs.wasm birth PATH...  what `stat -c "%n %W"` prints of each
 //   posix-fs.wasm paths          started in /tmp/w/pf/sub, with the files the test made there
 //   posix-fs.wasm modes          as root, in /tmp/w/pf, a pipe on stdin
+//   posix-fs.wasm search root    in /tmp/w/pf, what the test made there; `user`: another user
 //   posix-fs.wasm user           another user, with root's files in /tmp/w/pf
 //   posix-fs.wasm real PATH      a real user who may not read PATH, an effective one who may
 //   posix-fs.wasm statvfs PATH   what `stat -f` prints of its file system
@@ -33,7 +34,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wasi/api.h>
-#include "posix-fs.h"
+#include "posix.h"
 
 #define D "/tmp/w/pf"
 
@@ -913,7 +914,7 @@ static int do_refused(void)
 	want("getlock: ... for `known` too", pf_getlock(99, 9, &l, sizeof(l), (void *)null), EFAULT);
 	want("utimens: EINVAL before EBADF", pf_utimens(99, "x", 0, 0, 1), EINVAL);
 	want("truncate: EINVAL before EBADF", pf_truncate(99, "x", -1), EINVAL);
-	want("pathconf: EINVAL before EBADF", pf_pathconf(99, "x", 5, &value), EINVAL);
+	want("pathconf: EINVAL before EBADF", pf_pathconf(99, "x", 21, &value), EINVAL);
 	want("fpathconf: EINVAL before EBADF", pf_fpathconf(99, -1, &value), EINVAL);
 	want("unlink: EINVAL before EBADF", pf_unlink(99, "x", PF_NOFOLLOW), EINVAL);
 	want("link: EINVAL before EBADF", pf_link(99, "x", 99, "x", PF_DIRECTORY), EINVAL);
@@ -1036,6 +1037,49 @@ static int do_refused(void)
 	return done("refused");
 }
 
+/* PF_EXEC and PF_SEARCH, pf_sync(), what else there is of an open file, and the rest of pathconf()'s names. */
+static int do_search(int root)
+{
+	struct pf_stat st;
+	int64_t v = 7;
+	char buf[4];
+	int32_t fd = open_(D "/run", PF_EXEC, 0);
+
+	want("no read", read(fd, buf, 1) < 0 && errno == EBADF, 1);
+	want("no write", write(fd, buf, 1) < 0 && errno == EBADF, 1);
+	want("what it is", fstat_(fd, &st) || (st.mode & S_IFMT) != S_IFREG, 0);
+	close(fd);
+	want("nobody may run it", opened(PF_CWD, D "/plain", PF_EXEC), -EACCES);
+	want("a directory", opened(PF_CWD, D, PF_EXEC), -EISDIR);
+	want("a FIFO", opened(PF_CWD, D "/p", PF_EXEC), -EACCES);
+	want("none", opened(PF_CWD, D "/none", PF_EXEC), -ENOENT);
+	want("a link", opened(PF_CWD, D "/l", PF_EXEC | PF_NOFOLLOW), -ELOOP);
+	close(open_(D "/l", PF_EXEC, 0));
+	fd = open_(D "/dir", PF_SEARCH, 0);
+	want("a name from there", mode_of(fd, "f", 0), S_IFREG | 0644);
+	want("... of WASI's", close(openat(fd, "f", O_RDONLY)), 0);
+	want("no read", read(fd, buf, 1), -1);
+	close(fd);
+	close(open_(D "/dir", PF_SEARCH | PF_DIRECTORY | PF_NOFOLLOW, 0));
+	want("a file", opened(PF_CWD, D "/run", PF_SEARCH), -ENOTDIR);
+	want("one that is not to be searched", opened(PF_CWD, D "/closed", PF_SEARCH) >= 0, root);
+	static const uint32_t none[] = { PF_EXEC | PF_READ, PF_EXEC | PF_SEARCH, PF_EXEC | PF_DIRECTORY, PF_EXEC | PF_NONBLOCK, PF_SEARCH | PF_CREATE, PF_SEARCH | PF_WRITE, PF_SEARCH | PF_NOCTTY, PF_SEARCH << 1, PF_EXCL | PF_WRITE, PF_READ | PF_TRUNC, PF_READ | PF_CREATE | PF_DIRECTORY, 0 };
+	for (unsigned i = 0; i < sizeof(none) / sizeof(*none); i++)
+		want("flags that do not go together", opened(PF_CWD, D "/run", none[i]), -EINVAL);
+	want("a bad path before them", pf_open(PF_CWD, 0, PF_SEARCH << 1, 0, &fd), EFAULT);
+	want("a directory that is none", opened(-5, "x", PF_READ), -EBADF);
+	want("sync", pf_sync(), 0);
+	want("SYMLINK_MAX", pf_pathconf(PF_CWD, D, PF_SYMLINK_MAX, &v) || (v != -1 && v < 255), 0);
+	want("NO_TRUNC", pf_pathconf(PF_CWD, D, PF_NO_TRUNC, &v) || v != 1, 0);
+	want("2_SYMLINKS", pf_pathconf(PF_CWD, D, PF_2_SYMLINKS, &v) || v != 1, 0);
+	want("FILESIZEBITS", pf_pathconf(PF_CWD, D, PF_FILESIZEBITS, &v) || v < 32, 0);
+	for (uint32_t name = 0; name <= PF_TIMESTAMP_RESOLUTION; name++)
+		want("each name", pf_pathconf(PF_CWD, D, name, &v) || v < -1, 0);
+	want("and no other", pf_pathconf(PF_CWD, D, PF_TIMESTAMP_RESOLUTION + 1, &v), EINVAL);
+	want("... before the file", pf_pathconf(PF_CWD, D "/none", PF_TIMESTAMP_RESOLUTION + 1, &v), EINVAL);
+	return done("search");
+}
+
 int main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "";
@@ -1058,6 +1102,8 @@ int main(int argc, char **argv)
 		return do_types();
 	if (!strcmp(mode, "open"))
 		return do_open();
+	if (!strcmp(mode, "search"))
+		return do_search(!strcmp(argv[2], "root"));
 	if (!strcmp(mode, "hold"))
 		return do_hold();
 	if (!strcmp(mode, "locks"))

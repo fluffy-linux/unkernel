@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The terminal module (posix-tty.h) from a WASI program that imports nothing
-// else but WASI: one check per mode (argv[1]), run and judged by
+// The terminals of posix.h from a WASI program that imports none of its
+// other sections: one check per mode (argv[1]), run and judged by
 // test/wasi-binfmt.ts, on a terminal of test/wasi/pty.c but for `notty`.
-// This host's, not the module's: that every call works on a pseudoterminal's
+// This host's, not the header's: that every call works on a pseudoterminal's
 // master, what it says there, and the EIO that a master reads at the end (all in `openpt`).
 #include <errno.h>
 #include <fcntl.h>
@@ -13,7 +13,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include "posix-tty.h"
+#include "posix.h"
 
 static int fails;
 static void want(const char *what, int64_t got, int64_t expect)

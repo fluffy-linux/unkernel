@@ -20,16 +20,16 @@
 // realtime and monotonic, CPU time, unknown clocks), preview 0 calls, sockets (KWWASI_TCPLISTEN's and
 // ones inherited from busybox nc), wasi-threads (file I/O in several
 // threads, one blocked on stdin beside them, proc_exit and a trap in a
-// thread, deep recursion, kills; on --messages a clean refusal), the process module (posix.c:
+// thread, deep recursion, kills; on --messages a clean refusal), the POSIX module's processes (posix.c:
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, inherited
 // descriptors, limits, CPU times, what is refused;
-// posix-threads.zig; preopen.zig: zig's own search for "/"), the file module (posix-fs.c: modes, owners, paths, the
-// umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), the terminal module (posix-tty.c, posix-tty-jobs.c, on
+// posix-threads.zig; preopen.zig: zig's own search for "/"), its files (posix-fs.c: modes, owners, paths, the
+// umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), its terminals (posix-tty.c, posix-tty-jobs.c, on
 // pty.c's terminals, their own and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
-// file locks; linux-alone.c: without the process module) and an embedder's import
-// module (extra.c), what the portable modules say they have and what a program
-// gets that imports more, or a portable module that is not there (has.c), and that a module is sent only
+// file locks; linux-alone.c: without the POSIX module) and an embedder's import
+// module (extra.c), what the POSIX module says it has and what a program
+// gets that imports more, or a POSIX module that is not there (has.c), and that a module is sent only
 // when the host has not compiled it for that file (rewrites in the guest
 // and on the host). Each program runs in a worker of its own:
 // it checks that the guest and its console go on while one computes, the
@@ -70,11 +70,11 @@ const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
 for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-fs-child", "posix-tty", "posix-tty-jobs", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
-for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "unkernel_linux_v0"], ["no-module", "other_proc_v0"], ["no-version", "posix_proc"], ["no-posix", "posix_none_v9"]])
+for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "linux_v0"], ["no-module", "other_proc_v0"], ["no-version", "posix"], ["no-posix", "posix_none_v9"], ["no-section", "posix_proc_v0"]])
 	cc("wasm32-wasi", path.join(root, "test/wasi/has.c"), `${f}.wasm`, [`-DOTHER="${module}"`]);
-/** Modules that import `spawn` of posix_proc_v0, and of one that nobody has, as a global. */
+/** Modules that import `spawn` of posix_v0, and of one that nobody has, as a global. */
 const str = (s: string) => [s.length, ...Buffer.from(s)], section = (id: number, ...b: number[]) => [id, b.length, ...b];
-for (const [f, module] of [["no-global", "posix_proc_v0"], ["no-global9", "posix_none_v9"]]) writeFileSync(path.join(dir, `${f}.wasm`), Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...section(1, 1, 0x60, 0, 0), ...section(2, 1, ...str(module!), ...str("spawn"), 3, 0x7f, 0),
+for (const [f, module] of [["no-global", "posix_v0"], ["no-global9", "posix_none_v9"]]) writeFileSync(path.join(dir, `${f}.wasm`), Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...section(1, 1, 0x60, 0, 0), ...section(2, 1, ...str(module!), ...str("spawn"), 3, 0x7f, 0),
 	...section(3, 1, 0), ...section(7, 1, ...str("_start"), 0, 0), ...section(10, 1, 2, 0, 0x0b)]));
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
 // Two modules of the same size that print different things.
@@ -92,18 +92,199 @@ for (const t of ["threads", "posix-threads"]) execFileSync(zig, ["build-exe", pa
 execFileSync(zig, ["build-exe", path.join(root, "test/wasi/preopen.zig"), "-target", "wasm32-wasi", "-O", "ReleaseSmall", `-femit-bin=${path.join(dir, "preopen.wasm")}`], { cwd: dir });
 
 // Which programs import which of the host's modules: posix*'s checks need no Linux, linux-alone's no other.
-for (const [f, want] of [["posix", "posix_proc_v0"], ["posix-fs", "posix_fs_v0"], ["posix-fs-child", "posix_fs_v0 posix_proc_v0"], ["posix-threads", "posix_fs_v0 posix_proc_v0 posix_tty_v0"], ["posix-tty", "posix_tty_v0"], ["posix-tty-jobs", "posix_proc_v0 posix_tty_v0"], ["linux", "posix_proc_v0 unkernel_linux_v0"], ["linux-alone", "unkernel_linux_v0"]] as const) {
+for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posix-fs-child", "posix_v0"], ["posix-threads", "posix_v0"], ["posix-tty", "posix_v0"], ["posix-tty-jobs", "posix_v0"], ["linux", "linux_v0 posix_v0"], ["linux-alone", "linux_v0"]] as const) {
 	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, `${f}.wasm`)))).map((i) => i.module);
 	assert.equal([...new Set(mods)].filter((m) => /_v0$/.test(m)).sort().join(" "), want, `${f}.wasm's import modules`);
 }
 
-// The portable modules' headers and HOST_FUNCTIONS and HOST_NAMES (what `has` answers from) have the same functions and constants.
-for (const [f, module, prefix] of [["posix-proc", "posix_proc_v0", "PP"], ["posix-fs", "posix_fs_v0", "PF"], ["posix-tty", "posix_tty_v0", "PT"]] as const) {
-	const text = readFileSync(path.join(root, "test/wasi", `${f}.h`), "utf8").replace(/\/\*[^]*?\*\//g, "");
-	const functions = [...text.matchAll(/_IMPORT\("(\w+)"\)/g)].map((m) => m[1]!);
-	const constants = [...text.replace(/"[^"]*"/g, "").matchAll(new RegExp(`\\b${prefix}_[A-Z0-9_]+\\b(?!\\()`, "g"))].map((m) => m[0]);
-	assert.deepEqual([...HOST_FUNCTIONS.get(module)!].sort(), functions.sort(), `HOST_FUNCTIONS of ${module} against ${f}.h`);
-	assert.deepEqual([...HOST_NAMES.get(module)!].filter((n) => !n.includes(".")).sort(), [...new Set(constants)].sort(), `HOST_NAMES of ${module} against ${f}.h`);
+/**
+ * What posix.h declares and this host does not have yet, by the header's
+ * sections: functions and constants, one to a line. Whoever adds one to
+ * POSIX_SECTIONS (js/core/wasi-program.ts) deletes its line.
+ */
+const NOT_YET = `
+// processes
+fork
+sigpending
+sigaccept
+sigword
+timer_create
+timer_delete
+timer_settime
+timer_gettime
+timer_getoverrun
+clock_settime
+cputime
+getscheduler
+setscheduler
+PP_LIMIT_TIMERS
+PP_SPAWN_SETSCHEDULER
+PP_SPAWN_SETSCHEDPARAM
+PP_FORK_SHARED
+PP_SI_MESGQ
+PP_TIMER_ABSTIME
+PP_SCHED_OTHER
+PP_SCHED_FIFO
+PP_SCHED_RR
+// descriptors
+poll
+getown
+setown
+PD_POLLIN
+PD_POLLPRI
+PD_POLLOUT
+PD_POLLERR
+PD_POLLHUP
+PD_POLLNVAL
+PD_POLLRDNORM
+PD_POLLRDBAND
+PD_POLLWRNORM
+PD_POLLWRBAND
+PD_OWNER_PID
+PD_OWNER_PGRP
+// threads
+thread_self
+thread_kill
+thread_interrupt
+thread_wait
+thread_wake
+thread_cputime
+thread_getscheduler
+thread_setscheduler
+thread_exit
+thread_robust
+PH_WAITERS
+PH_OWNER_DIED
+// ipc
+ipc_limit
+mq_open
+mq_unlink
+mq_send
+mq_receive
+mq_getattr
+mq_setflags
+mq_notify
+sem_open
+sem_close
+sem_unlink
+sem_post
+sem_wait
+sem_getvalue
+msgget
+msgsnd
+msgrcv
+msgctl
+semget
+semop
+semval
+semset
+semctl
+PI_LIMIT_MQ_PRIO
+PI_LIMIT_SEM_VALUE
+PI_LIMIT_NAME
+PI_LIMIT_MSG_SIZE
+PI_LIMIT_MSG_QUEUE
+PI_LIMIT_SEMS
+PI_NOTIFY_NONE
+PI_RMID
+PI_SET
+PI_STAT
+PI_NOERROR
+PI_EXCEPT
+PI_UNDO
+// sockets
+socket_limit
+socket
+socketpair
+bind
+listen
+accept
+connect
+shutdown
+getsockname
+getpeername
+sendto
+recvfrom
+sendmsg
+recvmsg
+sockatmark
+getsockopt
+setsockopt
+interfaces
+PS_LIMIT_BACKLOG
+PS_LIMIT_IOV
+PS_LIMIT_RIGHTS
+PS_LIMIT_CONTROL
+PS_AF_UNSPEC
+PS_AF_UNIX
+PS_AF_INET
+PS_AF_INET6
+PS_SOCK_STREAM
+PS_SOCK_DGRAM
+PS_SOCK_SEQPACKET
+PS_IPPROTO_IP
+PS_IPPROTO_TCP
+PS_IPPROTO_UDP
+PS_IPPROTO_IPV6
+PS_SHUT_RD
+PS_SHUT_WR
+PS_MSG_OOB
+PS_MSG_PEEK
+PS_MSG_DONTROUTE
+PS_MSG_CTRUNC
+PS_MSG_TRUNC
+PS_MSG_DONTWAIT
+PS_MSG_EOR
+PS_MSG_WAITALL
+PS_MSG_NOSIGNAL
+PS_SCM_RIGHTS
+PS_SOL_SOCKET
+PS_SO_DEBUG
+PS_SO_REUSEADDR
+PS_SO_TYPE
+PS_SO_ERROR
+PS_SO_DONTROUTE
+PS_SO_BROADCAST
+PS_SO_SNDBUF
+PS_SO_RCVBUF
+PS_SO_KEEPALIVE
+PS_SO_OOBINLINE
+PS_SO_LINGER
+PS_SO_REUSEPORT
+PS_SO_RCVLOWAT
+PS_SO_SNDLOWAT
+PS_SO_RCVTIMEO
+PS_SO_SNDTIMEO
+PS_SO_ACCEPTCONN
+PS_SO_PROTOCOL
+PS_SO_DOMAIN
+PS_TCP_NODELAY
+PS_IP_TTL
+PS_IP_MULTICAST_IF
+PS_IP_MULTICAST_TTL
+PS_IP_MULTICAST_LOOP
+PS_IP_ADD_MEMBERSHIP
+PS_IP_DROP_MEMBERSHIP
+PS_IPV6_UNICAST_HOPS
+PS_IPV6_MULTICAST_IF
+PS_IPV6_MULTICAST_HOPS
+PS_IPV6_MULTICAST_LOOP
+PS_IPV6_JOIN_GROUP
+PS_IPV6_LEAVE_GROUP
+PS_IPV6_V6ONLY
+`.replace(/^\/\/.*$/gm, "").split("\n").filter(Boolean);
+
+// Every function and constant of posix.h is either this host's (HOST_FUNCTIONS and HOST_NAMES, what `has` answers from) or in NOT_YET, and nothing else is.
+{
+	const text = readFileSync(path.join(root, "test/wasi/posix.h"), "utf8").replace(/\/\*[^]*?\*\//g, "");
+	const functions = [...text.matchAll(/POSIX_IMPORT\("(\w+)"\)/g)].map((m) => m[1]!);
+	const constants = [...text.replace(/"[^"]*"/g, "").matchAll(/\b(?:P[PFDTHIS]|POSIX)_[A-Z0-9_]+\b(?!\()/g)].map((m) => m[0]).filter((n) => n !== "POSIX_V0_H" && n !== "POSIX_IMPORT");
+	const declared = new Set([...functions, ...constants]);
+	const has = [...HOST_FUNCTIONS.get("posix_v0")!, ...[...HOST_NAMES.get("posix_v0")!].filter((n) => !n.includes("."))];
+	const both = [...has, ...NOT_YET];
+	assert.deepEqual(both.filter((n) => !declared.has(n)), [], "names that posix.h does not declare");
+	assert.deepEqual([...declared].filter((n) => !both.includes(n)), [], "names of posix.h that are neither in POSIX_SECTIONS nor in NOT_YET");
+	assert.deepEqual(both.filter((n, i) => both.indexOf(n) !== i), [], "names that are twice in POSIX_SECTIONS and NOT_YET");
 }
 
 // An embedder's import module (serveWasiPrograms' `imports`), for extra.c.
@@ -758,7 +939,7 @@ async function signalled(name: string, prog: string, mode: string) {
 }
 
 /**
- * The process module (test/wasi/posix-proc.h, posix.c, which imports nothing
+ * The processes and descriptors of test/wasi/posix.h (posix.c, which imports nothing
  * else but WASI): identity, spawn, wait, kill, signals, pipes and dup.
  */
 async function posixChecks() {
@@ -774,6 +955,10 @@ async function posixChecks() {
 			code: 0,
 		});
 	await check("posix: what wait tells of a child: running, stopped, continued, killed, its exit code", `${posix} waits`, { stdout: "waits ok\n", code: 0 });
+	await check("posix: wait by kinds, without an end to it; SIGCHLD's flags and what it says of the child", `timeout -s KILL 30 ${posix} children`, { stdout: "children ok\n", code: 0 });
+	await check("posix: a child's directory by actions, structs of other sizes", `cd /tmp && ${posix} dirs`, { stdout: `/usr/lib\n/usr\n${host}dirs ok\n`, code: 0 });
+	await check("posix: a descriptor's own flags, and what a child gets by them", `${posix} getfd`, { stdout: "getfd ok\n", stderr: /./, code: 0 });
+	await check("posix: the guest's processes, processors and memory", `${posix} host > /tmp/w/host; echo $?; { cat /proc/sys/kernel/pid_max; nproc; awk '$1 == "MemTotal:" { printf "%d\\n", $2 * 1024 }' /proc/meminfo; echo host ok; } | diff /tmp/w/host -`, { stdout: "0\n", code: 0 });
 	await check("posix: pipe, dup, dup2, and what a child gets of them", `${posix} fds`, { stdout: "by the child\nfds ok\n", code: 0 });
 	// In a cwd that has an etc/hostname of its own, where any other program guesses (cwdChecks()).
 	await check("posix: paths are from / whatever KWWASI_CWD says, no guess and no warning; a child's cwd",
@@ -877,8 +1062,8 @@ async function execChecks(posix: string) {
 }
 
 /**
- * The file module (test/wasi/posix-fs.h, posix-fs.c, which imports nothing
- * else but WASI): against the guest's own `stat`, and as another user.
+ * The files of test/wasi/posix.h (posix-fs.c, which imports nothing of its
+ * other sections): against the guest's own `stat`, and as another user.
  */
 async function posixFsChecks() {
 	const fs = "/root/work/posix-fs.wasm", d = "/tmp/w/pf";
@@ -915,6 +1100,8 @@ async function posixFsChecks() {
 		for t in 9p binfmt_misc cgroup2 devpts erofs overlay proc ramfs sysfs tmpfs vfat; do grep -q " $t$" /tmp/w/mounts || echo "no $t"; done
 		${fs} types < /tmp/w/mounts; umount ${d}/fat ${d}/ram; rm -r ${d} /tmp/w/mounts`, { stdout: "types ok\n", stderr: /^$/, code: 0 });
 	await check("posix-fs: open: modes, flags, a FIFO, and its descriptor in WASI's calls", `umask 022; mkdir ${d} && timeout -s KILL 30 ${fs} open; rc=$?; rm -r ${d}; exit $rc`, { stdout: "open ok\n", code: 0 });
+	const searched = `umask 022; mkdir -p ${d}/dir ${d}/closed && cd ${d} && echo x > plain && echo x > dir/f && cp plain run && chmod 755 run . && ln -s run l && mkfifo -m 777 p && chmod 0 closed`;
+	await check("posix-fs: files opened to be run and directories to start from; the names of pathconf", `${searched}; ${fs} search root; rc=$?; su nobody -s /bin/sh -c "/tmp/w/posix-fs.wasm search user" || rc=1; cd /; rm -r ${d}; exit $rc`, { stdout: "search ok\n".repeat(2), code: 0 });
 	await check("posix-fs: names from the working directory, a descriptor and /: links, renames, removals, times, sizes",
 		`umask 022; mkdir -p ${d}/sub && cd ${d}/sub && timeout -s KILL 30 ${fs} names; rc=$?; cd /; rm -r ${d}; exit $rc`, { stdout: "names ok\n", stderr: /^$/, code: 0 });
 	// NAME_MAX as stat -f has it; the FAT of the last check but one is gone, its number of links is not asked for again.
@@ -933,6 +1120,8 @@ async function posixFsChecks() {
 	const child = "/root/work/posix-fs-child.wasm";
 	await check("posix-fs: a child gets neither pf_open's descriptor nor a lock, but an open file's lock with its descriptor", `timeout -s KILL 30 ${child} child ${fs}`, { stdout: "child ok\n", code: 0 });
 	await check("posix-fs: exec ends the locks, but not one through stdin", `${child} exec ${fs}; ${child} exec0 ${fs}`, { stdout: "locked\nResource temporarily unavailable\n", code: 0 });
+	await check("posix-fs: a program run by its descriptor: native, a script, a wasm one, by exec", `mkdir ${d} && printf '#!/bin/sh\necho script $1\n' > ${d}/script && chmod 755 ${d}/script; ${child} fexec; rc=$?; rm -r ${d}; exit $rc`,
+		{ stdout: "native\nscript one\nwasm: wasm\nexec: exec\n", code: 0 });
 	// FAT's files end at 4 GiB less a byte, tmpfs's and the overlay root's with it at no length that there is. 153: SIGXFSZ.
 	await check("posix-fs: a file made longer than the size limit or its file system has: EFBIG, and SIGXFSZ for the first",
 		`mkdir -p ${d}/fat /root/lim && truncate -s 1M ${d}/img && mkdosfs ${d}/img > /dev/null && mount -t vfat -o loop ${d}/img ${d}/fat
@@ -942,8 +1131,8 @@ async function posixFsChecks() {
 }
 
 /**
- * The terminal module (test/wasi/posix-tty.h, posix-tty.c, which imports
- * nothing else but WASI; posix-tty-jobs.c with the process module), on a
+ * The terminals of test/wasi/posix.h (posix-tty.c, which imports nothing of
+ * its other sections; posix-tty-jobs.c with its processes), on a
  * pseudoterminal of test/wasi/pty.c, beside the guest's own stty.
  */
 async function ttyChecks() {
@@ -1011,10 +1200,10 @@ async function ttyChecks() {
 	await check("tty: a shell on a pseudoterminal of the program's", `timeout -s KILL 30 ${jobs} emulate`, { stdout: "emulate ok\n", code: 0 });
 	await check("tty: a child's controlling terminal, by a flag of the spawn", pty(`${jobs} spawnctty; true`), { stdout: "spawnctty ok\n", code: 0 });
 	await check("tty: a job in the foreground from its start, also from the background, not one that fails", pty(`set -m; ${jobs} spawnfg; true`), { stdout: "spawnfg ok\n", code: 0 });
-	// By the same rules as cat.wasm in cwdChecks(): the module alone changes nothing.
+	// By the same rules as cat.wasm in cwdChecks(): the terminals alone change nothing of its paths.
 	const both = (cmd: string) => `cd /tmp/w/col && for p in "/root/work/cat.wasm" "${tty} cat"; do ${cmd}; done`;
 	const host = (await sh("cat /etc/hostname")).stdout;
-	await check("tty: WASI's paths are as without a module: the cwd's, one warning, / in place of an inherited descriptor 3", both("$p /etc/hostname lib/x 3< /tmp/w/hh"),
+	await check("tty: WASI's paths are as without a module: the cwd's, one warning; / after an inherited descriptor 3", both("$p /etc/hostname lib/x 3< /tmp/w/hh"),
 		{ stdout: "fake-hostname\nmine\n".repeat(2), stderr: /^(kwwasi: warning: "etc\/hostname" may mean .*\n)\1$/, code: 0 });
 	await check("tty: ... with KWWASI_CWD", both("for m in root cwd off; do KWWASI_CWD=$m $p etc/hostname; done"), { stdout: `${host}fake-hostname\n${host}`.repeat(2), stderr: /^$/, code: 0 });
 	await check("tty: SIGWINCH for a size that this and another program sets", pty(`${jobs} winch`), { stdout: "winch ok\n", code: 0 });
@@ -1023,17 +1212,17 @@ async function ttyChecks() {
 }
 
 /**
- * The Linux module (test/wasi/unkernel-linux.h, linux.c, linux-io.c, with the
- * process module's children and signals; linux-alone.c without): sockets, the
+ * The Linux module (test/wasi/linux.h, linux.c, linux-io.c, with the
+ * POSIX module's children and signals; linux-alone.c without): sockets, the
  * cwd and what is refused.
  */
 async function linuxChecks() {
 	const linux = "/root/work/linux.wasm";
 	const host = (await sh("cat /etc/hostname")).stdout;
 	// Its child is the shell's that exec makes it.
-	await check("linux: without the process module: a child, a pipe, a message, paths from /",
+	await check("linux: without the POSIX module: a child, a pipe, a message, paths from /",
 		"cd /tmp/w/col && sh -c '(sleep 0.3; exit 7) & exec /root/work/linux-alone.wasm'", { stdout: `${host}fake-hostname\nalone ok\n`, stderr: /^$/, code: 0 });
-	await check("linux: one process, set of descriptors and state of signals with the process module", `cd /usr/lib && ${linux} both`, { stdout: "both ok\nboth ok\n", code: 0 });
+	await check("linux: one process, set of descriptors and state of signals with the POSIX module", `cd /usr/lib && ${linux} both`, { stdout: "both ok\nboth ok\n", code: 0 });
 	await check("linux: another user's program has that user's rights", `cp ${linux} /tmp/w/ && su nobody -s /bin/sh -c "/tmp/w/linux.wasm cred"`, { stdout: "cred ok\n", code: 0 });
 	await check("linux: a listener of its own, which a guest process connects to",
 		`rm -f /tmp/w/l.ready; ${linux} serve /tmp/w/l.ready 7011 > /tmp/w/l.out & p=$!; for i in $(seq 200); do [ -e /tmp/w/l.ready ] && break; sleep 0.05; done
@@ -1061,20 +1250,21 @@ async function linuxChecks() {
 /** `has`, and functions that a program imports and this host does not have (has.c). */
 async function hasChecks() {
 	const logged = hostLogged.length;
-	await check("what the portable modules have; functions that they have not are ENOSYS", "/root/work/has.wasm", { stdout: "has ok\n", stderr: /^$/, code: 0 });
+	await check("what the POSIX module has; functions that it has not are ENOSYS", "/root/work/has.wasm", { stdout: "has ok\n", stderr: /^$/, code: 0 });
 	assert.deepEqual(hostLogged.slice(logged).map((l) => /called (\S+),/.exec(l)?.[1]).sort(),
-		["posix_fs_v0.no_such_function", "posix_proc_v0.no_such_function", "posix_proc_v0.toString", "posix_tty_v0.no_such_function"], "the host's log of those that were called: once each");
-	await check("... of the Linux module: exit 126", "/root/work/no-linux.wasm", { stdout: "", stderr: /: imports unkernel_linux_v0\.no_such_function; only /, code: 126 });
+		["posix_v0.no_such_function", "posix_v0.nor_that", "posix_v0.nor_this", "posix_v0.toString"], "the host's log of those that were called: once each");
+	await check("... of the Linux module: exit 126", "/root/work/no-linux.wasm", { stdout: "", stderr: /: imports linux_v0\.no_such_function; only /, code: 126 });
 	await check("... of a module that nobody provides: exit 126", "/root/work/no-module.wasm", { stdout: "", stderr: /: imports other_proc_v0\.no_such_function; only /, code: 126 });
-	await check("... of one that has a portable module's name but for the version: exit 126", "/root/work/no-version.wasm", { stdout: "", stderr: /: imports posix_proc\.no_such_function; only /, code: 126 });
+	await check("... of one that has a POSIX module's name but for the version: exit 126", "/root/work/no-version.wasm", { stdout: "", stderr: /: imports posix\.no_such_function; only /, code: 126 });
 	// Only where threads can be had: threadChecks().
-	await check("`has` of wasi-threads' module, and of one that nobody provides", "/root/work/has.wasm wasi && /root/work/has.wasm test_host", { stdout: `${messages ? "0 0, 0 0, 0 0" : "0 1, 0 1, 0 1"}\n0 0, 0 0, 0 0\n`, code: 0 });
+	await check("`has` of wasi-threads' module, and of one that nobody provides", "/root/work/has.wasm wasi && /root/work/has.wasm test_host", { stdout: `${messages ? "0 0" : "0 1"}\n0 0\n`, code: 0 });
 	const logged9 = hostLogged.length;
 	// It is a program without a module for the rest: "/" takes 3, whatever was there.
-	await check("... of a portable module that this host does not have: ENOSYS, and no more", "/root/work/no-posix.wasm 3< /etc/hostname", { stdout: "52, 3 is /\n", stderr: /^$/, code: 0 });
+	await check("... of a POSIX module that this host does not have: ENOSYS, and no more", "/root/work/no-posix.wasm 3< /etc/hostname", { stdout: "52, 3 is /\n", stderr: /^$/, code: 0 });
 	assert.deepEqual(hostLogged.slice(logged9), ["[wasi] /root/work/no-posix.wasm: called posix_none_v9.no_such_function, which this host does not have (ENOSYS)"]);
+	await check("... of one for a single section, by another name", "/root/work/no-section.wasm 3< /etc/hostname", { stdout: "52, 3 is /\n", stderr: /^$/, code: 0 });
 	await check("... of WASI: ENOSYS, as ever", "/root/work/no-wasi.wasm", { stdout: "52, 3 is /\n", stderr: /^$/, code: 0 });
-	await check("a portable module's name for something that is no function: exit 126", "/root/work/no-global.wasm", { stdout: "", stderr: /: imports posix_proc_v0\.spawn; only /, code: 126 });
+	await check("the POSIX module's name for something that is no function: exit 126", "/root/work/no-global.wasm", { stdout: "", stderr: /: imports posix_v0\.spawn; only /, code: 126 });
 	await check("... of one that this host does not have", "/root/work/no-global9.wasm", { stdout: "", stderr: /: imports posix_none_v9\.spawn; only /, code: 126 });
 }
 
@@ -1086,16 +1276,16 @@ async function importChecks() {
 	await reserve({ imports: { test_host: url("host.mjs") } });
 	await check("... with the embedder's module (imports)", "/root/work/extra.wasm && /root/work/extra.wasm",
 		{ stdout: "add 42, name /root/work/extra.wasm tid 0\n".repeat(2), code: 0 });
-	await check("... which `has` knows then", "/root/work/has.wasm test_host", { stdout: "0 1, 0 1, 0 1\n", code: 0 });
+	await check("... which `has` knows then", "/root/work/has.wasm test_host", { stdout: "0 1\n", code: 0 });
 	await reserve({ imports: { test_host: url("partial.mjs") } });
 	await check("... one without a function that the program imports", "/root/work/extra.wasm", { stdout: "", stderr: /imports test_host\.name, which the host's import module does not have/, code: 126 });
 	await reserve({ imports: { test_host: url("missing.mjs") } });
 	await check("... one that does not load", "/root/work/extra.wasm", { stdout: "", stderr: /missing\.mjs/, code: 126 });
 	await reserve({ imports: { posix_none_v9: url("none9.mjs") } });
-	await check("... one with a portable module's name, which `has` knows then", "/root/work/no-posix.wasm && /root/work/has.wasm posix_none_v9", { stdout: "7, 3 is /\n0 1, 0 1, 0 1\n", code: 0 });
+	await check("... one with a POSIX module's name, which `has` knows then", "/root/work/no-posix.wasm && /root/work/has.wasm posix_none_v9", { stdout: "7, 3 is /\n0 1\n", code: 0 });
 	await reserve();
 	assert.throws(() => serve(vm, { imports: { wasi_snapshot_preview1: url("host.mjs") } }), /the host's own/);
-	for (const m of ["posix_proc_v0", "posix_fs_v0"]) assert.throws(() => serve(vm, { imports: { [m]: url("host.mjs") } }), /the host's own/);
+	for (const m of ["posix_v0", "linux_v0"]) assert.throws(() => serve(vm, { imports: { [m]: url("host.mjs") } }), /the host's own/);
 }
 
 /** The Linux module's descriptor calls (linux-io.c), by the module's own checks. */
@@ -1106,7 +1296,7 @@ async function linuxIoChecks() {
 	await check("linux: a descriptor passed to another WASI program", `${io} pass`, { stdout: `${host}pass ok\n`, code: 0 });
 	await check("linux: epoll", `${io} epoll-calls`, { stdout: "epoll ok\n", code: 0 });
 	await check("linux: eventfd and timerfd", `${io} timer`, { stdout: "timer ok\n", code: 0 });
-	await check("linux: the process module's sigfd in epoll", `${io} sigfd`, { stdout: "sigfd ok\n", code: 0 });
+	await check("linux: the POSIX module's sigfd in epoll", `${io} sigfd`, { stdout: "sigfd ok\n", code: 0 });
 	await check("linux: flock, F_OFD_ and F_SETLK locks", `${io} locks`, { stdout: "locks ok\n", code: 0 });
 	for (const mode of ["ppoll", "recvmsg", "sendmsg", "sendmsg-dgram", "epoll", "timerfd", "flock", "ofd"]) {
 		await signalled(`linux: a signal ends a blocked ${mode} with EINTR`, io, mode);
@@ -1198,6 +1388,19 @@ async function kwwasiLinuxChecks() {
 		await ask("setgroups with more than its bytes", frame(52, 4, 3, 1, 2), 22);
 		await ask("... of 2^30", frame(52, 4, 0x40000000), 22);
 		await ask("an id that is none", frame(52, 5, 0, 0, 0), 22);
+		const WAIT = 58, OPEN = 59, FDFLAGS = 60, LIMIT = 61;
+		await ask("a sigaction without its flags", frame(47, 10, 2), 22);
+		await ask("a wait cut short", frame(WAIT, 0, 0), 22);
+		await ask("a wait for nothing", frame(WAIT, 0, 0, 1), 22);
+		await ask("a wait for a pidfd", frame(WAIT, 3, 1, 9), 22);
+		await ask("a wait without a child", frame(WAIT, 0, 0, 9), 10);
+		await ask("an open without a path", frame(OPEN, 0, 0, 0), 22);
+		await ask("an open with a path without an end", frame(OPEN, 0, 0, 0, 0x706d742f), 22);
+		await ask("an open at kwwasi's connection", frame(OPEN, 512, 0, 0, 0x2e), 9);
+		await ask("the flags of kwwasi's connection", frame(FDFLAGS, 512, 0, 0), 9);
+		await ask("... to set", frame(FDFLAGS, 512, 1, 0), 9);
+		await ask("flags that are none", frame(FDFLAGS, 1, 1, 4), 22);
+		await ask("a limit that is the host's to tell", frame(LIMIT, 5), 22);
 		await ask("a signal mask cut short", frame(53, 0, 1), 22);
 		await ask("getpid after them", frame(SYSCALL, getpid, 0), 0);
 		void w.write(frame(3, 5)); // EXIT
