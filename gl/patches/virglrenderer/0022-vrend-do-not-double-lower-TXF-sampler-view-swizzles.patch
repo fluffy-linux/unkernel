@@ -1,0 +1,53 @@
+From aa56971da5ec9496faca1bb60662b754f289aab5 Mon Sep 17 00:00:00 2001
+From: Bruno Wieczorek <bruno.wieczorek@gmail.com>
+Date: Thu, 17 Dec 2026 16:23:14 +0100
+Subject: [PATCH] vrend: do not double-lower sampler view swizzles on TXF
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+In translate_tex, every TGSI_OPCODE_TXF except the GLES 1D/1D_ARRAY/RECT
+branch enters the block that declares `vec4 val = dtypeprefix(texelFetch(...))`,
+applies sampler_views_lower_swizzle_mask to `val`, and then emits
+`dst = val<writemask>;`.
+
+Patch 0009 only skipped TGSI_TEXTURE_BUFFER when rewriting `writemask`
+with lower_texture_swizzle(). For any other TXF target (such as 2D) with
+a non-identity sampler view swizzle, this applied the swizzle a second
+time onto `vec4 val` — and for UINT/SINT sampler views it emitted
+`val.<sel> * uvec4(...) + uvec4(...)` against float `vec4 val`, causing
+GLSL ES 3.00 compilation to fail and putting the context in error.
+
+Skip lower_texture_swizzle() for all TXF instructions that use the
+`vec4 val` swizzle-lowering path.
+---
+ src/vrend/vrend_shader.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 5aaa048..9856a59 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -3206,10 +3206,16 @@ static void translate_tex(struct dump_ctx *ctx,
+    is_shad = samplertype_is_shadow(inst->Texture.Texture);
+ 
+    /* A shadow sampler ignores the swizzle (vrend resets it for those);
+-    * texture buffers apply it below; gather takes one component, which the
+-    * swizzle would choose. */
++    * TXF (except GLES 1D/1D_ARRAY/RECT) applies sampler_views_lower_swizzle_mask
++    * to `vec4 val` below; gather takes one component, which the swizzle would choose. */
++   const bool txf_lowers_swizzle =
++      inst->Instruction.Opcode == TGSI_OPCODE_TXF &&
++      !(ctx->cfg->use_gles &&
++        (inst->Texture.Texture == TGSI_TEXTURE_1D ||
++         inst->Texture.Texture == TGSI_TEXTURE_1D_ARRAY ||
++         inst->Texture.Texture == TGSI_TEXTURE_RECT));
+    char lowered_writemask[160];
+-   if (inst->Texture.Texture != TGSI_TEXTURE_BUFFER && !is_shad &&
++   if (inst->Texture.Texture != TGSI_TEXTURE_BUFFER && !txf_lowers_swizzle && !is_shad &&
+        inst->Instruction.Opcode != TGSI_OPCODE_TG4 &&
+        !dinfo->dst_override_no_wm[0] &&
+        vrend_shader_sampler_views_mask_get(ctx->key->sampler_views_lower_swizzle_mask,
+-- 
+2.54.0
+

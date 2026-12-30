@@ -1,0 +1,145 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+; A builtin declared signed, as DXC does HLSL's `int i : SV_GroupIndex`:
+; spv-in copies it into its private variable through i32(), which inlining
+; the entry point must keep (lib.rs inline_compute_main), and which must not
+; hide gl_NumWorkGroups, stored after it, from the builtins passed to
+; helpers (builtins.rs: the helper's barrier). From this GLSL, the index
+; made an int, loaded and bitcast:
+;
+;   layout(local_size_x = 64) in;
+;   layout(set = 0, binding = 0, std430) buffer B { uint v[]; } b;
+;   shared uint a[64];
+;   void helper() {
+;     for (uint k = gl_WorkGroupID.x; k < 4u; k += gl_NumWorkGroups.x) {
+;       uint i = gl_LocalInvocationIndex;
+;       a[(k + i) & 63u] = k * 100u + i;
+;       barrier();
+;     }
+;   }
+;   void main() {
+;     uint q = gl_LocalInvocationIndex;
+;     helper();
+;     b.v[gl_WorkGroupID.x * 64u + q] = a[(q + 1u) & 63u];
+;   }
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gl_WorkGroupID %gl_LocalInvocationIndex %gl_NumWorkGroups
+               OpExecutionMode %main LocalSize 64 1 1
+               OpSource GLSL 450
+               OpName %main "main"
+               OpName %helper_ "helper("
+               OpName %k "k"
+               OpName %gl_WorkGroupID "gl_WorkGroupID"
+               OpName %i "i"
+               OpName %gl_LocalInvocationIndex "gl_LocalInvocationIndex"
+               OpName %a "a"
+               OpName %gl_NumWorkGroups "gl_NumWorkGroups"
+               OpName %q "q"
+               OpName %B "B"
+               OpMemberName %B 0 "v"
+               OpName %b "b"
+               OpDecorate %gl_WorkGroupID BuiltIn WorkgroupId
+               OpDecorate %gl_LocalInvocationIndex BuiltIn LocalInvocationIndex
+               OpDecorate %gl_NumWorkGroups BuiltIn NumWorkgroups
+               OpDecorate %_runtimearr_uint ArrayStride 4
+               OpDecorate %B BufferBlock
+               OpMemberDecorate %B 0 Offset 0
+               OpDecorate %b Binding 0
+               OpDecorate %b DescriptorSet 0
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%_ptr_Function_uint = OpTypePointer Function %uint
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_WorkGroupID = OpVariable %_ptr_Input_v3uint Input
+     %uint_0 = OpConstant %uint 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+     %uint_4 = OpConstant %uint 4
+       %bool = OpTypeBool
+%_ptr_Input_int = OpTypePointer Input %int
+%gl_LocalInvocationIndex = OpVariable %_ptr_Input_int Input
+    %uint_64 = OpConstant %uint 64
+%_arr_uint_uint_64 = OpTypeArray %uint %uint_64
+%_ptr_Workgroup__arr_uint_uint_64 = OpTypePointer Workgroup %_arr_uint_uint_64
+          %a = OpVariable %_ptr_Workgroup__arr_uint_uint_64 Workgroup
+    %uint_63 = OpConstant %uint 63
+   %uint_100 = OpConstant %uint 100
+%_ptr_Workgroup_uint = OpTypePointer Workgroup %uint
+     %uint_2 = OpConstant %uint 2
+   %uint_264 = OpConstant %uint 264
+%gl_NumWorkGroups = OpVariable %_ptr_Input_v3uint Input
+%_runtimearr_uint = OpTypeRuntimeArray %uint
+          %B = OpTypeStruct %_runtimearr_uint
+%_ptr_Uniform_B = OpTypePointer Uniform %B
+          %b = OpVariable %_ptr_Uniform_B Uniform
+      %int_0 = OpConstant %int 0
+     %uint_1 = OpConstant %uint 1
+%_ptr_Uniform_uint = OpTypePointer Uniform %uint
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_64 %uint_1 %uint_1
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+          %q = OpVariable %_ptr_Function_uint Function
+         %signed_1 = OpLoad %int %gl_LocalInvocationIndex
+%54 = OpBitcast %uint %signed_1
+               OpStore %q %54
+         %55 = OpFunctionCall %void %helper_
+         %62 = OpAccessChain %_ptr_Input_uint %gl_WorkGroupID %uint_0
+         %63 = OpLoad %uint %62
+         %64 = OpIMul %uint %63 %uint_64
+         %65 = OpLoad %uint %q
+         %66 = OpIAdd %uint %64 %65
+         %67 = OpLoad %uint %q
+         %69 = OpIAdd %uint %67 %uint_1
+         %70 = OpBitwiseAnd %uint %69 %uint_63
+         %71 = OpAccessChain %_ptr_Workgroup_uint %a %70
+         %72 = OpLoad %uint %71
+         %74 = OpAccessChain %_ptr_Uniform_uint %b %int_0 %66
+               OpStore %74 %72
+               OpReturn
+               OpFunctionEnd
+    %helper_ = OpFunction %void None %3
+          %7 = OpLabel
+          %k = OpVariable %_ptr_Function_uint Function
+          %i = OpVariable %_ptr_Function_uint Function
+         %16 = OpAccessChain %_ptr_Input_uint %gl_WorkGroupID %uint_0
+         %17 = OpLoad %uint %16
+               OpStore %k %17
+               OpBranch %18
+         %18 = OpLabel
+               OpLoopMerge %20 %21 None
+               OpBranch %22
+         %22 = OpLabel
+         %23 = OpLoad %uint %k
+         %26 = OpULessThan %bool %23 %uint_4
+               OpBranchConditional %26 %19 %20
+         %19 = OpLabel
+         %signed_2 = OpLoad %int %gl_LocalInvocationIndex
+%29 = OpBitcast %uint %signed_2
+               OpStore %i %29
+         %34 = OpLoad %uint %k
+         %35 = OpLoad %uint %i
+         %36 = OpIAdd %uint %34 %35
+         %38 = OpBitwiseAnd %uint %36 %uint_63
+         %39 = OpLoad %uint %k
+         %41 = OpIMul %uint %39 %uint_100
+         %42 = OpLoad %uint %i
+         %43 = OpIAdd %uint %41 %42
+         %45 = OpAccessChain %_ptr_Workgroup_uint %a %38
+               OpStore %45 %43
+               OpControlBarrier %uint_2 %uint_2 %uint_264
+               OpBranch %21
+         %21 = OpLabel
+         %49 = OpAccessChain %_ptr_Input_uint %gl_NumWorkGroups %uint_0
+         %50 = OpLoad %uint %49
+         %51 = OpLoad %uint %k
+         %52 = OpIAdd %uint %51 %50
+               OpStore %k %52
+               OpBranch %18
+         %20 = OpLabel
+               OpReturn
+               OpFunctionEnd

@@ -1469,8 +1469,12 @@ pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
             e.handBack(0, b.pc);
         }
         e.close();
-        e.get(cm.l_e);
-        e.addr();
+        if (e.mem32) {
+            e.get(cm.l_e32);
+        } else {
+            e.get(cm.l_e);
+            e.addr();
+        }
         e.mem(W.i64_load, 3, e.tlbAt(tlb_off) + 8); // the addend
         e.set(cm.l_iv + @as(u32, @intCast(gi)));
         if (g.stride == 0) continue;

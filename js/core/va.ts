@@ -31,7 +31,7 @@
 // VideoDecoder (Node) `va` is ignored with a log line. State is not in
 // snapshots: a restore drops the connections.
 
-import { interleaveUvSimd } from "./camera-simd.ts";
+import { interleaveUvSimd, nv12ToBgrxSimd, rgbaToNv12VaSimd } from "./camera-simd.ts";
 import { av1Adapter } from "./va-av1.ts";
 import { encodeStats, ENCODERS, encWebCodecs, probeEncoders, VaEncoders, type EncSource, type EncSupport, type VaEncodeContextStats, type VaEncodeStats } from "./va-enc.ts";
 import type { CodecAdapter, CodecChunk, CodecConfig, CodecMode, VaBuffer, VaPicture } from "./va-codec.ts";
@@ -442,12 +442,14 @@ export async function frameToNv12(frame: VideoFrameLike, log?: (msg: string) => 
 			rgba.set(cx.getImageData(0, 0, w, h).data);
 		}
 		const m = frame.colorSpace?.matrix;
-		const [kr, kb] = m === "bt709" ? [0.2126, 0.0722] : [0.299, 0.114];
+		const bt709 = m === "bt709";
+		const data = new Uint8Array(size);
+		if (rgbaToNv12VaSimd(rgba, w, h, data, pitch, offsets[1], bt709)) return { data, width: w, height: h };
+		const [kr, kb] = bt709 ? [0.2126, 0.0722] : [0.299, 0.114];
 		const kg = 1 - kr - kb, ky = (219 / 255) * 256, kc = (224 / 255) * 256;
 		const yr = Math.round(kr * ky), yg = Math.round(kg * ky), yb = Math.round(kb * ky);
 		const ur = Math.round((-kr / (2 * (1 - kb))) * kc), ug = Math.round((-kg / (2 * (1 - kb))) * kc), ub = Math.round(0.5 * kc);
 		const vg = Math.round((-kg / (2 * (1 - kr))) * kc), vb = Math.round((-kb / (2 * (1 - kr))) * kc);
-		const data = new Uint8Array(size);
 		for (let y = 0; y < h; y++)
 			for (let x = 0; x < w; x++) {
 				const i = (y * w + x) * 4;
@@ -479,10 +481,12 @@ function flatNv12(w: number, h: number, y: number): Uint8Array {
  * An NV12 picture (w x h, `pitch`, CbCr at `uvOff`) as BGRX (B, G, R, 255
  * bytes: virgl's B8G8R8X8, DRM's XRGB8888) into dst (dw x dh, tightly
  * packed), top left, the rest black; BT.601 or BT.709, limited or full range
- * in and out, chroma from the sample at even coordinates. 16.16 fixed point
- * through tables.
+ * in and out, chroma from the sample at even coordinates. Wasm SIMD in Q20
+ * fixed point, else 16.16 through tables: the two differ by at most 1, on few
+ * bytes.
  */
 export function nv12ToBgrx(nv12: Uint8Array, w: number, h: number, pitch: number, uvOff: number, dst: Uint8Array, dw: number, dh: number, conv: Conversion): void {
+	if (nv12ToBgrxSimd(nv12, w, h, pitch, uvOff, dst, dw, dh, conv.bt601, conv.inFull, conv.outFull)) return;
 	const [kr, kb] = conv.bt601 ? [0.299, 0.114] : [0.2126, 0.0722], kg = 1 - kr - kb;
 	const ys = conv.inFull ? 1 : 255 / 219, yo = conv.inFull ? 0 : 16, cs = conv.inFull ? 1 : 255 / 224;
 	const os = conv.outFull ? 1 : 219 / 255, oo = (conv.outFull ? 0 : 16) * 65536 + 32768;

@@ -1,0 +1,60 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// UE 5.0's Lumen screen probe shape: invocations append values to shared
+// memory through a shared atomic counter, then, after a barrier, every
+// invocation reads the count and loops over it with a barrier in the loop
+// (a reduction of 4 values per step). Vulkan takes the loop as uniform;
+// WGSL's uniformity analysis refuses it (a read of workgroup memory is
+// non-uniform) unless flow.rs reads the count with workgroupUniformLoad.
+// A plain shared value written by one invocation and read after a barrier
+// bounds a second loop with a barrier. run.ts dispatches 4 workgroups and
+// compares every output with the same sums computed in JavaScript.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) writeonly buffer D { float d[]; };
+shared uint count;
+shared uint rounds;
+shared float vals[128];
+
+void main() {
+	const uint tid = gl_LocalInvocationID.x;
+	const uint wg = gl_WorkGroupID.x;
+	if (tid == 0)
+		count = 0;
+	barrier();
+	const float v = a[wg * 64 + tid];
+	if (v > 0.0) {
+		const uint k = atomicAdd(count, 1);
+		vals[k] = v;
+	}
+	barrier();
+	uint n = count;
+	const uint n0 = n;
+	uint off = 0;
+	while (n > 1) {
+		const uint i = tid * 4;
+		if (i < n) {
+			float s = vals[off + i];
+			if (i + 1 < n) s += vals[off + i + 1];
+			if (i + 2 < n) s += vals[off + i + 2];
+			if (i + 3 < n) s += vals[off + i + 3];
+			vals[off + n + tid] = s;
+		}
+		barrier();
+		off += n;
+		n = (n + 3) / 4;
+	}
+	const float sum = vals[off];
+	barrier();
+	if (tid == 0)
+		rounds = n0 % 5 + 1;
+	vals[tid] = 0.0;
+	barrier();
+	const uint r = rounds;
+	for (uint j = 0; j < r; j++) {
+		vals[(tid + j) % 64] += 1.0;
+		barrier();
+	}
+	d[wg * 64 + tid] = tid == 0 ? sum : vals[tid] + float(n0) * 100.0;
+}

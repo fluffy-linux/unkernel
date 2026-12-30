@@ -9,22 +9,25 @@
 // uniform offset, push constants) read back with copyImageToBuffer and
 // present, a scaled blit, and a compute dispatch; failures that must reach
 // the guest (pipelines refused or unusable, lost devices). With glslangValidator
-// (else vk/glslc.sh's glslc) and vendor/build/vk/kwvk-naga.wasm it runs again on
+// (else vk/glslc.sh's glslc) and $KW_BUILD/vk/kwvk-naga.wasm (vendor/build) it runs again on
 // real SPIR-V through js/core/vk-shader.ts. Exit 0 when every check passes.
 //
-//   node test/vk/host/check.mjs [--chrome PATH] [--keep]
+//   node test/vk/host/check.mjs [--chrome PATH] [--gpu] [--keep]
 //
-// Chrome: $KWVK_CHROME, else Playwright's Chromium (~/.cache/ms-playwright);
-// the system's chromium-headless has no WebGPU adapter.
+// Chrome: $KWVK_CHROME or $CHROME, else the newest Playwright Chromium
+// (test/chromium.ts); the system's chromium-headless has no WebGPU adapter
+// without a GPU.
+// SwiftShader's adapter, or the host's GPU with --gpu or KW_GPU=1.
 
 import { createServer } from "node:http";
-import { readFile, mkdtemp, readdir } from "node:fs/promises";
+import { readFile, mkdtemp } from "node:fs/promises";
 import { existsSync, rmSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { stripTypeScriptTypes } from "node:module";
-import { tmpdir, homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve, extname, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { playwrightChromium, webgpuFlags } from "../../chromium.ts";
 
 const emitWarning = process.emitWarning;
 process.emitWarning = (w, ...rest) => (String(w).includes("stripTypeScriptTypes") ? undefined : emitWarning.call(process, w, ...rest));
@@ -37,22 +40,11 @@ const argVal = (name) => {
 	return i >= 0 ? args[i + 1] : undefined;
 };
 
-async function findChrome() {
-	const c = argVal("--chrome") || process.env.KWVK_CHROME;
-	if (c) return c;
-	const base = join(homedir(), ".cache/ms-playwright");
-	const dirs = existsSync(base) ? (await readdir(base)).filter((d) => /^chromium-\d+$/.test(d)).sort().reverse() : [];
-	for (const d of dirs) {
-		const p = join(base, d, "chrome-linux64/chrome");
-		if (existsSync(p)) return p;
-	}
-	throw new Error("no Chrome with WebGPU found (set KWVK_CHROME)");
-}
 
 // SPIR-V for the real-translator suite
-const naga = join(root, "vendor/build/vk/kwvk-naga.wasm");
+const naga = join(process.env.KW_BUILD ? resolve(process.env.KW_BUILD) : join(root, "vendor/build"), "vk/kwvk-naga.wasm");
 const spirv = {};
-const SHADERS = ["tri.vert", "tri.frag", "double.comp", "quad.vert", "quad.frag", "fs.vert", "ia.frag", "arr.frag", "store.comp", "flat.vert", "flat.frag", "wide.comp", "dead.comp", "barrier.comp", "shared512.comp", "shared512fn.comp", "earlyro.comp", "sgids.comp", "tbfetch.comp", "tbstore.comp"];
+const SHADERS = ["tri.vert", "tri.frag", "double.comp", "quad.vert", "quad.frag", "fs.vert", "ia.frag", "arr.frag", "store.comp", "flat.vert", "flat.frag", "wide.comp", "dead.comp", "barrier.comp", "shared512.comp", "shared512fn.comp", "earlyro.comp", "sgids.comp", "tbfetch.comp", "tbstore.comp", "rgba32f.comp", "rgba32frw.comp", "fbfetch.frag", "depthin.frag", "fbfetchms.frag", "layer.vert", "layer.geom", "layerbad.geom", "layer.frag", "layervs.vert", "layerall.geom", "layerall.frag", "texels.comp", "septex.comp", "simg.vert", "simgw.frag", "simgr.frag", "imgatom.comp", "noatt.frag", "dispind.comp"];
 const work = await mkdtemp(join(tmpdir(), "kwvk-host-"));
 // glslangValidator, else vk/glslc.sh's glslc (vendor/toolchain/glslc)
 const glslc = join(root, "vendor/toolchain/glslc/bin/glslc");
@@ -111,7 +103,7 @@ const server = createServer(async (req, res) => {
 		if (url.pathname === "/naga.wasm") file = naga;
 		else if (url.pathname.startsWith("/spv/")) file = join(work, url.pathname.slice(5));
 		else file = join(root, decodeURIComponent(url.pathname));
-		if (!file.startsWith(root) && !file.startsWith(work)) throw new Error("outside");
+		if (file !== naga && !file.startsWith(root) && !file.startsWith(work)) throw new Error("outside");
 		let data = await readFile(file);
 		if (extname(file) === ".ts") data = stripTypeScriptTypes(data.toString(), { mode: "strip" });
 		res.setHeader("content-type", types[extname(file)] || "application/octet-stream");
@@ -124,12 +116,10 @@ const server = createServer(async (req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const port = server.address().port;
 
-const chromePath = await findChrome();
+const chromePath = argVal("--chrome") || process.env.KWVK_CHROME || process.env.CHROME || playwrightChromium();
 const profile = await mkdtemp(join(tmpdir(), "kwvk-chrome-"));
 const chrome = spawn(chromePath, [
-	"--headless", "--no-sandbox", "--disable-gpu-sandbox", "--enable-unsafe-webgpu",
-	"--enable-features=Vulkan,WebGPU", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader",
-	"--ignore-gpu-blocklist", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--disable-dev-shm-usage", ...(process.env.KWVK_CHROME_FLAGS || "").split(" ").filter(Boolean), `--user-data-dir=${profile}`, "--remote-debugging-port=0",
+	...webgpuFlags(), ...(process.env.KWVK_CHROME_FLAGS || "").split(" ").filter(Boolean), `--user-data-dir=${profile}`, "--remote-debugging-port=0",
 	`http://127.0.0.1:${port}/`,
 ], { stdio: ["ignore", "ignore", args.includes("--keep") ? "inherit" : "ignore"] });
 

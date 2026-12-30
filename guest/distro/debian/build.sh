@@ -38,15 +38,20 @@
 #                             to IPv4 bridge networking; its runtime is
 #                             /usr/local/libexec/kw-docker-runtime (crun
 #                             without a device cgroup)
-#   /usr/local/libexec/kw-binfmt  binfmt_misc's interpreter for x86_64 and
-#                             i386 binaries (box64), which kw-init
-#                             registers; installs box64 on first use
+#   /lib64/ld-linux-x86-64.so.2, /lib/ld-linux.so.2  links to stand-in
+#                             loaders (/usr/lib/kw/x86/ld-ARCH): the first
+#                             dynamic x86 program installs libc6, libgcc-s1
+#                             and libstdc++6 of its architecture through
+#                             /usr/lib/kw/x86/install, which replace them
 #   /usr/lib/kw/wlandr        wland's relay, a release binary pinned in
 #                             pins.sh, which the kw layer's bin/wland starts
 #                             (Wayland apps as windows in the page)
 #   /usr/lib/kw/xwayland-satellite  rootless Xwayland for wland (Fedora's
 #                             build, pinned in pins.sh), which the relay
 #                             starts for the first X client
+#   /usr/lib/kw/x86_64/       guest Vulkan's ICD for x86-64 glibc and its
+#                             manifest (not in the loader's path), for
+#                             x86-64 programs on the x86 front end
 #   user                      the default user of the console and kwtty
 #                             sessions (uid 1000, bash, /home/user with
 #                             /etc/skel's files and the README), in sudo,
@@ -207,6 +212,13 @@ printf '127.0.0.1\tlocalhost\n127.0.1.1\tunkernel\n::1\tlocalhost ip6-localhost 
 install_tree "$here/rootfs" "$stage"
 chmod 440 "$stage/etc/sudoers.d/kw-user"
 install_common "$stage"
+# x86 programs run on the kernel's x86 front end; a dynamic one finds a
+# stand-in at its loader's path until libc6 of its architecture replaces it
+# (/usr/lib/kw/x86/install). /lib64 is a link to usr/lib64, as on amd64.
+[ ! -e "$stage/lib64" ] && [ ! -e "$stage/usr/lib64" ] ||
+	{ echo "debian: expected no /lib64 and no /usr/lib64" >&2; exit 1; }
+ln -s usr/lib64 "$stage/lib64"
+install_x86_ld "$stage" x86_64:/usr/lib64/ld-linux-x86-64.so.2 i386:/usr/lib/ld-linux.so.2
 # wland's relay (pins.sh), for the kw layer's /usr/lib/kw/bin/wland: Wayland
 # apps as windows in the page. The layer has no /usr/lib/kw/wlandr, so this
 # one shows through its /usr/lib/kw in the merged root.
@@ -226,6 +238,18 @@ chmod 755 "$stage/usr/lib/kw/wlandr"
 fetch_verified "$XWS_URL" "$dl/$XWS_RPM" "$XWS_SHA256"
 python3 -I "$here/tools/rpmfile.py" "$dl/$XWS_RPM" ./usr/bin/xwayland-satellite > "$stage/usr/lib/kw/xwayland-satellite"
 chmod 755 "$stage/usr/lib/kw/xwayland-satellite"
+# Guest Vulkan's ICD built for x86-64 glibc (vk/icd/build.sh x86_64), for
+# x86-64 programs on the kernel's x86 front end (.agents/x64.md) with
+# multiarch's amd64 libvulkan1, which cannot load the base's aarch64 ICD.
+# Its manifest is not in the loader's search path (an arm64 program's loader
+# would try the library): a program names it with VK_DRIVER_FILES (the
+# page's x86vk.sh does). Under box64 the arm64 loader and ICD serve x86-64
+# programs. KW_VK=0 leaves it out, as the base's.
+if [ "${KW_VK:-1}" != 0 ]; then
+	"$root/vk/icd/build.sh" x86_64 >/dev/null
+	install -D -m 755 "$build/vk/x86_64/libvulkan_kw.so" "$stage/usr/lib/kw/x86_64/libvulkan_kw.so"
+	install -m 644 "$build/vk/x86_64/kw_icd.json" "$stage/usr/lib/kw/x86_64/kw_icd.json"
+fi
 
 # --- in the image: apt's source cache, the baked packages ----------------------------
 # The packages the image comes with, on top of the tarball's (with their

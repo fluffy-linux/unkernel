@@ -1,0 +1,21 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Subgroup builtins in a 4x2x2 workgroup (UE 5.0's 16x16 and 8x8 compute
+// shaders read SubgroupLocalInvocationId): WGSL wants one dimension, the
+// translator flattens the workgroup (wgflat.rs) and derives the local and
+// global invocation ids from the index. A subgroup vote after a branch on
+// memory is not in subgroup uniform control flow (Tint's rule, turned off).
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+layout(local_size_x = 4, local_size_y = 2, local_size_z = 2) in;
+layout(set = 0, binding = 0, std430) buffer B { uvec4 v[]; } b;
+void main() {
+	uvec3 g = gl_GlobalInvocationID;
+	uint i = g.x + g.y * 8u + g.z * 32u;
+	bool ok = gl_SubgroupInvocationID < gl_SubgroupSize;
+	if (b.v[i].w == 0u) ok = subgroupAll(ok);
+	uvec3 l = gl_LocalInvocationID;
+	uvec3 w = gl_WorkGroupID;
+	b.v[i] = uvec4(l.x | (l.y << 8) | (l.z << 16), gl_LocalInvocationIndex, w.x | (w.y << 8) | (w.z << 16), ok ? 1u : 2u);
+}

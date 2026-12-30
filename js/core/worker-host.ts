@@ -1101,12 +1101,12 @@ export class WorkerKernel implements KernelHandle {
 			opts = { ...opts, dropCaches: opts.dropCaches ?? !!stop };
 		}
 		const id = this.#nextSync++;
-		return new Promise((resolve, reject) => {
+		return this.#mounts.snapshotting(new Promise<KernelSnapshot>((resolve, reject) => {
 			this.#snapshots.set(id, { resolve, reject, commit, hold, own });
 			const drop = opts.dropCaches === undefined ? {} : { dropCaches: opts.dropCaches };
 			const fork = opts.forkDisks ? { forkDisks: true } : {};
 			this.#endpoint.post(commit ? { t: "snapshot", id, commit: true, commitTimeoutMs: opts.commitTimeoutMs, ...(hold ? { hold: true } : {}), ...drop, ...fork } : { t: "snapshot", id, stop: opts.stop, ...drop, ...fork });
-		});
+		}));
 	}
 
 	/**

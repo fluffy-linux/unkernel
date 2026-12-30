@@ -75,7 +75,8 @@ and rejected designs are in kwemu.md.
   evictions, exec-TLB entries retired by them, marked pages and full mark
   sets per nursery reset; block-table replacement (`jc.victim`): counting
   blocks replaced while the other way was compiled and the progress they
-  lost, both ways compiled, the progress halving took; and the
+  lost, both ways compiled, the progress halving took, stale compiled
+  blocks replaced in a crowded set (`v_stale`); and the
   instructions of blocks counting down by log2 of their progress, with
   the blocks crossing 2^15 and 2^16 (`tier.countdownHist`).
   `test/work-bench.mjs --detail` prints most of them.

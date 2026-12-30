@@ -1,0 +1,37 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Image atomics on R32 storage images (imgatom.rs; UE 5.0's per-tile
+// counters): 32x32 invocations in 16 workgroups add to the same texels of
+// an r32ui 2D image (rows 0-3) and an r32i 2D array image, one workgroup
+// reads and writes rows 4-7 of the same 2D image plainly, one invocation
+// stores the sizes and accesses texels outside the images (which must
+// reach no texel). run.ts binds the words and parameters as the host does
+// and compares every texel; test/vk/host/client.js (q3) runs the same
+// shader through the host on views of a mip level and of layers.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(r32ui, set = 0, binding = 0) uniform uimage2D cnt;
+layout(r32i, set = 0, binding = 1) uniform iimage2DArray sacc;
+layout(std430, set = 0, binding = 2) writeonly buffer O { int o[]; };
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	imageAtomicAdd(cnt, ivec2(p.x % 8, p.y % 4), uint(1 + (p.x & 1)));
+	imageAtomicAdd(sacc, ivec3(p.x % 4, p.y % 4, (p.x / 4) % 2), -1);
+	if (gl_WorkGroupID.xy == uvec2(0) && p.y < 4) {
+		const ivec2 q = ivec2(p.x, 4 + p.y);
+		const uint v = imageLoad(cnt, q).x;
+		imageStore(cnt, q, uvec4(v * 3u + 1u));
+	}
+	if (p == ivec2(0)) {
+		o[0] = imageSize(cnt).x;
+		o[1] = imageSize(cnt).y;
+		const ivec3 s = imageSize(sacc);
+		o[2] = s.x;
+		o[3] = s.y;
+		o[4] = s.z;
+		imageAtomicAdd(cnt, ivec2(100, 1), 1000u);
+		imageAtomicMax(sacc, ivec3(0, 0, 2), 5000);
+		imageStore(cnt, ivec2(-1, 0), uvec4(7u));
+	}
+}

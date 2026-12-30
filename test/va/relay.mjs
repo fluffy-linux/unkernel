@@ -30,10 +30,11 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { createServer } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
 import net from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acceptWebSocket } from "../ws-server.ts";
+import { playwrightChromium } from "../chromium.ts";
 
 process.removeAllListeners("warning");
 const here = dirname(fileURLToPath(import.meta.url));
@@ -47,7 +48,7 @@ const opt = (name, dflt) => {
 	return i >= 0 ? args[i + 1] : dflt;
 };
 const port = Number(opt("--port", "10220"));
-const browser = opt("--browser", process.env.CHROME || join(homedir(), ".cache/ms-playwright/chromium-1234/chrome-linux64/chrome"));
+const browser = opt("--browser", process.env.CHROME || playwrightChromium());
 const say = (s) => console.error(s);
 
 // The page: a VaHost on a vsock of its own; each connection's bytes come and go over the WebSocket.

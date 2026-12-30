@@ -9,8 +9,8 @@
 // fails the whole submit (VkDeviceLost: the guest's device is lost) rather
 // than being skipped.
 
-import { BU, TU, UNUSED, alignDown, alignUp, isWhole, dkey, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, type Conn } from "./vk-host.ts";
-import { hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
+import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, linearCopy, type Conn, type LinearTexels } from "./vk-host.ts";
+import { encodeClear, formatCaps, gpuBytes, hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
 
 const ALIGN = 256;
 
@@ -35,6 +35,33 @@ class Upload {
 }
 
 const MAX_UPLOAD = 1 << 28;
+
+/** A colour target of an attachmentless subpass (cached per size and sample count, on the connection). */
+function scratchTarget(c: Conn, w: number, h: number, samples: number): any {
+	// the renderer's, as its fan index buffer is: a handful of sizes
+	const m: Map<string, any> = ((c as any).r.scratchTargets ||= new Map());
+	const key = `${w}x${h}x${samples}`;
+	let t = m.get(key);
+	if (!t) {
+		t = c.dev.createTexture({ label: `kwvk attachmentless target ${key}`, size: [Math.max(1, w), Math.max(1, h), 1], format: "r8unorm", sampleCount: samples, usage: TU.RENDER_ATTACHMENT });
+		m.set(key, t);
+	}
+	return t.createView();
+}
+
+/**
+ * An indirect draw's records: drawCount records `stride` bytes apart
+ * (multiDrawIndirect), one WebGPU indirect draw each; stride is unused (may
+ * be 0) at one. Only whole records inside the buffer are drawn (Vulkan's rule).
+ */
+function indirectRecords(k: any, size: number): { n: number; stride: number; rec: number } {
+	const rec = k.c === "vkCmdDrawIndexedIndirect" ? 20 : 16;
+	const stride = Math.max(4, k.stride || rec);
+	const n = Math.max(0, Math.min(k.drawCount ?? 1, Math.floor((size - (k.offset || 0) - rec) / stride) + 1));
+	return { n, stride, rec };
+}
+
+const DRAWS = new Set(["vkCmdDraw", "vkCmdDrawIndexed", "vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect"]);
 
 // commands that cannot change which pipeline variant a draw uses (the draw lookup memo survives them)
 const NO_VARIANT_CHANGE = new Set([
@@ -61,9 +88,13 @@ function scanSize(cmds: any[]): number {
 				// layers per region are capped by the image's in blit()
 				for (const r of Array.isArray(k.regions) ? k.regions : []) n += ALIGN * Math.min(2048, Math.max(1, r?.srcSubresource?.layerCount | 0));
 				break;
-			case "vkCmdClearAttachments":
-				n += ALIGN * len(k.attachments);
+			case "vkCmdClearAttachments": {
+				// once per layer of a layered render pass (vk-layer.ts)
+				let layers = 1;
+				for (const r of Array.isArray(k.rects) ? k.rects : []) layers = Math.max(layers, Math.min(2048, r?.layerCount | 0));
+				n += ALIGN * len(k.attachments) * layers;
 				break;
+			}
 			case "vkCmdBeginRenderPass":
 			case "vkCmdBeginRenderPass2":
 			case "vkCmdBeginRendering":
@@ -161,7 +192,8 @@ class Exec {
 	bias?: [number, number, number];
 	readMask?: number;
 	writeMask?: number;
-	rp?: { pass: any; fb: any; subpass: number; clear: any[]; width: number; height: number; area?: any };
+	/** layers: of a layered render pass (vk-layer.ts), drawn one layer at a time; layer: the one the WebGPU pass renders to */
+	rp?: { pass: any; fb: any; subpass: number; clear: any[]; width: number; height: number; area?: any; layers: number; layer: number; noAttSamples?: number };
 	/** extended dynamic state set in this command list */
 	ext: Record<string, any> = {};
 	bound: Bound = { groups: [], vbs: [] };
@@ -171,6 +203,8 @@ class Exec {
 	drawMemo?: { key: string; v: any; refined: any; p: any };
 	/** textures to destroy once the submit is done */
 	scratch: any[] = [];
+	/** inside run()'s loop over a layered render pass's layers */
+	inLayers = false;
 
 	constructor(c: Conn, cmds: any[]) {
 		this.c = c;
@@ -187,6 +221,7 @@ class Exec {
 		if (this.activeQuery !== undefined) {
 			this.pass.endOcclusionQuery();
 			this.activeQuery = undefined;
+			this.partOf = undefined;
 		}
 		this.occlusionPool = undefined;
 		if (this.pass) this.pass.end();
@@ -201,54 +236,104 @@ class Exec {
 
 	// --- render passes ---------------------------------------------------
 
-	beginSubpass(): void {
+	/**
+	 * Begins the WebGPU render pass of the current subpass; `resume`: again
+	 * after a framebuffer-fetch copy or a change of layer split it
+	 * (feedbackCopies, toLayer), every attachment loaded; `cont`: an
+	 * occlusion query goes on in it. Of a layered render pass, layer
+	 * rp.layer: beginning at 0, the other layers are cleared first
+	 * (otherLayers, which calls this for each).
+	 */
+	beginSubpass(resume = false, cont = false): void {
 		const rp = this.rp!;
 		const pass = rp.pass;
 		const sp = pass.subpasses[rp.subpass];
 		if (!sp) throw new Error(`no subpass ${rp.subpass}`);
-		const view = (a: number) => this.c.viewFor(this.c.get(rp.fb.views[a], "imageView"), "att");
+		if (!resume) this.fbCopies.clear();
+		const view = (a: number) => this.c.viewFor(this.c.get(rp.fb.views[a], "imageView"), "att", undefined, undefined, rp.layer);
 		const first = (a: number) => pass.first.get(a) === rp.subpass;
 		const last = (a: number) => pass.last.get(a) === rp.subpass;
 		// a render area smaller than the attachments: load, then clear only the area with a draw
 		const ar = rp.area;
 		const partial = !!ar && ((ar.offset?.x || 0) > 0 || (ar.offset?.y || 0) > 0 || (ar.offset?.x || 0) + ar.extent.width < rp.width || (ar.offset?.y || 0) + ar.extent.height < rp.height);
 		const clears: any[] = [];
-		const load = (a: number, op: number) => (!first(a) || op === 0 || partial ? "load" : "clear");
-		const store = (a: number, op: number) => (!last(a) || op !== 1 || partial ? "store" : "discard");
+		const load = (a: number, op: number) => (resume || !first(a) || op === 0 || partial ? "load" : "clear");
+		// a subpass that may be split (feedbackCopies) keeps what its first part drew
+		const split = sp.feedback?.size > 0;
+		// a layered pass is drawn one layer at a time: every part keeps what it drew
+		const layered = rp.layers > 1;
+		const store = (a: number, op: number) => (split || layered || !last(a) || op !== 1 || partial ? "store" : "discard");
+		if (layered && !resume && !rp.layer) this.otherLayers(sp);
 		const colorAttachments = sp.colors.map((a: number, j: number) => {
 			if (a === UNUSED) return null;
 			const att = pass.atts[a];
 			const ca: any = { view: view(a), loadOp: load(a, att.loadOp), storeOp: store(a, att.storeOp), clearValue: clearColorOf(rp.clear[a], att.tex) };
-			if (partial && first(a) && att.loadOp === 1) clears.push({ aspectMask: 1, colorAttachment: j, clearValue: rp.clear[a] });
+			const slice = this.attachmentSlice(rp.fb.views[a]);
+			if (slice !== undefined) ca.depthSlice = slice + rp.layer;
+			if (!resume && partial && first(a) && att.loadOp === 1) clears.push({ aspectMask: 1, colorAttachment: j, clearValue: rp.clear[a] });
 			const r = sp.resolves[j];
 			if (r !== undefined && r !== UNUSED) ca.resolveTarget = view(r);
 			return ca;
 		});
 		const desc: any = { colorAttachments, label: "kwvk render pass" };
+		// no attachments (Vulkan allows draws that only write storage): a
+		// scratch colour target of the render area's size and the sample
+		// count of the subpass's pipelines, never stored (vk-host.ts attachmentless)
+		rp.noAttSamples = undefined;
+		if (sp.depth === UNUSED && sp.colors.every((a: number) => a === UNUSED)) {
+			const n = this.subpassSamples();
+			rp.noAttSamples = n;
+			desc.colorAttachments = [{ view: scratchTarget(this.c, rp.width, rp.height, n), loadOp: "clear", storeOp: "discard", clearValue: { r: 0, g: 0, b: 0, a: 0 } }];
+		}
 		if (sp.depth !== UNUSED) {
 			const a = sp.depth;
 			const att = pass.atts[a];
 			const dc = depthClearOf(rp.clear[a]);
 			const ds: any = { view: view(a) };
 			let mask = 0;
+			// a read-only aspect (subpassReadOnly) has no load or store op: one
+			// the render pass clears at its first use is cleared by a pass of its own first
+			let pre = 0;
 			if (hasDepth(att.tex)) {
-				Object.assign(ds, { depthLoadOp: load(a, att.loadOp), depthStoreOp: store(a, att.storeOp), depthClearValue: dc.depth });
-				if (att.loadOp === 1) mask |= 2;
+				if (sp.depthRO) {
+					ds.depthReadOnly = true;
+					if (!resume && first(a) && att.loadOp === 1) pre |= 2;
+				} else {
+					Object.assign(ds, { depthLoadOp: load(a, att.loadOp), depthStoreOp: store(a, att.storeOp), depthClearValue: dc.depth });
+					if (att.loadOp === 1) mask |= 2;
+				}
 			}
 			if (hasStencil(att.tex)) {
-				Object.assign(ds, { stencilLoadOp: load(a, att.stencilLoadOp), stencilStoreOp: store(a, att.stencilStoreOp), stencilClearValue: dc.stencil });
-				if (att.stencilLoadOp === 1) mask |= 4;
+				if (sp.stencilRO) {
+					ds.stencilReadOnly = true;
+					if (!resume && first(a) && att.stencilLoadOp === 1) pre |= 4;
+				} else {
+					Object.assign(ds, { stencilLoadOp: load(a, att.stencilLoadOp), stencilStoreOp: store(a, att.stencilStoreOp), stencilClearValue: dc.stencil });
+					if (att.stencilLoadOp === 1) mask |= 4;
+				}
 			}
-			if (partial && first(a) && mask) clears.push({ aspectMask: mask, colorAttachment: 0, clearValue: rp.clear[a] });
+			if (pre) {
+				if (partial) throw new Error(`subpass ${rp.subpass}: a depth/stencil attachment in a read-only layout cleared over a partial render area is unsupported`);
+				const pd: any = { view: view(a) };
+				if (hasDepth(att.tex)) Object.assign(pd, { depthLoadOp: pre & 2 ? "clear" : "load", depthStoreOp: "store", depthClearValue: dc.depth });
+				if (hasStencil(att.tex)) Object.assign(pd, { stencilLoadOp: pre & 4 ? "clear" : "load", stencilStoreOp: "store", stencilClearValue: dc.stencil });
+				this.enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: pd, label: "kwvk read-only depth clear" }).end();
+			}
+			if (!resume && partial && first(a) && mask) clears.push({ aspectMask: mask, colorAttachment: 0, clearValue: rp.clear[a] });
 			desc.depthStencilAttachment = ds;
 		}
 		// occlusion queries inside this pass: WebGPU wants their query set at the pass's start
+		let queries = 0;
 		for (let i = this.index + 1; i < this.cmds.length; i++) {
 			const k = this.cmds[i];
 			const kc = k?.c;
 			if (kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
 			if (kc === "vkCmdBeginQuery") {
 				const p = this.c.objs.get(k.queryPool);
+				if (layered) {
+					if (p?.t === "queryPool" && p.type === 0) queries++;
+					continue;
+				}
 				if (p?.t === "queryPool" && p.type === 0 && p.set) {
 					desc.occlusionQuerySet = p.set;
 					this.occlusionPool = p;
@@ -256,11 +341,16 @@ class Exec {
 				break;
 			}
 		}
-		this.prepareFans();
+		// a layered pass counts them in parts (queryPart): the one toLayer goes on with, and those that begin
+		if (layered && (resume || !rp.layer) && queries + (cont ? 1 : 0)) desc.occlusionQuerySet = this.querySet(queries + (cont ? 1 : 0));
+		if (!resume && !rp.layer) {
+			this.prepareFans();
+			this.argsAside();
+		}
 		this.pass = this.enc.beginRenderPass(desc);
 		this.passKind = "render";
 		this.bound = { groups: [], vbs: [] };
-		if (clears.length) this.clearAttachments({ attachments: clears, rects: [{ rect: ar }] });
+		if (clears.length) this.clearAttachments({ attachments: clears, rects: [{ rect: ar }] }, !rp.layer);
 		else this.applyDynamic();
 	}
 
@@ -299,15 +389,22 @@ class Exec {
 			const dv = { depthStencil: { depth: da?.clearValue?.depthStencil?.depth ?? 1, stencil: sa?.clearValue?.depthStencil?.stencil ?? 0 } };
 			depth = add((da || sa).imageView, { loadOp: da ? da.loadOp ?? 0 : 0, storeOp: da ? da.storeOp ?? 0 : 0, stencilLoadOp: sa ? sa.loadOp ?? 0 : 0, stencilStoreOp: sa ? sa.storeOp ?? 0 : 0 }, dv);
 		}
-		if ((k.layerCount || 1) > 1 || k.viewMask) this.c.log("kwvk: vkCmdBeginRendering: layered and multiview rendering are unsupported (layer 0 only)");
+		if (k.viewMask) this.c.log("kwvk: vkCmdBeginRendering: multiview rendering is unsupported (layer 0 only)");
+		// no attachments: the render area's size
+		const ra = k.renderArea;
+		if (!width && ra?.extent) width = Math.max(1, (ra.offset?.x || 0) + ra.extent.width);
+		if (!height && ra?.extent) height = Math.max(1, (ra.offset?.y || 0) + ra.extent.height);
 		const colorFormats = colors.map((a) => (a === UNUSED ? null : atts[a].tex));
 		const depthFormat = depth === UNUSED ? null : atts[depth].tex;
 		let samples = 1;
 		for (const a of [...colors, depth]) if (a !== UNUSED) samples = atts[a].samples || 1;
-		const sp = { colors, resolves, depth, colorFormats, depthFormat, samples, key: `${colorFormats.join(",")}|${depthFormat}|${samples}` };
+		const sp: any = { colors, resolves, depth, colorFormats, depthFormat, samples };
+		subpassReadOnly(sp, (da || sa)?.imageLayout);
 		const all = new Map(atts.map((_, i) => [i, 0]));
 		const pass = { atts, subpasses: [sp], first: all, last: all };
-		this.rp = { pass, fb: { views, width, height }, subpass: 0, clear, width, height, area: k.renderArea };
+		const rp = { pass, fb: { views, width, height }, subpass: 0, clear, width, height, area: k.renderArea, layers: 1, layer: 0 };
+		rp.layers = this.passLayers(views, k.viewMask ? 1 : k.layerCount || 1);
+		this.rp = rp;
 		this.beginSubpass();
 	}
 
@@ -473,6 +570,48 @@ class Exec {
 	 * (vkCmdDrawIndexed); the index data is what the draw sees, as no
 	 * transfer runs inside a render pass.
 	 */
+	/** indirect draws of the current subpass whose records are read from copies (argsAside), by command index */
+	drawArgs = new Map<number, { buf: any; off: number }>();
+
+	/**
+	 * A render pass is one usage scope in WebGPU: a buffer that holds
+	 * indirect draw records and is bound writable to any draw of the pass
+	 * is refused, where Vulkan allows it. The records of every indirect
+	 * draw of the subpass whose buffer has storage usage are copied before
+	 * the pass begins (records the pass itself writes are not seen, as a
+	 * Vulkan pass without a barrier inside it may not see them either).
+	 */
+	argsAside(): void {
+		this.drawArgs.clear();
+		const jobs: { i: number; buf: any; off: number; size: number }[] = [];
+		for (let i = this.index + 1; i < this.cmds.length; i++) {
+			const k = this.cmds[i];
+			const kc = k?.c;
+			if (typeof kc !== "string" || kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
+			if (kc !== "vkCmdDrawIndirect" && kc !== "vkCmdDrawIndexedIndirect") continue;
+			const b = this.c.objs.get(k.buffer);
+			if (b?.t !== "buffer" || !b.buf || !(b.buf.usage & BU.STORAGE)) continue;
+			const r = indirectRecords(k, b.size);
+			if (!r.n || (k.offset || 0) % 4) continue;
+			const size = alignUp((r.n - 1) * r.stride + r.rec, 4);
+			jobs.push({ i, buf: b.buf, off: k.offset || 0, size });
+		}
+		if (!jobs.length) return;
+		let total = 0;
+		const at = jobs.map((j) => {
+			const o = total;
+			total += alignUp(j.size, 4);
+			return o;
+		});
+		const out = this.dev.createBuffer({ size: Math.max(16, total), usage: BU.INDIRECT | BU.COPY_DST, label: "kwvk indirect records" });
+		this.scratch.push(out);
+		jobs.forEach((j, n) => {
+			this.enc.copyBufferToBuffer(j.buf, j.off, out, at[n]!, j.size);
+			this.drawArgs.set(j.i, { buf: out, off: at[n]! });
+		});
+		this.c.stats.indirectCopies += jobs.length;
+	}
+
 	prepareFans(): void {
 		this.fanLists.clear();
 		let p = this.gfx.pipeline;
@@ -552,6 +691,8 @@ class Exec {
 		const p0 = this.gfx.pipeline;
 		if (!p0) throw new Error("no graphics pipeline bound");
 		this.c.stats.draws++;
+		const nas = this.rp?.noAttSamples;
+		if (nas && (p0.msg.multisampleState?.rasterizationSamples || 1) !== nas) throw new Error(`subpass ${this.rp!.subpass} has no attachments and pipelines of ${nas} and ${p0.msg.multisampleState?.rasterizationSamples || 1} samples draw in it: unsupported`);
 		const ib = ibOverride || this.ib;
 		// back-to-back draws with no other command between them reuse the last variant lookup
 		const memo = `${this.stateVer}|${indexed}|${!!ibOverride}`;
@@ -567,18 +708,37 @@ class Exec {
 			if (this.writeMask !== undefined) dyn.writeMask = this.writeMask;
 			if (this.viewport && this.viewport.height < 0) dyn.noFlip = true;
 			dyn.ext = this.ext;
+			if (this.rp!.layer) dyn.layer = this.rp!.layer;
 			p = this.c.storageVariant(p0, this.gfx.sets);
 			refined = this.c.refine(p.layout, this.gfx.sets);
 			v = pipelineVariant(this.c, p, sp, dyn, indexed ? ib?.format : undefined, refined);
 			this.drawMemo = { key: memo, v, refined, p };
 		}
+		const sp = this.rp!.pass.subpasses[this.rp!.subpass];
+		// may end the pass, copy and begin it again: before anything is set on it
+		const over = sp.feedback?.size ? this.feedbackCopies(sp, refined || p.layout) : undefined;
 		if (this.bound.pipe !== v) {
 			this.pass.setPipeline(v);
 			this.bound.pipe = v;
 			this.bound.groups = [];
 			this.bound.push = undefined;
 		}
-		this.bindSets(this.pass, refined || p.layout, this.gfx);
+		this.bindSets(this.pass, refined || p.layout, this.gfx, over);
+		// a vertex or index buffer the draw also binds writable: one usage scope in WebGPU, which a render pass cannot copy aside
+		if ((refined || p.layout).writable !== false) {
+			const lay = refined || p.layout;
+			lay.writable ??= lay.sets.some((slot: any) => slot.entries.some((e: any) => e.buffer?.type === "storage"));
+			if (lay.writable) {
+				for (const b of p.buffers) {
+					const vb = this.vbs.get(b.binding);
+					if (vb && this.bindsWritable(lay, this.gfx, vb.buf)) throw new Error(`a draw reads vertex binding ${b.binding} from a buffer it also binds as writable storage: unsupported`);
+				}
+				const ib0 = ibOverride || this.ib;
+				if (indexed && ib0 && this.bindsWritable(lay, this.gfx, ib0.buf)) throw new Error("a draw reads its indices from a buffer it also binds as writable storage: unsupported");
+			}
+		}
+		// the draw may write what a later draw reads
+		if (sp.feedback?.size) for (const f of this.fbCopies.values()) f.dirty = true;
 		p.buffers.forEach((b: any, slot: number) => {
 			const vb = this.vbs.get(b.binding);
 			if (!vb) throw new Error(`vertex binding ${b.binding} not bound`);
@@ -597,6 +757,79 @@ class Exec {
 		return true;
 	}
 
+	/** copies of attachments the current subpass reads while writing them, by attachment */
+	fbCopies = new Map<number, { tex: any; dirty: boolean; img: any; mip: number; layer: number; w: number; h: number; views: Map<number, any> }>();
+
+	/**
+	 * Framebuffer fetch: an input attachment that the subpass also writes
+	 * (a colour attachment, or a depth/stencil aspect not in a read-only
+	 * layout) is a feedback loop WebGPU refuses. A draw whose pipeline reads
+	 * one through an input attachment descriptor reads a copy instead: when
+	 * the attachment may have changed since the last copy (a draw or clear
+	 * since), the render pass ends, the attachment's subresource is copied
+	 * to a texture of the subpass's own, and the pass begins again loading
+	 * every attachment. Returns the bind group overrides (set, WGSL binding)
+	 * for the draw, or undefined when the pipeline reads none of them.
+	 */
+	feedbackCopies(sp: any, layout: any): Map<number, Map<number, any>> | undefined {
+		const rp = this.rp!;
+		let over: Map<number, Map<number, any>> | undefined;
+		let split = false;
+		layout.sets.forEach((slot: any, s: number) => {
+			const set = this.gfx.sets[s];
+			if (!set) return;
+			for (const e of slot.entries) {
+				if (!e.texture) continue;
+				const [vkb, el] = slot.src?.get(e.binding) || [e.binding >> 1, 0];
+				const d = set.desc.get(dkey(vkb, el));
+				if (d?.type !== DT.INPUT_ATTACHMENT || !d.imageView) continue;
+				const v = this.c.objs.get(d.imageView);
+				if (v?.t !== "imageView") continue;
+				const mip = v.range.baseMipLevel || 0;
+				const layer = v.range.baseArrayLayer || 0;
+				for (const a of sp.feedback) {
+					if (rp.layers > 1) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, in a layered render pass: unsupported`);
+					const av = this.c.get(rp.fb.views[a], "imageView");
+					if (av.image !== v.image || (av.range.baseMipLevel || 0) !== mip || (av.range.baseArrayLayer || 0) !== layer) continue;
+					let f = this.fbCopies.get(a);
+					if (!f) {
+						const img = v.image;
+						const why = img.is3D ? "it is a 3D image" : feedbackUnsupported(img.format, img.samples);
+						if (why) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, and ${why}: unsupported`);
+						const w = Math.max(1, img.width >> mip);
+						const h = Math.max(1, img.height >> mip);
+						const twin = srgbTwin(img.format);
+						const tex = this.dev.createTexture({ label: `kwvk framebuffer fetch copy ${a}`, size: [w, h, 1], format: img.format, usage: TU.TEXTURE_BINDING | TU.COPY_DST, ...(twin ? { viewFormats: [twin] } : {}) });
+						this.scratch.push(tex);
+						f = { tex, dirty: true, img, mip, layer, w, h, views: new Map() };
+						this.fbCopies.set(a, f);
+					}
+					if (f.dirty) {
+						if (this.activeQuery !== undefined) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, inside an occlusion query: unsupported`);
+						if (this.passKind === "render") this.endPass();
+						this.enc.copyTextureToTexture({ texture: f.img.tex, mipLevel: f.mip, origin: { x: 0, y: 0, z: f.layer } }, { texture: f.tex }, [f.w, f.h, 1]);
+						f.dirty = false;
+						split = true;
+						this.c.stats.feedbackCopies++;
+					}
+					// the descriptor's view (format, aspect) over the copy
+					let cv = f.views.get(d.imageView);
+					if (!cv) {
+						const fake = { ...v, image: { ...f.img, tex: f.tex, mipLevels: 1, layers: 1, is3D: false }, range: { ...v.range, baseMipLevel: 0, baseArrayLayer: 0, levelCount: 1, layerCount: 1 }, cache: new Map() };
+						cv = this.c.viewFor(fake, "bind", e.texture.sampleType, e.texture.viewDimension);
+						f.views.set(d.imageView, cv);
+					}
+					if (!over) over = new Map();
+					let m = over.get(s);
+					if (!m) over.set(s, (m = new Map()));
+					m.set(e.binding, { view: cv });
+				}
+			}
+		});
+		if (split) this.beginSubpass(true);
+		return over;
+	}
+
 	computePass(): any {
 		if (this.passKind === "compute") return this.pass;
 		if (this.passKind === "render") throw new Error("dispatch inside a render pass");
@@ -606,14 +839,36 @@ class Exec {
 		return this.pass;
 	}
 
-	flushDispatch(): any {
+	/** the indirect arguments of the dispatch flushDispatch set up: the app's, or their copy (argsAside) */
+	indirect?: { buf: any; off: number };
+	indirectScratch?: any;
+
+	flushDispatch(ind?: { buf: any; off: number }): any {
 		let p = this.comp.pipeline;
 		if (!p) throw new Error("no compute pipeline bound");
 		this.c.stats.dispatches++;
 		p = this.c.storageVariant(p, this.comp.sets);
 		const refined = this.c.refine(p.layout, this.comp.sets);
 		// copies aside (outside the pass) before the pass and pipeline are set
+		this.imageWordsIn(refined || p.layout, this.comp);
 		const over = this.aliasFix(refined || p.layout, this.comp);
+		// WebGPU refuses a buffer used for the indirect arguments and bound
+		// writable in one dispatch (Vulkan allows it: UE 5.0 reads the
+		// arguments its pass also writes elsewhere in the buffer): the
+		// arguments are read from a copy made just before
+		if (ind) {
+			this.indirect = ind;
+			if (this.bindsWritable(refined || p.layout, this.comp, ind.buf)) {
+				if (this.passKind === "compute") this.endPass();
+				if (!this.indirectScratch) {
+					this.indirectScratch = this.dev.createBuffer({ size: 16, usage: BU.INDIRECT | BU.COPY_DST, label: "kwvk indirect arguments" });
+					this.scratch.push(this.indirectScratch);
+				}
+				this.enc.copyBufferToBuffer(ind.buf, ind.off, this.indirectScratch, 0, 12);
+				this.indirect = { buf: this.indirectScratch, off: 0 };
+				this.c.stats.indirectCopies++;
+			}
+		}
 		const pass = this.computePass();
 		const gpu = computeVariant(this.c, p, refined);
 		if (this.bound.pipe !== gpu) {
@@ -624,6 +879,20 @@ class Exec {
 		}
 		this.bindSets(pass, refined || p.layout, this.comp, over);
 		return pass;
+	}
+
+	/** Whether the sets bound for `layout` bind GPU buffer `buf` as writable storage (a storage or storage texel buffer). */
+	bindsWritable(layout: any, st: { sets: any[]; dyn: number[][] }, buf: any): boolean {
+		return layout.sets.some((slot: any, s: number) => {
+			const set = st.sets[s];
+			if (!set) return false;
+			return slot.entries.some((e: any) => {
+				if (e.buffer?.type !== "storage" || e.kwTexel === "params" || e.kwImg) return false;
+				const [vkb, el] = slot.src?.get(e.binding) || [e.binding >> 1, 0];
+				const d = set.desc.get(dkey(vkb, el));
+				return !!d?.buffer && this.c.objs.get(d.buffer)?.buf === buf;
+			});
+		});
 	}
 
 	/** alias copies of this submit by index within a dispatch (destroyed with the submit's scratch) */
@@ -704,14 +973,73 @@ class Exec {
 		return over;
 	}
 
-	/** After a dispatch: the writable misaligned bindings' scratch copies back where the app bound them (aliasFix). */
+	/** image atomics' words to copy back into their images after the dispatch (imageWordsIn) */
+	imageBacks: any[] = [];
+	/**
+	 * Image atomics (vk/naga/src/imgatom.rs): a compute pipeline's storage
+	 * image the shader uses with atomics is bound as the words of the view's
+	 * subresource (vk-host.ts imageWords), copied from the image just before
+	 * the dispatch and back into it after (copyBack), indirect dispatches
+	 * too. Another binding of the dispatch may read the image (sampled or
+	 * read-only storage: it sees the image as it was before the dispatch);
+	 * one that may write it would lose its writes to the copy back, and two
+	 * different subresource ranges of the image overlapping would not see
+	 * each other: both refused, named (the submit fails).
+	 */
+	imageWordsIn(layout: any, st: { sets: any[]; dyn: number[][] }): void {
+		const words: any[] = [];
+		const views: { v: any; write: boolean; words?: any }[] = [];
+		layout.sets.forEach((slot: any, s: number) => {
+			const set = st.sets[s];
+			if (!set) return;
+			for (const e of slot.entries) {
+				if (e.kwImg !== "data" && !e.storageTexture && !e.texture) continue;
+				const [vkb, el] = slot.src.get(e.binding) || [e.binding >> 1, 0];
+				const d = set.desc.get(dkey(vkb, el));
+				if (!d?.imageView) continue;
+				const v = this.c.get(d.imageView, "imageView");
+				if (e.kwImg === "data") {
+					const w = this.c.imageWords(v);
+					views.push({ v, write: true, words: w });
+					if (!words.includes(w)) words.push(w);
+				} else views.push({ v, write: !!e.storageTexture && e.storageTexture.access !== "read-only" });
+			}
+		});
+		if (!words.length) return;
+		const range = (x: { v: any; words?: any }) => {
+			const r = x.v.range, img = x.v.image;
+			if (x.words) return { mip: x.words.mip, z0: img.is3D ? 0 : x.words.z, z1: img.is3D ? 1 << 30 : x.words.z + x.words.d };
+			const layers = isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - r.baseArrayLayer : r.layerCount;
+			return { mip: r.baseMipLevel, z0: img.is3D ? 0 : r.baseArrayLayer, z1: img.is3D ? 1 << 30 : r.baseArrayLayer + layers };
+		};
+		for (const a of views) {
+			if (!a.words) continue;
+			const ra = range(a);
+			for (const b of views) {
+				if (b === a || b.v.image !== a.v.image || b.words === a.words || !(b.write || b.words)) continue;
+				const rb = range(b);
+				// a sampled view of several levels may cover the level too: only writes count here
+				if (rb.mip !== ra.mip || rb.z1 <= ra.z0 || ra.z1 <= rb.z0) continue;
+				throw new Error(`a dispatch binds a storage image it uses with atomics (as its words) and ${b.words ? "another range of it with atomics" : "the same image writable"} at once: not supported`);
+			}
+		}
+		if (this.passKind === "compute") this.endPass();
+		for (const w of words) {
+			this.enc.copyTextureToBuffer({ texture: w.tex, mipLevel: w.mip, origin: { x: 0, y: 0, z: w.z } }, { buffer: w.buf, bytesPerRow: w.pitch * 4, rowsPerImage: w.h }, [w.w, w.h, w.d]);
+			this.imageBacks.push(w);
+		}
+		this.c.stats.imageWordCopies += words.length;
+	}
+
+	/** After a dispatch: the writable misaligned bindings' scratch copies back where the app bound them (aliasFix), and image atomics' words into their images (imageWordsIn). */
 	copyBack(): void {
-		if (!this.backs.length) return;
+		if (!this.backs.length && !this.imageBacks.length) return;
 		this.endPass();
 		for (const k of this.backs.splice(0)) {
 			if (k.off % 4 || k.size % 4) this.byteCopy(k.sc, 0, k.buf, k.off, k.size, false);
 			else this.enc.copyBufferToBuffer(k.sc, 0, k.buf, k.off, k.size);
 		}
+		for (const w of this.imageBacks.splice(0)) this.enc.copyBufferToTexture({ buffer: w.buf, bytesPerRow: w.pitch * 4, rowsPerImage: w.h }, { texture: w.tex, mipLevel: w.mip, origin: { x: 0, y: 0, z: w.z } }, [w.w, w.h, w.d]);
 	}
 
 	outside(): void {
@@ -740,11 +1068,18 @@ class Exec {
 		const imgH = r.bufferImageHeight || h;
 		const [lw, lh] = levelBlocks(img, sub.mipLevel || 0);
 		if (!(w >= 1 && h >= 1 && d >= 1 && w <= lw && h <= lh && d <= Math.max(img.layers, img.depth))) throw new Error(`copy extent ${w}x${h}x${d} out of range`);
-		const bytesPerRow = Math.ceil(rowLen / info.bw) * info.bpb;
-		const rowsPerImage = Math.ceil(imgH / info.bh);
 		let aspect = "all";
 		if (hasDepth(img.format) || hasStencil(img.format)) aspect = sub.aspectMask & 4 ? (hasDepth(img.format) ? "stencil-only" : "all") : hasStencil(img.format) ? "depth-only" : "all";
+		// one aspect of a depth-stencil format is packed in the buffer as Vulkan
+		// lays it out: stencil one byte a texel, depth32float's four
+		const bpb = aspect === "stencil-only" ? 1 : aspect === "depth-only" ? 4 : info.bpb;
+		const bytesPerRow = Math.ceil(rowLen / info.bw) * bpb;
+		const rowsPerImage = Math.ceil(imgH / info.bh);
 		const base = r.bufferOffset || 0;
+		if (info.widen) {
+			this.widenCopy(toImage, b.buf, base, bytesPerRow, rowsPerImage, img, sub.mipLevel || 0, [off.x || 0, off.y || 0, z0], w, h, d);
+			return;
+		}
 		const copy = (offset: number, bpr: number | undefined, rows: number | undefined, x: number, y: number, z: number, cw: number, ch: number, cd: number) => {
 			const layout: any = { buffer: b.buf, offset };
 			if (bpr !== undefined) layout.bytesPerRow = bpr;
@@ -768,6 +1103,62 @@ class Exec {
 	}
 
 	/**
+	 * A copy between a buffer and an image of a widened format (vk-formats.ts
+	 * widen: R8_SRGB and R8G8_SRGB kept as RGBA8, 16-bit UNORM as 32-bit
+	 * floats): the texels go through a scratch buffer of the wider rows, a
+	 * compute pass converting between it and a copy of the app's range (bytes between the rows keep their value).
+	 */
+	widenCopy(toImage: boolean, buf: any, base: number, bytesPerRow: number, rowsPerImage: number, img: any, mip: number, origin: number[], w: number, h: number, d: number): void {
+		const { bpb, widen } = img.info;
+		const a0 = alignDown(base, 4);
+		const end = base + ((d - 1) * rowsPerImage + h - 1) * bytesPerRow + w * bpb;
+		if (end > buf.size) throw new Error(`copy of ${end} bytes past the end of its buffer (${buf.size})`);
+		const bytes = alignUp(end, 4) - a0;
+		const pitch = alignUp(w * gpuBytes(img.info), 256);
+		// more than a storage binding holds: in halves, by layers or slices, then by rows
+		const max = Math.min(this.dev.limits?.maxStorageBufferBindingSize ?? 2 ** 27, this.dev.limits?.maxBufferSize ?? 2 ** 28);
+		if (Math.max(bytes, pitch * h * d) > max && (d > 1 || h > 1)) {
+			const [x, y, z] = origin as [number, number, number];
+			if (d > 1) {
+				const n = d >> 1;
+				this.widenCopy(toImage, buf, base, bytesPerRow, rowsPerImage, img, mip, origin, w, h, n);
+				this.widenCopy(toImage, buf, base + n * rowsPerImage * bytesPerRow, bytesPerRow, rowsPerImage, img, mip, [x, y, z + n], w, h, d - n);
+			} else {
+				const n = h >> 1;
+				this.widenCopy(toImage, buf, base, bytesPerRow, rowsPerImage, img, mip, origin, w, n, 1);
+				this.widenCopy(toImage, buf, base + n * bytesPerRow, bytesPerRow, rowsPerImage, img, mip, [x, y + n, z], w, h - n, 1);
+			}
+			return;
+		}
+		const app = this.dev.createBuffer({ size: Math.max(16, bytes), usage: BU.STORAGE | BU.COPY_SRC | BU.COPY_DST, label: "kwvk widen: bytes" });
+		const wide = this.dev.createBuffer({ size: pitch * h * d, usage: BU.STORAGE | BU.COPY_SRC | BU.COPY_DST, label: "kwvk widen: texels" });
+		this.scratch.push(app, wide);
+		const layout = { buffer: wide, offset: 0, bytesPerRow: pitch, rowsPerImage: h };
+		const tex = { texture: img.tex, mipLevel: mip, origin };
+		this.enc.copyBufferToBuffer(buf, a0, app, 0, bytes);
+		if (!toImage) this.enc.copyTextureToBuffer(tex, layout, [w, h, d]);
+		const p = widenPipeline(this.c, toImage, widen);
+		const pb = this.params(new Uint32Array([base - a0, bytesPerRow, rowsPerImage, bpb, w, h, d, pitch / 4]), false);
+		const bg = this.dev.createBindGroup({
+			layout: p.bgl,
+			entries: [
+				{ binding: 0, resource: { buffer: app } },
+				{ binding: 1, resource: { buffer: wide } },
+				{ binding: 2, resource: { buffer: pb.buf, offset: pb.offset, size: pb.size } },
+			],
+		});
+		const pass = this.enc.beginComputePass({ label: "kwvk widen" });
+		pass.setPipeline(p.pipeline);
+		pass.setBindGroup(0, bg);
+		// to the image: an invocation per texel; back: one per word of the app's bytes, in rows of 65536
+		if (toImage) pass.dispatchWorkgroups(Math.ceil(w / 64), h, d);
+		else pass.dispatchWorkgroups(Math.min(1024, Math.ceil(bytes / 256)), Math.ceil(bytes / 262144));
+		pass.end();
+		if (toImage) this.enc.copyBufferToTexture(layout, tex, [w, h, d]);
+		else this.enc.copyBufferToBuffer(app, 0, buf, a0, bytes);
+	}
+
+	/**
 	 * One region of vkCmdCopyImage. The extent is in the source's texels and
 	 * covers the same blocks of both images; a compressed side's extent is
 	 * in whole blocks (it may end mid-block at a level's edge in Vulkan, not
@@ -787,6 +1178,19 @@ class Exec {
 		const src = { texture: s.tex, mipLevel: ss.mipLevel || 0, origin: [r.srcOffset?.x || 0, r.srcOffset?.y || 0, s.is3D ? r.srcOffset?.z || 0 : ss.baseArrayLayer || 0] };
 		const dst = { texture: d.tex, mipLevel: ds.mipLevel || 0, origin: [r.dstOffset?.x || 0, r.dstOffset?.y || 0, d.is3D ? r.dstOffset?.z || 0 : ds.baseArrayLayer || 0] };
 		const sSize = [bx * si.bw, by * si.bh, n];
+		if (si.widen !== di.widen || (si.widen && si.bpb !== di.bpb)) {
+			// a widened image and one of its Vulkan texel size (R8_SRGB and R8_UNORM): through the packed bytes
+			if (si.bpb !== di.bpb || s.samples > 1) throw new Error(`vkCmdCopyImage from VkFormat ${si.vk} to ${di.vk} is unsupported (not size-compatible)`);
+			const bytesPerRow = alignUp(bx * si.bpb, 256);
+			const tmp = this.dev.createBuffer({ size: bytesPerRow * by * n, usage: BU.COPY_SRC | BU.COPY_DST, label: "kwvk image copy" });
+			this.scratch.push(tmp);
+			const layout = { buffer: tmp, offset: 0, bytesPerRow, rowsPerImage: by };
+			if (si.widen) this.widenCopy(false, tmp, 0, bytesPerRow, by, s, src.mipLevel, src.origin, bx, by, n);
+			else this.enc.copyTextureToBuffer(src, layout, sSize);
+			if (di.widen) this.widenCopy(true, tmp, 0, bytesPerRow, by, d, dst.mipLevel, dst.origin, bx, by, n);
+			else this.enc.copyBufferToTexture(layout, dst, [bx * di.bw, by * di.bh, n]);
+			return;
+		}
 		if (s.format === d.format || srgbTwin(s.format) === d.format) {
 			this.enc.copyTextureToTexture(src, dst, sSize);
 			return;
@@ -801,18 +1205,166 @@ class Exec {
 		this.enc.copyBufferToTexture(layout, dst, [bx * di.bw, by * di.bh, n]);
 	}
 
+	/** The depth slice a framebuffer attachment's view selects of a 3D image (a 2D view's base layer), else undefined. */
+	attachmentSlice(viewId: number): number | undefined {
+		const v = this.c.get(viewId, "imageView");
+		return v.image?.is3D ? v.range?.baseArrayLayer || 0 : undefined;
+	}
+
+	/** The sample count of the first graphics pipeline the current subpass draws with (rasterizationSamples; 1 without any): an attachmentless subpass's. */
+	subpassSamples(): number {
+		let p = this.gfx.pipeline;
+		for (let i = this.index + 1; i < this.cmds.length; i++) {
+			const k = this.cmds[i];
+			const kc = k?.c;
+			if (kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
+			if (kc === "vkCmdBindPipeline") {
+				const q = this.c.objs.get(k.pipeline);
+				if (q?.t === "pipeline" && q.kind === "graphics") {
+					p = q;
+					break;
+				}
+			}
+		}
+		return p?.msg?.multisampleState?.rasterizationSamples || 1;
+	}
+
+	/** The layers a render pass draws: the framebuffer's, at most as many as each attachment's view has (a 3D view: its slices). */
+	passLayers(views: number[], layers: number): number {
+		let n = Math.max(1, layers | 0);
+		if (n === 1) return 1;
+		for (const id of views) {
+			const v = this.c.get(id, "imageView");
+			const img = v.image;
+			const r = v.range || {};
+			const mip = r.baseMipLevel || 0;
+			const avail = img.is3D && v.viewType === 2 ? Math.max(1, (img.depth || 1) >> mip) : isWhole(r.layerCount) || r.layerCount === UNUSED ? (img.is3D ? Math.max(1, (img.depth || 1) >> mip) : img.layers) - (r.baseArrayLayer || 0) : r.layerCount ?? 1;
+			n = Math.min(n, Math.max(1, avail));
+		}
+		return n;
+	}
+
+	/** Renders the rest of the subpass to layer l of a layered render pass (a new WebGPU pass loading every attachment). */
+	toLayer(l: number): void {
+		const rp = this.rp!;
+		if (rp.layer === l && this.passKind === "render") return;
+		// an active occlusion query goes on in the new pass
+		const q = this.partOf;
+		this.endPass();
+		rp.layer = l;
+		this.stateVer++;
+		this.beginSubpass(true, !!q);
+		if (q) this.queryPart(q);
+	}
+
+	/** the query the active occlusion query of a layered render pass is a part of */
+	partOf?: { p: any; q: number };
+	/** the scratch query set those parts are counted in, and how many it has taken */
+	partSet?: { set: any; used: number };
+	/** the subpass's parts, to add up at its end (sumParts) */
+	parts: { set: any; i: number; p: any; q: number }[] = [];
+
+	/**
+	 * The scratch query set of a WebGPU pass of a layered render pass that
+	 * begins at most n queries: a query may count over several passes (one
+	 * per layer drawn), where a WebGPU query holds the last pass's count only.
+	 */
+	querySet(n: number): any {
+		const max = 4096; // WebGPU's largest query set
+		if (n > max) throw new Error(`subpass ${this.rp!.subpass}: ${n} occlusion queries in a layered render pass (${max} supported)`);
+		if (!this.partSet || this.partSet.used + n > max) {
+			this.partSet = { set: this.dev.createQuerySet({ type: "occlusion", count: max, label: "kwvk layered queries" }), used: 0 };
+			this.scratch.push(this.partSet.set);
+		}
+		return this.partSet.set;
+	}
+
+	/** Begins the next part of a query in the current pass of a layered render pass. */
+	queryPart(of: { p: any; q: number }): void {
+		const s = this.partSet!;
+		this.parts.push({ set: s.set, i: s.used, ...of });
+		this.pass.beginOcclusionQuery(s.used++);
+		this.activeQuery = of.q;
+		this.partOf = of;
+	}
+
+	/** At the end of a layered subpass: each query's result, the sum of its parts. */
+	sumParts(): void {
+		const parts = this.parts.splice(0);
+		if (!parts.length) return;
+		const slots = new Map<any, Map<number, number>>(); // pool -> query -> slot of `sums`
+		let n = 0;
+		const slot = (p: any, q: number): number => {
+			let m = slots.get(p);
+			if (!m) slots.set(p, (m = new Map()));
+			if (!m.has(q)) m.set(q, n++);
+			return m.get(q)!;
+		};
+		const to = parts.map((x) => slot(x.p, x.q));
+		const sums = this.dev.createBuffer({ size: n * 8, usage: BU.STORAGE | BU.COPY_SRC, label: "kwvk query sums" });
+		this.scratch.push(sums);
+		const h = sumPipeline(this.c);
+		// a run of parts per query set, its indices consecutive
+		for (let a = 0, b = 0; a < parts.length; a = b) {
+			while (b < parts.length && parts[b]!.set === parts[a]!.set) b++;
+			const counts = this.dev.createBuffer({ size: (b - a) * 8, usage: BU.QUERY_RESOLVE | BU.STORAGE, label: "kwvk query parts" });
+			const map = this.dev.createBuffer({ size: (b - a) * 4, usage: BU.STORAGE, mappedAtCreation: true, label: "kwvk query part slots" });
+			new Uint32Array(map.getMappedRange()).set(to.slice(a, b));
+			map.unmap();
+			this.scratch.push(counts, map);
+			this.enc.resolveQuerySet(parts[a]!.set, parts[a]!.i, b - a, counts, 0);
+			const pass = this.enc.beginComputePass({ label: "kwvk query sums" });
+			pass.setPipeline(h.pipeline);
+			pass.setBindGroup(0, this.dev.createBindGroup({ layout: h.bgl, entries: [counts, map, sums].map((buffer, binding) => ({ binding, resource: { buffer } })) }));
+			pass.dispatchWorkgroups(1);
+			pass.end();
+		}
+		for (const [p, m] of slots) for (const [q, s] of m) this.enc.copyBufferToBuffer(sums, s * 8, p.results, q * 8, 8);
+	}
+
+	/**
+	 * Layers 1 and up of a layered render pass, as a subpass begins, by a
+	 * pass of their own each before layer 0's, when it clears an attachment
+	 * (first used here). Nothing to resolve: WebGPU has no multisampled
+	 * array textures, so no layered pass is multisampled.
+	 */
+	otherLayers(sp: any): void {
+		const rp = this.rp!;
+		const { atts, first } = rp.pass;
+		if (![...sp.colors, sp.depth].some((a: number) => a !== UNUSED && first.get(a) === rp.subpass && (atts[a].loadOp === 1 || atts[a].stencilLoadOp === 1))) return;
+		for (let l = 1; l < rp.layers; l++) {
+			rp.layer = l;
+			this.beginSubpass();
+			this.endPass();
+		}
+		rp.layer = 0;
+	}
+
 	renderableView(img: any, mip: number, layer: number): any {
 		return img.tex.createView({ dimension: "2d", baseMipLevel: mip, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 });
 	}
 
 	clearImage(imgId: number, ranges: any[], color: any, ds: any): void {
 		const img = this.c.get(imgId, "image");
+		// an image WebGPU cannot render to (a format without RENDER_ATTACHMENT on
+		// this device, a 1D image): the value encoded and copied in
+		if (!ds && img.info.widen) {
+			// what the narrow format would hold (vk-formats.ts widen): the
+			// channels it lacks stay 0, 0, 1, a 16-bit one is clamped and rounded
+			const v = clearColorOf(color, img.format);
+			const q = (x: number) => Math.round(Math.min(1, Math.max(0, x)) * 65535) / 65535;
+			color = { float32: img.info.widen === "srgb8" ? [v.r, img.info.bpb > 1 ? v.g : 0, 0, 1] : [q(v.r), q(v.g), q(v.b), q(v.a)] };
+		}
+		if (!ds && (!(img.tex.usage & TU.RENDER_ATTACHMENT) || img.tex.dimension === "1d")) return this.clearByCopy(img, ranges, color);
 		for (const r of ranges || [{}]) {
 			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
 			const layers = Math.min(isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - (r.baseArrayLayer || 0) : r.layerCount ?? 1, img.layers);
 			for (let m = 0; m < levels; m++) {
-				for (let l = 0; l < layers; l++) {
-					const view = this.renderableView(img, (r.baseMipLevel || 0) + m, (r.baseArrayLayer || 0) + l);
+				const mip = (r.baseMipLevel || 0) + m;
+				// a 3D image: every depth slice of the level, through a 3D view
+				const slices = img.is3D ? Math.max(1, img.depth >> mip) : layers;
+				for (let l = 0; l < slices; l++) {
+					const view = img.is3D ? img.tex.createView({ dimension: "3d", baseMipLevel: mip, mipLevelCount: 1 }) : this.renderableView(img, mip, (r.baseArrayLayer || 0) + l);
 					const desc: any = { colorAttachments: [] };
 					if (ds) {
 						const a: any = { view };
@@ -821,11 +1373,49 @@ class Exec {
 						if (hasStencil(img.format)) Object.assign(a, mask & 4 ? { stencilLoadOp: "clear", stencilClearValue: ds.stencil ?? 0 } : { stencilLoadOp: "load" }, { stencilStoreOp: "store" });
 						desc.depthStencilAttachment = a;
 					} else {
-						desc.colorAttachments.push({ view, loadOp: "clear", storeOp: "store", clearValue: clearColorOf(color, img.format) });
+						desc.colorAttachments.push({ view, loadOp: "clear", storeOp: "store", clearValue: clearColorOf(color, img.format), ...(img.is3D ? { depthSlice: l } : {}) });
 					}
 					this.enc.beginRenderPass(desc).end();
 				}
 			}
+		}
+	}
+
+	/**
+	 * vkCmdClearColorImage of an image that cannot be a render target: one
+	 * texel of the value in the image's format (encodeClear), repeated over
+	 * a scratch buffer as large as the biggest level cleared, copied into
+	 * every level, layer and 3D slice of the ranges.
+	 */
+	clearByCopy(img: any, ranges: any[], color: any): void {
+		const texel = encodeClear(img.format, clearColorOf(color, img.format));
+		if (!texel || texel.length !== gpuBytes(img.info) || img.info.bw > 1) throw new Error(`vkCmdClearColorImage: image of format ${img.format} cannot be cleared (block-compressed, or no texel encoding)`);
+		if (img.samples > 1) throw new Error(`vkCmdClearColorImage: multisampled image of format ${img.format} that cannot be a render target`);
+		const subs: [number, number, number, number, number][] = []; // mip, first layer or slice, count, width, height
+		let rowBytes = 0;
+		let rows = 0;
+		for (const r of ranges || [{}]) {
+			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
+			const layers = Math.min(isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - (r.baseArrayLayer || 0) : r.layerCount ?? 1, img.layers);
+			for (let m = 0; m < levels; m++) {
+				const mip = (r.baseMipLevel || 0) + m;
+				if (mip >= img.mipLevels) break;
+				const w = Math.max(1, img.width >> mip);
+				const h = img.tex.dimension === "1d" ? 1 : Math.max(1, img.height >> mip);
+				subs.push(img.is3D ? [mip, 0, Math.max(1, img.depth >> mip), w, h] : [mip, r.baseArrayLayer || 0, layers, w, h]);
+				rowBytes = Math.max(rowBytes, alignUp(w * texel.length, 256));
+				rows = Math.max(rows, h);
+			}
+		}
+		if (!subs.length) return;
+		const buf = this.dev.createBuffer({ size: rowBytes * rows, usage: BU.COPY_SRC, mappedAtCreation: true, label: "kwvk clear by copy" });
+		const map = new Uint8Array(buf.getMappedRange());
+		for (let i = 0; i < map.length; i += texel.length) map.set(texel, i);
+		buf.unmap();
+		this.scratch.push(buf);
+		for (const [mip, z0, n, w, h] of subs) {
+			// a slice or layer at a time: the buffer holds one level's image
+			for (let z = 0; z < n; z++) this.enc.copyBufferToTexture({ buffer: buf, offset: 0, bytesPerRow: rowBytes, rowsPerImage: h }, { texture: img.tex, mipLevel: mip, origin: [0, 0, z0 + z] }, [w, h, 1]);
 		}
 	}
 
@@ -842,7 +1432,7 @@ class Exec {
 			const dw = dO[1].x - dO[0].x;
 			const dh = dO[1].y - dO[0].y;
 			const layers = Math.min(ss.layerCount || 1, src.layers, dst.layers);
-			if (sw === dw && sh === dh && sw > 0 && sh > 0 && src.format === dst.format && so[1].z - so[0].z <= 1) {
+			if (sw === dw && sh === dh && sw > 0 && sh > 0 && src.format === dst.format && src.info.widen === dst.info.widen && src.info.bpb === dst.info.bpb && so[1].z - so[0].z <= 1) {
 				this.enc.copyTextureToTexture(
 					{ texture: src.tex, mipLevel: ss.mipLevel || 0, origin: [so[0].x, so[0].y, src.is3D ? so[0].z : ss.baseArrayLayer || 0] },
 					{ texture: dst.tex, mipLevel: dsub.mipLevel || 0, origin: [dO[0].x, dO[0].y, dst.is3D ? dO[0].z : dsub.baseArrayLayer || 0] },
@@ -853,9 +1443,8 @@ class Exec {
 			if (hasDepth(dst.format) || hasStencil(dst.format) || texFormatInfo(dst.format)?.kind !== "float") {
 				throw new Error(`scaled blit of ${dst.format} is unsupported`);
 			}
-			const sinfo = texFormatInfo(src.format);
-			const linear = k.filter === 1 && !!(sinfo && sinfo.caps & 2);
-			const h = blitPipeline(this.c, dst.format, linear);
+			const linear = k.filter === 1 && (formatCaps(src.info, this.dev.features ?? new Set()) & 2) !== 0;
+			const h = blitPipeline(this.c, dst.format, linear, dst.info.widen && `${dst.info.widen}:${dst.info.bpb}`);
 			const smw = Math.max(1, src.width >> (ss.mipLevel || 0));
 			const smh = Math.max(1, src.height >> (ss.mipLevel || 0));
 			for (let l = 0; l < layers; l++) {
@@ -930,11 +1519,21 @@ class Exec {
 		}
 	}
 
-	clearAttachments(k: any): void {
+	/** vkCmdClearAttachments, or a partial render area's clears; `counted`: scanSize made room for its parameters. */
+	clearAttachments(k: any, counted = true): void {
 		if (this.passKind !== "render") throw new Error("vkCmdClearAttachments outside a render pass");
 		const rp = this.rp!;
 		const sp = rp.pass.subpasses[rp.subpass];
-		for (const a of k.attachments || []) {
+		for (const f of this.fbCopies.values()) f.dirty = true;
+		for (const a0 of k.attachments || []) {
+			let a = a0;
+			// a read-only depth or stencil aspect is not cleared (Vulkan: not in such a layout)
+			if (!(a.aspectMask & 1) && (sp.depthRO || sp.stencilRO)) {
+				const mask = a.aspectMask & ~(sp.depthRO ? 2 : 0) & ~(sp.stencilRO ? 4 : 0);
+				if (mask !== a.aspectMask) this.c.log("kwvk: vkCmdClearAttachments: a depth/stencil aspect in a read-only layout is not cleared");
+				if (!mask) continue;
+				a = { ...a, aspectMask: mask };
+			}
 			const isColor = (a.aspectMask & 1) !== 0;
 			const target = isColor ? a.colorAttachment : -1;
 			const fmt = isColor ? sp.colorFormats[target] : sp.depthFormat;
@@ -950,8 +1549,8 @@ class Exec {
 			}
 			const dc = depthClearOf(a.clearValue);
 			new Float32Array(data, 16, 1)[0] = dc.depth;
-			const off = this.up.alloc(new Uint8Array(data), ALIGN);
-			const bg = this.dev.createBindGroup({ layout: h.bgl, entries: [{ binding: 0, resource: { buffer: this.up.buf, offset: off, size: 32 } }] });
+			const pb = this.params(new Uint32Array(data), counted);
+			const bg = this.dev.createBindGroup({ layout: h.bgl, entries: [{ binding: 0, resource: { buffer: pb.buf, offset: pb.offset, size: 32 } }] });
 			this.pass.setPipeline(h.pipeline);
 			this.pass.setBindGroup(0, bg);
 			if (a.aspectMask & 4) this.pass.setStencilReference(dc.stencil);
@@ -975,13 +1574,28 @@ class Exec {
 
 	run(k: any): void {
 		if (!NO_VARIANT_CHANGE.has(k.c)) this.stateVer++;
+		// a layered render pass: a draw whose pipeline chose the layer (vk-layer.ts)
+		// runs once per layer, others on layer 0 (Vulkan's layer when no stage writes one)
+		if (DRAWS.has(k.c) && this.rp && this.rp.layers > 1 && !this.inLayers) {
+			const n = this.gfx.pipeline?.layerOut ? Math.min(this.rp.layers, this.gfx.pipeline.drawLayers) : 1;
+			this.inLayers = true;
+			try {
+				for (let l = 0; l < n; l++) {
+					this.toLayer(l);
+					this.run(k);
+				}
+			} finally {
+				this.inLayers = false;
+			}
+			return;
+		}
 		switch (k.c) {
 			case "vkCmdBeginRenderPass2":
 			case "vkCmdBeginRenderPass": {
 				this.outside();
 				const pass = this.c.get(k.renderPass, "renderPass");
 				const fb = this.c.get(k.framebuffer, "framebuffer");
-				this.rp = { pass, fb, subpass: 0, clear: k.clearValues || [], width: fb.width, height: fb.height, area: k.renderArea };
+				this.rp = { pass, fb, subpass: 0, clear: k.clearValues || [], width: fb.width, height: fb.height, area: k.renderArea, layers: this.passLayers(fb.views, fb.layers || 1), layer: 0 };
 				this.beginSubpass();
 				break;
 			}
@@ -991,6 +1605,7 @@ class Exec {
 				break;
 			case "vkCmdEndRendering":
 				this.endPass();
+				this.sumParts();
 				this.rp = undefined;
 				break;
 			case "vkCmdSetCullMode":
@@ -1034,12 +1649,15 @@ class Exec {
 			case "vkCmdNextSubpass2":
 			case "vkCmdNextSubpass":
 				this.endPass();
+				this.sumParts();
 				this.rp!.subpass++;
+				this.rp!.layer = 0;
 				this.beginSubpass();
 				break;
 			case "vkCmdEndRenderPass2":
 			case "vkCmdEndRenderPass":
 				this.endPass();
+				this.sumParts();
 				this.rp = undefined;
 				break;
 			case "vkCmdBindPipeline": {
@@ -1147,6 +1765,14 @@ class Exec {
 					this.touchAvail(p, q);
 					break;
 				}
+				if (this.passKind === "render" && this.rp!.layers > 1) {
+					if (this.activeQuery !== undefined) this.pass.endOcclusionQuery();
+					// its result is made at the subpass's end (sumParts), not in the pool's query set
+					this.touchAvail(p, q);
+					p.written[q] = 0;
+					this.queryPart({ p, q });
+					break;
+				}
 				if (this.passKind !== "render" || this.occlusionPool !== p) throw new Error("occlusion queries must begin inside a render pass (one pool per pass)");
 				if (this.activeQuery !== undefined) this.pass.endOcclusionQuery();
 				this.pass.beginOcclusionQuery(q);
@@ -1158,6 +1784,7 @@ class Exec {
 				if (this.activeQuery !== undefined && this.passKind === "render") {
 					this.pass.endOcclusionQuery();
 					this.activeQuery = undefined;
+					this.partOf = undefined;
 				}
 				break;
 			case "vkCmdWriteTimestamp":
@@ -1241,17 +1868,16 @@ class Exec {
 			case "vkCmdDrawIndexedIndirect": {
 				const indexed = k.c === "vkCmdDrawIndexedIndirect";
 				this.flushDraw(indexed);
-				const b = this.buffer(k.buffer).buf;
-				// drawCount records `stride` bytes apart (multiDrawIndirect), one
-				// WebGPU indirect draw each; stride is unused (may be 0) at one.
-				// Only whole records inside the buffer are drawn (Vulkan's rule)
-				const rec = indexed ? 20 : 16;
-				const stride = Math.max(4, k.stride || rec);
-				const n = Math.max(0, Math.min(k.drawCount ?? 1, Math.floor((b.size - (k.offset || 0) - rec) / stride) + 1));
+				const ab = this.buffer(k.buffer);
+				const { n, stride } = indirectRecords(k, ab.size);
+				// the records' copy made before the pass (argsAside), else the app's buffer
+				const aside = this.drawArgs.get(this.index);
+				const b = aside ? aside.buf : ab.buf;
+				const base = aside ? aside.off : k.offset || 0;
 				if (this.fan()) this.c.log("kwvk: indirect draws of triangle fans are unsupported (drawn as lists)");
 				for (let i = 0; i < n; i++) {
-					if (indexed) this.pass.drawIndexedIndirect(b, (k.offset || 0) + i * stride);
-					else this.pass.drawIndirect(b, (k.offset || 0) + i * stride);
+					if (indexed) this.pass.drawIndexedIndirect(b, base + i * stride);
+					else this.pass.drawIndirect(b, base + i * stride);
 				}
 				break;
 			}
@@ -1266,7 +1892,12 @@ class Exec {
 			case "vkCmdDispatchIndirect":
 				// the group counts live in GPU memory and cannot be scaled: 1/k of the work would run
 				if (this.comp.pipeline?.stage?.res?.dispatchScale) throw new Error("vkCmdDispatchIndirect of a pipeline whose workgroup was split to fit the device (dispatchScale) is unsupported");
-				this.flushDispatch().dispatchWorkgroupsIndirect(this.buffer(k.buffer).buf, k.offset || 0);
+				{
+					const b = this.buffer(k.buffer);
+					if (!((k.offset || 0) % 4 === 0 && (k.offset || 0) + 12 <= b.size)) throw new Error(`vkCmdDispatchIndirect: offset ${k.offset} out of range`);
+					const pass = this.flushDispatch({ buf: b.buf, off: k.offset || 0 });
+					pass.dispatchWorkgroupsIndirect(this.indirect!.buf, this.indirect!.off);
+				}
 				this.copyBack();
 				break;
 			case "vkCmdCopyBuffer": {
@@ -1321,7 +1952,17 @@ class Exec {
 				this.clearImage(k.image, k.ranges, undefined, k.depthStencil || {});
 				break;
 			case "vkCmdClearAttachments":
-				this.clearAttachments(k);
+				if (this.rp && this.rp.layers > 1) {
+					// each layer of the rects' range, one at a time
+					const rects = k.rects || [];
+					const top = Math.min(this.rp.layers, Math.max(0, ...rects.map((r: any) => (r.baseArrayLayer || 0) + (r.layerCount ?? 1))));
+					for (let l = 0; l < top; l++) {
+						const rs = rects.filter((r: any) => l >= (r.baseArrayLayer || 0) && l < (r.baseArrayLayer || 0) + (r.layerCount ?? 1));
+						if (!rs.length) continue;
+						this.toLayer(l);
+						this.clearAttachments({ ...k, rects: rs });
+					}
+				} else this.clearAttachments(k);
 				break;
 			case "vkCmdUpdateBuffer": {
 				this.outside();
@@ -1389,6 +2030,17 @@ export function runSubmit(c: Conn, cmds: any[]): Promise<void> {
 	}
 	try {
 		if (ex.pass) ex.endPass();
+		// linear-tiling images the commands wrote: their texels into the
+		// buffer the guest reads back (vk/PROTOCOL.md, Amendments, "Linear-tiling images")
+		const lin = new Set<LinearTexels>();
+		for (const k of cmds) {
+			for (const id of [k?.dstImage, k?.c === "vkCmdClearColorImage" ? k.image : undefined]) {
+				const o = id ? c.objs.get(id) : undefined;
+				if (o?.t === "image" && o.linear) lin.add(o.linear);
+			}
+		}
+		for (const l of lin) linearCopy(ex.enc, l, false);
+		c.stats.linearCopies += lin.size;
 	} catch (e) {
 		throw abandon("the end of the command list", e);
 	}
@@ -1545,11 +2197,99 @@ fn srcByte(i: u32) -> u32 { let b = p.srcOff + i; return (src[b >> 2u] >> ((b & 
 	return h;
 }
 
-function blitPipeline(c: Conn, format: string, linear: boolean): any {
-	const key = `blit:${format}:${linear}`;
+/** sumParts' addition: each count (64 bits) onto its slot's sum. */
+function sumPipeline(c: Conn): any {
+	let h = c.r.helpers.get("querysums");
+	if (h) return h;
+	const dev = c.dev;
+	const module = dev.createShaderModule({
+		code: `
+@group(0) @binding(0) var<storage, read> counts: array<vec2u>;
+@group(0) @binding(1) var<storage, read> slots: array<u32>;
+@group(0) @binding(2) var<storage, read_write> sums: array<vec2u>;
+@compute @workgroup_size(1) fn main() {
+	for (var i = 0u; i < arrayLength(&slots); i++) {
+		let a = sums[slots[i]];
+		let lo = a.x + counts[i].x;
+		sums[slots[i]] = vec2u(lo, a.y + counts[i].y + select(0u, 1u, lo < a.x));
+	}
+}`,
+		label: "kwvk query sums",
+	});
+	const bgl = dev.createBindGroupLayout({ entries: [0, 1, 2].map((binding) => ({ binding, visibility: 4, buffer: { type: binding < 2 ? "read-only-storage" : "storage" } })) });
+	const pipeline = dev.createComputePipeline({ layout: dev.createPipelineLayout({ bindGroupLayouts: [bgl] }), compute: { module, entryPoint: "main" } });
+	h = { pipeline, bgl };
+	c.r.helpers.set("querysums", h);
+	return h;
+}
+
+/** widenCopy's conversion: packed bytes (app) to the wider texels (wide), or back. */
+function widenPipeline(c: Conn, toImage: boolean, widen: string): any {
+	const key = `widen:${toImage}:${widen}`;
 	let h = c.r.helpers.get(key);
 	if (h) return h;
 	const dev = c.dev;
+	const srgb8 = widen === "srgb8";
+	// the wide texel from the packed one at byte b, and the packed byte k of the texel at word i
+	const store = srgb8 ? `var v = 0xff000000u | byte(b);
+	if (p.n > 1u) { v |= byte(b + 1u) << 8u; }
+	wide[row + id.x] = v;` : `for (var k = 0u; k < p.n / 2u; k++) {
+		let v = byte(b + k * 2u) | (byte(b + k * 2u + 1u) << 8u);
+		wide[row + id.x * (p.n / 2u) + k] = bitcast<u32>(f32(v) / 65535.0);
+	}`;
+	const load = srgb8 ? "wide[row + x] >> (k * 8u)" : "u32(round(clamp(bitcast<f32>(wide[row + x * (p.n / 2u) + k / 2u]), 0.0, 1.0) * 65535.0)) >> ((k & 1u) * 8u)";
+	const module = dev.createShaderModule({
+		code: `
+struct P { off: u32, bpr: u32, rows: u32, n: u32, w: u32, h: u32, d: u32, pitch: u32 }
+@group(0) @binding(0) var<storage, read_write> app: array<u32>;
+@group(0) @binding(1) var<storage, read_write> wide: array<u32>;
+@group(0) @binding(2) var<uniform> p: P;
+${toImage ? `fn byte(b: u32) -> u32 { return (app[b >> 2u] >> ((b & 3u) * 8u)) & 0xffu; }
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+	if (id.x >= p.w) { return; }
+	let b = p.off + (id.z * p.rows + id.y) * p.bpr + id.x * p.n;
+	let row = (id.z * p.h + id.y) * p.pitch;
+	${store}
+}` : `fn narrow(row: u32, x: u32, k: u32) -> u32 { return ${load}; }
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+	let i = id.y * 65536u + id.x;
+	if (i >= arrayLength(&app)) { return; }
+	var v = app[i];
+	for (var k = 0u; k < 4u; k++) {
+		if (i * 4u + k < p.off) { continue; }
+		let b = i * 4u + k - p.off;
+		let row = b / p.bpr;
+		let x = (b % p.bpr) / p.n;
+		let y = row % p.rows;
+		let z = row / p.rows;
+		if (x >= p.w || y >= p.h || z >= p.d) { continue; }
+		let t = narrow((z * p.h + y) * p.pitch, x, (b % p.bpr) % p.n);
+		v = (v & ~(0xffu << (k * 8u))) | ((t & 0xffu) << (k * 8u));
+	}
+	app[i] = v;
+}`}
+`,
+	});
+	const bgl = dev.createBindGroupLayout({
+		entries: [
+			{ binding: 0, visibility: 4, buffer: { type: "storage" } },
+			{ binding: 1, visibility: 4, buffer: { type: "storage" } },
+			{ binding: 2, visibility: 4, buffer: { type: "uniform" } },
+		],
+	});
+	const pipeline = dev.createComputePipeline({ layout: dev.createPipelineLayout({ bindGroupLayouts: [bgl] }), compute: { module, entryPoint: "main" } });
+	h = { pipeline, bgl };
+	c.r.helpers.set(key, h);
+	return h;
+}
+
+/** `widen`: of a widened destination (vk-formats.ts), its kind and texel size: the texels take the values the narrow format would hold. */
+function blitPipeline(c: Conn, format: string, linear: boolean, widen?: string): any {
+	const key = `blit:${format}:${linear}:${widen}`;
+	let h = c.r.helpers.get(key);
+	if (h) return h;
+	const dev = c.dev;
+	const store = !widen ? "c" : widen.startsWith("unorm16") ? "round(clamp(c, vec4f(0.0), vec4f(1.0)) * 65535.0) / 65535.0" : `vec4f(c.r, ${widen === "srgb8:1" ? "0.0" : "c.g"}, 0.0, 1.0)`;
 	const module = dev.createShaderModule({
 		code: `
 @group(0) @binding(0) var t: texture_2d<f32>;
@@ -1563,7 +2303,7 @@ struct VO { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 	o.uv = mix(u.xy, u.zw, c);
 	return o;
 }
-@fragment fn fs(v: VO) -> @location(0) vec4f { return textureSampleLevel(t, s, v.uv, 0.0); }
+@fragment fn fs(v: VO) -> @location(0) vec4f { let c = textureSampleLevel(t, s, v.uv, 0.0); return ${store}; }
 `,
 	});
 	const bgl = dev.createBindGroupLayout({

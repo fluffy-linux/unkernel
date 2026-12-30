@@ -1,0 +1,26 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// A loop bound read from workgroup memory after a barrier that flow.rs must
+// leave alone, so that WebGPU still refuses it (run.ts): the element read
+// depends on the invocation (a non-uniform pointer), and so does the trip
+// count.
+layout(local_size_x = 16) in;
+layout(std430, binding = 0) buffer D { float d[]; };
+shared uint cnt[2];
+shared float sh[16];
+
+void main() {
+	const uint tid = gl_LocalInvocationID.x;
+	if (tid < 2)
+		cnt[tid] = tid + 1;
+	barrier();
+	const uint n = cnt[tid & 1];
+	float acc = 0.0;
+	for (uint k = 0; k < n; ++k) {
+		sh[tid] = float(k + tid);
+		barrier();
+		acc += sh[(tid + 1) % 16];
+	}
+	d[tid] = acc;
+}

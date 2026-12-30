@@ -41,7 +41,7 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/current.h      |  29 ++
- arch/wasm/include/asm/entry-common.h |  35 ++
+ arch/wasm/include/asm/entry-common.h |  39 ++
  arch/wasm/include/asm/entry.h        |  24 ++
  arch/wasm/include/asm/processor.h    |  98 +++++
  arch/wasm/include/asm/stacktrace.h   |  16 +
@@ -49,7 +49,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/entry.S             | 174 +++++++++
  arch/wasm/kernel/process.c           | 549 +++++++++++++++++++++++++++
  arch/wasm/kernel/traps.c             | 385 +++++++++++++++++++
- 9 files changed, 1364 insertions(+)
+ 9 files changed, 1368 insertions(+)
  create mode 100644 arch/wasm/include/asm/current.h
  create mode 100644 arch/wasm/include/asm/entry-common.h
  create mode 100644 arch/wasm/include/asm/entry.h
@@ -98,7 +98,7 @@ diff --git a/arch/wasm/include/asm/entry-common.h b/arch/wasm/include/asm/entry-
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/entry-common.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,39 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_ENTRY_COMMON_H
@@ -114,7 +114,11 @@ new file mode 100644
 + */
 +void kw_exit_to_user_schedule(void);
 +void kw_exit_to_user_move(void);
-+#define arch_exit_to_user_mode_schedule kw_exit_to_user_schedule
++static __always_inline void arch_exit_to_user_mode_schedule(void)
++{
++	kw_exit_to_user_schedule();
++}
++#define arch_exit_to_user_mode_schedule arch_exit_to_user_mode_schedule
 +
 +/*
 + * An affinity change that excludes the CPU (arch_stay_move()) or a better

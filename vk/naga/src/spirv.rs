@@ -83,11 +83,16 @@ pub fn check(words: &[u32]) -> Result<(), String> {
 // Storage images without a format (shaderStorageImage*WithoutFormat):
 // WGSL needs one. opts.storageFormats["set.binding"] gives it (a SPIR-V
 // ImageFormat number), else rgba8unorm for float, rgba32sint/rgba32uint
-// for integer images. Each such variable gets its own image type.
+// for integer images. Each such variable gets its own image type. An
+// image declared with a format takes opts.storageFormats' too when it is
+// of the same kind (float, sint, uint): WebGPU wants the view's format in
+// the WGSL, and Vulkan drivers access the view's (UE 5.0 declares every
+// float4 RWTexture Rgba32f and binds rgba8unorm views to them).
 pub fn storage_image_formats(words: Vec<u32>, formats: &[(u32, u32, u32)]) -> Vec<u32> {
 	const OP_TYPE_INT: u32 = 21;
 	const OP_TYPE_IMAGE: u32 = 25;
 	let mut unknown: HashMap<u32, Vec<u32>> = HashMap::default(); // image type -> operands
+	let mut typed: HashMap<u32, Vec<u32>> = HashMap::default(); // declared with a format
 	let mut sint: Vec<u32> = Vec::new();
 	let mut uint: Vec<u32> = Vec::new();
 	let mut pointers: HashMap<u32, u32> = HashMap::default();
@@ -104,6 +109,10 @@ pub fn storage_image_formats(words: Vec<u32>, formats: &[(u32, u32, u32)]) -> Ve
 			OP_TYPE_IMAGE if a.len() >= 8 && a[6] == 2 && a[7] == 0 => {
 				unknown.insert(a[0], a.to_vec());
 			}
+			// not texel buffers (Dim Buffer) or subpass inputs
+			OP_TYPE_IMAGE if a.len() >= 8 && a[6] == 2 && a[2] != 5 && a[2] != 6 => {
+				typed.insert(a[0], a.to_vec());
+			}
 			OP_TYPE_POINTER => {
 				pointers.insert(a[0], a[2]);
 			}
@@ -117,10 +126,13 @@ pub fn storage_image_formats(words: Vec<u32>, formats: &[(u32, u32, u32)]) -> Ve
 		}
 		i += n;
 	}
-	if unknown.is_empty() {
+	// a declared format is overridden only where some binding asks for another
+	typed.retain(|_, t| t[7] != 0);
+	if unknown.is_empty() && (typed.is_empty() || formats.is_empty()) {
 		return words;
 	}
 	let default_of = |t: &Vec<u32>| if sint.contains(&t[1]) { 21 } else if uint.contains(&t[1]) { 30 } else { 4 };
+	let kind = |f: u32| if (21..=29).contains(&f) { 21 } else if (30..=39).contains(&f) { 30 } else { 4 };
 	let mut bound = words[3];
 	let mut out: Vec<u32> = Vec::with_capacity(words.len() + 32);
 	out.extend_from_slice(&words[..5]);
@@ -140,6 +152,22 @@ pub fn storage_image_formats(words: Vec<u32>, formats: &[(u32, u32, u32)]) -> Ve
 				match formats.iter().find(|f| f.0 == s && f.1 == b) {
 					Some(&(_, _, f)) if f != default_of(&unknown[&img]) => {
 						let mut ops = unknown[&img].clone();
+						ops[0] = bound;
+						ops[7] = f;
+						out.extend(inst(OP_TYPE_IMAGE, &ops));
+						out.extend(inst(OP_TYPE_POINTER, &[bound + 1, SC_UNIFORM_CONSTANT, bound]));
+						out.extend(inst(OP_VARIABLE, &[bound + 1, a[1], a[2]]));
+						bound += 2;
+					}
+					_ => out.extend_from_slice(&words[i..i + n]),
+				}
+			}
+			OP_VARIABLE if a[2] == SC_UNIFORM_CONSTANT && pointers.get(&a[0]).map_or(false, |p| typed.contains_key(p)) => {
+				let t = &typed[&pointers[&a[0]]];
+				let (s, b) = (set.get(&a[1]).copied().unwrap_or(0), binding.get(&a[1]).copied().unwrap_or(0));
+				match formats.iter().find(|f| f.0 == s && f.1 == b) {
+					Some(&(_, _, f)) if f != t[7] && kind(f) == default_of(t) => {
+						let mut ops = t.clone();
 						ops[0] = bound;
 						ops[7] = f;
 						out.extend(inst(OP_TYPE_IMAGE, &ops));
@@ -330,7 +358,7 @@ pub fn split_combined_samplers(words: Vec<u32>, fixed: &HashMap<u32, u32>) -> Re
 			}
 			OP_ENTRY_POINT if version >= 0x0001_0400 => {
 				let mut ops = a.to_vec();
-				for x in a.iter() {
+				for x in a[entry_interface(&a)..].iter() {
 					if let Some(c) = combined.get(x) {
 						ops.push(c.sampler_var);
 					}
@@ -1295,6 +1323,192 @@ pub fn mark_unwritten_buffers(words: Vec<u32>) -> Vec<u32> {
 	out
 }
 
+// Storage images get the access their uses need: naga takes it from the
+// variable's NonReadable/NonWritable decorations, which DXC never emits
+// (HLSL's RWTexture), so every such image became read_write in WGSL, which
+// WebGPU allows only for r32float/r32uint/r32sint (others with
+// texture-formats-tier2; UE 5.0's rgba32float/rgba32uint light-volume
+// writes). A storage image variable (an array of them too; not texel
+// buffers or subpass inputs) gets NonReadable when nothing reads it, else
+// NonWritable when nothing writes it: an image loaded from it (through
+// access chains and OpCopyObject) reaches only OpImageRead or
+// OpImageSparseRead (a read), OpImageWrite (a write) and the size, level
+// and sample queries (neither); OpImageTexelPointer (atomics), a function
+// call, OpPhi, OpSelect, OpStore and OpCompositeConstruct count as both,
+// and no other instruction takes an image or its pointer. Variables sharing
+// a binding are marked only by what all of them allow, and a variable
+// already decorated either way is left alone. So is one whose format
+// (`formats`' replacement where storage_image_formats will make it, else
+// the declared one) `keep_rw` takes: it stays read_write, as before this
+// pass, where the stage may have read_write images of that format (r32*,
+// tier2's): pipelines that write one and pipelines that read it may then
+// share a render pass, which WebGPU takes as one usage scope (a
+// read-only storage use beside a write-only one is refused there).
+pub fn mark_storage_image_access(words: Vec<u32>, formats: &[(u32, u32, u32)], keep_rw: &dyn Fn(u32) -> bool) -> Vec<u32> {
+	const OP_TYPE_IMAGE: u32 = 25;
+	const OP_TYPE_ARRAY: u32 = 28;
+	const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+	const OP_FUNCTION: u32 = 54;
+	const OP_IMAGE_TEXEL_POINTER: u32 = 60;
+	const OP_ACCESS_CHAIN: u32 = 65;
+	const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+	const OP_COPY_OBJECT: u32 = 83;
+	const OP_IMAGE_READ: u32 = 98;
+	const OP_IMAGE_WRITE: u32 = 99;
+	const OP_IMAGE_SPARSE_READ: u32 = 320;
+	const OP_STORE: u32 = 62;
+	const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+	const OP_SELECT: u32 = 169;
+	const OP_PHI: u32 = 245;
+	const OP_DECORATE_ID: u32 = 332;
+	const OP_DECORATE_STRING: u32 = 5632;
+	const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+	const DEC_NON_WRITABLE: u32 = 24;
+	const DEC_NON_READABLE: u32 = 25;
+	const DIM_BUFFER: u32 = 5;
+	const DIM_SUBPASS_DATA: u32 = 6;
+	const READ: u8 = 1;
+	const WRITE: u8 = 2;
+
+	let mut has = crate::HashSet::<(u32, u32)>::default();
+	let mut storage_images = crate::HashMap::<u32, u32>::default(); // image type -> declared format
+	let mut var_format: HashMap<u32, u32> = HashMap::default();
+	let (mut elem, mut pointee) = (HashMap::<u32, u32>::default(), HashMap::<u32, u32>::default());
+	let (mut set, mut binding) = (HashMap::<u32, u32>::default(), HashMap::<u32, u32>::default());
+	let mut vars: Vec<u32> = Vec::new();
+	let mut root: HashMap<u32, u32> = HashMap::default(); // pointer or image -> its variable
+	let mut used: HashMap<u32, u8> = HashMap::default(); // variable -> READ | WRITE
+	let mut last_annotation = 0;
+	let mut in_function = false;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let o = words[i] & 0xffff;
+		let a = &words[i + 1..i + n];
+		if o == OP_FUNCTION {
+			in_function = true;
+		}
+		if !in_function {
+			match o {
+				OP_DECORATE if a.len() >= 2 => {
+					has.insert((a[0], a[1]));
+					if a.len() >= 3 && a[1] == DEC_BINDING {
+						binding.insert(a[0], a[2]);
+					}
+					if a.len() >= 3 && a[1] == DEC_DESCRIPTOR_SET {
+						set.insert(a[0], a[2]);
+					}
+					last_annotation = i + n;
+				}
+				OP_MEMBER_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING | OP_MEMBER_DECORATE_STRING | 73 | 74 | 75 => last_annotation = i + n,
+				OP_TYPE_IMAGE if a.len() >= 8 && a[6] == 2 && a[2] != DIM_BUFFER && a[2] != DIM_SUBPASS_DATA => {
+					storage_images.insert(a[0], a[7]);
+				}
+				OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if a.len() >= 2 => {
+					elem.insert(a[0], a[1]);
+				}
+				OP_TYPE_POINTER if a.len() >= 3 => {
+					pointee.insert(a[0], a[2]);
+				}
+				OP_VARIABLE if a.len() >= 3 && a[2] == SC_UNIFORM_CONSTANT => {
+					let mut t = pointee.get(&a[0]).copied().unwrap_or(0);
+					while let Some(&e) = elem.get(&t) {
+						t = e;
+					}
+					if let Some(&f) = storage_images.get(&t) {
+						var_format.insert(a[1], f);
+						vars.push(a[1]);
+						root.insert(a[1], a[1]);
+						used.insert(a[1], 0);
+					}
+				}
+				_ => {}
+			}
+			i += n;
+			continue;
+		}
+		let mut mark = |id: u32, how: u8| {
+			if let Some(&r) = root.get(&id) {
+				*used.get_mut(&r).unwrap() |= how;
+			}
+		};
+		match o {
+			OP_LOAD | OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_COPY_OBJECT if a.len() >= 3 => {
+				// The indices are integers, never images.
+				if let Some(&r) = root.get(&a[2]) {
+					root.insert(a[1], r);
+				}
+			}
+			// Only the operands that can be an image or its pointer count:
+			// others may be literals equal to its id (GLSL.std.450's Exp2 is
+			// 29, a Function variable's storage class 7), which made UE 5.0's
+			// write-only rg11b10ufloat RWVolumeTraceRadiance read and written.
+			OP_IMAGE_READ | OP_IMAGE_SPARSE_READ if a.len() >= 3 => mark(a[2], READ),
+			OP_IMAGE_WRITE if !a.is_empty() => mark(a[0], WRITE),
+			OP_IMAGE_TEXEL_POINTER if a.len() >= 3 => mark(a[2], READ | WRITE),
+			OP_FUNCTION_CALL if a.len() >= 3 => {
+				for &x in &a[3..] {
+					mark(x, READ | WRITE);
+				}
+			}
+			OP_PHI => {
+				for &x in a.iter().skip(2).step_by(2) {
+					mark(x, READ | WRITE);
+				}
+			}
+			OP_SELECT if a.len() >= 5 => {
+				mark(a[3], READ | WRITE);
+				mark(a[4], READ | WRITE);
+			}
+			OP_STORE if a.len() >= 2 => mark(a[1], READ | WRITE),
+			OP_COMPOSITE_CONSTRUCT => {
+				for &x in a.iter().skip(2) {
+					mark(x, READ | WRITE);
+				}
+			}
+			_ => {}
+		}
+		i += n;
+	}
+	if vars.is_empty() || last_annotation == 0 {
+		return words;
+	}
+	let slot = |v: u32| (set.get(&v).copied().unwrap_or(0), binding.get(&v).copied());
+	let mut by_slot: HashMap<(u32, Option<u32>), u8> = HashMap::default();
+	for &v in &vars {
+		*by_slot.entry(slot(v)).or_insert(0) |= used[&v];
+	}
+	let mut add = Vec::new();
+	for v in vars {
+		if has.contains(&(v, DEC_NON_WRITABLE)) || has.contains(&(v, DEC_NON_READABLE)) {
+			continue;
+		}
+		// the format the image will have (storage_image_formats' rule: a declared format is
+		// replaced only by one of the same kind)
+		let kind = |f: u32| if (21..=29).contains(&f) { 21 } else if (30..=39).contains(&f) { 30 } else { 4 };
+		let declared = var_format[&v];
+		let (s, b) = slot(v);
+		let bound = b.and_then(|b| formats.iter().find(|f| f.0 == s && f.1 == b)).map(|f| f.2).filter(|&f| declared == 0 || kind(f) == kind(declared));
+		let format = bound.unwrap_or(declared);
+		if format != 0 && by_slot[&slot(v)] != 0 && keep_rw(format) {
+			continue;
+		}
+		match by_slot[&slot(v)] {
+			WRITE => add.extend(inst(OP_DECORATE, &[v, DEC_NON_READABLE])),
+			READ | 0 => add.extend(inst(OP_DECORATE, &[v, DEC_NON_WRITABLE])),
+			_ => {}
+		}
+	}
+	if add.is_empty() {
+		return words;
+	}
+	let mut out = Vec::with_capacity(words.len() + add.len());
+	out.extend_from_slice(&words[..last_annotation]);
+	out.extend(add);
+	out.extend_from_slice(&words[last_annotation..]);
+	out
+}
+
 // OpLine and OpNoLine (source positions only): a -g build (Taisei compiles
 // its shaders with glslang's debug info) has OpLine among the types and
 // globals, which naga's spv-in refuses ("unsupported instruction Line at
@@ -1318,6 +1532,54 @@ pub fn strip_debug_lines(words: Vec<u32>) -> Vec<u32> {
 	while i < words.len() {
 		let n = (words[i] >> 16) as usize;
 		if !is_line(words[i]) {
+			out.extend_from_slice(&words[i..i + n]);
+		}
+		i += n;
+	}
+	out
+}
+
+// DXC's SPV_GOOGLE_hlsl_functionality1, SPV_GOOGLE_user_type and
+// SPV_GOOGLE_decorate_string (Unreal Engine's shaders): HLSL semantic
+// names, user types and UAV counter buffers, which naga's spv-in refuses
+// ("unsupported extension") and which mean nothing to WGSL. Their
+// OpExtension, OpDecorateString/OpMemberDecorateString with
+// HlslSemanticGOOGLE or UserTypeGOOGLE, and OpDecorateId with
+// CounterBufferGOOGLE are dropped.
+pub fn strip_google_hlsl(words: Vec<u32>) -> Vec<u32> {
+	const OP_EXTENSION: u32 = 10;
+	const OP_DECORATE_ID: u32 = 332;
+	const OP_DECORATE_STRING: u32 = 5632;
+	const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+	const DEC_COUNTER_BUFFER: u32 = 5634;
+	const DEC_HLSL_SEMANTIC: u32 = 5635;
+	const DEC_USER_TYPE: u32 = 5636;
+	let google = |w: &[u32]| -> bool {
+		let a = &w[1..];
+		match w[0] & 0xffff {
+			OP_EXTENSION => read_string(a).starts_with("SPV_GOOGLE_"),
+			OP_DECORATE_ID => a.len() >= 2 && a[1] == DEC_COUNTER_BUFFER,
+			OP_DECORATE_STRING => a.len() >= 2 && matches!(a[1], DEC_HLSL_SEMANTIC | DEC_USER_TYPE),
+			OP_MEMBER_DECORATE_STRING => a.len() >= 3 && matches!(a[2], DEC_HLSL_SEMANTIC | DEC_USER_TYPE),
+			_ => false,
+		}
+	};
+	let mut any = false;
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		any |= google(&words[i..i + n]);
+		i += n;
+	}
+	if !any {
+		return words;
+	}
+	let mut out: Vec<u32> = Vec::with_capacity(words.len());
+	out.extend_from_slice(&words[..5]);
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		if !google(&words[i..i + n]) {
 			out.extend_from_slice(&words[i..i + n]);
 		}
 		i += n;
@@ -1691,8 +1953,9 @@ pub fn flatten_descriptor_arrays(words: Vec<u32>, arrays: &[(u32, u32, u32, u32)
 				}
 			}
 			OP_ENTRY_POINT if version >= 0x0001_0400 => {
-				let mut ops = Vec::new();
-				for &x in &a {
+				let k = entry_interface(&a);
+				let mut ops = a[..k].to_vec();
+				for &x in &a[k..] {
 					match targets.get(&x) {
 						Some(t) => ops.extend(&t.elems),
 						None => ops.push(x),
@@ -1877,7 +2140,7 @@ pub fn flatten_descriptor_arrays(words: Vec<u32>, arrays: &[(u32, u32, u32, u32)
 // Input attachments (subpassInput, Dim SubpassData) are textures in WGSL:
 // the image type becomes 2D sampled, and OpImageRead (subpassLoad) an
 // OpImageFetch at the fragment's position (gl_FragCoord.xy + the offset),
-// level 0 or the given sample. A FragCoord input is added when missing.
+// level 0 or the given sample (other image operands are dropped). A FragCoord input is added when missing.
 pub fn subpass_inputs(words: Vec<u32>) -> Vec<u32> {
 	const OP_TYPE_INT: u32 = 21;
 	const OP_TYPE_FLOAT: u32 = 22;
@@ -1971,10 +2234,12 @@ pub fn subpass_inputs(words: Vec<u32>) -> Vec<u32> {
 				out.extend(inst(OP_CONVERT_F_TO_S, &[v2i, ixy, sh]));
 				out.extend(inst(OP_IADD, &[v2i, c, ixy, a[3]]));
 				let mut ops = vec![a[0], a[1], a[2], c];
-				if a.len() > 4 {
-					ops.extend(&a[4..]); // Sample for subpassInputMS
+				// Sample for subpassInputMS; else Lod 0, also where the mask
+				// names no operand at all (DXC writes `None`)
+				if a.len() > 4 && a[4] & 0x40 != 0 {
+					ops.extend(&a[4..]);
 				} else {
-					ops.extend([2, zero]); // Lod 0
+					ops.extend([2, zero]);
 				}
 				out.extend(inst(OP_IMAGE_FETCH, &ops));
 			}
@@ -2255,8 +2520,9 @@ pub fn flatten_io_arrays(words: Vec<u32>) -> Result<Vec<u32>, String> {
 		}
 		match o {
 			OP_ENTRY_POINT => {
-				let mut ops = Vec::new();
-				for &x in &a {
+				let k = entry_interface(&a);
+				let mut ops = a[..k].to_vec();
+				for &x in &a[k..] {
 					match targets.get(&x) {
 						Some(t) => ops.extend(&t.elems),
 						None => ops.push(x),
@@ -3473,7 +3739,8 @@ pub fn merge_aliased_buffers(words: Vec<u32>) -> Vec<u32> {
 			OP_VARIABLE if redirect.contains_key(&a[1]) => {}
 			OP_DECORATE | OP_NAME if redirect.contains_key(&a[0]) => {}
 			OP_ENTRY_POINT => {
-				let ops: Vec<u32> = a.iter().copied().filter(|x| !redirect.contains_key(x)).collect();
+				let k = entry_interface(a);
+				let ops: Vec<u32> = a[..k].iter().copied().chain(a[k..].iter().copied().filter(|x| !redirect.contains_key(x))).collect();
 				out.extend(inst(o, &ops));
 			}
 			OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if redirect.contains_key(&a[2]) && a.len() >= 5 => {
@@ -3537,6 +3804,14 @@ pub fn merge_aliased_buffers(words: Vec<u32>) -> Vec<u32> {
 	let _ = int_types;
 	out[3] = bound;
 	out
+}
+
+/// OpEntryPoint's operands (execution model, function, name, interface...):
+/// where its interface ids start. Passes that map or filter ids must leave
+/// the model, the function and the name's words alone: a model or a word of
+/// the name can equal a variable's id.
+pub fn entry_interface(a: &[u32]) -> usize {
+	(2 + a.get(2..).unwrap_or(&[]).iter().position(|w| w.to_le_bytes().contains(&0)).map_or(a.len().saturating_sub(2), |p| p + 1)).min(a.len())
 }
 
 pub fn read_string_pub(w: &[u32]) -> String {
@@ -3643,4 +3918,90 @@ mod tests {
 		assert_eq!(super::f32_to_f16(2.9802322e-8), 0x0000); // tie with 0: even
 		assert_eq!(super::f32_to_f16(1e-10), 0x0000);
 	}
+}
+
+// Image atomics on storage images (OpImageTexelPointer into an image that
+// is not a texel buffer, which texel.rs lowered before): WGSL has no
+// atomics on storage textures, and a read-modify-write is only right when
+// no two invocations of a dispatch touch one texel, which the translator
+// cannot know (UE 5.0's Lumen screen probe placement counts probes per
+// screen tile with InterlockedAdd on an R32ui RWTexture2D). Refused with
+// the image named, rather than spv-in's "unsupported storage class".
+pub fn refuse_image_atomics(words: &[u32]) -> Result<(), String> {
+	const OP_TYPE_IMAGE: u32 = 25;
+	const OP_ACCESS_CHAIN: u32 = 65;
+	const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+	const OP_IMAGE_TEXEL_POINTER: u32 = 60;
+	let mut names: HashMap<u32, String> = HashMap::default();
+	let mut images: HashMap<u32, (u32, u32)> = HashMap::default();
+	let mut pointee: HashMap<u32, u32> = HashMap::default();
+	let mut var_ty: HashMap<u32, u32> = HashMap::default();
+	let mut base: HashMap<u32, u32> = HashMap::default();
+	let mut set_binding: HashMap<u32, (Option<u32>, Option<u32>)> = HashMap::default();
+	let mut atomic: Vec<u32> = Vec::new();
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let op = words[i] & 0xffff;
+		let a = &words[i + 1..i + n];
+		match op {
+			OP_NAME if !a.is_empty() => {
+				names.insert(a[0], read_string(&a[1..]));
+			}
+			OP_DECORATE if a.len() >= 3 && (a[1] == DEC_DESCRIPTOR_SET || a[1] == DEC_BINDING) => {
+				let e = set_binding.entry(a[0]).or_default();
+				if a[1] == DEC_DESCRIPTOR_SET { e.0 = Some(a[2]) } else { e.1 = Some(a[2]) }
+			}
+			OP_TYPE_IMAGE if a.len() >= 8 => {
+				images.insert(a[0], (a[2], a[7]));
+			}
+			OP_TYPE_POINTER if a.len() >= 3 => {
+				pointee.insert(a[0], a[2]);
+			}
+			// arrays of images: the element type
+			28 | 29 if a.len() >= 2 => {
+				pointee.insert(a[0], a[1]);
+			}
+			OP_VARIABLE if a.len() >= 3 => {
+				var_ty.insert(a[1], a[0]);
+			}
+			OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if a.len() >= 3 => {
+				base.insert(a[1], a[2]);
+			}
+			OP_IMAGE_TEXEL_POINTER if a.len() >= 3 => atomic.push(a[2]),
+			_ => {}
+		}
+		i += n;
+	}
+	let Some(&first) = atomic.first() else { return Ok(()) };
+	let mut v = first;
+	while let Some(&b) = base.get(&v) {
+		v = b;
+	}
+	// the image type: through the variable's pointer and any arrays
+	let mut t = var_ty.get(&v).copied().unwrap_or(0);
+	while let Some(&p) = pointee.get(&t) {
+		t = p;
+	}
+	let (dim, format) = images.get(&t).copied().unwrap_or((u32::MAX, u32::MAX));
+	let dim = match dim {
+		0 => "1D",
+		1 => "2D",
+		2 => "3D",
+		3 => "Cube",
+		_ => "?",
+	};
+	let format = match format {
+		0 => "Unknown".to_string(),
+		3 => "R32f".to_string(),
+		24 => "R32i".to_string(),
+		33 => "R32ui".to_string(),
+		f => format!("format {}", f),
+	};
+	let name = names.get(&v).filter(|s| !s.is_empty()).map(|s| format!("`{}` ", s)).unwrap_or_default();
+	let at = match set_binding.get(&v) {
+		Some((Some(s), Some(b))) => format!(" at set {} binding {}", s, b),
+		_ => String::new(),
+	};
+	Err(format!("image atomics on storage image {}({} {}){}: WebGPU has no atomics on storage textures", name, dim, format, at))
 }

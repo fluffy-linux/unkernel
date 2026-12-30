@@ -11,6 +11,7 @@
 const std = @import("std");
 const core = @import("../cpu/core.zig");
 const kwemu = @import("../emu/kwemu.zig");
+const x64_run = @import("../x64/run.zig");
 const c = @import("common.zig");
 const decode = @import("decode.zig");
 const branch = @import("branch.zig");
@@ -74,12 +75,12 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
         if (left == 0) return tier.stopEvent(cpu, .budget, .budget, 0);
         if (regs.pc & 3 != 0) return event(cpu, .misaligned, 0, regs.pc, 0);
         const e = decode.step(s) catch {
-            cpu.priv.smc = 0;
+            cpu.finishSmc();
             return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
         };
-        // Set by stores into pages the tier's block cache tracks and by
-        // IC IVAU; nothing here is decoded ahead, so just clear it.
-        cpu.priv.smc = 0;
+        // Finish code-store notifications even in reference mode: another
+        // CPU may have decoded x86 instructions from the page we wrote.
+        cpu.finishSmc();
         switch (e) {
             .next => {
                 left -= 1;
@@ -114,6 +115,8 @@ pub fn cpuInit(cpu: *Cpu, size: usize) void {
     kwemu.cpuInit(cpu, size);
     cpu.priv.a64.isa = c.implemented;
     tier.epochInit(cpu);
+    // The same struct kw_cpu runs x86 tasks too (src/x64).
+    x64_run.stateInit(cpu);
 }
 
 pub fn setIsa(cpu: *Cpu, isa: u64) u64 {
@@ -198,4 +201,5 @@ fn kw_set_isa(cpu: *Cpu, isa: u64) callconv(.c) u64 {
 fn kw_host_reset(cpu: *Cpu) callconv(.c) void {
     kwemu.hostReset(cpu);
     tier.epochInit(cpu);
+    x64_run.hostResetState(cpu);
 }

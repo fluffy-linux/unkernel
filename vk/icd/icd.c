@@ -213,7 +213,7 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 	if (layer)
 		return VK_ERROR_LAYER_NOT_PRESENT;
 	enum { N = sizeof dev_exts / sizeof *dev_exts };
-	VkExtensionProperties all[N + 4];
+	VkExtensionProperties all[N + 5];
 	uint32_t n = N;
 	memcpy(all, dev_exts, sizeof dev_exts);
 	all[n++] = (VkExtensionProperties){VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME, 1};
@@ -221,6 +221,8 @@ static API VkResult CALL kw_vkEnumerateDeviceExtensionProperties(VkPhysicalDevic
 		all[n++] = (VkExtensionProperties){VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, 1};
 	all[n++] = (VkExtensionProperties){VK_KHR_16BIT_STORAGE_EXTENSION_NAME, 1};
 	all[n++] = (VkExtensionProperties){VK_KHR_8BIT_STORAGE_EXTENSION_NAME, 1};
+	if (PD(pd)->vertex_layer)
+		all[n++] = (VkExtensionProperties){VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, 1};
 	return fill_props(all, n, count, out);
 }
 
@@ -463,6 +465,11 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	f->multiDrawIndirect = 1; /* GZDoom's ZVulkan takes no device without it */
 	f->occlusionQueryPrecise = 0;
 	pd->f16 = HAS("shader-f16");
+	/* layered rendering from the vertex stage (vk/PROTOCOL.md, Amendments,
+	 * "Layer from the vertex stage") */
+	pd->vertex_layer = js_num(js_get(rep->json, "vertexLayer"), 0) != 0;
+	if (pd->vertex_layer)
+		pd->props.limits.maxFramebufferLayers = pd->props.limits.maxImageArrayLayers;
 	if (HAS("timestamp-query")) {
 		l->timestampComputeAndGraphics = VK_TRUE;
 		pd->timestamp_bits = 64;
@@ -624,9 +631,24 @@ static VkFormatFeatureFlags fmt_features(uint32_t c)
 		f |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
 	if (c & 32)
 		f |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-	if (c & ~64u)
+	if (c & ~(64u | 128u))
 		f |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 	return f;
+}
+
+/* what a linear-tiling image of a format with caps bit 128 can do: be
+ * sampled, copied and blitted from (vk/PROTOCOL.md, Amendments,
+ * "Linear-tiling images"); nothing without the bit (an older host) */
+#define KW_CAP_LINEAR 128u
+/* images of one sample only (Amendments, "One sample only") */
+#define KW_CAP_ONE_SAMPLE 256u
+#define KW_LINEAR_FEATURES (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | \
+	VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)
+#define KW_LINEAR_USAGE (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+static int linear_ok(uint32_t c, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags)
+{
+	return (c & KW_CAP_LINEAR) && type == VK_IMAGE_TYPE_2D && !(usage & ~KW_LINEAR_USAGE) &&
+	       !(flags & ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
 }
 
 static API void CALL kw_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties *out)
@@ -634,6 +656,8 @@ static API void CALL kw_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice pd,
 	uint32_t c = (fmt > 0 && fmt < 256) ? PD(pd)->fmtcaps[fmt] : 0;
 	memset(out, 0, sizeof *out);
 	out->optimalTilingFeatures = fmt_features(c);
+	if (c & KW_CAP_LINEAR)
+		out->linearTilingFeatures = out->optimalTilingFeatures & KW_LINEAR_FEATURES;
 	if (c & 64)
 		out->bufferFeatures = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
 	uint8_t t = (fmt > 0 && fmt < 256) ? PD(pd)->texelcaps[fmt] : 0;
@@ -651,6 +675,17 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	struct kw_physical_device *pd = PD(pdh);
 	uint32_t c = (fmt > 0 && fmt < 256) ? pd->fmtcaps[fmt] : 0;
 	memset(out, 0, sizeof *out);
+	if (tiling == VK_IMAGE_TILING_LINEAR) {
+		/* 2D, one mip level, one layer, one sample */
+		if (!linear_ok(c, type, usage, flags))
+			return VK_ERROR_FORMAT_NOT_SUPPORTED;
+		const VkPhysicalDeviceLimits *l = &pd->props.limits;
+		out->maxExtent = (VkExtent3D){l->maxImageDimension2D, l->maxImageDimension2D, 1};
+		out->maxMipLevels = out->maxArrayLayers = 1;
+		out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+		out->maxResourceSize = 1ull << 31;
+		return VK_SUCCESS;
+	}
 	(void)flags;
 	if (tiling != VK_IMAGE_TILING_OPTIMAL || !(c & ~64u))
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -674,7 +709,7 @@ static API VkResult CALL kw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalD
 	if (type == VK_IMAGE_TYPE_1D)
 		out->maxMipLevels = 1;
 	out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-	if (type == VK_IMAGE_TYPE_2D && (c & (4 | 16)) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
+	if (type == VK_IMAGE_TYPE_2D && (c & (4 | 16)) && !(c & KW_CAP_ONE_SAMPLE) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
 		out->sampleCounts |= VK_SAMPLE_COUNT_4_BIT;
 	out->maxResourceSize = 1ull << 31;
 	return VK_SUCCESS;
@@ -1262,9 +1297,11 @@ static API VkResult CALL kw_vkBindBufferMemory2(VkDevice d, uint32_t n, const Vk
 		kw_vkBindBufferMemory(d, b[i].buffer, b[i].memory, b[i].memoryOffset);
 	return VK_SUCCESS;
 }
+static API VkResult CALL kw_vkBindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o);
 static API VkResult CALL kw_vkBindImageMemory2(VkDevice d, uint32_t n, const VkBindImageMemoryInfo *b)
 {
-	(void)d, (void)n, (void)b;
+	for (uint32_t i = 0; i < n; i++)
+		kw_vkBindImageMemory(d, b[i].image, b[i].memory, b[i].memoryOffset);
 	return VK_SUCCESS;
 }
 static API void CALL kw_vkGetDeviceQueue2(VkDevice d, const VkDeviceQueueInfo2 *i, VkQueue *q)
@@ -1287,6 +1324,61 @@ uint32_t kw_create_image_msg(struct kw_device *d, const VkImageCreateInfo *ci)
 	return id;
 }
 
+/*
+ * A linear-tiling image (vk/PROTOCOL.md, Amendments, "Linear-tiling
+ * images"): the host makes the texture and a buffer of its texels, rows
+ * rowPitch bytes apart, and keeps the two in step; here the buffer is a
+ * kw_buffer like any other (bound with the image, its CPU writes sent at
+ * every submit, read back once a copy, blit, clear or resolve wrote it).
+ */
+static VkResult create_linear(struct kw_device *d, const VkImageCreateInfo *ci, VkImage *out)
+{
+	uint32_t id = link_id(d->link), bid = link_id(d->link);
+	struct jb j = {0};
+	jb_printf(&j, "{\"op\":\"vkCreateImage\",\"id\":%u,\"flags\":%u,\"imageType\":%u,\"format\":%u,\"extent\":", id, ci->flags,
+		  ci->imageType, ci->format);
+	j_ext3(&j, ci->extent);
+	jb_printf(&j, ",\"mipLevels\":1,\"arrayLayers\":1,\"samples\":1,\"tiling\":1,\"usage\":%u,\"sharingMode\":%u,\"initialLayout\":%u,\"linearBuffer\":%u}",
+		  ci->usage, ci->sharingMode, ci->initialLayout, bid);
+	struct kw_reply *rep = link_call(d->link, &j, NULL, 0);
+	jb_free(&j);
+	if (!rep)
+		return VK_ERROR_DEVICE_LOST;
+	const char *e = js_get(rep->json, "err");
+	double pitch = js_num(js_get(rep->json, "rowPitch"), 0), size = js_num(js_get(rep->json, "size"), 0);
+	if (e || !(pitch > 0) || !(size > 0)) {
+		char why[512] = "no row pitch";
+		if (e)
+			js_strcpy(e, why, sizeof why);
+		kw_err("vkCreateImage: a linear-tiling image of format %u, %ux%u: %s: VK_ERROR_FORMAT_NOT_SUPPORTED", ci->format, ci->extent.width,
+		       ci->extent.height, why);
+		reply_free(rep);
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	}
+	reply_free(rep);
+	struct kw_buffer *b = calloc(1, sizeof *b);
+	struct kw_image *im = calloc(1, sizeof *im);
+	if (!b || !im)
+		abort();
+	b->id = bid;
+	b->size = (VkDeviceSize)size;
+	b->usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	b->linear = 1;
+	pthread_mutex_lock(&d->mu);
+	b->next = d->buffers;
+	if (d->buffers)
+		d->buffers->prev = b;
+	d->buffers = b;
+	pthread_mutex_unlock(&d->mu);
+	im->id = id;
+	im->format = ci->format;
+	im->extent = ci->extent;
+	im->lin = b;
+	im->pitch = (uint32_t)pitch;
+	*out = (VkImage)(uintptr_t)im;
+	return VK_SUCCESS;
+}
+
 static API VkResult CALL kw_vkCreateImage(VkDevice dh, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out)
 {
 	(void)a;
@@ -1296,6 +1388,18 @@ static API VkResult CALL kw_vkCreateImage(VkDevice dh, const VkImageCreateInfo *
 		kw_err("vkCreateImage: format %u is not supported (no format features): VK_ERROR_FORMAT_NOT_SUPPORTED", ci->format);
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	}
+	if (ci->samples != VK_SAMPLE_COUNT_1_BIT && (caps & KW_CAP_ONE_SAMPLE)) {
+		kw_err("vkCreateImage: format %u has images of one sample only, not %u: VK_ERROR_FORMAT_NOT_SUPPORTED", ci->format, ci->samples);
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	}
+	if (ci->samples != VK_SAMPLE_COUNT_1_BIT && ci->arrayLayers > 1) {
+		kw_err("vkCreateImage: %u samples and %u layers: WebGPU has no multisampled array images: VK_ERROR_FORMAT_NOT_SUPPORTED", ci->samples,
+		       ci->arrayLayers);
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	}
+	if (ci->tiling == VK_IMAGE_TILING_LINEAR && linear_ok(caps, ci->imageType, ci->usage, ci->flags) && ci->mipLevels == 1 &&
+	    ci->arrayLayers == 1 && ci->samples == VK_SAMPLE_COUNT_1_BIT)
+		return create_linear(d, ci, out);
 	/* kept working as optimal (right while the app only renders to, copies
 	 * or samples it), but the memory the CPU maps is not the texels */
 	if (ci->tiling != VK_IMAGE_TILING_OPTIMAL)
@@ -1314,13 +1418,19 @@ static API void CALL kw_vkDestroyImage(VkDevice dh, VkImage ih, const VkAllocati
 	struct kw_image *im = HANDLE(struct kw_image, ih);
 	if (!im || im->swapchain)
 		return;
+	if (im->lin)
+		kw_vkDestroyBuffer(dh, (VkBuffer)(uintptr_t)im->lin, NULL);
 	destroy_id(DEV(dh), im->id);
 	free(im);
 }
 
 static API void CALL kw_vkGetImageMemoryRequirements(VkDevice d, VkImage i, VkMemoryRequirements *r)
 {
-	(void)d, (void)i;
+	struct kw_image *im = HANDLE(struct kw_image, i);
+	if (im && im->lin) { /* its texels: host-visible memory for the CPU to read or write */
+		kw_vkGetBufferMemoryRequirements(d, (VkBuffer)(uintptr_t)im->lin, r);
+		return;
+	}
 	r->size = 256;
 	r->alignment = 256;
 	r->memoryTypeBits = 3;
@@ -1328,7 +1438,9 @@ static API void CALL kw_vkGetImageMemoryRequirements(VkDevice d, VkImage i, VkMe
 
 static API VkResult CALL kw_vkBindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o)
 {
-	(void)d, (void)i, (void)m, (void)o;
+	struct kw_image *im = HANDLE(struct kw_image, i);
+	if (im && im->lin)
+		return kw_vkBindBufferMemory(d, (VkBuffer)(uintptr_t)im->lin, m, o);
 	return VK_SUCCESS;
 }
 
@@ -1337,10 +1449,20 @@ static API void CALL kw_vkGetImageSubresourceLayout(VkDevice d, VkImage ih, cons
 	(void)d, (void)s;
 	struct kw_image *im = HANDLE(struct kw_image, ih);
 	memset(l, 0, sizeof *l);
+	if (im->lin) { /* the host's layout of the texels (one level, one layer) */
+		l->rowPitch = im->pitch;
+		l->size = im->lin->size;
+		l->depthPitch = l->arrayPitch = l->size;
+		return;
+	}
 	l->rowPitch = im->extent.width * 4;
 	l->size = l->rowPitch * im->extent.height;
 	l->depthPitch = l->arrayPitch = l->size;
 }
+
+/* a command writes the image: a linear one's texels are read back after it */
+static void cb_written(struct kw_cmdbuf *cb, struct kw_buffer *b);
+static void image_written(VkCommandBuffer c, VkImage ih);
 
 static API void CALL kw_vkGetImageSparseMemoryRequirements(VkDevice d, VkImage i, uint32_t *n, VkSparseImageMemoryRequirements *r)
 {
@@ -2519,6 +2641,16 @@ struct kw_sem {
 struct kw_tlsig {
 	struct kw_sem *sem; /* NULL: destroyed since */
 	uint64_t value;
+	struct kw_event *ev; /* instead of sem: an event command buffers set (value 1) or reset (0) */
+};
+/* Events (vkCmdSetEvent, vkCmdResetEvent) follow the timeline values' rule:
+ * a submit's event commands take effect at the submit, or at its reply
+ * where it may write host-visible memory (a tl entry like its values', in
+ * command order); vkGetEventStatus reads back mapped memory as a fence
+ * wait does once the event is set. `pend` counts the entries still due. */
+struct kw_event {
+	int set;
+	int pend;
 };
 struct kw_tlpend {
 	struct kw_tlpend *next;
@@ -2549,6 +2681,18 @@ static void sem_raise(struct kw_sem *sem, uint64_t v)
 		sem->value = v;
 }
 
+/* sem_mu held: a signal reached (a timeline value, or an event command; due: it was counted in pend) */
+static void tlsig_apply(const struct kw_tlsig *s, int due)
+{
+	if (s->ev) {
+		s->ev->set = (int)s->value;
+		if (due)
+			s->ev->pend--;
+	} else {
+		sem_raise(s->sem, s->value);
+	}
+}
+
 /* sem_mu held: every submit up to `seq` is done, so the values of the tl
  * entries up to it are reached (in queue order); entries whose reply was
  * taken as well are dropped */
@@ -2558,7 +2702,7 @@ static void tl_reach_locked(struct kw_device *d, uint64_t seq)
 	for (struct kw_tlpend **pp = &d->tl, *e; (e = *pp) && e->seq <= seq;) {
 		if (!e->reached) {
 			for (uint32_t k = 0; k < e->n; k++)
-				sem_raise(e->sig[k].sem, e->sig[k].value);
+				tlsig_apply(&e->sig[k], 1);
 			e->reached = any = 1;
 		}
 		if (!e->r && !e->claimed) {
@@ -2682,29 +2826,72 @@ static API void CALL kw_vkDestroySemaphore(VkDevice dh, VkSemaphore s, const VkA
 static API VkResult CALL kw_vkCreateEvent(VkDevice d, const VkEventCreateInfo *ci, const VkAllocationCallbacks *a, VkEvent *out)
 {
 	(void)d, (void)ci, (void)a;
-	*out = (VkEvent)(uintptr_t)calloc(1, sizeof(int));
+	struct kw_event *ev = calloc(1, sizeof *ev);
+	if (!ev)
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	*out = (VkEvent)(uintptr_t)ev;
 	return VK_SUCCESS;
 }
-static API void CALL kw_vkDestroyEvent(VkDevice d, VkEvent e, const VkAllocationCallbacks *a)
+static API void CALL kw_vkDestroyEvent(VkDevice dh, VkEvent e, const VkAllocationCallbacks *a)
 {
-	(void)d, (void)a;
-	free(HANDLE(void, e));
+	(void)a;
+	struct kw_event *ev = HANDLE(struct kw_event, e);
+	struct kw_device *d = DEV(dh);
+	if (!ev)
+		return;
+	/* work that sets it may not have been answered yet: forget it there */
+	pthread_mutex_lock(&sem_mu);
+	if (ev->pend && d)
+		for (struct kw_tlpend *t = d->tl; t; t = t->next)
+			for (uint32_t k = 0; k < t->n; k++)
+				if (t->sig[k].ev == ev) {
+					t->sig[k].ev = NULL;
+					t->sig[k].sem = NULL;
+				}
+	pthread_mutex_unlock(&sem_mu);
+	free(ev);
 }
-static API VkResult CALL kw_vkGetEventStatus(VkDevice d, VkEvent e)
+static API VkResult CALL kw_vkGetEventStatus(VkDevice dh, VkEvent e)
 {
-	(void)d;
-	return *HANDLE(int, e) ? VK_EVENT_SET : VK_EVENT_RESET;
+	struct kw_device *d = DEV(dh);
+	struct kw_event *ev = HANDLE(struct kw_event, e);
+	/* the replies that have come; an event set by a submit still due waits
+	 * up to 1 ms for the next one (an app spinning here keeps an inline-mode
+	 * host from answering, as for vkGetFenceStatus) */
+	link_poll(d->link, 0);
+	inflight_reap(d, KW_INFLIGHT);
+	tl_poll(d);
+	pthread_mutex_lock(&sem_mu);
+	int set = ev->set, pend = ev->pend;
+	pthread_mutex_unlock(&sem_mu);
+	if (!set && pend && !d->link->dead) {
+		tl_take(d, 1000000);
+		tl_poll(d);
+		pthread_mutex_lock(&sem_mu);
+		set = ev->set;
+		pthread_mutex_unlock(&sem_mu);
+	}
+	/* what the work before it wrote to mapped memory, as at a fence wait */
+	if (set && !d->link->dead)
+		kw_readback(d, NULL);
+	if (d->link->dead)
+		return VK_ERROR_DEVICE_LOST;
+	return set ? VK_EVENT_SET : VK_EVENT_RESET;
 }
 static API VkResult CALL kw_vkSetEvent(VkDevice d, VkEvent e)
 {
 	(void)d;
-	*HANDLE(int, e) = 1;
+	pthread_mutex_lock(&sem_mu);
+	HANDLE(struct kw_event, e)->set = 1;
+	pthread_mutex_unlock(&sem_mu);
 	return VK_SUCCESS;
 }
 static API VkResult CALL kw_vkResetEvent(VkDevice d, VkEvent e)
 {
 	(void)d;
-	*HANDLE(int, e) = 0;
+	pthread_mutex_lock(&sem_mu);
+	HANDLE(struct kw_event, e)->set = 0;
+	pthread_mutex_unlock(&sem_mu);
 	return VK_SUCCESS;
 }
 
@@ -2821,6 +3008,7 @@ static void cb_reset(struct kw_cmdbuf *cb)
 	jb_reset(&cb->cmds);
 	cb->nwritten = 0;
 	cb->nreads = 0;
+	cb->nevops = 0;
 	memset(cb->pipe, 0, sizeof cb->pipe);
 	memset(cb->sets, 0, sizeof cb->sets);
 	memset(cb->ndyn, 0, sizeof cb->ndyn);
@@ -2852,6 +3040,7 @@ static void cb_free(struct kw_cmdbuf *cb)
 	jb_free(&cb->cmds);
 	free(cb->written);
 	free(cb->reads);
+	free(cb->evops);
 	free(cb);
 }
 
@@ -2959,6 +3148,12 @@ static void cb_written_range(struct kw_cmdbuf *cb, struct kw_buffer *b, uint64_t
 	cb_list_add(&cb->written, &cb->nwritten, &cb->capwritten, b, lo, hi);
 }
 static void cb_written(struct kw_cmdbuf *cb, struct kw_buffer *b) { cb_written_range(cb, b, 0, KW_WHOLE); }
+static void image_written(VkCommandBuffer c, VkImage ih)
+{
+	struct kw_image *im = HANDLE(struct kw_image, ih);
+	if (im && im->lin)
+		cb_written((struct kw_cmdbuf *)c, im->lin);
+}
 /* the GPU may read [lo, hi) of b: flushed at submit (when host-visible) */
 static void cb_read_range(struct kw_cmdbuf *cb, struct kw_buffer *b, uint64_t lo, uint64_t hi)
 {
@@ -3287,6 +3482,7 @@ static API void CALL kw_vkCmdCopyImage(VkCommandBuffer c, VkImage src, VkImageLa
 		JS(b, "}");
 	}
 	JS(b, "]}");
+	image_written(c, dst);
 }
 
 static API void CALL kw_vkCmdBlitImage(VkCommandBuffer c, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n,
@@ -3310,6 +3506,7 @@ static API void CALL kw_vkCmdBlitImage(VkCommandBuffer c, VkImage src, VkImageLa
 		JS(b, "]}");
 	}
 	jb_printf(b, "],\"filter\":%u}", filter);
+	image_written(c, dst);
 }
 
 static void j_bic(struct jb *b, const VkBufferImageCopy *r, uint32_t n)
@@ -3336,6 +3533,7 @@ static API void CALL kw_vkCmdCopyBufferToImage(VkCommandBuffer c, VkBuffer src, 
 	/* from each region's bufferOffset to the end (as vkCmdCopyImageToBuffer's writes) */
 	for (uint32_t i = 0; i < n; i++)
 		cb_read_range(CB(c), HANDLE(struct kw_buffer, src), r[i].bufferOffset, KW_WHOLE);
+	image_written(c, dst);
 }
 
 static API void CALL kw_vkCmdCopyImageToBuffer(VkCommandBuffer c, VkImage src, VkImageLayout sl, VkBuffer dst, uint32_t n, const VkBufferImageCopy *r)
@@ -3384,6 +3582,7 @@ static API void CALL kw_vkCmdClearColorImage(VkCommandBuffer c, VkImage im, VkIm
 	jb_printf(b, ",\"image\":%u,\"imageLayout\":%u,\"color\":", OID(im), l);
 	j_ccolor(b, col);
 	j_ranges(b, r, n);
+	image_written(c, im);
 }
 
 static API void CALL kw_vkCmdClearDepthStencilImage(VkCommandBuffer c, VkImage im, VkImageLayout l, const VkClearDepthStencilValue *ds, uint32_t n, const VkImageSubresourceRange *r)
@@ -3430,6 +3629,7 @@ static API void CALL kw_vkCmdResolveImage(VkCommandBuffer c, VkImage src, VkImag
 		JS(b, "}");
 	}
 	JS(b, "]}");
+	image_written(c, dst);
 }
 
 static API void CALL kw_vkCmdPushConstants(VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags st, uint32_t off, uint32_t size, const void *v)
@@ -3443,11 +3643,14 @@ static API void CALL kw_vkCmdPushConstants(VkCommandBuffer c, VkPipelineLayout l
 	JS(b, "}");
 }
 
+static void cb_evop(struct kw_cmdbuf *cb, struct kw_event *ev, int set);
 static API void CALL kw_vkCmdExecuteCommands(VkCommandBuffer c, uint32_t n, const VkCommandBuffer *cbs)
 {
 	struct kw_cmdbuf *p = CB(c);
 	for (uint32_t i = 0; i < n; i++) {
 		struct kw_cmdbuf *s = CB(cbs[i]);
+		for (size_t k = 0; k < s->nevops; k++)
+			cb_evop(p, s->evops[k].ev, s->evops[k].set);
 		if (!s->cmds.n)
 			continue;
 		if (p->cmds.n)
@@ -3470,8 +3673,30 @@ static API void CALL kw_vkCmdPipelineBarrier(VkCommandBuffer c, VkPipelineStageF
 {
 	(void)c, (void)s, (void)d, (void)f, (void)a, (void)b, (void)bc, (void)bb, (void)ic, (void)ib;
 }
-static API void CALL kw_vkCmdSetEvent(VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s) { (void)c, (void)e, (void)s; }
-static API void CALL kw_vkCmdResetEvent(VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s) { (void)c, (void)e, (void)s; }
+static void cb_evop(struct kw_cmdbuf *cb, struct kw_event *ev, int set)
+{
+	if (!ev)
+		return;
+	if (cb->nevops == cb->capevops) {
+		size_t cap = cb->capevops ? cb->capevops * 2 : 4;
+		struct kw_evop *p = realloc(cb->evops, cap * sizeof *p);
+		if (!p)
+			abort();
+		cb->evops = p;
+		cb->capevops = cap;
+	}
+	cb->evops[cb->nevops++] = (struct kw_evop){ev, set};
+}
+static API void CALL kw_vkCmdSetEvent(VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s)
+{
+	(void)s;
+	cb_evop(CB(c), HANDLE(struct kw_event, e), 1);
+}
+static API void CALL kw_vkCmdResetEvent(VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s)
+{
+	(void)s;
+	cb_evop(CB(c), HANDLE(struct kw_event, e), 0);
+}
 static API void CALL kw_vkCmdWaitEvents(VkCommandBuffer c, uint32_t n, const VkEvent *e, VkPipelineStageFlags s, VkPipelineStageFlags d,
 	uint32_t a, const VkMemoryBarrier *b, uint32_t bc, const VkBufferMemoryBarrier *bb, uint32_t ic, const VkImageMemoryBarrier *ib)
 {
@@ -3593,17 +3818,28 @@ static void tl_reached(struct kw_device *d, uint64_t seq)
  * Sends one vkQueueSubmit of the command buffers, signalling the timeline
  * values `sig` and the fence f; under q_mu, in queue order.
  */
-static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint32_t ncb, const struct kw_tlsig *sig, uint32_t nsig, struct kw_fence *f)
+static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint32_t ncb, const struct kw_tlsig *sig_in, uint32_t nsig_in, struct kw_fence *f)
 {
 	if (f && f->r)
 		fence_complete(d, f);
+	/* the values signalled, then the command buffers' event commands in order */
+	uint32_t nsig = nsig_in;
+	for (uint32_t k = 0; k < ncb; k++)
+		nsig += (uint32_t)cbs[k]->nevops;
 	struct kw_tlpend *e = NULL;
+	const struct kw_tlsig *sig = sig_in;
 	if (nsig) {
 		e = calloc(1, sizeof *e + nsig * sizeof *sig);
 		if (!e)
 			abort();
 		e->n = nsig;
-		memcpy(e->sig, sig, nsig * sizeof *sig);
+		if (nsig_in)
+			memcpy(e->sig, sig_in, nsig_in * sizeof *sig_in);
+		uint32_t m = nsig_in;
+		for (uint32_t k = 0; k < ncb; k++)
+			for (size_t i = 0; i < cbs[k]->nevops; i++)
+				e->sig[m++] = (struct kw_tlsig){NULL, (uint64_t)cbs[k]->evops[i].set, cbs[k]->evops[i].ev};
+		sig = e->sig;
 	}
 	/* mark GPU-written buffers and send under one lock, so no readback
 	 * (another thread's fence wait) slips between: it would read the data
@@ -3616,6 +3852,11 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 		flush_list(d, cbs[k]->reads, cbs[k]->nreads);
 		flush_list(d, cbs[k]->written, cbs[k]->nwritten);
 	}
+	/* linear-tiling images: any command may read their texels (a copy, a
+	 * blit, a descriptor that samples them), so CPU writes always go */
+	for (struct kw_buffer *b = d->buffers; b; b = b->next)
+		if (b->linear && b->mem && b->mem->touched)
+			send_diff(d, b);
 	kw_stats.flush_ns += kw_now() - t0;
 	t0 = kw_now();
 	struct jb j = {0};
@@ -3684,6 +3925,9 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 			if (sig[k].sem && sig[k].value > sig[k].sem->submitted)
 				sig[k].sem->submitted = sig[k].value;
 		if (slow) {
+			for (uint32_t k = 0; k < nsig; k++)
+				if (sig[k].ev)
+					sig[k].ev->pend++;
 			struct kw_tlpend **pp = &d->tl;
 			while (*pp)
 				pp = &(*pp)->next;
@@ -3691,7 +3935,7 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 		} else {
 			/* reached at the submit, as are the values of earlier submits */
 			for (uint32_t k = 0; k < nsig; k++)
-				sem_raise(sig[k].sem, sig[k].value);
+				tlsig_apply(&sig[k], 0);
 			free(e);
 			tl_reach_locked(d, seq);
 		}
@@ -3974,6 +4218,7 @@ static API void CALL kw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhys
 			x->subgroupBroadcastDynamicId = VK_TRUE;
 			x->shaderFloat16 = PD(pd)->f16;
 			x->storageBuffer8BitAccess = VK_TRUE; /* emulated as u32 words too */
+			x->shaderOutputLayer = x->shaderOutputViewportIndex = PD(pd)->vertex_layer;
 			break;
 		}
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {

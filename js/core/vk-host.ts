@@ -18,8 +18,9 @@
 // use fails with the reason. Pipelines are requests with a reply that waits
 // for WGSL compilation and pipeline validation (pipelineCheck).
 
-import { formatTable, formatCaps, CAP_FILTER, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
+import { formatTable, formatCaps, attachInfo, CAP_FILTER, CAP_STORAGE, CAP_LINEAR, CAP_ONE_SAMPLE, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
 import { runSubmit, resolveQueries } from "./vk-exec.ts";
+import { layerInputs, passThroughLayer, vertexLayer } from "./vk-layer.ts";
 
 // The translator's interface (js/core/vk-shader.ts), restated so this
 // module does not depend on the wasm loader.
@@ -35,11 +36,13 @@ export interface VkShaderOpts {
 	link?: { location: number; interpolation: string; sampling: string }[];
 	/** storage images declared without a format, "set.binding" -> WebGPU format */
 	storageFormats?: Record<string, string>;
-	/** the device's WebGPU features that change the translation ("shader-f16") */
+	/** the device's WebGPU features that change the translation ("shader-f16", "texture-formats-tier2") */
 	features?: string[];
 	limits?: { maxComputeWorkgroupSizeX: number; maxComputeWorkgroupSizeY: number; maxComputeWorkgroupSizeZ: number; maxComputeInvocationsPerWorkgroup: number };
 	/** compute: the subgroup size the guest reports (subgroup builtins without operations become arithmetic for it) */
 	subgroupSize?: number;
+	/** vertex: its output at this location is the layer (a pass-through geometry stage's gl_Layer, vk-layer.ts) */
+	layerOut?: number;
 }
 export interface VkShaderBinding {
 	set: number;
@@ -55,6 +58,8 @@ export interface VkShaderBinding {
 	arrayIndex?: number;
 	/** a texel buffer's words ("data", a storage buffer) or parameters ("params", a uniform): vk/PROTOCOL.md, Amendments, "Texel buffers" */
 	texel?: "data" | "params";
+	/** image atomics: a storage image's words ("data", a storage buffer) or parameters ("params", a uniform): vk/PROTOCOL.md, Amendments, "Image atomics" */
+	imageWords?: "data" | "params";
 }
 export interface VkShaderResult {
 	wgsl: string;
@@ -64,6 +69,8 @@ export interface VkShaderResult {
 	varyings?: { location: number; interpolation: string; sampling: string }[];
 	requires?: string[];
 	dispatchScale?: [number, number, number];
+	/** the WGSL declares `override kwvk_layer: u32` (the layer drawn) */
+	layered?: boolean;
 }
 export interface VkShaderTranslator {
 	translate(spirv: Uint8Array, opts: VkShaderOpts): VkShaderResult;
@@ -111,12 +118,20 @@ export interface VkStats {
 	externalPresents: number;
 	/** pictures made for a page compositor by `renderer.external()` (resolved external buffers) */
 	externalImages: number;
+	/** attachment copies for draws that read an attachment their subpass writes (framebuffer fetch; vk-exec.ts feedbackCopies) */
+	feedbackCopies: number;
+	/** subresources of storage images copied into words for a dispatch's image atomics, and back (vk-exec.ts imageWordsIn) */
+	imageWordCopies: number;
+	/** indirect argument records read from copies (a buffer also bound writable: vk-exec.ts argsAside, flushDispatch) */
+	indirectCopies: number;
+	/** linear-tiling images whose texels a submit copied back into their buffer */
+	linearCopies: number;
 }
 
 const GAUGES = new Set(["liveObjects", "liveGpu"]);
 
 export function newStats(): VkStats {
-	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0 };
+	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0, feedbackCopies: 0, imageWordCopies: 0, indirectCopies: 0, linearCopies: 0 };
 }
 
 /** wland's ExternalRef (protocol/wland-external-buffer-v1.xml): the id, as the ICD made it, is (token << 32) | export id. */
@@ -241,6 +256,24 @@ export class VkResultError extends Error {
 	}
 }
 export const VK_ERROR_FEATURE_NOT_PRESENT = -8;
+export const VK_ERROR_FORMAT_NOT_SUPPORTED = -11;
+
+/** A linear-tiling image's texels: its texture and their buffer, rows pitch bytes apart (vk/PROTOCOL.md, Amendments, "Linear-tiling images"). */
+export interface LinearTexels {
+	tex: any;
+	buf: any;
+	pitch: number;
+	width: number;
+	height: number;
+}
+
+/** Copy a linear-tiling image's buffer into its texture (toTexture) or back. */
+export function linearCopy(e: any, l: LinearTexels, toTexture: boolean): void {
+	const layout = { buffer: l.buf, offset: 0, bytesPerRow: l.pitch, rowsPerImage: l.height };
+	const tex = { texture: l.tex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } };
+	if (toTexture) e.copyBufferToTexture(layout, tex, [l.width, l.height, 1]);
+	else e.copyTextureToBuffer(tex, layout, [l.width, l.height, 1]);
+}
 
 /** Ops that create objects by id: when one fails without a reply, its ids become tombstones (failing at first use). */
 const CREATE_OPS = new Set([
@@ -274,29 +307,56 @@ export function firstLine(text: string): string {
 	return (l[0] || "").slice(0, 400);
 }
 
-/** Strip Vulkan's pointer prefixes from keys, in place: pStages -> stages, pName -> name. */
+const HAS_POINTER_KEY = /"pp?[A-Z]|\\u/;
+const STRIP_KEY = new Map<string, string>();
+const EMPTY_BIN = new Uint8Array(0);
+
+function stripPointerKey(k: string): string | null {
+	if (k.charCodeAt(0) !== 112 /* p */) return null;
+	const c1 = k.charCodeAt(1);
+	if (!((c1 >= 65 && c1 <= 90) || (c1 === 112 && k.charCodeAt(2) >= 65 && k.charCodeAt(2) <= 90))) return null;
+	let cached = STRIP_KEY.get(k);
+	if (cached === undefined) {
+		const tail = k.slice(c1 === 112 ? 2 : 1);
+		cached = tail[0]!.toLowerCase() + tail.slice(1);
+		// the guest chooses the keys: bound what the cache can hold
+		if (STRIP_KEY.size < 4096 && k.length <= 64) STRIP_KEY.set(k, cached);
+	}
+	return cached;
+}
+
+/** Strip Vulkan's pointer prefixes from keys without deleting properties (keeps V8 fast-mode hidden classes): pStages -> stages, pName -> name. */
 function normalize(v: any, depth = 0): any {
 	if (depth > 64) throw new Error("JSON nested too deeply");
 	if (Array.isArray(v)) {
 		if (v.length && typeof v[0] !== "object") return v;
 		for (let i = 0; i < v.length; i++) {
 			const e = v[i];
-			if (e && typeof e === "object") normalize(e, depth + 1);
+			if (e && typeof e === "object") {
+				const n = normalize(e, depth + 1);
+				if (n !== e) v[i] = n;
+			}
 		}
 		return v;
 	}
 	if (v && typeof v === "object") {
+		let dirty = false;
 		for (const k in v) {
 			const e = v[k];
-			const c1 = k.charCodeAt(1);
-			if (k.charCodeAt(0) === 112 /* p */ && ((c1 >= 65 && c1 <= 90) || (c1 === 112 && k.charCodeAt(2) >= 65 && k.charCodeAt(2) <= 90))) {
-				let key = k.slice(c1 === 112 ? 2 : 1);
-				key = key[0]!.toLowerCase() + key.slice(1);
-				delete v[k];
-				v[key] = e;
+			if (!dirty && stripPointerKey(k) !== null) dirty = true;
+			if (e && typeof e === "object") {
+				const n = normalize(e, depth + 1);
+				if (n !== e) v[k] = n;
 			}
-			if (e && typeof e === "object") normalize(e, depth + 1);
 		}
+		if (!dirty) return v;
+		const out: Record<string, any> = {};
+		for (const k in v) {
+			const key = stripPointerKey(k) ?? k;
+			if (key === "__proto__") Object.defineProperty(out, "__proto__", { value: v[k], writable: true, enumerable: true, configurable: true });
+			else out[key] = v[k];
+		}
+		return out;
 	}
 	return v;
 }
@@ -305,7 +365,7 @@ function normalize(v: any, depth = 0): any {
 export const VK_FEATURES = [
 	"depth-clip-control", "depth32float-stencil8", "texture-compression-bc", "texture-compression-etc2", "texture-compression-astc",
 	"indirect-first-instance", "rg11b10ufloat-renderable", "bgra8unorm-storage", "float32-filterable", "float32-blendable", "dual-source-blending",
-	"clip-distances", "texture-component-swizzle", "shader-f16", "subgroups", "timestamp-query",
+	"clip-distances", "texture-component-swizzle", "shader-f16", "subgroups", "timestamp-query", "texture-formats-tier1", "texture-formats-tier2",
 ];
 
 /** A GPUDeviceDescriptor for adapter.requestDevice(): the features above the adapter has and its best limits. */
@@ -499,10 +559,16 @@ export function frame(json: any, bin?: Uint8Array): Uint8Array {
 	const j = enc.encode(JSON.stringify(json));
 	const padded = (j.length + 3) & ~3;
 	const blen = bin ? bin.length : 0;
-	const out = new Uint8Array(8 + padded + blen);
-	const dv = new DataView(out.buffer);
-	dv.setUint32(0, padded + blen, true);
-	dv.setUint32(4, j.length, true);
+	const total = padded + blen;
+	const out = new Uint8Array(8 + total);
+	out[0] = total;
+	out[1] = total >>> 8;
+	out[2] = total >>> 16;
+	out[3] = total >>> 24;
+	out[4] = j.length;
+	out[5] = j.length >>> 8;
+	out[6] = j.length >>> 16;
+	out[7] = j.length >>> 24;
 	out.set(j, 8);
 	if (bin) out.set(bin, 8 + padded);
 	return out;
@@ -525,6 +591,7 @@ export class Conn implements VkConnection {
 	dev: any;
 	sendFn: (bytes: Uint8Array) => void;
 	buf = new Uint8Array(4096);
+	head = 0;
 	len = 0;
 	chain: Promise<void> = Promise.resolve();
 	closed = false;
@@ -609,55 +676,95 @@ export class Conn implements VkConnection {
 	feed(bytes: Uint8Array): void {
 		if (this.closed || !bytes.length) return;
 		let src = bytes;
-		while (src.length && !this.closed) {
+		let srcOff = 0;
+		const srcEnd = src.length;
+		while (srcOff < srcEnd && !this.closed) {
 			// a large frame (writeBuffer of a big buffer) fills a buffer of its own: one copy, no regrowing
 			const big = this.big;
 			if (big) {
-				const n = Math.min(src.length, big.data.length - big.filled);
-				big.data.set(src.subarray(0, n), big.filled);
+				const n = Math.min(srcEnd - srcOff, big.data.length - big.filled);
+				big.data.set(src.subarray(srcOff, srcOff + n), big.filled);
 				big.filled += n;
-				src = src.subarray(n);
+				srcOff += n;
 				if (big.filled < big.data.length) return;
 				this.big = undefined;
 				this.frameBody(big.data, big.jlen, true);
 				continue;
 			}
-			// a growable buffer (doubling), so frames that arrive in many small chunks cost O(n)
-			if (this.len + src.length > this.buf.length) {
-				const n = new Uint8Array(Math.max(this.buf.length * 2, this.len + src.length, 4096));
-				n.set(this.buf.subarray(0, this.len));
-				this.buf = n;
+			// Fast path when no partial bytes are buffered: parse whole frames straight out of `src`.
+			if (this.head === this.len) {
+				while (srcEnd - srcOff >= 8 && !this.closed) {
+					const total = (src[srcOff]! | (src[srcOff + 1]! << 8) | (src[srcOff + 2]! << 16) | (src[srcOff + 3]! << 24)) >>> 0;
+					const jlen = (src[srcOff + 4]! | (src[srcOff + 5]! << 8) | (src[srcOff + 6]! << 16) | (src[srcOff + 7]! << 24)) >>> 0;
+					if (total > VK_MAX_FRAME || jlen > total) {
+						this.log(`kwvk: frame: bad lengths (total ${total}, json ${jlen}): closing the connection`);
+						this.lose("bad frame");
+						return;
+					}
+					const avail = srcEnd - srcOff - 8;
+					if (avail < total) {
+						if (total > BIG_FRAME) {
+							const data = new Uint8Array(total);
+							data.set(src.subarray(srcOff + 8, srcEnd));
+							this.big = { data, filled: avail, jlen };
+							return;
+						}
+						break;
+					}
+					const body = src.subarray(srcOff + 8, srcOff + 8 + total);
+					srcOff += 8 + total;
+					this.frameBody(body, jlen, false);
+				}
+				if (srcOff >= srcEnd || this.closed) return;
 			}
-			this.buf.set(src, this.len);
-			this.len += src.length;
-			src = src.subarray(src.length);
-			let off = 0;
-			while (this.len - off >= 8) {
-				const dv = new DataView(this.buf.buffer, this.buf.byteOffset + off, 8);
-				const total = dv.getUint32(0, true);
-				const jlen = dv.getUint32(4, true);
+			// Buffer the remaining (or partial) chunk in a growable buffer (doubling).
+			const rem = srcEnd - srcOff;
+			const buffered = this.len - this.head;
+			if (this.len + rem > this.buf.length) {
+				if (buffered + rem <= this.buf.length) {
+					if (buffered) this.buf.copyWithin(0, this.head, this.len);
+					this.head = 0;
+					this.len = buffered;
+				} else {
+					const n = new Uint8Array(Math.max(this.buf.length * 2, buffered + rem, 4096));
+					if (buffered) n.set(this.buf.subarray(this.head, this.len));
+					this.buf = n;
+					this.head = 0;
+					this.len = buffered;
+				}
+			}
+			this.buf.set(srcOff ? src.subarray(srcOff, srcEnd) : src, this.len);
+			this.len += rem;
+			srcOff = srcEnd;
+			const b = this.buf;
+			let off = this.head;
+			while (this.len - off >= 8 && !this.closed) {
+				const total = (b[off]! | (b[off + 1]! << 8) | (b[off + 2]! << 16) | (b[off + 3]! << 24)) >>> 0;
+				const jlen = (b[off + 4]! | (b[off + 5]! << 8) | (b[off + 6]! << 16) | (b[off + 7]! << 24)) >>> 0;
 				if (total > VK_MAX_FRAME || jlen > total) {
 					this.log(`kwvk: frame: bad lengths (total ${total}, json ${jlen}): closing the connection`);
 					this.lose("bad frame");
 					return;
 				}
-				if (this.len - off - 8 < total) {
+				const avail = this.len - off - 8;
+				if (avail < total) {
 					if (total > BIG_FRAME) {
 						const data = new Uint8Array(total);
-						data.set(this.buf.subarray(off + 8, this.len));
-						this.big = { data, filled: this.len - off - 8, jlen };
+						data.set(b.subarray(off + 8, this.len));
+						this.big = { data, filled: avail, jlen };
 						off = this.len;
 					}
 					break;
 				}
-				const body = this.buf.subarray(off + 8, off + 8 + total);
+				const body = b.subarray(off + 8, off + 8 + total);
 				off += 8 + total;
 				this.frameBody(body, jlen, false);
 			}
-			if (off) {
-				this.buf.copyWithin(0, off, this.len);
-				this.len -= off;
-				if (this.len === 0 && this.buf.length > 1 << 20) this.buf = new Uint8Array(4096);
+			this.head = off;
+			if (this.head === this.len) {
+				this.head = 0;
+				this.len = 0;
+				if (this.buf.length > 1 << 20) this.buf = new Uint8Array(4096);
 			}
 		}
 	}
@@ -670,15 +777,16 @@ export class Conn implements VkConnection {
 		let msg: any;
 		const t0 = performance.now();
 		try {
-			msg = normalize(JSON.parse(dec.decode(body.subarray(0, Math.min(jlen, body.length)))));
+			const text = dec.decode(body.subarray(0, Math.min(jlen, body.length)));
+			const parsed = JSON.parse(text);
+			msg = HAS_POINTER_KEY.test(text) ? normalize(parsed) : parsed;
 			this.stats.parseMs += performance.now() - t0;
 		} catch (e) {
 			// the guest may be waiting on this request: no silent drop
 			this.deviceLost(`a frame with bad JSON (${(e as Error).message})`);
 			return;
 		}
-		const rest = body.subarray(Math.min(padded, body.length));
-		const bin = owned ? rest : rest.slice();
+		const bin = padded >= body.length ? EMPTY_BIN : owned ? body.subarray(padded) : new Uint8Array(body.subarray(padded)); // a copy also of a Node Buffer, whose slice() is a view
 		this.chain = this.chain.then(() => this.run(msg, bin));
 	}
 
@@ -691,6 +799,7 @@ export class Conn implements VkConnection {
 		for (const k in this.stats) if (!GAUGES.has(k)) (this.r.retired as any)[k] += (this.stats as any)[k];
 		this.buf = new Uint8Array(0);
 		this.big = undefined;
+		this.head = 0;
 		this.len = 0;
 		// not through the queue: a closed connection runs nothing more, and the GPU objects go now (deferred past in-flight work)
 		for (const id of [...this.objs.keys()]) this.destroyOne(id);
@@ -829,13 +938,55 @@ export class Conn implements VkConnection {
 			this.r.gpuDestroy(o.results);
 		}
 		if (o.t === "bufferView") this.r.gpuDestroy(o.params);
+		if (o.t === "image" && o.words) for (const w of o.words.values()) (this.r.gpuDestroy(w.buf), this.r.gpuDestroy(w.params));
 	}
 
 	// --- views -----------------------------------------------------------
 
-	/** A GPUTextureView of an image view for binding ("bind"), attachment ("att") or storage ("storage"). */
-	viewFor(v: any, use: string, sampleType?: string, dimension?: string): any {
-		const key = `${use}:${sampleType || ""}:${dimension || ""}`;
+	/**
+	 * The words of an image view's subresource for a compute stage's image
+	 * atomics (vk/naga/src/imgatom.rs; vk/PROTOCOL.md, Amendments, "Image
+	 * atomics"): a storage buffer of the view's mip level, rows `pitch` words
+	 * apart (256-byte steps, as copies want them), layers (a 2D array view's)
+	 * or slices (a 3D image's) `height` rows apart, and one word more where
+	 * the shader's accesses outside the image go; and a uniform of [pitch,
+	 * width, height, layers]. One per subresource range of the image (two
+	 * views of one range share it), destroyed with the image.
+	 */
+	imageWords(v: any): { buf: any; params: any; size: number; tex: any; mip: number; z: number; w: number; h: number; d: number; pitch: number } {
+		const img = v.image;
+		const r = v.range;
+		if (v.tex !== "r32uint" && v.tex !== "r32sint" && v.tex !== "r32float")
+			throw new Error(`image atomics on a ${v.tex} view: only r32uint, r32sint and r32float views are supported`);
+		if (img.samples > 1) throw new Error("image atomics on a multisampled image are not supported");
+		const mip = r.baseMipLevel;
+		const w = Math.max(1, img.width >> mip);
+		const h = Math.max(1, img.height >> mip);
+		const layers = isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - r.baseArrayLayer : r.layerCount;
+		const d = img.is3D ? Math.max(1, img.depth >> mip) : v.viewType === 5 ? layers : 1;
+		const z = img.is3D ? 0 : r.baseArrayLayer;
+		const key = `${mip}:${z}:${d}`;
+		const all: Map<string, any> = (img.words ||= new Map());
+		let s = all.get(key);
+		if (s) return s;
+		const pitch = alignUp(w * 4, 256) / 4;
+		const size = (pitch * h * d + 1) * 4;
+		const max = this.dev.limits?.maxStorageBufferBindingSize ?? 134217728;
+		if (size > max) throw new Error(`image atomics on a ${w}x${h}x${d} image: its words (${size} bytes) are over maxStorageBufferBindingSize (${max})`);
+		const buf = this.dev.createBuffer({ size, usage: BU.STORAGE | BU.COPY_SRC | BU.COPY_DST, label: "kwvk image words" });
+		const params = this.dev.createBuffer({ size: 16, usage: BU.UNIFORM | BU.COPY_DST, label: "kwvk image words params" });
+		this.r.gpuCreated();
+		this.r.gpuCreated();
+		this.dev.queue.writeBuffer(params, 0, new Uint32Array([pitch, w, h, d]));
+		s = { buf, params, size, tex: img.tex, mip, z, w, h, d, pitch };
+		all.set(key, s);
+		return s;
+	}
+
+	/** A GPUTextureView of an image view for binding ("bind"), attachment ("att"; `layer`: of a layered render pass, past the view's base) or storage ("storage"). */
+	viewFor(v: any, use: string, sampleType?: string, dimension?: string, layer = 0): any {
+		if (v.image.is3D) layer = 0;
+		const key = `${use}:${sampleType || ""}:${dimension || ""}${layer ? `:${layer}` : ""}`;
 		let gv = v.cache.get(key);
 		if (gv) return gv;
 		const img = v.image;
@@ -845,7 +996,11 @@ export class Conn implements VkConnection {
 		const layers = isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - r.baseArrayLayer : r.layerCount;
 		const ds = hasDepth(v.tex) && hasStencil(v.tex);
 		if (use === "att") {
-			desc.dimension = "2d";
+			// a 2D view of a 3D image (2D_ARRAY_COMPATIBLE) is a 3D view with
+			// the layer as the attachment's depthSlice (attachmentSlice)
+			desc.dimension = img.is3D ? "3d" : "2d";
+			if (img.is3D) desc.baseArrayLayer = 0;
+			else desc.baseArrayLayer += layer;
 			desc.mipLevelCount = 1;
 			desc.arrayLayerCount = 1;
 			desc.aspect = "all";
@@ -860,6 +1015,9 @@ export class Conn implements VkConnection {
 				const m = r.aspectMask;
 				if (sampleType === "uint" || (m & 4 && !(m & 2))) desc.aspect = hasDepth(v.tex) ? "stencil-only" : "all";
 				else desc.aspect = ds ? "depth-only" : "all";
+				// one aspect of a depth-stencil format: the view's format is the aspect's
+				// (depth32float of depth32float-stencil8), which WebGPU resolves when it is left out
+				if (desc.aspect !== "all") delete desc.format;
 			}
 		}
 		gv = img.tex.createView(desc);
@@ -912,6 +1070,7 @@ export class Conn implements VkConnection {
 			} catch (e) {
 				// Debugging: globalThis.KWVK_DUMP_SPIRV = true logs the module.
 				if ((globalThis as { KWVK_DUMP_SPIRV?: boolean }).KWVK_DUMP_SPIRV) this.log(`kwvk: shader ${moduleId} ${opts.stage} SPIR-V (base64): ${b64(m.code)}`);
+				captureShader({ moduleId, spirv: m.code, opts, error: String((e as Error)?.message ?? e) });
 				throw new Error(`${opts.stage} stage of shader module ${moduleId}: ${(e as Error)?.message ?? e}`);
 			}
 			this.stats.translations++;
@@ -922,11 +1081,13 @@ export class Conn implements VkConnection {
 			const missing = (res.requires || []).filter((f) => !this.dev.features?.has?.(f) && !lang?.has?.(f));
 			if (missing.length) throw new Error(`${opts.stage} stage of shader module ${moduleId}: shader needs WebGPU features the device lacks: ${missing.map((f) => (f.includes("_") ? `${f} (a WGSL language feature this browser lacks)` : f)).join(", ")}`);
 			const module = this.dev.createShaderModule({ code: res.wgsl, label: `kwvk shader ${moduleId} ${opts.stage}` });
+			const spirv = m.code;
 			// the first WGSL error (Tint's, e.g. its uniformity analysis), or undefined: pipelines wait for it (pipelineCheck)
 			const check: Promise<string | undefined> = module.getCompilationInfo
 				? module.getCompilationInfo().then(
 						(info: any) => {
 							const m = (info.messages || []).find((x: any) => x.type === "error");
+							if (m) captureShader({ moduleId, spirv, opts, error: `WGSL ${m.lineNum}:${m.linePos}: ${firstLine(m.message)}`, wgsl: res.wgsl });
 							return m ? `${opts.stage} stage of shader module ${moduleId}: WGSL ${m.lineNum}:${m.linePos}: ${firstLine(m.message)}` : undefined;
 						},
 						() => undefined,
@@ -969,6 +1130,13 @@ export class Conn implements VkConnection {
 						if (b.group !== s) continue;
 						const prev = byWgsl.get(b.wgslBinding);
 						if (prev) {
+							// one layout entry serves every stage: a storage image's access (the
+							// translator derives it per stage) and format must agree across them
+							const e = prev.storageTexture && entryFromReflection(b, st.stage, dsl).storageTexture;
+							if (e && (e.access !== prev.storageTexture.access || e.format !== prev.storageTexture.format)) {
+								const name = (bits: number) => ["vertex", "fragment", "compute"].filter((_, i) => bits & [SS.VERTEX, SS.FRAGMENT, SS.COMPUTE][i]!).join(" and ");
+								throw new Error(`storage image at set ${s} binding ${b.binding ?? b.wgslBinding >> 1} is ${prev.storageTexture.access} ${prev.storageTexture.format} in the ${name(prev.visibility)} stage and ${e.access} ${e.format} in the ${name(st.stage)} stage: WebGPU wants one access and format across a pipeline's stages, and has no writable storage in vertex stages`);
+							}
 							prev.visibility |= st.stage;
 							continue;
 						}
@@ -1008,7 +1176,7 @@ export class Conn implements VkConnection {
 		// each texel buffer takes a storage and a uniform buffer slot of its
 		// stages: past WebGPU's per-stage limits the pipeline is refused, named
 		// (WebGPU would refuse the layout less plainly)
-		if (sets.some((s) => s.entries.some((e: any) => e.kwTexel))) {
+		if (sets.some((s) => s.entries.some((e: any) => e.kwTexel || e.kwImg))) {
 			const l = this.dev.limits || {};
 			for (const [bit, stage] of [[SS.VERTEX, "vertex"], [SS.FRAGMENT, "fragment"], [SS.COMPUTE, "compute"]] as const) {
 				let storage = 0, uniform = pushSize > 0 ? 1 : 0, texels = 0;
@@ -1017,17 +1185,17 @@ export class Conn implements VkConnection {
 						if (!(e.visibility & bit) || !e.buffer) continue;
 						if (e.buffer.type === "uniform") uniform++;
 						else storage++;
-						if (e.kwTexel === "data") texels++;
+						if (e.kwTexel === "data" || e.kwImg === "data") texels++;
 					}
 				const sl = l.maxStorageBuffersPerShaderStage ?? 8, ul = l.maxUniformBuffersPerShaderStage ?? 12;
 				if (storage > sl || uniform > ul)
-					throw new Error(`the ${stage} stage needs ${storage} storage and ${uniform} uniform buffers, ${texels} texel buffers taking one of each, over the device's maxStorageBuffersPerShaderStage (${sl}) or maxUniformBuffersPerShaderStage (${ul})`);
+					throw new Error(`the ${stage} stage needs ${storage} storage and ${uniform} uniform buffers, ${texels} texel buffers${sets.some((s) => s.entries.some((e: any) => e.kwImg)) ? " (storage images with atomics included)" : ""} taking one of each, over the device's maxStorageBuffersPerShaderStage (${sl}) or maxUniformBuffersPerShaderStage (${ul})`);
 			}
 		}
 		const layout = this.dev.createPipelineLayout({ bindGroupLayouts: groups });
 		const hasFloatTex = sets.some((s) => s.entries.some((e: any) => e.texture?.sampleType === "float"));
 		const hasStorageTex = sets.some((s) => s.entries.some((e: any) => e.storageTexture));
-		return { layout, sets, pushGroup, pushSize, hasFloatTex, hasStorageTex };
+		return { layout, sets, pushGroup, pushSize, hasFloatTex, hasStorageTex, wgsl: stages.map((s) => s.res.wgsl) };
 	}
 
 	placeholders = new Map<string, any>();
@@ -1073,6 +1241,22 @@ export class Conn implements VkConnection {
 		return bg;
 	}
 
+	/**
+	 * The GPUSampler of a sampler for a layout entry: for a "non-filtering"
+	 * one (refine: it samples an image WebGPU does not filter) a linear
+	 * sampler's twin with nearest filters.
+	 */
+	samplerFor(id: number, e: any): any {
+		const s = this.get(id, "sampler");
+		if (!s.filtering || e.sampler.type !== "non-filtering") return s.gpu;
+		if (!s.nearest) {
+			this.log("kwvk: a linear sampler reads an image of a format WebGPU does not filter: nearest, for every texture that shader samples with it");
+			const { maxAnisotropy, ...desc } = s.desc;
+			s.nearest = this.dev.createSampler({ ...desc, magFilter: "nearest", minFilter: "nearest", mipmapFilter: "nearest" });
+		}
+		return s.nearest;
+	}
+
 	/** The bind group of a descriptor set for a pipeline's set slot. */
 	bindGroup(set: any, slot: any, override?: Map<number, any>): any {
 		if (!slot.entries.length) return this.emptyBG;
@@ -1086,7 +1270,7 @@ export class Conn implements VkConnection {
 			const immutable = e.sampler ? set.layout.bindings.get(vkb)?.immutable?.[el] : undefined;
 			if (!d && immutable) {
 				// a sampler binding with immutable samplers needs no write
-				entries.push({ binding: e.binding, resource: this.get(immutable, "sampler").gpu });
+				entries.push({ binding: e.binding, resource: this.samplerFor(immutable, e) });
 				continue;
 			}
 			if (!d) {
@@ -1105,6 +1289,13 @@ export class Conn implements VkConnection {
 					this.unwritten.set(key, res);
 				}
 				entries.push({ binding: e.binding, resource: res });
+				continue;
+			}
+			if (e.kwImg) {
+				// image atomics: the words of the view's subresource (copied in and out around each dispatch: vk-exec.ts imageWordsIn)
+				if (!d.imageView) throw new Error(`set binding ${vkb}${el ? `[${el}]` : ""}: the shader uses image atomics on a storage image, the descriptor is not one`);
+				const w = this.imageWords(this.get(d.imageView, "imageView"));
+				entries.push({ binding: e.binding, resource: e.kwImg === "params" ? { buffer: w.params, offset: 0, size: 16 } : { buffer: w.buf, offset: 0, size: w.size } });
 				continue;
 			}
 			if (e.kwTexel === "params") {
@@ -1133,8 +1324,14 @@ export class Conn implements VkConnection {
 				else entries.push({ binding: e.binding, resource: { buffer: b.buf, offset: d.offset, size: Math.min(alignUp(size, step), b.buf.size - d.offset) } });
 			} else if (e.sampler) {
 				const sid = d.sampler || set.layout.bindings.get(vkb)?.immutable?.[el];
-				entries.push({ binding: e.binding, resource: this.get(sid, "sampler").gpu });
+				entries.push({ binding: e.binding, resource: this.samplerFor(sid, e) });
 			} else if (e.texture) {
+				// an input attachment the subpass also writes: the draw's copy (vk-exec.ts feedbackCopies)
+				const sub = override?.get(e.binding);
+				if (sub?.view) {
+					entries.push({ binding: e.binding, resource: sub.view });
+					continue;
+				}
 				const v = this.get(d.imageView, "imageView");
 				entries.push({ binding: e.binding, resource: this.viewFor(v, "bind", e.texture.sampleType, e.texture.viewDimension) });
 			} else if (e.storageTexture) {
@@ -1152,7 +1349,10 @@ export class Conn implements VkConnection {
 	 * but WebGPU binds depth and other unfilterable formats only as
 	 * "unfilterable-float" with "non-filtering" samplers. Given the bound
 	 * descriptor sets, return a refined copy of a pipeline layout (cached
-	 * on it) when any bound view needs that, else undefined.
+	 * on it) when any bound view needs that, else undefined. The samplers
+	 * are those the stages' WGSL samples such a texture with
+	 * (samplerPairs), in any set; a linear one is bound as its nearest twin
+	 * (samplerFor), also for the filterable textures it samples there.
 	 */
 	refine(pl: any, sets: any[]): any {
 		if (!pl.hasFloatTex) return undefined;
@@ -1172,18 +1372,14 @@ export class Conn implements VkConnection {
 		let r = pl.refined?.get(key);
 		if (r) return r;
 		const marks = new Set(key.split(",").filter(Boolean));
+		pl.pairs ||= pl.wgsl.flatMap(samplerPairs);
+		const samplers = new Set(pl.pairs.filter(([t]: [string, string]) => marks.has(t)).map(([, s]: [string, string]) => s));
 		const sl = pl.sets.map((slot: any, s: number) => {
-			const hit = slot.entries.some((e: any) => marks.has(`${s}:${e.binding}`));
+			const hit = slot.entries.some((e: any) => marks.has(`${s}:${e.binding}`) || samplers.has(`${s}:${e.binding}`));
 			if (!hit) return slot;
 			const entries = slot.entries.map((e: any) => {
 				if (e.texture && marks.has(`${s}:${e.binding}`)) return { ...e, texture: { ...e.texture, sampleType: "unfilterable-float" } };
-				if (e.sampler?.type === "filtering") {
-					const paired = marks.has(`${s}:${e.binding - 1}`);
-					const [vkb, el] = slot.src?.get(e.binding) || [e.binding >> 1, 0];
-					const d = sets[s]?.desc.get(dkey(vkb, el));
-					const smp = d?.sampler && this.objs.get(d.sampler);
-					if (paired || (smp && !smp.filtering)) return { ...e, sampler: { type: "non-filtering" } };
-				}
+				if (e.sampler?.type === "filtering" && samplers.has(`${s}:${e.binding}`)) return { ...e, sampler: { type: "non-filtering" } };
 				return e;
 			});
 			const { key: k, layout } = this.bgl(entries);
@@ -1212,6 +1408,10 @@ export class Conn implements VkConnection {
 				const [b, el] = slot.src?.get(e.binding) || [e.binding >> 1, 0];
 				const d = sets[s]?.desc.get(dkey(b, el));
 				const v = d?.imageView && this.objs.get(d.imageView);
+				// an image made without STORAGE_BINDING (no Vulkan STORAGE usage, or a format this device
+				// cannot store to: UE 5.0 drops the usage for such formats and binds the image anyway)
+				if (typeof v?.image?.tex?.usage === "number" && !(v.image.tex.usage & TU.STORAGE_BINDING))
+					throw new Error(`set ${s} binding ${b}: a view of a ${v.image.format} image bound as a storage image, but the image cannot be one on this device (${formatStorable(v.image.format, this.dev.features) ? "it was made without VK_IMAGE_USAGE_STORAGE_BIT" : "the format has no storage here"})`);
 				if (v && v.tex !== e.storageTexture.format) {
 					formats[`${s}.${b}`] = v.tex;
 					key += `${s}.${b}=${v.tex},`;
@@ -1238,20 +1438,35 @@ export class Conn implements VkConnection {
 	}
 
 	/** Translate the stages of a pipeline message (keepReadOnly: compute storage buffers as the shader declares them). */
-	stages(msg: any, pushGroupOf: number, setLayouts: number[] = [], keepReadOnly = false): { stage: number; kind: string; module: any; res: VkShaderResult; moduleId: number; opts: VkShaderOpts; check: Promise<string | undefined> }[] {
+	stages(msg: any, pushGroupOf: number, setLayouts: number[] = [], keepReadOnly = false): { stage: number; kind: string; module: any; res: VkShaderResult; moduleId: number; opts: VkShaderOpts; check: Promise<string | undefined>; layers?: number }[] {
 		const out: any[] = [];
 		let arrays: Record<string, { base: number; count: number }> | undefined;
 		setLayouts.forEach((id, s) => {
 			const dsl = id ? this.objs.get(id) : undefined;
 			for (const b in dsl?.arrays || {}) (arrays ||= {})[`${s}.${b}`] = dsl.arrays[b];
 		});
+		// a geometry stage: only a pass-through that selects the layer, made
+		// without it (vk-layer.ts); the vertex stage's output at layerOut is the layer
+		let layerOut: number | undefined;
+		let every: { layers: number; layerOutputs: number[] } | undefined;
+		const gst = (msg.stages || []).find((x: any) => x.stage === 0x8);
+		if (gst) {
+			const gm = this.get(gst.module, "shader");
+			const r = passThroughLayer(gm.code, gst.name || "main");
+			if (typeof r === "string") throw new VkResultError(`geometry stage of shader module ${gst.module}: geometry shaders are unsupported, but for a pass-through that only selects gl_Layer; this one has ${r}`, VK_ERROR_FEATURE_NOT_PRESENT);
+			if ("layers" in r) every = r;
+			else layerOut = r.layerLocation;
+		}
 		for (const st of msg.stages || []) {
+			if (st === gst) continue;
 			const kind = st.stage === 1 ? "vertex" : st.stage === 0x10 ? "fragment" : st.stage === 0x20 ? "compute" : "";
 			if (!kind) throw new Error(`unsupported shader stage ${st.stage}`);
 			const opts: VkShaderOpts = { stage: kind as any, entryPoint: st.name || "main", pushGroup: pushGroupOf };
 			if (keepReadOnly && kind === "compute") (opts as any).keepReadOnly = true;
-			// "shader-f16" keeps float16_t native; without it 16-bit storage is emulated (vk-shader.ts)
-			if (this.dev.features?.has?.("shader-f16")) opts.features = ["shader-f16"];
+			// "shader-f16" keeps float16_t native; without it 16-bit storage is emulated (vk-shader.ts);
+			// "texture-formats-tier2" lets a stage read and write storage images of 12 more formats than r32*
+			const tf = ["shader-f16", "texture-formats-tier2"].filter((f) => this.dev.features?.has?.(f));
+			if (tf.length) opts.features = tf;
 			if (kind === "compute" && this.dev.limits) {
 				// a larger workgroup may be shrunk (res.dispatchScale, applied at dispatch in vk-exec.ts)
 				const l = this.dev.limits;
@@ -1263,7 +1478,28 @@ export class Conn implements VkConnection {
 			if (kind === "compute") opts.subgroupSize = this.subgroupSize;
 			// the orientation the app is expected to draw with (Conn.noFlip); the other is a variant made at draw time
 			if (kind === "vertex") opts.flipY = !this.noFlip;
-			const sm = this.get(st.module, "shader");
+			if (kind === "vertex" && layerOut !== undefined) opts.layerOut = layerOut;
+			let sm = this.get(st.module, "shader");
+			if (kind === "vertex") {
+				// a vertex stage that writes gl_Layer: an output at a location, as layerOut (vk-layer.ts)
+				const vls: Map<string, any> = (sm.vertexLayers ||= new Map());
+				if (!vls.has(opts.entryPoint)) vls.set(opts.entryPoint, vertexLayer(sm.code, opts.entryPoint));
+				const vl = vls.get(opts.entryPoint);
+				if (vl) {
+					if (!gst && vl.layerLocation !== undefined) opts.layerOut = vl.layerLocation;
+					sm = vl.module ||= { ...sm, code: vl.code, cache: new Map() };
+				}
+			}
+			if (kind === "fragment" && every) {
+				// the layer that geometry stage passed on in an output is gl_Layer (vk-layer.ts)
+				const at = every.layerOutputs.join();
+				const d: Map<string, any> = (sm.layerInputs ||= new Map());
+				if (!d.has(at)) {
+					const code = layerInputs(sm.code, every.layerOutputs);
+					d.set(at, code ? { ...sm, code, cache: new Map() } : sm);
+				}
+				sm = d.get(at);
+			}
 			if (st.specializationInfo && !sm.specTypes) sm.specTypes = specTypes(sm.code);
 			const spec = specValues(st.specializationInfo, sm.specTypes);
 			if (spec) opts.spec = spec;
@@ -1279,7 +1515,7 @@ export class Conn implements VkConnection {
 				}
 			}
 			const { module, res, check } = this.translate(sm, opts);
-			out.push({ stage: kind === "vertex" ? SS.VERTEX : kind === "fragment" ? SS.FRAGMENT : SS.COMPUTE, kind, module, res, moduleId: st.module, mod: sm, opts, check });
+			out.push({ stage: kind === "vertex" ? SS.VERTEX : kind === "fragment" ? SS.FRAGMENT : SS.COMPUTE, kind, module, res, moduleId: st.module, mod: sm, opts, check, ...(every ? { layers: every.layers } : {}) });
 		}
 		return out;
 	}
@@ -1336,6 +1572,25 @@ function b64(bytes: Uint8Array): string {
 	let s = "";
 	for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
 	return btoa(s);
+}
+
+/** A refused shader: the translator's error, or the WGSL compiler's with the WGSL. */
+export interface VkShaderCapture {
+	moduleId: number;
+	spirv: Uint8Array;
+	opts: VkShaderOpts;
+	error: string;
+	wgsl?: string;
+}
+
+/** Debugging: globalThis.KWVK_CAPTURE(capture) gets every shader the translator or the WGSL compiler refuses (test/vk/x86-game-check.mjs --capture-shaders). */
+function captureShader(c: VkShaderCapture): void {
+	const f = (globalThis as { KWVK_CAPTURE?: (c: VkShaderCapture) => void }).KWVK_CAPTURE;
+	if (typeof f === "function") {
+		try {
+			f(c);
+		} catch {}
+	}
 }
 
 /**
@@ -1428,6 +1683,68 @@ export function pruneDeadBindings(res: VkShaderResult): VkShaderResult {
 }
 
 /**
+ * The (texture, sampler) pairs a WGSL module samples with, each a
+ * "group:binding": what WebGPU holds a pipeline layout's sample and
+ * sampler types to. Through a function's parameters as Chrome counts them:
+ * every texture some call passes with every sampler some call passes.
+ */
+export function samplerPairs(wgsl: string): [string, string][] {
+	const globals = new Map<string, string>();
+	for (const m of wgsl.matchAll(/@group\((\d+)\)\s*@binding\((\d+)\)\s*var\s+(\w+)\s*:\s*(?:texture_|sampler\b)/g)) globals.set(m[3]!, `${m[1]}:${m[2]}`);
+	const fns = new Map<string, string[]>(); // function -> parameters
+	const calls: { from: string; to: string; args: string[] }[] = [];
+	for (const m of wgsl.matchAll(/\bfn\s+(\w+)\s*\(/g)) fns.set(m[1]!, callArgs(wgsl, m.index + m[0].length).map((p) => /(\w+)\s*:/.exec(p)?.[1] ?? ""));
+	let from = "";
+	for (const m of wgsl.matchAll(/\b(fn\s+)?(\w+)\s*\(/g)) {
+		if (m[1]) from = m[2]!;
+		else if (fns.has(m[2]!) || /^texture(Sample|Gather)/.test(m[2]!)) calls.push({ from, to: m[2]!, args: callArgs(wgsl, m.index + m[0].length) });
+	}
+	// the bindings a name stands for in a function: a global's, or what the calls pass for the parameter
+	const passed = new Map<string, Set<string>>();
+	const bindings = (fn: string, name: string): Iterable<string> => (fns.get(fn)?.includes(name) ? (passed.get(`${fn} ${name}`) ?? []) : globals.has(name) ? [globals.get(name)!] : []);
+	for (let grew = true; grew; ) {
+		grew = false;
+		for (const c of calls)
+			fns.get(c.to)?.forEach((param, i) => {
+				for (const b of bindings(c.from, c.args[i] ?? "")) {
+					const key = `${c.to} ${param}`;
+					if (!passed.has(key)) passed.set(key, new Set());
+					if (passed.get(key)!.has(b)) continue;
+					passed.get(key)!.add(b);
+					grew = true;
+				}
+			});
+	}
+	const pairs: [string, string][] = [];
+	for (const c of calls) {
+		if (fns.has(c.to)) continue;
+		// textureGather's component comes first
+		const at = /^\d/.test(c.args[0]!) ? 1 : 0;
+		for (const t of bindings(c.from, c.args[at]!)) for (const smp of bindings(c.from, c.args[at + 1] ?? "")) pairs.push([t, smp]);
+	}
+	return pairs;
+}
+
+/** The top-level comma-separated parts of a parenthesized list whose content starts at `at`, trimmed. */
+function callArgs(t: string, at: number): string[] {
+	const out: string[] = [];
+	const open: string[] = [];
+	let from = at;
+	for (let i = at; i < t.length; i++) {
+		const c = t[i]!;
+		// a "<" right between a name and what follows opens a template list; others compare or shift
+		if (c === "(" || c === "[" || (c === "<" && /\w<\w/.test(t.slice(i - 1, i + 2)))) open.push(c);
+		else if (c === ">" && open[open.length - 1] === "<") open.pop();
+		else if ((c === "," || c === ")") && !open.length) {
+			out.push(t.slice(from, i).trim());
+			from = i + 1;
+			if (c === ")") return out;
+		} else if (c === ")" || c === "]") open.pop();
+	}
+	return out;
+}
+
+/**
  * Give the vertex entry point's outputs the fragment inputs' interpolation
  * (a WGSL text pass over the entry's output struct). Integer outputs stay
  * flat, as WGSL requires.
@@ -1517,6 +1834,8 @@ function entryFromReflection(b: VkShaderBinding, stage: number, dsl: any): any {
 	const e: any = { binding: b.wgslBinding, visibility: stage };
 	// a texel buffer: its words (a storage buffer) or its parameters (a uniform), bound from the view (bindGroup)
 	if (b.texel) e.kwTexel = b.texel;
+	// image atomics: the storage image's words or parameters, bound from the view (bindGroup, imageWords)
+	if (b.imageWords) e.kwImg = b.imageWords;
 	const vkd = dsl.bindings.get(b.binding);
 	const dyn = vkd && (vkd.type === DT.UNIFORM_DYN || vkd.type === DT.STORAGE_DYN);
 	switch (b.kind) {
@@ -1592,12 +1911,17 @@ function makeTexture(c: Conn, msg: any, info: VkFormatInfo): any {
 	const dim = msg.imageType === 0 ? "1d" : msg.imageType === 2 ? "3d" : "2d";
 	const tex = info.tex!;
 	let usage = TU.TEXTURE_BINDING;
-	const renderable = (info.caps & 20) !== 0 && dim === "2d";
+	// the caps the hello reply gave the guest (rg11b10ufloat is renderable with
+	// its feature); a 3D colour target is rendered and cleared a slice at a
+	// time (depthSlice)
+	const caps = formatCaps(info, c.dev.features ?? new Set());
+	const renderable = (dim === "2d" && (caps & 20) !== 0) || (dim === "3d" && (caps & 4) !== 0);
 	if (samples > 1) usage |= TU.RENDER_ATTACHMENT;
 	else {
 		usage |= TU.COPY_SRC | TU.COPY_DST;
-		if (renderable) usage |= TU.RENDER_ATTACHMENT;
-		if (msg.usage & 8 && info.caps & 32) usage |= TU.STORAGE_BINDING;
+		// a widened format is not offered as an attachment, but cleared as one
+		if (renderable || (info.widen && dim !== "1d")) usage |= TU.RENDER_ATTACHMENT;
+		if (msg.usage & 8 && caps & 32) usage |= TU.STORAGE_BINDING;
 	}
 	const desc: any = {
 		label: `kwvk image ${msg.id}`,
@@ -1653,6 +1977,8 @@ const handlers: Record<string, Handler> = {
 				// texel buffer view formats and limits (vk/PROTOCOL.md, Amendments, "Texel buffers")
 				texelBuffers: texelTable(dev.limits.maxStorageBufferBindingSize),
 				subgroupSize: c.subgroupSize,
+				// vertex stages may write gl_Layer (vk/PROTOCOL.md, Amendments, "Layer from the vertex stage")
+				vertexLayer: 1,
 				...(c.token ? { external: { token: c.token } } : {}),
 			},
 		};
@@ -1733,6 +2059,12 @@ const handlers: Record<string, Handler> = {
 		if (off + bin.length > room) throw new Error(`write past the end (${off}+${bin.length} > ${room})`);
 		c.dev.queue.writeBuffer(b.buf, off, bin);
 		c.stats.bytesWritten += bin.length;
+		// a linear-tiling image's texels: into its texture, in queue order
+		if (b.linearOf) {
+			const e = c.dev.createCommandEncoder({ label: "kwvk linear image upload" });
+			linearCopy(e, b.linearOf, true);
+			c.dev.queue.submit([e.finish()]);
+		}
 		return undefined;
 	},
 
@@ -1766,10 +2098,36 @@ const handlers: Record<string, Handler> = {
 	},
 
 	vkCreateImage(c, msg) {
-		const info = vkFormat(msg.format);
-		if (!info?.tex) throw new Error(`unsupported image format ${msg.format}`);
-		if (msg.tiling === 1) c.log("kwvk: vkCreateImage: linear tiling is unsupported (treated as optimal)");
+		const listed = vkFormat(msg.format);
+		if (!listed?.tex) throw new Error(`unsupported image format ${msg.format}`);
+		const info = attachInfo(listed, msg.usage || 0);
+		if ((msg.samples || 1) > 1 && formatCaps(listed, c.dev.features ?? new Set()) & CAP_ONE_SAMPLE) throw new VkResultError(`an image of VkFormat ${msg.format} with ${msg.samples} samples: WebGPU resolves no ${info.tex}`, VK_ERROR_FORMAT_NOT_SUPPORTED);
+		if ((msg.samples || 1) > 1 && msg.arrayLayers > 1) throw new VkResultError(`an image of ${msg.samples} samples and ${msg.arrayLayers} layers: WebGPU has no multisampled array textures`, VK_ERROR_FORMAT_NOT_SUPPORTED);
+		const linear = msg.tiling === 1 && msg.linearBuffer !== undefined;
+		if (msg.tiling === 1 && !linear) c.log("kwvk: vkCreateImage: linear tiling without linearBuffer (an older ICD) is treated as optimal");
+		let pitch = 0;
+		let lsize = 0;
+		if (linear) {
+			// one level, one layer, one sample of a 2D image whose texels are bytes as Vulkan's
+			const why =
+				!(formatCaps(info, c.dev.features ?? new Set()) & CAP_LINEAR) ? `format ${msg.format} (${info.tex}) has no linear layout`
+				: msg.imageType !== 1 || (msg.mipLevels ?? 1) !== 1 || (msg.arrayLayers ?? 1) !== 1 || (msg.samples ?? 1) !== 1 ? "only 2D images of one level, one layer and one sample can be linear"
+				: (msg.usage || 0) & ~0x7 ? `usage ${msg.usage} beyond TRANSFER_SRC, TRANSFER_DST and SAMPLED`
+				: "";
+			if (why) throw new VkResultError(`a linear-tiling image: ${why}`, VK_ERROR_FORMAT_NOT_SUPPORTED);
+			const w = msg.extent?.width || 1;
+			const h = msg.extent?.height || 1;
+			pitch = alignUp(w * info.bpb, 256);
+			lsize = pitch * h;
+			if (!(lsize <= c.dev.limits.maxBufferSize)) throw new VkResultError(`a linear-tiling image of ${lsize} bytes over maxBufferSize`, VK_ERROR_FORMAT_NOT_SUPPORTED);
+		}
 		const tex = makeTexture(c, msg, info);
+		if (linear) {
+			// the texels' buffer, an object of its own for writeBuffer, readBuffer and destroy
+			handlers.vkCreateBuffer!(c, { id: msg.linearBuffer, size: lsize, usage: 0x3 }, new Uint8Array(0));
+			const b = c.get(msg.linearBuffer, "buffer");
+			b.linearOf = { tex, pitch, width: msg.extent?.width || 1, height: msg.extent?.height || 1, buf: b.buf };
+		}
 		c.put(msg.id, {
 			t: "image",
 			tex,
@@ -1782,14 +2140,26 @@ const handlers: Record<string, Handler> = {
 			mipLevels: msg.mipLevels || 1,
 			layers: msg.arrayLayers || 1,
 			samples: msg.samples || 1,
+			linear: linear ? c.get(msg.linearBuffer, "buffer").linearOf : undefined,
 		});
-		return undefined;
+		return linear ? { json: { rowPitch: pitch, size: lsize } } : undefined;
 	},
 
 	vkCreateImageView(c, msg) {
 		const image = c.get(msg.image, "image");
 		const info = vkFormat(msg.format);
-		let tex = info?.tex || image.format;
+		let tex = (image.info === info?.attach ? image.format : info?.tex) || image.format;
+		if (image.info.widen) {
+			// kept in a wider format (vk-formats.ts widen): its own format, or an sRGB one's channels without the decode
+			const { bpb, vk, widen } = image.info;
+			if (widen === "srgb8" && msg.format === (bpb === 1 ? 9 : 16)) tex = srgbTwin(image.format)!;
+			else if (msg.format !== vk) throw new Error(`a view of VkFormat ${msg.format} of an image of VkFormat ${vk}, which is kept as ${image.format}: unsupported`);
+		} else if (info?.widen && image.info !== info.attach) {
+			// the image's texels are not in the wider format the view's reads need
+			throw new Error(`a view of VkFormat ${msg.format} of a ${image.format} image: unsupported (only of an image made with that format)`);
+		} else if (vkFormat(image.info.vk)?.attach === image.info && msg.format !== image.info.vk) {
+			throw new Error(`a view of VkFormat ${msg.format} of a ${image.format} image: unsupported`);
+		}
 		if (tex !== image.format && tex !== srgbTwin(image.format)) {
 			c.log(`kwvk: vkCreateImageView: view format ${tex} of a ${image.format} image is unsupported, using the image's`);
 			tex = image.format;
@@ -1835,7 +2205,7 @@ const handlers: Record<string, Handler> = {
 		if ([msg.addressModeU, msg.addressModeV, msg.addressModeW].includes(3)) c.log("kwvk: vkCreateSampler: CLAMP_TO_BORDER is approximated as clamp-to-edge (no border colour)");
 		if (msg.unnormalizedCoordinates) c.log("kwvk: vkCreateSampler: unnormalizedCoordinates is unsupported (coordinates are taken as normalized)");
 		const filtering = desc.magFilter === "linear" || desc.minFilter === "linear" || desc.mipmapFilter === "linear";
-		c.put(msg.id, { t: "sampler", gpu: c.dev.createSampler(desc), filtering });
+		c.put(msg.id, { t: "sampler", gpu: c.dev.createSampler(desc), filtering, desc });
 		return undefined;
 	},
 
@@ -1954,12 +2324,14 @@ const handlers: Record<string, Handler> = {
 	},
 
 	vkCreateRenderPass(c, msg) {
-		const atts = (msg.attachments || []).map((a: any) => ({ ...a, tex: vkFormat(a.format)?.tex }));
+		const atts = (msg.attachments || []).map((a: any) => ({ ...a, tex: attachmentTex(a.format) }));
 		const subpasses = (msg.subpasses || []).map((s: any) => ({
 			colors: (s.colorAttachments || []).map((r: any) => r.attachment),
 			resolves: (s.resolveAttachments || []).map((r: any) => r.attachment),
 			depth: s.depthStencilAttachment ? s.depthStencilAttachment.attachment : UNUSED,
+			depthLayout: s.depthStencilAttachment?.layout,
 			inputs: (s.inputAttachments || []).map((r: any) => r.attachment),
+			inputAspects: (s.inputAttachments || []).map((r: any) => r.aspectMask | 0),
 		}));
 		const first = new Map<number, number>();
 		const last = new Map<number, number>();
@@ -1969,11 +2341,8 @@ const handlers: Record<string, Handler> = {
 				if (!first.has(a)) first.set(a, i);
 				last.set(a, i);
 			}
-			if (s.inputs?.some?.((a: number) => a !== UNUSED && (s.colors.includes(a) || s.depth === a))) {
-				c.log("kwvk: vkCreateRenderPass: an input attachment that is also written in the same subpass is unsupported");
-			}
 		});
-		for (const s of subpasses) {
+		subpasses.forEach((s: any, i: number) => {
 			const colors = s.colors.map((a: number) => (a === UNUSED ? null : atts[a]?.tex || null));
 			const depth = s.depth === UNUSED ? null : atts[s.depth]?.tex || null;
 			let samples = 1;
@@ -1981,8 +2350,23 @@ const handlers: Record<string, Handler> = {
 			s.colorFormats = colors;
 			s.depthFormat = depth;
 			s.samples = samples;
-			s.key = `${colors.join(",")}|${depth}|${samples}`;
-		}
+			subpassReadOnly(s, s.depthLayout);
+			// attachments the subpass reads as input attachments while writing them
+			// (framebuffer fetch): a draw that reads one reads a copy (vk-exec.ts feedbackCopies)
+			s.feedback = new Set<number>();
+			s.inputs.forEach((a: number, j: number) => {
+				if (a === UNUSED || a === undefined) return;
+				if (s.colors.includes(a)) s.feedback.add(a);
+				else if (a === s.depth && depth) {
+					const aspect = s.inputAspects[j] || (hasDepth(depth) ? 2 : 4);
+					if ((aspect & 2 && !s.depthRO) || (aspect & 4 && !s.stencilRO)) s.feedback.add(a);
+				}
+			});
+			for (const a of s.feedback) {
+				const why = feedbackUnsupported(atts[a]?.tex, atts[a]?.samples || 1);
+				if (why) c.log(`kwvk: vkCreateRenderPass: subpass ${i} reads attachment ${a} as an input attachment while writing it, and ${why}: unsupported (a draw that reads it loses the device)`);
+			}
+		});
 		c.put(msg.id, { t: "renderPass", atts, subpasses, first, last });
 		return undefined;
 	},
@@ -2236,6 +2620,10 @@ function graphicsPipeline(c: Conn, msg: any): any {
 		variants: new Map<string, any>(),
 		// BaseVertex / BaseInstance / DrawIndex: WGSL has none, the translator reads 0
 		usesBase: stages.some((st: any) => st.mod.baseBuiltins),
+		// a geometry or vertex stage chose the layer (vk-layer.ts): a layered render pass draws it once per layer
+		// (drawLayers: every triangle to that many layers)
+		layerOut: stages.some((st: any) => st.opts.layerOut !== undefined || st.layers),
+		drawLayers: stages.find((st: any) => st.layers)?.layers ?? Infinity,
 	};
 	// build the variant of the render pass it was created for, so errors show here
 	const rp = msg.renderPass ? c.objs.get(msg.renderPass) : undefined;
@@ -2243,7 +2631,7 @@ function graphicsPipeline(c: Conn, msg: any): any {
 	if (!msg.renderPass && msg.rendering) {
 		// dynamic rendering: the formats come with the pipeline (same key as vkCmdBeginRendering's)
 		const r = msg.rendering;
-		const colorFormats = (r.colorAttachmentFormats || []).map((f: number) => (f ? vkFormat(f)?.tex || null : null));
+		const colorFormats = (r.colorAttachmentFormats || []).map((f: number) => (f ? attachmentTex(f) || null : null));
 		const df = r.depthAttachmentFormat || r.stencilAttachmentFormat;
 		const depthFormat = df ? vkFormat(df)?.tex || null : null;
 		const samples = msg.multisampleState?.rasterizationSamples || 1;
@@ -2297,6 +2685,8 @@ export interface VariantDyn {
 	noFlip?: boolean;
 	/** extended dynamic state (VK_EXT_extended_dynamic_state(2), Vulkan 1.3) as set by the vkCmdSet* commands */
 	ext?: Record<string, any>;
+	/** the layer of a layered render pass drawn: the stages' override kwvk_layer (vk-layer.ts) */
+	layer?: number;
 }
 
 // VkDynamicState -> the ext key its setter fills
@@ -2317,8 +2707,56 @@ export function effectiveExt(p: any, ext: Record<string, any> | undefined): Reco
 	return eff;
 }
 
+// image layouts read-only for the depth aspect, and for the stencil aspect
+// (DEPTH_STENCIL_READ_ONLY, DEPTH_READ_ONLY_STENCIL_ATTACHMENT,
+// DEPTH_ATTACHMENT_STENCIL_READ_ONLY, DEPTH_READ_ONLY, READ_ONLY). The
+// stencil layout of a separate-layout reference (VkAttachmentReferenceStencilLayout)
+// does not reach the host: its stencil counts as written.
+const DEPTH_RO_LAYOUTS = new Set([4, 1000117000, 1000241001, 1000314000]);
+const STENCIL_RO_LAYOUTS = new Set([4, 1000117001, 1000314000]);
+
+/**
+ * A subpass's depth/stencil attachment in a read-only layout is a read-only
+ * attachment in WebGPU (depthReadOnly, stencilReadOnly), which the same
+ * pass may also bind as a texture: the input attachment or sampled depth
+ * of UE5's mobile renderer, which reads scene depth in the subpass after
+ * the base pass. Sets depthRO, stencilRO and the key (pipelines made for
+ * it write neither aspect: pipelineVariant).
+ */
+export function subpassReadOnly(s: any, layout: number | undefined): void {
+	const df = s.depthFormat as string | null;
+	s.depthRO = !!df && hasDepth(df) && DEPTH_RO_LAYOUTS.has(layout as number);
+	s.stencilRO = !!df && hasStencil(df) && STENCIL_RO_LAYOUTS.has(layout as number);
+	s.key = `${s.colorFormats.join(",")}|${df}|${s.samples}${s.depthRO || s.stencilRO ? `|ro${s.depthRO ? "d" : ""}${s.stencilRO ? "s" : ""}` : ""}`;
+}
+
+/**
+ * Why an attachment a subpass reads while writing it cannot be copied aside,
+ * or undefined (depth24plus formats copy: copyTextureToTexture takes whole
+ * subresources of them, only buffer copies take none).
+ */
+export function feedbackUnsupported(tex: string | undefined, samples: number): string | undefined {
+	if (!tex) return "its format is unsupported";
+	if (samples > 1) return `it is multisampled (${samples} samples; WebGPU copies no multisampled texture)`;
+	return undefined;
+}
+
+const emptyFragments = new WeakMap<GPUDevice, GPUShaderModule>();
+/** A fragment stage that writes nothing, per device. */
+function emptyFragment(dev: GPUDevice): GPUShaderModule {
+	let m = emptyFragments.get(dev);
+	if (!m) emptyFragments.set(dev, (m = dev.createShaderModule({ label: "kwvk empty fragment stage", code: "@fragment fn main() {}" })));
+	return m;
+}
+
 /** The GPURenderPipeline of a pipeline for a subpass's formats (and baked dynamic state). */
 export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, stripFormat: string | undefined, refined?: any): any {
+	// a subpass without attachments draws into a scratch colour target
+	// (vk-exec.ts scratchTarget) of the pipeline's sample count, never written
+	if (!sp.depthFormat && !(sp.colorFormats || []).some(Boolean)) {
+		const n = p.msg.multisampleState?.rasterizationSamples || 1;
+		sp = { ...sp, colorFormats: ["r8unorm"], samples: n, key: `${sp.key}|none${n}`, noAttachments: true };
+	}
 	const eff = effectiveExt(p, dyn.ext);
 	const topoN = eff.topology ?? p.topology;
 	const topo = TOPOLOGY[topoN];
@@ -2327,7 +2765,9 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	const useBias = p.dynamic.has(3) ? dyn.bias : undefined;
 	const rm = p.dynamic.has(6) ? dyn.readMask : undefined;
 	const wm = p.dynamic.has(7) ? dyn.writeMask : undefined;
-	const key = `${sp.key}|${strip}|${useBias}|${rm}|${wm}|${refined?.refineKey || ""}|${dyn.noFlip ? 1 : 0}|${JSON.stringify(eff)}`;
+	const layered = p.stages.some((s: any) => s.res.layered);
+	const layer = layered ? dyn.layer || 0 : 0;
+	const key = `${sp.key}|${strip}|${useBias}|${rm}|${wm}|${refined?.refineKey || ""}|${dyn.noFlip ? 1 : 0}|${JSON.stringify(eff)}${layer ? `|L${layer}` : ""}`;
 	let v = p.variants.get(key);
 	if (v) return v;
 	c.stats.pipelines++;
@@ -2363,7 +2803,7 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	const desc: any = {
 		label: `kwvk pipeline ${m.id}`,
 		layout: (refined || p.layout).layout,
-		vertex: { module: vs.module, entryPoint: vs.res.entryPoint, buffers },
+		vertex: { module: vs.module, entryPoint: vs.res.entryPoint, buffers, ...(vs.res.layered ? { constants: { kwvk_layer: layer } } : {}) },
 		primitive: {
 			topology: topo,
 			frontFace: (rs.frontFace || 0) === 0 ? "ccw" : "cw",
@@ -2383,12 +2823,13 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 		desc.fragment = {
 			module: fs.module,
 			entryPoint: fs.res.entryPoint,
+			...(fs.res.layered ? { constants: { kwvk_layer: layer } } : {}),
 			targets: sp.colorFormats.map((f: string | null, i: number) => {
 				if (!f) return null;
 				const a = cb.attachments?.[i] || cb.attachments?.[0] || { colorWriteMask: 15 };
-				const t: any = { format: f, writeMask: cullAll ? 0 : (a.colorWriteMask ?? 15) };
+				const t: any = { format: f, writeMask: cullAll || sp.noAttachments ? 0 : (a.colorWriteMask ?? 15) };
 				const fi = texFormatInfo(f);
-				if (a.blendEnable && fi && fi.caps & 8) {
+				if (a.blendEnable && fi && fi.caps & 8 && !sp.noAttachments) {
 					const comp = (src: number, dst: number, op: number) => {
 						const operation = BLEND_OP[op] || "add";
 						if (operation === "min" || operation === "max") return { operation, srcFactor: "one", dstFactor: "one" };
@@ -2403,6 +2844,10 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 			}),
 		};
 		if (cb.logicOpEnable) c.log("kwvk: vkCreateGraphicsPipelines: logic ops are unsupported");
+	} else if (!fs && !rs.rasterizerDiscardEnable && sp.colorFormats.some((f: string | null) => f)) {
+		// no fragment stage (a depth-only pipeline, as UE5's mobile prepass) in a subpass with colour
+		// attachments: Vulkan leaves them undefined, WebGPU wants the pass's targets: an empty stage, writes masked
+		desc.fragment = { module: emptyFragment(c.dev), entryPoint: "main", targets: sp.colorFormats.map((f: string | null) => (f ? { format: f, writeMask: 0 } : null)) };
 	} else if (rs.rasterizerDiscardEnable) {
 		c.log("kwvk: vkCreateGraphicsPipelines: rasterizer discard is unsupported (fragments dropped)");
 	}
@@ -2417,14 +2862,15 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 				: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" };
 		const ds: any = {
 			format: df,
-			depthWriteEnabled: depth && !cullAll && !!d.depthTestEnable && !!d.depthWriteEnable,
+			// a read-only attachment takes no writes (Vulkan wants none there either)
+			depthWriteEnabled: depth && !cullAll && !sp.depthRO && !!d.depthTestEnable && !!d.depthWriteEnable,
 			depthCompare: depth && d.depthTestEnable ? COMPARE[d.depthCompareOp] || "less" : "always",
 		};
 		if (stencil) {
 			ds.stencilFront = face(d.front);
 			ds.stencilBack = face(d.back);
 			ds.stencilReadMask = rm ?? d.front?.compareMask ?? 0xff;
-			ds.stencilWriteMask = d.stencilTestEnable && !cullAll ? (wm ?? d.front?.writeMask ?? 0xff) : 0;
+			ds.stencilWriteMask = d.stencilTestEnable && !cullAll && !sp.stencilRO ? (wm ?? d.front?.writeMask ?? 0xff) : 0;
 		}
 		if (tri && depth) {
 			const b = useBias || (rs.depthBiasEnable ? [rs.depthBiasConstantFactor || 0, rs.depthBiasClamp || 0, rs.depthBiasSlopeFactor || 0] : undefined);
@@ -2441,6 +2887,16 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	return v;
 }
 
+function formatStorable(tex: string, features: { has(name: string): boolean }): boolean {
+	const info = texFormatInfo(tex);
+	return !!info && (formatCaps(info, features) & CAP_STORAGE) !== 0;
+}
+
+/** The GPUTextureFormat of an attachment of a VkFormat. */
+function attachmentTex(vk: number): string | undefined {
+	const info = vkFormat(vk);
+	return info && attachInfo(info, 0x10).tex;
+}
 
 function formatFilterable(tex: string, features: { has(name: string): boolean }): boolean {
 	const info = texFormatInfo(tex);

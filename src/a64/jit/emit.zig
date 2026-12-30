@@ -295,6 +295,8 @@ pub const l_npc = cm.l_npc;
 pub const l_code = cm.l_code;
 pub const l_va = cm.l_va;
 pub const l_e = cm.l_e;
+pub const l_e32 = cm.l_e32;
+pub const l_x32 = cm.l_x32;
 pub const l_region = cm.l_region;
 
 pub fn ops(cpu: *Cpu, b: *const Block) []const Op {
@@ -421,8 +423,7 @@ pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
     const flags: u64 = if (e.x.fp_level == 2) c.FPSR_CUMULATIVE else c.FPSR_IXC;
     e.x.fp_checked = true;
     e.x.fp_calls = e.table and jc.fpCalls(e.cpu(), b.pc);
-    e.get(jc.l_x);
-    e.addr();
+    cm.xAddr(e);
     e.mem(W.i64_load, 2, gen.fpcr_off);
     e.k64(c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT) | (flags << 32));
     e.op(W.i64_and);
@@ -441,10 +442,9 @@ pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
 /// which keeps each op's own guard with its inline cold path; one whose
 /// results do, with calls of the interpreter for them (`fp_calls`).
 pub fn fpFail(e: *Emit, what: i32) void {
-    e.get(jc.l_cpu);
-    e.addr();
+    const off = e.cpuAddr(jc.jit_off + @offsetOf(jc.State, "fp_flag"));
     e.k32(what);
-    e.mem(W.i32_store, 2, jc.jit_off + @offsetOf(jc.State, "fp_flag"));
+    e.mem(W.i32_store, 2, off);
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
@@ -491,7 +491,9 @@ pub fn helperCount(e: *Emit, use: Use) u32 {
 /// empty).
 pub fn locals(e: *Emit, region: bool) void {
     _ = region; // the region locals are among the first (common.zig)
-    e.op(if (e.simd) 0x04 else 0x01);
+    e.op(if (e.simd) 0x05 else 0x02);
+    e.uleb(cm.n_a32);
+    e.op(W.i32_t);
     e.x.locals_at = e.reserve();
     e.op(W.i64_t);
     if (!e.simd) return;
@@ -513,24 +515,21 @@ fn patchCount(e: *Emit, at: usize, n: u32) void {
 
 pub fn emitHelpers(e: *Emit) void {
     if (!e.ok) return;
-    const first = jc.l_jl + 1;
-    const end = @max(e.top + 1, jc.l_jl + 2); // one past the last local used
-    if (!e.simd) return patchCount(e, e.x.locals_at, end - first);
-    patchCount(e, e.x.locals_at, @min(end, cm.l_vbase) - first);
+    const end = @max(e.top + 1, cm.l_npc + 1); // one past the last local used
+    if (!e.simd) return patchCount(e, e.x.locals_at, end - cm.l_npc);
+    patchCount(e, e.x.locals_at, @min(end, cm.l_vbase) - cm.l_npc);
     patchCount(e, e.x.locals_at + 6, std.math.clamp(end, cm.l_vbase, cm.l_w) - cm.l_vbase);
     patchCount(e, e.x.locals_at + 12, std.math.clamp(end, cm.l_w, cm.l_iv) - cm.l_w);
     patchCount(e, e.x.locals_at + 18, @max(end, cm.l_iv) - cm.l_iv);
 }
 
 fn load(e: *Emit, opc: u8, alignment: u8, slot: u8, l: u32) void {
-    e.get(jc.l_x);
-    e.addr();
+    cm.xAddr(e);
     e.mem(opc, alignment, cm.off(slot));
     e.set(l);
 }
 fn store(e: *Emit, opc: u8, alignment: u8, slot: u8, l: u32) void {
-    e.get(jc.l_x);
-    e.addr();
+    cm.xAddr(e);
     e.get(l);
     e.mem(opc, alignment, cm.off(slot));
 }
@@ -582,6 +581,11 @@ fn loadRegs(e: *Emit, use: Use, kill: EntryKills) void {
 }
 
 pub fn prologue(e: *Emit, use: Use) void {
+    if (e.mem32) {
+        e.get(jc.l_x);
+        e.op(W.i32_wrap);
+        e.set(cm.l_x32);
+    }
     var kill: EntryKills = .{};
     if (!e.v2) {
         if (e.rg) |rg| {
@@ -646,9 +650,8 @@ pub fn poll(e: *Emit) void {
         e.k64(tier.epochAddr());
         e.mem(W.i64_load, 3, 0);
     }
-    e.get(jc.l_cpu);
-    e.addr();
-    e.mem(W.i64_load, 3, a64_off + @offsetOf(state.Priv, "seen_epoch"));
+    const seen_off = e.cpuAddr(a64_off + @offsetOf(state.Priv, "seen_epoch"));
+    e.mem(W.i64_load, 3, seen_off);
     e.op(W.i64_ne);
     e.op(W.i32_or);
 }

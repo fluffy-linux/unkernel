@@ -1,0 +1,18 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// RWBuffer<uint>, <int> and <float> as DXC declares them, R32ui, R32i and
+// R32f whatever the view (run.ts puts DXC's generator number in the module):
+// bound as 16-bit views, neighbouring invocations store to one word, and the
+// texels no invocation writes (every third) keep their bytes.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, r32ui) uniform uimageBuffer u;
+layout(set = 0, binding = 1, r32i) uniform iimageBuffer s;
+layout(set = 0, binding = 2, r32f) uniform imageBuffer f;
+void main() {
+	int i = int(gl_GlobalInvocationID.x);
+	if (i % 3 == 2) return;
+	imageStore(u, i, uvec4(imageLoad(u, i).x + uint(i)));
+	imageStore(s, i, ivec4(imageLoad(s, i).x - i));
+	imageStore(f, i, vec4(imageLoad(f, i).x + float(i % 1024)));
+}

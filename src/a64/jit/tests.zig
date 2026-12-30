@@ -1814,6 +1814,72 @@ test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     try t.expectEqual(@as(u32, 1000 - 5 * (chain_adds + 1)), blk.jx.st);
 }
 
+test "a64 jit: every forward member retains checked-entry guards and exact state" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const emit = @import("emit.zig");
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        // Each guard must fail at the checked entry and return: chaining
+        // would enter the faked stale member again from the module's exit.
+        m.cpu.priv.jit.chain = false;
+        // SUBS X1, X1, #1; BR X0. Every target performs two adds then
+        // BR X3 back to the source, without a self-loop member.
+        var page: [1024]u32 = @splat(0);
+        page[0..2].* = .{ 0xf100_0421, 0xd61f_0000 };
+        for (1..jc.max_members) |i| page[i * 16 ..][0..3].* = .{ 0x9100_0442, 0x9100_0484, 0xd61f_0060 };
+        m.code(0x10000, &page);
+    }
+    const source = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000);
+    for (1..jc.max_members) |i| _ = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 + i * 64);
+    try t.expect(emit.C.ready(ms[0].cpu, source) == .compiled);
+    const members = jc.pool(ms[0].cpu)[jc.slotIndex(source)].members;
+    for (members) |member| try t.expect(member != 0);
+    try t.expectEqual(@as(u64, 2), source.ninsn);
+    // Members are in the region's emission order, not the page's.
+    var targets: usize = 0;
+    for (members) |member| {
+        const target = &ms[0].cpu.blocks()[member - 1];
+        if (target == source) continue;
+        targets += 1;
+        try t.expectEqual(@as(u64, 3), target.ninsn);
+        for (0..5) |guard| {
+            for (&ms) |*m| {
+                m.regs = .{};
+                for (&m.regs.x, 0..) |*x, k| x.* = 0x1111 * (k + 1);
+                m.regs.pc = 0x10000;
+                m.regs.x[0] = target.pc;
+                m.regs.x[1] = 0;
+                m.regs.x[3] = 0x10000;
+                m.regs.nzcv = 0xa000_0000;
+                m.cpu.icount = 0;
+            }
+            const old_op = target.op;
+            const old_gen = target.tgen;
+            if (guard == 2) target.op +%= 1;
+            if (guard == 3) target.tgen = std.math.maxInt(u64);
+            var irq: u32 = @intFromBool(guard == 1);
+            ms[0].cpu.irq_pending = &irq;
+            const extra: u64 = if (guard == 0) target.ninsn - 1 else if (guard == 4) target.ninsn else 100;
+            const ret = jc.enter(ms[0].cpu, source, &ms[0].regs.x, extra);
+            ms[0].cpu.irq_pending = null;
+            target.op = old_op;
+            target.tgen = old_gen;
+            const retired: u64 = source.ninsn + (if (guard == 4) target.ninsn else @as(u64, 0));
+            try t.expectEqual(@as(u32, mach.EV_BUDGET), ms[1].runRef(retired));
+            try t.expectEqual(@as(u64, jc.code_done_stop), ret & 0xff);
+            try t.expectEqual(extra - (retired - source.ninsn), ret >> 8);
+            try t.expectEqual(retired, ms[1].cpu.icount);
+            try t.expectEqual(@as(u64, 0), ms[0].cpu.icount);
+            try t.expectEqual(if (guard == 4) target else source, jc.lastBlock(ms[0].cpu));
+            try t.expectEqualSlices(u8, std.mem.asBytes(&ms[1].regs), std.mem.asBytes(&ms[0].regs));
+            try t.expectEqualSlices(u8, ms[1].mem, ms[0].mem);
+        }
+    }
+    try t.expectEqual(jc.max_members - 1, targets);
+    try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+}
+
 test "a64 jit: a host's compile cost raises the threshold of new blocks, one step at most" {
     if (!jc.enabled) return error.SkipZigTest;
     var m = try Machine.init(t.allocator);

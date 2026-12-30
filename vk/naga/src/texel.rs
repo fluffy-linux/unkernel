@@ -17,9 +17,11 @@
 // imageSize read the count, and image atomics (OpImageTexelPointer) become
 // atomics on the element's word (32-bit texels). Out-of-range elements read
 // 0 and stores to them are dropped. The view's format decides, as on
-// hardware; the format in the SPIR-V only tells whether texels may be
-// under 4 bytes (8/16-bit formats, or Unknown): a binding the module
-// writes is then `array<atomic<u32>>`, such a texel stored with atomicAnd
+// hardware; the format in the SPIR-V, or the bound view's where the host
+// names it (opts format.S.B), only tells whether texels may be under 4
+// bytes (8/16-bit formats, Unknown, and DXC's R32ui, R32i and R32f, which
+// it declares whatever the view): a binding the module writes is then
+// `array<atomic<u32>>`, such a texel stored with atomicAnd
 // + atomicOr on its word, as neighbouring invocations may store the
 // word's other bytes at once.
 //
@@ -112,6 +114,9 @@ pub struct Texel {
 	pub fixed: Vec<(u32, u32)>,
 	/// (group, WGSL binding, "data" | "params") for the reflection
 	pub reflect: Vec<(u32, u32, &'static str)>,
+	/// (group, WGSL binding) of the words the module writes as whole texels of
+	/// 4 bytes or more: a view of a smaller format needs opts format.S.B
+	pub words32: Vec<(u32, u32)>,
 	/// stub function name -> its WGSL (signature and body)
 	helpers: Vec<(String, String)>,
 }
@@ -145,7 +150,13 @@ fn untyped(o: u32) -> bool {
 		)
 }
 
-pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, Texel), String> {
+// SPIR-V ImageFormats of texels under 4 bytes: R16f, Rg8, R16, R8, Rg8Snorm, R16Snorm, R8Snorm, Rg8i, R16i, R8i, Rg8ui, R16ui, R8ui
+fn under_4_bytes(f: u32) -> bool {
+	matches!(f, 9 | 13 | 14 | 15 | 18 | 19 | 20 | 27 | 28 | 29 | 37 | 38 | 39)
+}
+
+/// `formats`: (set, binding, ImageFormat) of bound views the host knows.
+pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool, formats: &[(u32, u32, u32)]) -> Result<(Vec<u32>, Texel), String> {
 	// Most modules have none: back before any map is made (std's hash keys
 	// on wasm32 advance with every map, so making them would reorder the
 	// output of later passes for nothing).
@@ -262,8 +273,14 @@ pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, T
 			return Err(format!("two texel buffer variables at set {} binding {} are not supported", set, binding));
 		}
 		var_index.insert(v, tv.len());
-		// SPIR-V ImageFormats of texels under 4 bytes: R16f, Rg8, R16, R8, Rg8Snorm, R16Snorm, R8Snorm, Rg8i, R16i, R8i, Rg8ui, R16ui, R8ui
-		let narrow = matches!(tb_fmt[&img], 0 | 9 | 13 | 14 | 15 | 18 | 19 | 20 | 27 | 28 | 29 | 37 | 38 | 39);
+		// DXC (generator 14) declares every RWBuffer<uint>, <int> and <float>
+		// R32ui, R32i or R32f, whatever the app's view is: UE 5.0 binds its
+		// light grid's as R16_UINT, which drivers honour
+		let dxc = words[2] >> 16 == 14;
+		let narrow = match formats.iter().find(|f| f.0 == set && f.1 == binding) {
+			Some(f) => under_4_bytes(f.2),
+			None => tb_fmt[&img] == 0 || under_4_bytes(tb_fmt[&img]) || dxc && matches!(tb_fmt[&img], 3 | 24 | 33),
+		};
 		tv.push(Var { set, binding, kind, ck: st, written: false, narrow, atomic: None, data: 0, params: 0, fetch: 0, store: 0, size: 0, need: [false; 3] });
 	}
 
@@ -320,6 +337,7 @@ pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, T
 		}
 		i += n;
 	}
+	let mut texel = Texel::default();
 	for t in tv.iter_mut() {
 		// narrow texels share words with their neighbours, which other
 		// invocations may store at once: atomicAnd + atomicOr on the word
@@ -328,6 +346,9 @@ pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, T
 		}
 	}
 	for t in &tv {
+		if t.written && !t.narrow {
+			texel.words32.push((t.set, 2 * t.binding));
+		}
 		if vertex && t.written {
 			return Err(format!(
 				"set {} binding {}: a storage texel buffer the vertex stage writes cannot work on WebGPU (no writable storage in vertex shaders)",
@@ -381,7 +402,6 @@ pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, T
 		inst(&mut decos, OP_DECORATE, &[t_words_i, DEC_BLOCK]);
 		inst(&mut decos, OP_MEMBER_DECORATE, &[t_words_i, 0, DEC_OFFSET, 0]);
 	}
-	let mut texel = Texel::default();
 	for t in &tv {
 		let base = format!("kw_tb_{}_{}", t.set, t.binding);
 		name(&mut names, OP_NAME, &[t.data], &format!("{}_w", base));

@@ -1,0 +1,73 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+; subpass.frag with an empty image operand mask on its OpImageRead (None),
+; as DXC writes subpassLoad in Unreal Engine 5's mobile depth fetch: the
+; OpImageFetch made of it still needs its Lod.
+               OpCapability Shader
+               OpCapability InputAttachment
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %4 "main" %27 %31
+               OpExecutionMode %4 OriginUpperLeft
+               OpSource GLSL 450
+               OpName %4 "main"
+               OpName %9 "c"
+               OpName %12 "inColor"
+               OpName %20 "Out"
+               OpMemberName %20 0 "v"
+               OpName %22 "outBuf"
+               OpName %27 "o"
+               OpName %31 "gl_PointCoord"
+               OpDecorate %12 Binding 0
+               OpDecorate %12 DescriptorSet 0
+               OpDecorate %12 InputAttachmentIndex 0
+               OpDecorate %19 ArrayStride 16
+               OpDecorate %20 BufferBlock
+               OpMemberDecorate %20 0 NonReadable
+               OpMemberDecorate %20 0 Offset 0
+               OpDecorate %22 NonReadable
+               OpDecorate %22 Binding 1
+               OpDecorate %22 DescriptorSet 0
+               OpDecorate %27 Location 0
+               OpDecorate %31 BuiltIn PointCoord
+          %2 = OpTypeVoid
+          %3 = OpTypeFunction %2
+          %6 = OpTypeFloat 32
+          %7 = OpTypeVector %6 4
+          %8 = OpTypePointer Function %7
+         %10 = OpTypeImage %6 SubpassData 0 0 0 2 Unknown
+         %11 = OpTypePointer UniformConstant %10
+         %12 = OpVariable %11 UniformConstant
+         %14 = OpTypeInt 32 1
+         %15 = OpConstant %14 0
+         %16 = OpTypeVector %14 2
+         %17 = OpConstantComposite %16 %15 %15
+         %19 = OpTypeRuntimeArray %7
+         %20 = OpTypeStruct %19
+         %21 = OpTypePointer Uniform %20
+         %22 = OpVariable %21 Uniform
+         %24 = OpTypePointer Uniform %7
+         %26 = OpTypePointer Output %7
+         %27 = OpVariable %26 Output
+         %29 = OpTypeVector %6 2
+         %30 = OpTypePointer Input %29
+         %31 = OpVariable %30 Input
+         %33 = OpConstant %6 0
+          %4 = OpFunction %2 None %3
+          %5 = OpLabel
+          %9 = OpVariable %8 Function
+         %13 = OpLoad %10 %12
+         %18 = OpImageRead %7 %13 %17 None
+               OpStore %9 %18
+         %23 = OpLoad %7 %9
+         %25 = OpAccessChain %24 %22 %15 %15
+               OpStore %25 %23
+         %28 = OpLoad %7 %9
+         %32 = OpLoad %29 %31
+         %34 = OpCompositeExtract %6 %32 0
+         %35 = OpCompositeExtract %6 %32 1
+         %36 = OpCompositeConstruct %7 %34 %35 %33 %33
+         %37 = OpFAdd %7 %28 %36
+               OpStore %27 %37
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,47 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+; An input array whose id (%4) equals the execution model's number
+; (Fragment = 4), as in DXC's output for Unreal Engine's bloom setup
+; (`float4 TEXCOORD1[7]`): passes that rewrite OpEntryPoint's ids must
+; leave the model, the function and the name alone. A word of the name
+; that is also an input array's id: "main_b" ends in "_b\0\0", %25183.
+; Assembled by compile.sh (spirv-as --preserve-numeric-ids).
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main_b" %out %4 %25183
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %out Location 0
+               OpDecorate %4 Location 3
+               OpDecorate %25183 Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_3 = OpConstant %uint 3
+        %arr = OpTypeArray %v4float %uint_3
+     %in_arr = OpTypePointer Input %arr
+     %uint_2 = OpConstant %uint 2
+       %arr2 = OpTypeArray %v4float %uint_2
+    %in_arr2 = OpTypePointer Input %arr2
+      %in_v4 = OpTypePointer Input %v4float
+     %out_v4 = OpTypePointer Output %v4float
+          %4 = OpVariable %in_arr Input
+      %25183 = OpVariable %in_arr2 Input
+        %out = OpVariable %out_v4 Output
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %p0 = OpAccessChain %in_v4 %4 %uint_0
+         %p1 = OpAccessChain %in_v4 %4 %uint_1
+         %a0 = OpLoad %v4float %p0
+         %a1 = OpLoad %v4float %p1
+         %p2 = OpAccessChain %in_v4 %25183 %uint_1
+         %b = OpLoad %v4float %p2
+         %s = OpFAdd %v4float %a0 %a1
+         %r = OpFAdd %v4float %s %b
+               OpStore %out %r
+               OpReturn
+               OpFunctionEnd

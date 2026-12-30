@@ -734,7 +734,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	}
 	const { module } = compiled;
 	let threads = false, memoryImport = false, extended = false, posix = false, paths = false;
-	const imports: Record<string, string> = {};
+	const imports = Object.create(null) as Record<string, string>; // by the program's names: one may be __proto__
 	for (const imp of WebAssembly.Module.imports(module)) {
 		// A function that preview 1, 0 or a module of HOST_NAMES lacks here is ENOSYS (wasi-program.ts, imports()),
 		// and so is every one of a portable module that is not here at all, unless the embedder has it.

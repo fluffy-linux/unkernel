@@ -162,3 +162,182 @@ fn restructure(b: &mut Block, tail: bool) -> bool {
 	}
 	changed
 }
+
+// Values read from workgroup memory right after a barrier. UE5's Lumen
+// screen probe passes count samples into a workgroup counter, then loop
+// over the count with barriers in the loop:
+//
+//   workgroupBarrier(); let n = atomicLoad(&Count); loop { if (n > 1) { ...; workgroupBarrier(); } }
+//
+// Every invocation reads the same n (no invocation writes Count between the
+// barrier and the next one), so Vulkan takes the loop as uniform; WGSL's
+// uniformity analysis takes every read of workgroup memory as
+// non-uniform and refuses the loop's barrier. WGSL's workgroupUniformLoad
+// is that read made uniform: a workgroup barrier, the load, and another
+// barrier (Tint), its result uniform. A load (atomicLoad included) of a
+// workgroup variable, or of one of its elements at constant indices (a
+// uniform pointer, as WGSL wants), that follows a ControlBarrier in the same
+// block with only straight-line statements between (so it is reached
+// exactly when the barrier is: no control flow is added a barrier) becomes
+// one. The extra barriers only take away interleavings the SPIR-V allowed,
+// so the values computed are ones Vulkan could give. When nothing reads
+// workgroup memory between the barrier and the load and the barrier orders
+// workgroup memory only, the barrier is dropped (workgroupUniformLoad
+// begins with the same one). Not done in modules run as virtual
+// invocations (virt.rs, whose loops of virtual invocations hold the loads);
+// the caller keeps the unchanged module when the result does not validate.
+
+use naga::{AddressSpace, Barrier, Expression, Type};
+
+pub fn uniform_loads(module: &mut Module, info: &naga::valid::ModuleInfo) -> bool {
+	let mut changed = false;
+	let fhs: Vec<Handle<Function>> = module.functions.iter().map(|(h, _)| h).collect();
+	for h in fhs {
+		let mut f = std::mem::replace(&mut module.functions[h], Function::default());
+		changed |= in_function(module, &mut f, &info[h]);
+		module.functions[h] = f;
+	}
+	for i in 0..module.entry_points.len() {
+		let mut f = std::mem::take(&mut module.entry_points[i].function);
+		changed |= in_function(module, &mut f, info.get_entry_point(i));
+		module.entry_points[i].function = f;
+	}
+	changed
+}
+
+type H = Handle<Expression>;
+
+fn in_function(module: &mut Module, f: &mut Function, fi: &naga::valid::FunctionInfo) -> bool {
+	let mut body = std::mem::take(&mut f.body);
+	let changed = in_block(module, f, fi, &mut body);
+	f.body = body;
+	changed
+}
+
+// The root of a pointer expression: Some(true) a workgroup global reached
+// through constant indices only (uniform), Some(false) workgroup memory at
+// another pointer (or one this pass cannot tell), None not workgroup memory.
+fn workgroup_ptr(module: &Module, f: &Function, mut p: H) -> Option<bool> {
+	let mut uniform = true;
+	loop {
+		match f.expressions[p] {
+			Expression::GlobalVariable(g) => return if module.global_variables[g].space == AddressSpace::WorkGroup { Some(uniform) } else { None },
+			Expression::LocalVariable(_) => return None,
+			Expression::AccessIndex { base, .. } => p = base,
+			Expression::Access { base, index } => {
+				if !matches!(f.expressions[index], Expression::Literal(_) | Expression::Constant(_)) {
+					uniform = false;
+				}
+				p = base;
+			}
+			_ => return Some(false),
+		}
+	}
+}
+
+fn in_block(module: &mut Module, f: &mut Function, fi: &naga::valid::FunctionInfo, b: &mut Block) -> bool {
+	let mut changed = false;
+	for s in b.iter_mut() {
+		match s {
+			Statement::Block(x) => changed |= in_block(module, f, fi, x),
+			Statement::If { accept, reject, .. } => {
+				changed |= in_block(module, f, fi, accept);
+				changed |= in_block(module, f, fi, reject);
+			}
+			Statement::Switch { cases, .. } => {
+				for c in cases.iter_mut() {
+					changed |= in_block(module, f, fi, &mut c.body);
+				}
+			}
+			Statement::Loop { body, continuing, .. } => {
+				changed |= in_block(module, f, fi, body);
+				changed |= in_block(module, f, fi, continuing);
+			}
+			_ => {}
+		}
+	}
+	// The loads to convert: (statement index of their Emit, expression).
+	let mut loads: Vec<(usize, H)> = Vec::new();
+	// Barriers to drop (statement indexes).
+	let mut drop: Vec<usize> = Vec::new();
+	let mut i = 0;
+	while i < b.len() {
+		let Statement::ControlBarrier(flags) = b[i] else {
+			i += 1;
+			continue;
+		};
+		let barrier = i;
+		// Whether workgroup memory was read (or written) since the barrier.
+		let mut touched = flags != Barrier::WORK_GROUP;
+		let mut first = true;
+		i += 1;
+		while i < b.len() {
+			match &b[i] {
+				Statement::Emit(r) => {
+					for h in r.clone() {
+						let Expression::Load { pointer } = f.expressions[h] else { continue };
+						match workgroup_ptr(module, f, pointer) {
+							Some(true) if flags.contains(Barrier::WORK_GROUP) => {
+								loads.push((i, h));
+								if first && !touched {
+									drop.push(barrier);
+								}
+								first = false;
+								touched = true;
+							}
+							Some(_) => touched = true,
+							None => {}
+						}
+					}
+				}
+				Statement::Store { .. } | Statement::Atomic { .. } | Statement::ImageStore { .. } | Statement::ImageAtomic { .. } | Statement::Call { .. } => touched = true,
+				_ => break,
+			}
+			i += 1;
+		}
+	}
+	if loads.is_empty() {
+		return changed;
+	}
+	// Each load: its Emit split around it, the load a WorkGroupUniformLoad.
+	let old = std::mem::take(b);
+	for (idx, (s, sp)) in old.span_into_iter().enumerate() {
+		if drop.contains(&idx) {
+			continue;
+		}
+		let here: Vec<H> = loads.iter().filter(|(j, _)| *j == idx).map(|(_, h)| *h).collect();
+		let Statement::Emit(r) = &s else {
+			b.push(s, sp);
+			continue;
+		};
+		if here.is_empty() {
+			b.push(s, sp);
+			continue;
+		}
+		let mut start: Option<H> = None;
+		let mut last: Option<H> = None;
+		for h in r.clone() {
+			if here.contains(&h) {
+				if let (Some(a), Some(z)) = (start, last) {
+					b.push(Statement::Emit(naga::Range::new_from_bounds(a, z)), sp);
+				}
+				start = None;
+				last = None;
+				let Expression::Load { pointer } = f.expressions[h] else { unreachable!() };
+				let ty = match &fi[h].ty {
+					naga::proc::TypeResolution::Handle(t) => *t,
+					naga::proc::TypeResolution::Value(inner) => module.types.insert(Type { name: None, inner: inner.clone() }, naga::Span::UNDEFINED),
+				};
+				f.expressions[h] = Expression::WorkGroupUniformLoadResult { ty };
+				b.push(Statement::WorkGroupUniformLoad { pointer, result: h }, sp);
+			} else {
+				start.get_or_insert(h);
+				last = Some(h);
+			}
+		}
+		if let (Some(a), Some(z)) = (start, last) {
+			b.push(Statement::Emit(naga::Range::new_from_bounds(a, z)), sp);
+		}
+	}
+	true
+}

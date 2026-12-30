@@ -57,17 +57,19 @@
 // prepared disk (?data=0; the tile installs vulkan-tools with apt over the
 // page's network, which needs the internet; step 2 then runs after the
 // tile). The browser: the Playwright Chromium (BIN or $CHROME), the only one
-// with a WebGPU adapter here (SwiftShader; .agents/vk.md, Testing). Exit 0
+// with a WebGPU adapter here (SwiftShader, the host's GPU with --gpu or
+// KW_GPU=1; .agents/vk.md, Testing). Exit 0
 // when every check run passed, 1 on a failure, 2 when it could not run.
 import { spawn, spawnSync } from "node:child_process";
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as netServer } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 import { sleep, startServer } from "../../web/test/lib.mjs";
+import { playwrightChromium, webgpuFlags } from "../chromium.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -89,10 +91,7 @@ if (relay && !existsSync(relay)) {
 	process.exit(2);
 }
 const diskGz = `${disk}.kwsparse.gz`;
-const WEBGPU_FLAGS = ["--headless", "--no-sandbox", "--disable-gpu-sandbox", "--enable-unsafe-webgpu",
-	"--enable-features=Vulkan,WebGPU", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader", "--ignore-gpu-blocklist",
-	// a GL backend for WebGPU canvases (external present's pictures; without it Chrome destroys the device: vk.ts probeCanvas)
-	"--use-angle=swiftshader", "--enable-unsafe-swiftshader"];
+const WEBGPU_FLAGS = webgpuFlags();
 const t0 = performance.now();
 const secs = () => ((performance.now() - t0) / 1000).toFixed(1);
 const say = (s) => console.log(`[${secs()}] ${s}`);
@@ -102,17 +101,6 @@ const report = (name, ok, detail) => {
 	console.log(`${ok ? "PASS" : "FAIL"} ${name}  ${detail}`);
 	if (!ok) fails++;
 };
-
-function playwrightChromium() {
-	const explicit = opt("--chrome", process.env.CHROME);
-	if (explicit) return explicit;
-	const base = join(homedir(), ".cache/ms-playwright");
-	for (const d of existsSync(base) ? readdirSync(base).sort().reverse() : []) {
-		const p = join(base, d, "chrome-linux64/chrome");
-		if (/^chromium-\d+$/.test(d) && existsSync(p)) return p;
-	}
-	return "chromium";
-}
 
 /** Decode an 8-bit RGB or RGBA PNG (Page.captureScreenshot's) to { width, height, rgba }. */
 function decodePng(buf) {
@@ -186,10 +174,10 @@ const server = await startServer({ port, host: "127.0.0.1", dev: !built, env: ke
 	console.error(`the dev server did not start: ${e.message}`);
 	process.exit(2);
 });
-const chromeBin = playwrightChromium();
+const chromeBin = opt("--chrome", process.env.CHROME) || playwrightChromium();
 const profile = mkdtempSync(join(tmpdir(), "kw-vkpage-"));
 const dport = 30000 + Math.floor(Math.random() * 20000);
-const chrome = spawn(chromeBin, [...WEBGPU_FLAGS, "--disable-dev-shm-usage", "--hide-scrollbars", "--window-size=1280,800",
+const chrome = spawn(chromeBin, [...WEBGPU_FLAGS, "--hide-scrollbars", "--window-size=1280,800",
 	`--remote-debugging-port=${dport}`, `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", verbose ? "inherit" : "ignore"] });
 const cleanup = async () => {
 	chrome.kill("SIGKILL");

@@ -194,7 +194,12 @@ countdowns and compiled code across resets:
   survives.
 - The block table replaces an empty way, else the way with least
   countdown progress (`jitcore.victim`; ties rotate); one surviving
-  counting way loses half its progress. Without this
+  counting way loses half its progress. A set where that happens 32 times
+  within 8192 such evictions of the table gives up a compiled block whose
+  page has no current exec-TLB entry instead, the one validated longest
+  ago (`jitcore.crowded`, `staleWay`): the code of a program that is gone
+  would otherwise hold its way for the rest of the boot. Without the
+  progress rule
   conflict evictions lost 420M instructions of progress per npm command,
   and evicted region members failed their checked entry 1.16M times.
 - The tenured part is a ring: a plain area that freed every module when

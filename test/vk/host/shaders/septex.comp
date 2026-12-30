@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Three textures and two samplers of their own (HLSL's style): a sample
+// halfway between each texture's first two texels, a and b with one
+// sampler through a function that takes both, c with the other
+#version 450
+layout(local_size_x = 1) in;
+layout(binding = 0) uniform texture2D a;
+layout(binding = 1) uniform texture2D b;
+layout(binding = 2) uniform texture2D c;
+layout(binding = 3) uniform sampler s;
+layout(binding = 4) uniform sampler s2;
+layout(binding = 5) buffer O { vec4 o[3]; };
+vec4 mid(texture2D t, sampler q) {
+	vec2 size = vec2(textureSize(sampler2D(t, q), 0));
+	if (size.x < 2.0) return vec4(-1.0);
+	return textureLod(sampler2D(t, q), vec2(1.0, 0.5) / size, 0.0);
+}
+void main() {
+	o[0] = mid(a, s);
+	o[1] = mid(b, s);
+	o[2] = textureLod(sampler2D(c, s2), vec2(1.0, 0.5) / vec2(textureSize(sampler2D(c, s2), 0)), 0.0);
+}

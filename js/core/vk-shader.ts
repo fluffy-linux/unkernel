@@ -18,12 +18,14 @@ export interface VkShaderOpts {
 	link?: VkShaderVarying[];
 	/** Storage images declared without a format, "set.binding" -> WebGPU format (default rgba8unorm / rgba32sint / rgba32uint). */
 	storageFormats?: Record<string, string>;
-	/** The device's WebGPU features: "shader-f16" keeps float16_t as f16 (else f32, with 16-bit buffers read as u32 words). */
+	/** The device's WebGPU features: "shader-f16" keeps float16_t as f16 (else f32, with 16-bit buffers read as u32 words); "texture-formats-tier2" allows storage images of its formats that a stage both reads and writes (else only r32float, r32uint and r32sint: refused). */
 	features?: string[];
 	/** Compute: the device's workgroup limits; a larger workgroup that only uses global_invocation_id is shrunk (result.dispatchScale). */
 	limits?: { maxComputeWorkgroupSizeX: number; maxComputeWorkgroupSizeY: number; maxComputeWorkgroupSizeZ: number; maxComputeInvocationsPerWorkgroup: number };
 	/** Compute: the subgroup size the ICD reports. A module that reads the subgroup builtins but uses no subgroup operation gets them as arithmetic on the local invocation index for this size (no `subgroups` feature); others keep WebGPU's subgroups. */
 	subgroupSize?: number;
+	/** Vertex: its output at this location is the layer a pass-through geometry stage wrote to gl_Layer; vertices of other layers than the override kwvk_layer are culled (layered render passes draw once per layer). */
+	layerOut?: number;
 }
 
 export interface VkShaderVarying {
@@ -46,6 +48,8 @@ export interface VkShaderBinding {
 	arrayIndex?: number;
 	/** a texel buffer's words ("data", a storage buffer) or parameters ("params", a uniform): vk/PROTOCOL.md, Amendments, "Texel buffers" */
 	texel?: "data" | "params";
+	/** image atomics: a storage image's words ("data", a storage buffer) or parameters ("params", a uniform): vk/PROTOCOL.md, Amendments, "Image atomics" */
+	imageWords?: "data" | "params";
 }
 
 export interface VkShaderResult {
@@ -59,6 +63,8 @@ export interface VkShaderResult {
 	dispatchScale?: [number, number, number];
 	/** Vertex: the outputs' interpolation, for the fragment stage's opts.link. */
 	varyings?: VkShaderVarying[];
+	/** The WGSL declares `override kwvk_layer: u32` (a fragment stage reading gl_Layer, or opts.layerOut): the layer drawn, 0 by default. */
+	layered?: boolean;
 }
 
 export interface VkShaderTranslator {
@@ -66,7 +72,7 @@ export interface VkShaderTranslator {
 }
 
 // WebGPU format names at their SPIR-V ImageFormat numbers.
-const SPIRV_FORMATS = ["", "rgba32float", "rgba16float", "r32float", "rgba8unorm", "rgba8snorm", "rg32float", "rg16float", "", "r16float", "rgba16unorm", "rgb10a2unorm", "rg16unorm", "rg8unorm", "r16unorm", "r8unorm", "rgba16snorm", "rg16snorm", "rg8snorm", "r16snorm", "r8snorm", "rgba32sint", "rgba16sint", "rgba8sint", "r32sint", "rg32sint", "rg16sint", "rg8sint", "r16sint", "r8sint", "rgba32uint", "rgba16uint", "rgba8uint", "r32uint", "rgb10a2uint", "rg32uint", "rg16uint", "rg8uint", "r16uint", "r8uint"];
+const SPIRV_FORMATS = ["", "rgba32float", "rgba16float", "r32float", "rgba8unorm", "rgba8snorm", "rg32float", "rg16float", "rg11b10ufloat", "r16float", "rgba16unorm", "rgb10a2unorm", "rg16unorm", "rg8unorm", "r16unorm", "r8unorm", "rgba16snorm", "rg16snorm", "rg8snorm", "r16snorm", "r8snorm", "rgba32sint", "rgba16sint", "rgba8sint", "r32sint", "rg32sint", "rg16sint", "rg8sint", "r16sint", "r8sint", "rgba32uint", "rgba16uint", "rgba8uint", "r32uint", "rgb10a2uint", "rg32uint", "rg16uint", "rg8uint", "r16uint", "r8uint"];
 
 interface Exports {
 	memory: WebAssembly.Memory;
@@ -121,6 +127,7 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 			if (l) text += `limits=${l.maxComputeWorkgroupSizeX},${l.maxComputeWorkgroupSizeY},${l.maxComputeWorkgroupSizeZ},${l.maxComputeInvocationsPerWorkgroup}\n`;
 			if (opts.features?.length) text += `features=${opts.features.join(",")}\n`;
 			if (opts.subgroupSize) text += `subgroupSize=${opts.subgroupSize}\n`;
+			if (opts.layerOut !== undefined) text += `layerOut=${opts.layerOut}\n`;
 			for (const v of opts.link ?? []) text += `link.${v.location}=${v.interpolation},${v.sampling}\n`;
 			const o = enc.encode(text);
 			const sp = e.kwvk_alloc(spirv.length);

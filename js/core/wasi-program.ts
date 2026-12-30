@@ -1657,8 +1657,10 @@ class Program {
 				return self.memory;
 			},
 		});
+		// What it has from a class of the embedder's counts, what every object has from Object.prototype does not: the program names it.
+		const has = (fn: string) => typeof made?.[fn] === "function" && (Object.hasOwn(made, fn) || !(fn in Object.prototype));
 		for (const imp of WebAssembly.Module.imports(module)) {
-			if (imp.module === mod && imp.kind === "function" && typeof made?.[imp.name] !== "function")
+			if (imp.module === mod && imp.kind === "function" && !has(imp.name))
 				throw new TypeError(`imports ${mod}.${imp.name}, which the host's import module does not have`);
 		}
 		if (!this.#forks) return made;
@@ -3456,15 +3458,18 @@ class Program {
 			},
 		};
 		const host: Record<string, Record<string, (...a: any[]) => Maybe<number | bigint>>> = { [POSIX_MODULE]: this.#posixCalls(), [LINUX_MODULE]: this.#linuxCalls() };
-		const out: Record<string, Record<string, unknown>> = {};
+		// The program names what it imports: no lookup by its names may find Object.prototype's members.
+		const own = <T>(table: Record<string, T>, name: string): T | undefined => (Object.hasOwn(table, name) ? table[name] : undefined);
+		const none = () => Object.create(null) as Record<string, unknown>;
+		const out = Object.create(null) as Record<string, Record<string, unknown>>;
 		for (const imp of WebAssembly.Module.imports(module)) {
 			if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") {
-				(out[imp.module] ??= {})[imp.name] = this.memory;
+				(out[imp.module] ??= none())[imp.name] = this.memory;
 				continue;
 			}
 			if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") {
 				// The new thread's tid (kwwasi's pthread for it has connected; the owner starts it on "spawned"), or a negative errno.
-				(out[imp.module] ??= {})[imp.name] = (arg: number) => {
+				(out[imp.module] ??= none())[imp.name] = (arg: number) => {
 					if (!this.#ch) return -E.NOTSUP;
 					const r = this.#call(R_SPAWN, new Enc().u32(arg)) as Reply;
 					if (r.err) return -r.err;
@@ -3478,9 +3483,9 @@ class Program {
 			}
 			const absent = absentModule(imp.module) && !this.#embedded.includes(imp.module), ours = HOST_FUNCTIONS.has(imp.module) || absent;
 			if ((!WASI_MODULES.includes(imp.module) && !ours) || imp.kind !== "function") continue;
-			const ns = (out[imp.module] ??= {});
+			const ns = (out[imp.module] ??= none());
 			if (ours) {
-				const f = !absent && HOST_FUNCTIONS.get(imp.module)!.includes(imp.name) && host[imp.module]![imp.name];
+				const f = !absent && HOST_FUNCTIONS.get(imp.module)!.includes(imp.name) && own(host[imp.module]!, imp.name);
 				if (f && imp.name === "sigfd") this.#sigHint = false;
 				if (!f && (absent || HOST_NAMES.has(imp.module))) {
 					// The module's header promises it: a program may be newer than its host. Said once, as it may not expect that.
@@ -3494,8 +3499,8 @@ class Program {
 				if (f) ns[imp.name] = this.#ch || LOCAL_CALLS.has(imp.name) ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
 				continue;
 			}
-			const r = (imp.module === "wasi_unstable" ? remote0 : remote)[imp.name];
-			const l = local[imp.name];
+			const r = own(imp.module === "wasi_unstable" ? remote0 : remote, imp.name);
+			const l = own(local, imp.name);
 			if (r) {
 				ns[imp.name] = this.#ch ? r : new WebAssembly.Suspending(r as (...a: any[]) => Promise<number>);
 			} else if (l) {

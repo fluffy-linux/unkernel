@@ -431,6 +431,7 @@
 #include <linux/futex.h>
 #include <linux/vm_sockets.h>
 #include <net/if.h>
+#include "kwconnect.h"
 
 #define KWWASI_PORT 1021
 #define KWWASI_VERSION 12
@@ -7007,18 +7008,10 @@ static void tcp_listen(void)
 /* A connection to the host (vsock port KWWASI_PORT), at 512 or above (close-on-exec); -1 with errno. */
 static int connect_host(void)
 {
-	struct sockaddr_vm addr = { .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = KWWASI_PORT };
-	int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0), hi;
+	int s = kw_connect(VMADDR_CID_HOST, KWWASI_PORT), hi;
 
 	if (s < 0)
 		return -1;
-	if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-		int e = errno;
-
-		close(s);
-		errno = e;
-		return -1;
-	}
 	hi = fcntl(s, F_DUPFD_CLOEXEC, 512);
 	if (hi >= 0) {
 		close(s);

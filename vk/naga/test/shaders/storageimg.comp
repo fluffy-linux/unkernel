@@ -1,0 +1,21 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Storage images without readonly/writeonly, as DXC emits HLSL's RWTexture
+// (UE 5.0's light-volume and virtual-texture writes): each gets the access
+// its uses need (spirv.rs mark_storage_image_access). src is only read,
+// dst and idx only written (rgba32f and rgba32ui, which WebGPU cannot read
+// and write in one stage without texture-formats-tier2), acc read and
+// written (r32f: read_write everywhere); dst is also queried (neither).
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0, rgba32f) uniform image3D src;
+layout(set = 0, binding = 1, rgba32f) uniform image3D dst;
+layout(set = 0, binding = 2, rgba32ui) uniform uimage3D idx;
+layout(set = 0, binding = 3, r32f) uniform image3D acc;
+void main() {
+	ivec3 p = ivec3(gl_GlobalInvocationID);
+	vec4 v = imageLoad(src, p);
+	imageStore(dst, p, v * 2.0 + vec4(imageSize(dst).x));
+	imageStore(idx, p, uvec4(p, 7u));
+	imageStore(acc, p, imageLoad(acc, p) + vec4(v.x));
+}

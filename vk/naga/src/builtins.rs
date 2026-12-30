@@ -17,7 +17,8 @@
 // is provably the builtin everywhere it is read:
 //
 //   - the entry point stores the builtin argument into it among its first
-//     statements (only stores of arguments and loads-free emits before),
+//     statements (only stores of arguments, converted or not, and
+//     loads-free emits before),
 //   - nothing else ever stores to it, through any access chain, and no
 //     pointer to it is passed to a call or used otherwise,
 //
@@ -53,7 +54,12 @@ fn candidates(module: &Module) -> Vec<(Handle<GlobalVariable>, u32)> {
 	for s in f.body.iter() {
 		match s {
 			Statement::Store { pointer, value } => {
-				let Expression::FunctionArgument(i) = f.expressions[*value] else { break };
+				let i = match f.expressions[*value] {
+					Expression::FunctionArgument(i) => i,
+					// a builtin the module declares signed, through i32(): no candidate, nor the end of them
+					Expression::As { expr, .. } if matches!(f.expressions[expr], Expression::FunctionArgument(_)) => continue,
+					_ => break,
+				};
 				match f.expressions[*pointer] {
 					Expression::GlobalVariable(g) => {
 						let a = &f.arguments[i as usize];

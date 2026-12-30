@@ -4,7 +4,8 @@
 # kw-arch ARCH [COMMAND [ARG...]]: run COMMAND (default: a shell) with uname
 # and arch reporting ARCH instead of aarch64, for installers that pick their
 # download by `uname -m` (or have no aarch64 build); what they fetch then
-# runs through /etc/kw-qemu. E.g. `curl -fsSL URL | kw-arch x86_64 bash`.
+# runs on the kernel's x86 front end (x86_64, i686) or through /etc/kw-qemu
+# (riscv64, armv7l). E.g. `curl -fsSL URL | kw-arch x86_64 bash`.
 # Only the commands are faked (PATH, /usr/lib/kw-arch), not the uname()
 # syscall. aarch64 (arm64) is accepted and changes nothing.
 

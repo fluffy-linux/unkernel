@@ -7,7 +7,13 @@
  * guest registers in a kernel-owned struct kw_regs (normally inside the
  * task's pt_regs).
  *
- * Guest ISA: AArch64, A64 instruction set, ARMv8.0-A user mode (EL0),
+ * Guest ISAs: AArch64 (struct kw_regs, kw_run and the functions without
+ * an x64 in their name) and, in a build with the x86 front end (src/x64),
+ * x86-64 and i386 (struct kw_x64_regs, kw_x64_run; "x86 user mode",
+ * below). One struct kw_cpu runs either: the kernel picks the entry point
+ * per task, and blocks of the two ISAs never share a cache entry.
+ *
+ * AArch64: A64 instruction set, ARMv8.0-A user mode (EL0),
  * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
  * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
  * extensions, LSE atomics, SHA-512, SHA-3, JSCVT, the dot product, the
@@ -49,6 +55,8 @@
  *    line by any guest on any CPU (+ ISB), as on hardware with
  *    CTR_EL0.DIC = IDC = 0. A kernel that rewrites code in place must
  *    therefore flush the page (it already must when it changes a mapping).
+ *    x86 code needs no flush or invalidation from its guest: see
+ *    kw_x64_code_written() and kw_x64_sync() (x86 user mode, below).
  *  - Several CPUs: IC IVAU on one CPU is seen by every other CPU at its
  *    next decoded-block boundary (at most 64 instructions later) or kw_run
  *    entry, through a code epoch in kwemu's static data; no kernel action
@@ -121,6 +129,11 @@ enum kw_event_kind {
 				  base while SP is not 16-byte aligned
 				  (ev.addr = SP); pc at the instruction */
 	KW_EV_INTERRUPT = 6,   /* *cpu->irq_pending became non-zero */
+	KW_EV_FPE = 7,         /* x86 only: #DE, #MF or #XM (KW_FPE_*) */
+	KW_EV_GPF = 8,         /* x86 only: #GP and the other protection
+				  exceptions (x86 user mode, below) */
+	KW_EV_ENTROPY = 9,     /* x86 only: RDRAND/RDSEED wants a random u64
+				  (kw_x64_complete_entropy) */
 };
 
 enum kw_access {
@@ -270,6 +283,149 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
  * all decoded code. Call it before the first kw_run on the new instance.
  */
 void kw_host_reset(struct kw_cpu *cpu);
+
+/*
+ * x86 user mode (x86-64 and i386 user mode on the same struct kw_cpu, the
+ * same page tables and the same block cache; src/x64). A kwemu built
+ * without it (zig build -Dkwemu-x86=false) has no kw_x64_* function, for a
+ * kernel without x86 tasks; a kernel that finds kw_x64_isa_supported() 0
+ * runs no x86 task.
+ */
+struct kw_x64_st {
+	uint64_t sig;
+	uint16_t exp;
+	uint16_t _pad[3];
+};
+
+struct kw_x64_regs {
+	uint64_t gpr[16];
+	uint64_t rip;
+	uint64_t rflags;
+	uint64_t orig_rax;
+	uint64_t fs_base;
+	uint64_t gs_base;
+	uint16_t cs;
+	uint16_t ss;
+	uint16_t ds;
+	uint16_t es;
+	uint16_t fs;
+	uint16_t gs;
+	uint32_t is_compat;
+	uint32_t tls_base[3];
+	uint32_t tls_limit[3];
+	uint32_t tls_flags[3];
+	/* Hidden segment caches: bases ES/CS/SS/DS; limits/rights ES..GS. */
+	uint32_t seg_base[4];
+	uint32_t seg_limit[6];
+	uint32_t seg_attr[6];
+	uint32_t mxcsr;
+	uint64_t xcr0;
+	uint16_t fpu_cw;
+	uint16_t fpu_sw;
+	uint16_t fpu_tw;
+	uint16_t fpu_fop;
+	uint64_t fpu_rip;
+	uint64_t fpu_rdp;
+	struct kw_x64_st st[8];
+	uint64_t ymm[16][4] __attribute__((aligned(32)));
+	/* MOV/POP SS and LSS inhibit interrupts/debug traps until the next instruction. */
+	uint64_t interrupt_shadow;
+	uint64_t _debug_pad[3];
+} __attribute__((aligned(32)));
+
+/* x86 KW_EV_SYSCALL: ev.insn is how it was entered. */
+#define KW_SYSCALL_64       0
+#define KW_SYSCALL_INT80    1
+#define KW_SYSCALL_SYSENTER 2
+#define KW_SYSCALL_COMPAT   3
+
+#define KW_FPE_INTDIV 1
+#define KW_FPE_INTOVF 2
+#define KW_FPE_FLT    3
+/* Floating-point event.insn[31:0] uses Linux FPE_FLT* codes 3 through 8.
+ * Bits 39:32 select #MF=16 or #XM=19 (zero keeps the legacy #XM default). */
+
+/* KW_EV_ENTROPY retires RDRAND/RDSEED and advances RIP. Before running the
+ * CPU again, obtain a fresh cryptographic random u64 and complete the event.
+ * On entropy-source failure pass success=0; the instruction returns CF=0 and
+ * a zero destination. The emulator retains no pseudo-random generator state.
+ */
+
+/* GPF also carries other protection exceptions: insn[39:32] is the
+ * vector (zero means #GP=13), insn[31:0] the error code. Bit 63 marks a
+ * retired trap (e.g. INTO); otherwise RIP remains on the faulting instruction.
+ * BREAKPOINT is a retired INT1/INT3: RIP points after all prefixes and
+ * the instruction; insn is its opcode (F1, CC or CD). */
+
+uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs);
+void kw_x64_complete_entropy(struct kw_cpu *cpu, struct kw_x64_regs *regs,
+			     uint64_t value, uint32_t success);
+/* Load ES=0, CS=1, SS=2, DS=3, FS=4 or GS=5; return 0 or vector/error. */
+uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_t selector);
+
+#define KW_X64_ISA_SSE3      (1ULL << 0)
+#define KW_X64_ISA_PCLMULQDQ (1ULL << 1)
+#define KW_X64_ISA_SSSE3     (1ULL << 2)
+#define KW_X64_ISA_FMA       (1ULL << 3)
+#define KW_X64_ISA_CX16      (1ULL << 4)
+#define KW_X64_ISA_SSE4_1    (1ULL << 5)
+#define KW_X64_ISA_SSE4_2    (1ULL << 6)
+#define KW_X64_ISA_MOVBE     (1ULL << 7)
+#define KW_X64_ISA_POPCNT    (1ULL << 8)
+#define KW_X64_ISA_AES       (1ULL << 9)
+#define KW_X64_ISA_XSAVE     (1ULL << 10)
+#define KW_X64_ISA_AVX       (1ULL << 11)
+#define KW_X64_ISA_F16C      (1ULL << 12)
+#define KW_X64_ISA_RDRAND    (1ULL << 13)
+#define KW_X64_ISA_BMI1      (1ULL << 14)
+#define KW_X64_ISA_AVX2      (1ULL << 15)
+#define KW_X64_ISA_BMI2      (1ULL << 16)
+#define KW_X64_ISA_RDSEED    (1ULL << 17)
+#define KW_X64_ISA_SHA       (1ULL << 18)
+#define KW_X64_ISA_LZCNT     (1ULL << 19)
+#define KW_X64_ISA_LAHF_LM   (1ULL << 20)
+#define KW_X64_ISA_XSAVEOPT  (1ULL << 21)
+#define KW_X64_ISA_XSAVEC    (1ULL << 22)
+#define KW_X64_ISA_FSGSBASE  (1ULL << 23)
+#define KW_X64_ISA_IA32      (1ULL << 24)
+
+/* The KW_X64_ISA_* features this build implements (never 0 today),
+ * and their enabled set, as kw_isa_supported() and kw_set_isa() for A64. */
+uint64_t kw_x64_isa_supported(void);
+uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);
+
+/*
+ * IA32_TSC_AUX of this CPU: what RDTSCP returns in ECX (Linux sets it to
+ * cpu | node << 12, as its vDSO's getcpu reads it). 0 after kw_cpu_init; set
+ * it once per CPU at boot. kw_host_reset keeps it.
+ */
+void kw_x64_set_tsc_aux(struct kw_cpu *cpu, uint32_t tsc_aux);
+
+/*
+ * x86 has no instruction that announces new code (A64: IC IVAU), and on
+ * x86 hardware a write by any agent is seen by the next instruction fetch.
+ * kwemu tracks its guests' stores (Decoded-code cache, above), but not the
+ * kernel's: after the kernel wrote [host, host + len) of linear memory
+ * other than through a flush (copy_to_user and the like, a page-cache
+ * write, process_vm_writev), kw_x64_code_written() makes x86 code decoded
+ * from those bytes be checked against memory again before it runs: on this
+ * CPU at once, on the others at their next decoded-block boundary (or
+ * compiled poll). Call it after the write. Cheap when the bytes hold no
+ * decoded code; harmless for A64 code (which this CPU then checks again
+ * too).
+ */
+void kw_x64_code_written(struct kw_cpu *cpu, uint64_t host, uint64_t len);
+
+/*
+ * Several CPUs (atomics build): call after kw_run returns, before the
+ * kernel acts on its event, while x86 code may be live on another CPU. A
+ * store this CPU's A64 code made into a page with x86 code another CPU
+ * decoded, through a write-TLB entry filled before that CPU decoded it
+ * (memory shared between an arm64 and an x86 task), is then seen by the x86
+ * code (kw_x64_run does this itself on return). One load while no x86 code
+ * is valid anywhere; nothing in a build without atomics.
+ */
+void kw_x64_sync(struct kw_cpu *cpu);
 
 /*
  * Optional JIT tier (-Dkwemu-jit; not part of the ABI version): hot decoded

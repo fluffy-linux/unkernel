@@ -366,7 +366,7 @@ jobs:
 
       - name: kwtest (SMP, 2 CPUs)
         run: |
-          node js/cli.ts --timeout 900 --smp 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+          node js/cli.ts --timeout 900 --cpus 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
             --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null | tee kwtest.log
           grep -q 'kwtest: 0 failure(s)' kwtest.log
 
@@ -375,9 +375,30 @@ jobs:
       - name: abitest (UP, SMP)
         run: |
           for cpus in 1 2; do
-            node js/cli.ts --timeout 300 --smp "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+            node js/cli.ts --timeout 300 --cpus "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
               --append "console=hvc0 rdinit=/usr/bin/abitest" </dev/null | tee abitest.log
             grep -q 'abitest: 0 failure(s)' abitest.log
+          done
+
+      # The x86-64 builds of both (CONFIG_WASM_X86: x86-64 and i386 programs
+      # run as tasks of their own on kwemu's x86 front end). abitest-x86_64
+      # also execs abitest32, the i386 ABI checks. As PID 1 each powers off
+      # (exit 0), or halts (exit 1) after a failure.
+      - name: kwtest-x86_64 (JIT, no JIT, SMP)
+        run: |
+          for opts in "" "--no-jit" "--cpus 2"; do
+            # shellcheck disable=SC2086
+            node js/cli.ts --timeout 600 $opts --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/kwtest-x86_64" </dev/null | tee kwtest.log
+            grep -q 'kwtest: 0 failure(s)' kwtest.log
+          done
+      - name: abitest-x86_64 and abitest32 (UP, SMP)
+        run: |
+          for cpus in 1 2; do
+            node js/cli.ts --timeout 300 --cpus "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/abitest-x86_64" </dev/null | tee abitest.log
+            grep -q 'abitest32 i386: 0x00000000 failure(s)' abitest.log
+            grep -q 'abitest x86_64: 0x0000000000000000 failure(s)' abitest.log
           done
 
       - name: Typecheck

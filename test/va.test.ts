@@ -13,7 +13,7 @@
 // that are not the modelled one: va-decoders.test.ts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { frameToNv12, nv12Layout, prepareVa, startVa, VA_PORT, vp9Frames, type VaGpu, type VaHost, type VideoFrameLike } from "../js/core/va.ts";
+import { frameToNv12, nv12Layout, nv12ToBgrx, prepareVa, startVa, VA_PORT, vp9Frames, type VaGpu, type VaHost, type VideoFrameLike } from "../js/core/va.ts";
 import type { Vsock, VsockConnection } from "../js/core/vsock.ts";
 
 const hex = (s: string) => Uint8Array.from(s.match(/../g)!.map((x) => parseInt(x, 16)));
@@ -146,6 +146,70 @@ test("frameToNv12: a frame copyTo() refuses (format null) goes through a canvas;
 		assert.deepEqual([b.data[0], b.data[128], b.data[129]], [63, 102, 240]);
 	} finally {
 		delete glob.OffscreenCanvas;
+	}
+});
+
+test("VA Wasm SIMD: frameToNv12 RGBA->NV12 and nv12ToBgrx match reference formulas across sizes and color spaces", async () => {
+	// frameToNv12 RGBA->NV12 (even and odd dimensions, BT.601 and BT.709)
+	// 15 wide: the plain loops; 643 wide: more rows than the module's memory takes at once
+	for (const [w, h] of [[64, 32], [67, 39], [15, 9], [643, 71]] as const) {
+		const rgba = Uint8Array.from({ length: w * h * 4 }, (_, i) => (i * 73 + (i >> 3) * 19 + 11) & 0xff);
+		for (const matrix of ["smpte170m", "bt709"]) {
+			const f = { ...frame("BGRX", w, h, [], rgba), colorSpace: { matrix, fullRange: false } };
+			const got = await frameToNv12(f);
+			const { pitch, offsets, size } = nv12Layout(w, h);
+			const [kr, kb] = matrix === "bt709" ? [0.2126, 0.0722] : [0.299, 0.114];
+			const kg = 1 - kr - kb, ky = (219 / 255) * 256, kc = (224 / 255) * 256;
+			const yr = Math.round(kr * ky), yg = Math.round(kg * ky), yb = Math.round(kb * ky);
+			const ur = Math.round((-kr / (2 * (1 - kb))) * kc), ug = Math.round((-kg / (2 * (1 - kb))) * kc), ub = Math.round(0.5 * kc);
+			const vg = Math.round((-kg / (2 * (1 - kr))) * kc), vb = Math.round((-kb / (2 * (1 - kr))) * kc);
+			const want = new Uint8Array(size);
+			for (let y = 0; y < h; y++)
+				for (let x = 0; x < w; x++) {
+					const i = (y * w + x) * 4;
+					want[y * pitch + x] = ((yr * rgba[i]! + yg * rgba[i + 1]! + yb * rgba[i + 2]! + 128) >> 8) + 16;
+				}
+			for (let y = 0; y < (h + 1) >> 1; y++)
+				for (let x = 0; x < (w + 1) >> 1; x++) {
+					const i = (Math.min(2 * y, h - 1) * w + Math.min(2 * x, w - 1)) * 4, o = offsets[1] + y * pitch + 2 * x;
+					want[o] = ((ur * rgba[i]! + ug * rgba[i + 1]! + ub * rgba[i + 2]! + 128) >> 8) + 128;
+					want[o + 1] = ((ub * rgba[i]! + vg * rgba[i + 1]! + vb * rgba[i + 2]! + 128) >> 8) + 128;
+				}
+			assert.deepEqual(got.data, want, `frameToNv12 ${w}x${h} ${matrix}`);
+		}
+	}
+
+	// nv12ToBgrx across all 8 (bt601, inFull, outFull) modes, odd, padded and cropped outputs
+	for (const [w, h, dw, dh] of [[64, 32, 64, 32], [67, 39, 67, 39], [32, 16, 48, 24], [48, 24, 32, 16], [15, 9, 17, 11], [643, 71, 650, 73]] as const) {
+		const { pitch, offsets, size } = nv12Layout(w, h);
+		const nv12 = Uint8Array.from({ length: size }, (_, i) => (i * 97 + (i >> 2) * 31 + 5) & 0xff);
+		for (const bt601 of [false, true])
+			for (const inFull of [false, true])
+				for (const outFull of [false, true]) {
+					const got = new Uint8Array(dw * dh * 4);
+					nv12ToBgrx(nv12, w, h, pitch, offsets[1], got, dw, dh, { bt601, inFull, outFull });
+					const [kr, kb] = bt601 ? [0.299, 0.114] : [0.2126, 0.0722], kg = 1 - kr - kb;
+					const ys = inFull ? 1 : 255 / 219, yo = inFull ? 0 : 16, cs = inFull ? 1 : 255 / 224;
+					const os = outFull ? 1 : 219 / 255, oo = outFull ? 0 : 16;
+					const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+					const black = clamp(((inFull ? 0 : 16) - yo) * ys * os + oo);
+					for (let y = 0; y < dh; y++)
+						for (let x = 0; x < dw; x++) {
+							const o = (y * dw + x) * 4;
+							assert.equal(got[o + 3], 255);
+							if (y >= h || x >= w) {
+								assert.deepEqual([got[o], got[o + 1], got[o + 2]], [black, black, black]);
+							} else {
+								const yy = (nv12[y * pitch + x]! - yo) * ys * os + oo;
+								const ci = offsets[1] + (y >> 1) * pitch + (x & ~1);
+								const u = (nv12[ci]! - 128) * cs * os, v = (nv12[ci + 1]! - 128) * cs * os;
+								const wantB = clamp(yy + u * 2 * (1 - kb));
+								const wantG = clamp(yy - u * 2 * (1 - kb) * kb / kg - v * 2 * (1 - kr) * kr / kg);
+								const wantR = clamp(yy + v * 2 * (1 - kr));
+								assert.ok(Math.abs(got[o]! - wantB) <= 1 && Math.abs(got[o + 1]! - wantG) <= 1 && Math.abs(got[o + 2]! - wantR) <= 1);
+							}
+						}
+				}
 	}
 });
 

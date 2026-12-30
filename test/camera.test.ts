@@ -570,6 +570,7 @@ describe("camera Wasm SIMD parity", () => {
 				"-mcpu=generic+simd128", "-O", "ReleaseFast", "-fstrip", "--stack", "0", "-fno-entry",
 				"--export=rgba_to_420", "--export=rgba_to_yuyv", "--export=interleave_uv",
 				"--export=deinterleave_uv", "--export=yuv420_to_yuyv_row",
+				"--export=rgba_to_nv12_va", "--export=nv12_to_bgrx",
 				"--import-memory", "--initial-memory=131072", "--max-memory=131072",
 				"--global-base=16", `-femit-bin=${out}`,
 			], { cwd: root });

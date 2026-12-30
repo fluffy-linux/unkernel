@@ -32,8 +32,10 @@ kernel (SMP, below).
   `pt_regs` plus task_struct (restart block, signal state). Syscalls
   restart (-ERESTARTSYS, -ERESTARTNOHAND, the restart block for nanosleep,
   poll and futex timeouts); the few that do not restart after SIGSTOP and
-  SIGCONT either (epoll_wait, sigtimedwait, sockets with a timeout) return
-  EINTR once per cycle. Parked tasks sleep in `TASK_IDLE`, so signals (even
+  SIGCONT either (epoll_wait, sigtimedwait, sockets with a timeout, which
+  vsock's connect() has by default) return EINTR once per cycle; the guest
+  tools connect to the host again then (guest/src/kwconnect.h). Parked
+  tasks sleep in `TASK_IDLE`, so signals (even
   SIGKILL) and tty wakeups wait for the resume. A task the cgroup v2
   freezer holds sleeps in its trap inside `get_signal()` and never reaches
   that point: while `kw_park_users_pending()` (linux/kw_park.h) it leaves
@@ -103,7 +105,8 @@ kernel (SMP, below).
   goes to `kthread_exit()`), or for a user task
   `irqentry_exit_to_user_mode()` (delivers signals that arrived while
   parked; no syscall-exit work, so no duplicate ptrace stop) and
-  `user_mode_loop()`.
+  `user_mode_loop()`. A task still `KW_PARK_RESUMING` when the next cycle
+  starts has not parked: the phases wait for it.
 
 ## Snapshots
 
@@ -252,6 +255,12 @@ CPUs).
   point continues (a user task runs `irqentry_exit_to_user_mode()` first).
   A task that parks just as a phase ends with -EBUSY sees the flag cleared
   (a barrier on both sides) and calls its park off itself.
+- **Stoppers** (`migration/N`) park after every user task and resume before
+  anything else. A resumed user task that may not stay on its CPU has the
+  stopper move it (`sched_stay_release()`), with one work item per CPU, free
+  again only because the stopper runs first: queued twice while the stopper
+  is parked, the item stays on its list and the stopper runs it for ever, so
+  that CPU does nothing else (kwtest's `move:` park check).
 - **Rendezvous** (park.c): kwparkd, parked last, sets a round number and
   `kw_park_final` and kicks every CPU. Each other CPU that reaches
   `arch_cpu_idle()` with nothing pending stores the round in its slot,

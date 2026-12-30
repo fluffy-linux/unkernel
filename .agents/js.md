@@ -334,7 +334,10 @@ parts that are easy to get wrong.
   parked and a 9p request holds its task (killable wait) until answered,
   so the sessions are quiet
   there; one that is not (`MountTable.snapshotBusy()`, through
-  `VsockDevice.hostBusy`) makes the snapshot point busy. Per mount: its
+  `VsockDevice.hostBusy`) makes the snapshot point busy. The guest runs on
+  between two tries of a busy point, so a `mount()` asked for during a
+  snapshot waits until that has settled (`MountTable.snapshotting()`), and
+  a snapshot asked for meanwhile is refused. Per mount: its
   path, read-only flag, `inodes: "path"` if set, export name, the vsock
   connection's ports and
   credit counters (`Connection.saveState()`), msize and the fids (path,
@@ -646,6 +649,9 @@ parts that are easy to get wrong.
   `commit` or `hold` of the caller's makes its own (a commit that keeps
   the snapshot, a hold that answers "stop" for `stop` and "continue"
   otherwise, `dropCaches` as for a plain snapshot) and posts `snapshot`.
+  Whether anything is mounted is looked at once, when the snapshot is
+  asked for: a `mount()` meanwhile waits (above), or the snapshot would have
+  the guest's side of the mount only.
   The owner saves the mounts in `#commitHeld()`, while the kernel waits at its
   consistent point: the guest's side is quiet there, and the owner's is
   unless a request is unanswered (`MountTable.snapshotBusy()`) or a packet
