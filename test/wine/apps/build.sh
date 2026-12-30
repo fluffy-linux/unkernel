@@ -5,6 +5,8 @@
 # Builds the programs here for i686, x86_64 and aarch64 Windows with a pinned
 # llvm-mingw, into vendor/wine-tests/{sanity,d3d,probes}/ARCH:
 #   build.sh [ARCH...]
+# ONLY="GROUP ..." in the environment: those groups only. The same sources and
+# toolchain give the same bytes, anywhere and at any time.
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$(cd ../../.. && pwd)
@@ -17,12 +19,13 @@ dest=$root/vendor/wine-tests
 
 for arch in "${@:-i686 x86_64 aarch64}"; do for arch in $arch; do
     cc() {   # cc GROUP/NAME SOURCE ARGS...
-        local out=$dest/${1%/*}/$arch/${1##*/}.exe src=$2
+        local group=${1%/*} out=$dest/${1%/*}/$arch/${1##*/}.exe src=$2
         shift 2
+        [[ " ${ONLY:-$group} " == *" $group "* ]] || return 0
         mkdir -p "${out%/*}"
         local drv=clang std=-std=gnu17
         case $src in *.cpp) drv=clang++ std=-std=c++20 ;; esac
-        "$llvm/bin/$arch-w64-mingw32-$drv" $std -O2 -s -static -Wall -Wextra -Wno-missing-field-initializers -Wno-microsoft-exception-spec \
+        "$llvm/bin/$arch-w64-mingw32-$drv" $std -O2 -s -static -Wl,--no-insert-timestamp -ffile-prefix-map="$root/"= -Wall -Wextra -Wno-missing-field-initializers -Wno-microsoft-exception-spec \
             -D_WIN32_WINNT=0x0a00 -DWINVER=0x0a00 -Ishaders/bytecode -I"$vk/include" -o "$out" "$src" "$@"
     }
     cc sanity/hello sanity/hello.c
