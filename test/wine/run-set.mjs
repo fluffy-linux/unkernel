@@ -235,7 +235,7 @@ function judge(p, cell, code, ms, text, notes) {
 	const known = KNOWN[cell.layer]?.[p.name];
 	const errors = lines.filter((l) => /FAIL |CRASH|Unhandled|\berr:|err: |kwvk: |assert|panick/i.test(l) && !/openxr|winebth|summary/i.test(l)).filter((l, i, a) => a.indexOf(l) === i);
 	r.errors = errors.slice(0, 12).map((l) => l.slice(0, 300));
-	const crash = /Unhandled (page fault|exception)|CRASH 0x|Unhandled \w+|wineserver crashed/i.exec(text);
+	const crash = /wine: Unhandled|Unhandled (page fault|exception)|CRASH 0x|wineserver crashed/i.exec(text);
 	if (p.probe) {
 		// the last word on a test is its run alone
 		const state = {}, why = {};
