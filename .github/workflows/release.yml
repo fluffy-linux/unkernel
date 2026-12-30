@@ -12,7 +12,8 @@
 # normal one, marked latest, its notes a compare link from the previous
 # v* tag) with the npm tarball, unkernel.wasm, distros.json, the images
 # it names, the GL renderer (virgl.mjs, virgl.wasm) and the Vulkan
-# translator (kwvk-naga.wasm) attached, and the page's own files
+# translator (kwvk-naga.wasm) and the Windows programs of the page's Wine
+# apps (guest/wine, wine-programs.bin) attached, and the page's own files
 # (unkernel-up.wasm and unkernel-smp.wasm, the bundle's two kernels, a
 # gzipped copy of every .wasm, <file>.wasm.gz, and page.json, which lists
 # what the page loads: web/scripts/page-assets.ts), for a page that loads
@@ -216,7 +217,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/downloads
-          key: downloads-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/**/pins.sh', 'gl/wasm/pins.sh', 'vk/pins.sh') }}
+          key: downloads-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/**/pins.sh', 'gl/wasm/pins.sh', 'vk/pins.sh', 'test/wine/apps/toolchain.sh') }}
           restore-keys: downloads-
 
       # Exact key only: build.sh never re-applies the series on an existing
@@ -344,6 +345,11 @@ jobs:
           vk/build.sh naga
           ls -l vendor/build/vk/kwvk-naga.wasm
 
+      # The Windows programs of the page's Wine apps (llvm-mingw pinned in
+      # test/wine/apps/toolchain.sh, which goes into the downloads cache).
+      - name: Build the Windows programs
+        run: guest/wine/programs.sh
+
       - name: Save downloads
         if: steps.downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -444,8 +450,9 @@ jobs:
       # image: the SDK downloads those by the tag), unkernel.wasm, distros.json,
       # the images it names (not the .ext4, .tar or .id files next to them) and
       # the GL renderer for the page (virgl.mjs, virgl.wasm), the Vulkan
-      # translator for the page (kwvk-naga.wasm), the third-party notices
-      # those carry (THIRD-PARTY.md), and for a page that loads its files from
+      # translator for the page (kwvk-naga.wasm), the Windows programs of its
+      # Wine apps (wine-programs.bin), the third-party notices those carry
+      # (THIRD-PARTY.md), and for a page that loads its files from
       # a mirror of these assets (CORS) rather than copying them into its
       # output: the bundle's UP and SMP kernels (unkernel-up.wasm,
       # unkernel-smp.wasm, split as a page build splits it), a gzipped copy
@@ -470,7 +477,7 @@ jobs:
             echo "::error::the npm package is $size bytes (more than 20 MB)"
             exit 1
           fi
-          cp vendor/build/bundle/unkernel.wasm vendor/build/distro/distros.json vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm vendor/build/vk/kwvk-naga.wasm THIRD-PARTY.md out/
+          cp vendor/build/bundle/unkernel.wasm vendor/build/distro/distros.json vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm vendor/build/vk/kwvk-naga.wasm vendor/build/wine/wine-programs.bin THIRD-PARTY.md out/
           for f in $(node -p 'JSON.parse(require("node:fs").readFileSync("vendor/build/distro/distros.json", "utf8")).distros.map((d) => d.file).join(" ")'); do
             cp "vendor/build/distro/$f" out/
           done
