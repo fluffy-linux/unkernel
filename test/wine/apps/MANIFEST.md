@@ -106,13 +106,13 @@ hangs. Offscreen, except `modes` and `present_and_reset`.
 | Program | Covers | gl | vk | dxvk |
 | --- | --- | --- | --- | --- |
 | `probe9.exe` | caps, formats, DXT, SM 1.1 to 3, fixed function, fog, MSAA, MRT, queries, reset | all pass | 6 fail (a) | all pass |
-| `probe11.exe` | levels, formats, BC1 to 7, MSAA, instancing, MRT, compute, UAV, GS, stream output, tessellation, queries, indirect | 1 fails (b) | 1 fails (c) | all pass |
+| `probe11.exe` | levels, formats, BC1 to 7, MSAA, instancing, MRT, compute, UAV, GS, stream output, tessellation, queries, indirect | 1 fails (b) | 2 fail (c) | all pass |
 | `probe12.exe` | heaps, root signatures, compute, indirect, bundles, render passes, PSO cache, queries, SM 6 | 4 fail (d) | 4 fail (d) | all pass |
 | `modes.exe` | swap effects, resize, fullscreen, mode changes, intervals | all pass | i686 passes, x86_64 crashes or hangs | all pass |
 | `hlslrt.exe` | HLSL compiled at run time with `d3dcompiler_47.dll` | all pass | all pass | all pass |
 
 - (a) `ff_diffuse ff_fog msaa4_resolve srgb autogen_mips query_occlusion_event`
-- (b) `sample_mask`; (c) `sampler_border`
+- (b) `sample_mask`; (c) `sampler_border sampler_border_linear`
 - (d) `execute_indirect_draws bundle cached_pipeline render_pass`: Wine's vkd3d
 - `predication` skips everywhere: DXVK and wined3d both ignore
   `SetPredication`. wined3d also skips `logic_op`, `uav_typed_load_rgba8` and

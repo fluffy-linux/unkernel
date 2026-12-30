@@ -632,6 +632,83 @@ TEST(texture_cube) {
         expect(7, 7, c[i], "face");
     }
 }
+static const float cube_dir[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+TEST(texture_cube_bc1) { // compressed faces with mips, and a view that starts at mip 1
+    static const uint16_t c565[6] = {0xf800, 0x07e0, 0x001f, 0xffff, 0xffe0, 0x07ff};
+    static const uint32_t c[6] = {red, green, blue, 0xffffffff, 0xff00ffff, 0xffffff00};
+    uint16_t px[12][16];
+    D3D11_SUBRESOURCE_DATA d[12];
+    for (int i = 0; i < 12; i++) {
+        // mip 1 of a face has the colour of the next face
+        for (int k = 0; k < 16; k++) px[i][k] = k % 4 < 2 ? c565[(i / 2 + i % 2) % 6] : 0;
+        d[i] = {px[i], i % 2 ? 8u : 16u, 0};
+    }
+    ID3D11Texture2D *t = texture(DXGI_FORMAT_BC1_UNORM, D3D11_BIND_SHADER_RESOURCE, 8, 8, 6, 1, 2, D3D11_RESOURCE_MISC_TEXTURECUBE, d);
+    if (!t) return;
+    sampler();
+    ID3D11PixelShader *ps = PS(ps_cube);
+    for (UINT mip = 0; mip < 2; mip++) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC v = {};
+        v.Format = DXGI_FORMAT_BC1_UNORM;
+        v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+        v.TextureCube = {mip, 2 - mip};
+        srv(t, &v);
+        for (int i = 0; i < 6; i++) {
+            constants(cube_dir[i][0], cube_dir[i][1], cube_dir[i][2]);
+            full(ps);
+            expect(7, 7, c[(i + mip) % 6], mip ? "mip 1 face" : "face");
+        }
+    }
+}
+TEST(texture_cube_render) { // faces that were rendered to, sampled, and rendered to again
+    ID3D11Texture2D *t = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 16, 16, 6, 1, 1, D3D11_RESOURCE_MISC_TEXTURECUBE);
+    if (!t) return;
+    sampler();
+    ID3D11PixelShader *ps = PS(ps_cube);
+    ID3D11ShaderResourceView *none = nullptr, *v = srv(t);
+    for (int pass = 0; pass < 2; pass++) {
+        ctx->PSSetShaderResources(0, 1, &none);
+        for (UINT i = 0; i < 6; i++) {
+            D3D11_RENDER_TARGET_VIEW_DESC d = {};
+            d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+            d.Texture2DArray = {0, i, 1};
+            ID3D11RenderTargetView *face;
+            HR(dev->CreateRenderTargetView(t, &d, &face));
+            float c[4] = {i / 5.f, pass ? 1.f : 0.f, 1 - i / 5.f, 1};
+            ctx->ClearRenderTargetView(face, c);
+            face->Release();
+        }
+        ctx->PSSetShaderResources(0, 1, &v);
+        for (int i = 0; i < 6; i++) {
+            constants(cube_dir[i][0], cube_dir[i][1], cube_dir[i][2]);
+            full(ps);
+            expect(7, 7, 0xff000000 | uint32_t(255 - i * 51) << 16 | (pass ? 0xff00 : 0) | i * 51, pass ? "second face" : "face");
+        }
+    }
+}
+TEST(texture_slice) { // one layer of an array as a 2D texture
+    uint32_t px[3][16];
+    D3D11_SUBRESOURCE_DATA d[3];
+    static const uint32_t c[3] = {red, green, blue};
+    for (int i = 0; i < 3; i++) {
+        for (auto &x : px[i]) x = c[i];
+        d[i] = {px[i], 16, 0};
+    }
+    ID3D11Texture2D *t = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, 4, 4, 3, 1, 1, 0, d);
+    if (!t) return;
+    sampler();
+    constants(0);
+    for (UINT i = 0; i < 3; i++) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC v = {};
+        v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        v.Texture2DArray = {0, 1, i, 1};
+        srv(t, &v);
+        full(PS(ps_array));
+        expect(7, 7, c[i], "layer");
+    }
+}
 TEST(texture_volume) {
     uint32_t px[4 * 16];
     static const uint32_t c[4] = {red, green, blue, 0xffffffff};
@@ -678,6 +755,18 @@ TEST(sampler_border) {
     expect(3, 3, blue, "inside");
     full(PS(ps_tex_border));
     expect(3, 3, red, "border");
+}
+TEST(sampler_border_linear) { // half a texel outside, half of the border's
+    uint32_t px[4] = {blue, blue, blue, blue};
+    D3D11_SUBRESOURCE_DATA d = {px, 8, 0};
+    srv(texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, 2, 2, 1, 1, 1, 0, &d));
+    sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_BORDER);
+    constants(0);
+    full(PS(ps_tex));
+    expect(N / 2, N / 2, blue, "inside");
+    // a pixel's centre is at (0 + .5) / N, which is 1 / N of a texel from the edge
+    const int in = 255 * (N + 2) / (2 * N), w = in * in / 255;
+    expect(0, 0, 0xff000000 | uint32_t(w) << 16 | uint32_t(255 - w), "corner", 6);
 }
 TEST(sampler_anisotropic) {
     uint32_t px[256];

@@ -122,8 +122,8 @@ In order, each with its reason in the commit message:
     without border clamp (WebGL2 has none): the guest's Mesa offers
     OES_texture_border_clamp whatever the host can do, GTK 4's GL renderer
     samples with it from its first frame, and WebGL's INVALID_ENUM then put
-    the context in error, so a GTK 4 window stayed blank; only lookups
-    outside a texture differ (its edge texel instead of the border colour).
+    the context in error, so a GTK 4 window stayed blank. The fragment
+    shader blends in the border colour (patch 30).
 15. typed vertex inputs and colour outputs on WebGL: vrend declared every
     vertex input and fragment output as a float vector unless `use_integer`
     (by default only an ARM host), and on a host without
@@ -305,6 +305,27 @@ In order, each with its reason in the commit message:
     last check, and else logged without a name (`GL error 0x502 in one of
     several contexts`). `glCheckFramebufferStatus` is asked once for each set
     of attachments that was complete (the last 256, by hash).
+29. sampler views of some layers, or with another target than the texture's
+    (`vrend_state.emulate_views`, a strict GLES host without texture views):
+    the view has a texture of its own, copied on the GPU at the first draw
+    after the resource was written (`tex_serial` counts the writes; every
+    level and layer of the view is copied again, so a cube map rendered to
+    each frame costs its size once more). A cube map of Direct3D 10 and 11 is
+    such a view of an array. Formats that cannot be rendered to (compressed,
+    RGB9E5) cannot be copied: an array of six square layers of one also gets
+    a cube map when it is made and every upload goes to both (twice the
+    memory); other views of those stay empty, with one line in the log. With
+    it the caps offer `VIRGL_CAP_TEXTURE_VIEW`. A view with another format of
+    the same size, apart from the sRGB and linear pair, still samples the
+    texture's own format.
+30. the border colour in the fragment shader, on a GLES host without border
+    clamp: the sampler clamps to the edge (patch 14), and the shader weighs
+    the result against the border, as a linear filter does at the texture's
+    edge. The coordinates that clamp, the filter and the comparison are part
+    of the shader key and the colour is a uniform, for the first 16 samplers.
+    2D, 2D array and 3D textures and 2D shadow lookups. In a smaller mip
+    level the blend is as narrow as in the base level; gathers and other
+    shader stages keep the edge's texel.
 
 ## Single GL context
 

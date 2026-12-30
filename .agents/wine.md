@@ -297,11 +297,10 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 4. **D3D features wined3d cannot get from WebGL2.** `probe9.exe` and
    `probe11.exe` (`test/wine/apps`) on `proton-arm64`, real GPU, 2026-12-30:
    all 30 d3d9 tests that ran pass. d3d11 at feature level 10_0 fails
-   `texture_cube` (Direct3D 10 and 11 cube maps are array textures with a
-   cube view, `GL_ARB_texture_view`; d3d9's are plain GL cubes and work),
-   `sampler_border` (no border colour: the edge texel instead),
-   `sample_mask`, `query_pipeline_statistics`, `geometry_shader`,
-   `geometry_layers` and `stream_output` (no geometry shaders).
+   `geometry_shader`, `geometry_layers` and `stream_output` (no geometry
+   shaders), `query_pipeline_statistics`, and `sample_mask`, which also
+   fails on this machine's Wine. Cube maps, views of single layers and the
+   samplers' border colour are emulated (gl.md, patches 29 and 30).
    The cubes all draw right there: 600 frames, `proton-arm64` (arm64) and
    `wow64` (32-bit), frames/s with the machine's load at 45 to 60: cube8 100
    and 67, cube9 102 and 78, cube10 68 and 66, cube11 69 and 61, cubegl 99

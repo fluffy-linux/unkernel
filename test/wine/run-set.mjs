@@ -122,7 +122,7 @@ const PROGRAMS = [
 const W11 = { probe11: ["texture_buffer"] }, HLSL = { hlslrt: ["compile_and_run"] };
 const KNOWN = {
 	gl: { "cube11:fl9_1": true, probe11: ["sample_mask", ...W11.probe11], ...HLSL },
-	vk: { "cube11:fl9_1": true, probe9: ["ff_diffuse", "ff_fog", "msaa4_resolve", "srgb", "autogen_mips", "query_occlusion_event"], probe11: ["sampler_border"], ...HLSL },
+	vk: { "cube11:fl9_1": true, probe9: ["ff_diffuse", "ff_fog", "msaa4_resolve", "srgb", "autogen_mips", "query_occlusion_event"], probe11: ["sampler_border", "sampler_border_linear"], ...HLSL },
 	vkd3d: { probe12: ["execute_indirect_draws", "bundle", "cached_pipeline", "render_pass"] },
 	"dxvk-1": HLSL, "dxvk-2": HLSL, "dxvk-3": HLSL,
 };
