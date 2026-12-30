@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// pp_fork() of the POSIX module (posix.h), for a program that Binaryen's
+// Asyncify was run on, and with `refused` for the same one without it. Each
+// case is a mode of its own. Run and judged by test/wasi-binfmt.ts.
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <wasi/api.h>
+#include "posix.h"
+
+static int fails;
+static void want(const char *what, int64_t got, int64_t expect)
+{
+	if (got == expect)
+		return;
+	fails++;
+	printf("%s: %lld, want %lld\n", what, (long long)got, (long long)expect);
+	fflush(stdout);
+}
+
+enum { SIG_KILL = 9, SIG_USR1 = 10, SIG_ALRM = 14, SIG_TERM = 15, SIG_CHLD = 17, MS = 1000000 };
+
+/* A global of wasm's, not of its memory: exported, as every one that the program sets. */
+int __attribute__((address_space(1))) counter;
+
+static _Alignas(16) char room[256 << 10];
+
+static int32_t do_fork(uint32_t flags)
+{
+	int32_t pid = -7;
+	int e = pp_fork(flags, room, sizeof(room), &pid);
+
+	want("fork", e, 0);
+	if (e)
+		exit(9);
+	return pid;
+}
+
+/* What a child found wrong is its exit code. */
+static void done(void)
+{
+	fflush(stdout);
+	_Exit(fails ? 1 : 0);
+}
+
+static struct pp_status wait_for(int32_t pid)
+{
+	struct pp_status st = { 0 };
+	uint32_t n;
+
+	want("wait", pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &n), 0);
+	want("the child waited for", st.pid, pid);
+	return st;
+}
+static void joined(const char *what, int32_t pid, uint32_t state, uint32_t value)
+{
+	struct pp_status st = wait_for(pid);
+
+	want(what, st.state, state);
+	want(what, st.value, value);
+}
+
+static struct pp_start_info who(void)
+{
+	struct pp_start_info i = { 0 };
+	uint32_t n;
+
+	want("start_info", pp_start_info(&i, sizeof(i), &n), 0);
+	return i;
+}
+static uint32_t has(const char *name)
+{
+	uint32_t yes = 7;
+
+	want(name, posix_has(name, &yes), 0);
+	return yes;
+}
+static uint64_t take(void)
+{
+	uint64_t got = 0;
+
+	want("sigtake", pp_sigtake(PP_SIG_ALL, &got), 0);
+	return got;
+}
+static void nap(int ms)
+{
+	usleep(ms * 1000);
+}
+
+/* Both go on from the call, each with its own memory, globals and stack. */
+static int copy(uint32_t flags)
+{
+	static int word = 1;
+	volatile int local = 1;
+	size_t big = 20 << 20;
+	char *heap = malloc(big), c;
+	int32_t fds[2], pid, parent;
+	struct pp_start_info me = who(), now;
+
+	want("has fork", has("fork"), 1);
+	want("has PP_FORK_SHARED", has("PP_FORK_SHARED"), 1);
+	want("pipe", pd_pipe(fds, 0), 0);
+	memset(heap, 'a', big);
+	word = local = 2;
+	counter = 2;
+	pid = do_fork(flags);
+	want("a static variable", word, 2);
+	want("a local one", local, 2);
+	want("a global of wasm's", counter, 2);
+	want("the heap", heap[0] + heap[big / 2] + heap[big - 1], 3 * 'a');
+	now = who();
+	if (!pid) {
+		want("its pid is another", now.pid != me.pid && now.pid > 0, 1);
+		want("its parent", now.ppid, me.pid);
+		want("getppid", pp_getppid(&parent), 0);
+		want("its parent now", parent, me.pid);
+		want("the rest of start_info", now.uid == me.uid && now.preopen == me.preopen && now.sigmask == me.sigmask, 1);
+		word = local = counter = 3;
+		heap[big - 1] = 'b';
+		want("write", write(fds[1], "x", 1), 1);
+		done();
+	}
+	want("the pid, as before", now.pid, me.pid);
+	want("a pid", pid > 0, 1);
+	want("what the child wrote", read(fds[0], &c, 1), 1);
+	joined("the child", pid, PP_EXITED, 0);
+	want("this memory is not the child's", word == 2 && local == 2 && heap[big - 1] == 'a', 1);
+	want("nor are the globals", counter, 2);
+	struct pp_status st;
+	uint32_t n;
+	want("no other child", pp_wait(PP_P_ALL, 0, PP_WAIT_EXITED, &st, sizeof(st), &n), ECHILD);
+	free(heap);
+	return 0;
+}
+
+static int32_t down(int n)
+{
+	volatile char frame[64];
+	int32_t pid;
+
+	memset((char *)frame, n, sizeof(frame));
+	pid = n ? down(n - 1) : do_fork(0);
+	for (unsigned i = 0; i < sizeof(frame); i++)
+		if (frame[i] != (char)n)
+			fails++;
+	return pid;
+}
+
+/* From far down, and each child has one of its own; the last returns from main(). */
+static int deep(void)
+{
+	int32_t pid = down(500);
+	int depth = 0;
+
+	while (!pid && ++depth < 3)
+		pid = do_fork(0);
+	want("frames", fails, 0);
+	if (!pid)
+		return 13;
+	joined("a child of each", pid, PP_EXITED, 11 + depth);
+	return depth ? 10 + depth : 0;
+}
+
+static uint32_t flags_of(int fd)
+{
+	uint32_t f = 99;
+	int e = pd_getfd(fd, &f);
+
+	return e ? 1000 + e : f;
+}
+
+static int descriptors(void)
+{
+	int32_t p[2], gone, other, pid;
+	char b[8] = { 0 };
+	__wasi_prestat_t pre;
+	int f = open("/tmp/w/fork.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+
+	want("a file", f > 2 && write(f, "abcdef", 6) == 6, 1);
+	want("a pipe", pd_pipe(p, 0), 0);
+	want("dup", pd_dup(f, 0, &gone) | pd_dup(f, 0, &other), 0);
+	want("close-on-fork", pd_setfd(gone, PD_FD_CLOFORK) | pd_setfd(other, 0) | pd_setfd(who().preopen, PD_FD_CLOFORK), 0);
+	lseek(f, 2, SEEK_SET);
+	pid = do_fork(0);
+	if (!pid) {
+		want("close-on-fork: closed", flags_of(gone), 1000 + EBADF);
+		want("the others' flags", flags_of(f) == PD_FD_CLOEXEC && flags_of(other) == 0, 1);
+		want("a read", read(f, b, 2), 2);
+		want("its data", memcmp(b, "cd", 2), 0);
+		want("the preopen was close-on-fork", __wasi_fd_prestat_get(who().preopen, &pre), EBADF);
+		want("a path does not need it", pf_open(PF_CWD, "/tmp/w/fork.txt", PF_READ, 0, &gone), 0);
+		close(p[1]);
+		want("the parent's end of the pipe", read(p[0], b, 1), 1);
+		want("its byte", b[0], 'p');
+		want("then no more", read(p[0], b, 1), 0);
+		done();
+	}
+	want("not in the parent", flags_of(gone), PD_FD_CLOFORK);
+	want("nor its preopen", __wasi_fd_prestat_get(who().preopen, &pre), 0);
+	want("write", write(p[1], "p", 1), 1);
+	close(p[1]);
+	joined("the child", pid, PP_EXITED, 0);
+	want("one file, one offset", lseek(f, 0, SEEK_CUR), 4);
+	unlink("/tmp/w/fork.txt");
+	return 0;
+}
+
+/* What is made of signals goes along; signals, alarms and record locks do not. */
+static int state(void)
+{
+	struct pf_lock l = { .type = PF_WRLCK, .whence = SEEK_SET };
+	struct pp_siginfo si;
+	int32_t me = who().pid, pid, sig, back[2], in[2];
+	uint64_t old[2], mask;
+	uint32_t n, um;
+	char cwd[64], c;
+	int f = open("/tmp/w/fork.lock", O_RDWR | O_CREAT, 0644);
+
+	want("pipes", pd_pipe(back, 0) | pd_pipe(in, 0), 0);
+	want("catch", pp_sigaction(SIG_USR1, PP_SIG_CATCH, 0) | pp_sigaction(SIG_CHLD, PP_SIG_CATCH, 0) | pp_sigaction(SIG_TERM, PP_SIG_IGN, 0), 0);
+	want("sigfd", pp_sigfd(&sig), 0);
+	want("mask", pp_sigmask(PP_SIG_BLOCK, PP_SIGBIT(40), &mask) | pp_sigaction(40, PP_SIG_CATCH, 0), 0);
+	want("a signal for the parent, one held back", pp_kill(me, SIG_USR1) | pp_kill(me, 40), 0);
+	want("alarm", pp_alarm(60000ull * MS, 0, old), 0);
+	want("lock", pf_lock(f, 0, &l, sizeof(l)), 0);
+	want("cwd, umask", pp_chdir("/usr/lib") | pf_umask(031, &um), 0);
+	pid = do_fork(0);
+	if (!pid) {
+		want("no signal of the parent's", take(), 0);
+		want("the mask", pp_sigmask(PP_SIG_UNBLOCK, PP_SIGBIT(40), &mask) || !(mask & PP_SIGBIT(40)), 0);
+		want("nor one that was held back", take(), 0);
+		want("no alarm", pp_alarm(PP_ALARM_KEEP, 0, old) || old[0], 0);
+		want("the lock is the parent's", pf_getlock(f, 0, &l, sizeof(l), &n) || l.type != PF_WRLCK, 0);
+		want("... by its pid", l.pid, me);
+		want("cwd", pp_getcwd(cwd, sizeof(cwd), &n) || strcmp(cwd, "/usr/lib"), 0);
+		want("umask", pf_umask(022, &um) || um != 031, 0);
+		want("ignored", pp_kill(who().pid, SIG_TERM), 0);
+		want("caught", pp_kill(who().pid, SIG_USR1) || pp_sigwait(PP_SIG_ALL, 5000ull * MS, &si, sizeof(si), &n) || si.signal != SIG_USR1, 0);
+		// The parent's descriptor of sigfd is not this one's: neither hears of the other's signals.
+		__wasi_subscription_t sub[2] = { { .u.tag = __WASI_EVENTTYPE_FD_READ, .u.u.fd_read.file_descriptor = sig },
+			{ .u.tag = __WASI_EVENTTYPE_CLOCK, .u.u.clock = { .id = __WASI_CLOCKID_MONOTONIC, .timeout = 50 * MS } } };
+		__wasi_event_t ev[2];
+		__wasi_size_t got = 0;
+		want("sigfd is not readable", __wasi_poll_oneoff(sub, ev, 2, &got) || got != 1 || ev[0].type != __WASI_EVENTTYPE_CLOCK, 0);
+		want("a signal", pp_kill(who().pid, SIG_USR1), 0);
+		want("then it is", __wasi_poll_oneoff(sub, ev, 1, &got) || got != 1 || ev[0].error, 0);
+		want("... until it is taken", take(), PP_SIGBIT(SIG_USR1));
+		write(back[1], "s", 1);
+		read(in[0], &c, 1);
+		done();
+	}
+	// The parent's own signal, not taken yet, ends one call.
+	want("a call that waits", read(back[0], &c, 1) < 0 ? errno : 0, EINTR);
+	want("the child has a signal", read(back[0], &c, 1), 1);
+	want("the parent's are here", take() & ~PP_SIGBIT(SIG_CHLD), PP_SIGBIT(SIG_USR1));
+	want("the alarm goes on", pp_alarm(0, 0, old) || !old[0], 0);
+	want("the one held back too", pp_sigmask(PP_SIG_UNBLOCK, PP_SIGBIT(40), &mask) || take() != PP_SIGBIT(40), 0);
+	want("go on", write(in[1], "g", 1), 1);
+	do
+		want("SIGCHLD", pp_sigwait(PP_SIG_ALL, 10000ull * MS, &si, sizeof(si), &n), 0);
+	while (!fails && si.signal != SIG_CHLD);
+	want("SIGCHLD's child", si.pid, pid);
+	joined("the child", pid, PP_EXITED, 0);
+	unlink("/tmp/w/fork.lock");
+	return 0;
+}
+
+/* The ways that a child ends, and one that outlives its parent. */
+static int ends(void)
+{
+	int32_t pid, p[2];
+	char c;
+	const char *argv[] = { "sh", "-c", "exit 5", NULL };
+	struct pp_spawn sp = { .path = "/bin/sh", .argv = argv };
+
+	pid = do_fork(0);
+	if (!pid) {
+		pp_exec(&sp, sizeof(sp));
+		done();
+	}
+	joined("exec in the child", pid, PP_EXITED, 5);
+	argv[2] = "exit 6";
+	pid = do_fork(PP_FORK_SHARED);
+	if (!pid) {
+		pp_exec(&sp, sizeof(sp));
+		_Exit(127);
+	}
+	joined("... as after vfork()", pid, PP_EXITED, 6);
+	sp.path = "/none";
+	pid = do_fork(0);
+	if (!pid) {
+		want("a failed exec", pp_exec(&sp, sizeof(sp)), ENOENT);
+		_Exit(fails ? 1 : 4);
+	}
+	joined("... goes on", pid, PP_EXITED, 4);
+	pid = do_fork(0);
+	if (!pid)
+		__builtin_trap();
+	joined("a trap", pid, PP_EXITED, 134);
+	pid = do_fork(0);
+	if (!pid)
+		for (;;)
+			;
+	want("kill", pp_kill(pid, SIG_KILL), 0);
+	joined("killed while it computes", pid, PP_KILLED, SIG_KILL);
+	// Killed at once, whatever the host has of it by then.
+	for (int i = 0; i < 10; i++) {
+		pid = do_fork(0);
+		if (!pid)
+			for (;;)
+				nap(1000);
+		want("kill", pp_kill(pid, SIG_KILL), 0);
+		joined("killed at once", pid, PP_KILLED, SIG_KILL);
+	}
+	// A child of the shell's, too: all run at once.
+	int32_t all[4];
+	want("pipe", pd_pipe(p, 0), 0);
+	for (int i = 0; i < 4; i++) {
+		all[i] = do_fork(0);
+		if (!all[i]) {
+			close(p[1]);
+			read(p[0], &c, 1);
+			_Exit(40 + i);
+		}
+	}
+	close(p[1]);
+	for (int i = 0; i < 4; i++)
+		joined("four at once", all[i], PP_EXITED, 40 + i);
+	pid = do_fork(0);
+	if (!pid) {
+		int32_t me = who().pid, up = 0;
+
+		pid = do_fork(0);
+		if (pid)
+			_Exit(0);
+		for (int i = 0; i < 500 && (pp_getppid(&up), up == me); i++)
+			nap(10);
+		want("an orphan's parent is another", up != me, 1);
+		puts("orphan ok");
+		done();
+	}
+	joined("the first of two", pid, PP_EXITED, 0);
+	return 0;
+}
+
+static int refused(void)
+{
+	int32_t pid = -5;
+	char *end = (char *)(__builtin_wasm_memory_size(0) << 16);
+
+	if (!has("fork")) {
+		want("has PP_FORK_SHARED", has("PP_FORK_SHARED"), 0);
+		want("a program that it is not for", pp_fork(0, room, sizeof(room), &pid), ENOTSUP);
+		want("... whatever the arguments", pp_fork(99, 0, 1, 0), ENOTSUP);
+		want("... a shared one", pp_fork(PP_FORK_SHARED, room, sizeof(room), &pid), ENOTSUP);
+		want("nothing written", pid, -5);
+		printf("no fork, ");
+		return 0;
+	}
+	want("another flag", pp_fork(2, room, sizeof(room), &pid), EINVAL);
+	want("no stack", pp_fork(0, 0, sizeof(room), &pid), EFAULT);
+	want("no pid", pp_fork(0, room, sizeof(room), 0), EFAULT);
+	want("a stack that ends outside", pp_fork(0, end - 64, 128, &pid), EFAULT);
+	want("a pid outside", pp_fork(0, room, sizeof(room), (int32_t *)(end - 2)), EFAULT);
+	want("pointers before flags", pp_fork(2, 0, 4, &pid), EFAULT);
+	want("too little room", pp_fork(0, room, 12, &pid), EINVAL);
+	want("not aligned", pp_fork(0, room + 2, 1024, &pid), EINVAL);
+	want("nothing written", pid, -5);
+	pid = do_fork(0);
+	if (!pid)
+		done();
+	joined("it still works", pid, PP_EXITED, 0);
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	const char *mode = argc > 1 ? argv[1] : "";
+	int r = 1;
+
+	if (!strcmp(mode, "copy"))
+		r = copy(0);
+	else if (!strcmp(mode, "shared"))
+		r = copy(PP_FORK_SHARED);
+	else if (!strcmp(mode, "deep"))
+		r = deep();
+	else if (!strcmp(mode, "descriptors"))
+		r = descriptors();
+	else if (!strcmp(mode, "state"))
+		r = state();
+	else if (!strcmp(mode, "ends"))
+		r = ends();
+	else if (!strcmp(mode, "refused"))
+		r = refused();
+	else if (!strcmp(mode, "small")) {
+		// Too little for the stack: Asyncify's own trap.
+		int32_t pid;
+		pp_fork(0, room, 16, &pid);
+	} else if (!strcmp(mode, "limit")) {
+		int32_t pid = -5;
+		want("beyond the limit", pp_fork(0, room, sizeof(room), &pid), EAGAIN);
+		want("nothing written", pid, -5);
+		r = 0;
+	}
+	if (r)
+		return r;
+	if (!fails)
+		printf("%s ok\n", mode);
+	return fails != 0;
+}

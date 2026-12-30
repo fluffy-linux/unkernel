@@ -23,7 +23,7 @@
 // thread, deep recursion, kills; on --messages a clean refusal), the POSIX module's processes (posix.c:
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, inherited
 // descriptors, limits, CPU times, what is refused;
-// posix-threads.zig; preopen.zig: zig's own search for "/"), its files (posix-fs.c: modes, owners, paths, the
+// posix-threads.zig; preopen.zig: zig's own search for "/"; fork.c, fork-threads.zig and fork-callback.wat, which need Binaryen's wasm-opt), its files (posix-fs.c: modes, owners, paths, the
 // umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), its descriptors (posix-fd.c: poll, owners, what WASI's calls do with them), its terminals (posix-tty.c, posix-tty-jobs.c, on
 // pty.c's terminals, their own and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
@@ -46,7 +46,7 @@
 // of its own on kwwasi's port, and guests of its own, check kwwasi's side of the protocol's ends.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -105,7 +105,6 @@ for (const [f, want] of [["posix", "posix_v0"], ["posix-fs", "posix_v0"], ["posi
  */
 const NOT_YET = `
 // processes
-fork
 sigpending
 sigaccept
 sigword
@@ -121,7 +120,6 @@ setscheduler
 PP_LIMIT_TIMERS
 PP_SPAWN_SETSCHEDULER
 PP_SPAWN_SETSCHEDPARAM
-PP_FORK_SHARED
 PP_SI_MESGQ
 PP_TIMER_ABSTIME
 PP_SCHED_OTHER
@@ -280,6 +278,7 @@ writeFileSync(path.join(dir, "host.mjs"), `export default (ctx) => ({
 		new Uint8Array(ctx.memory.buffer).set(s, buf);
 		return s.length;
 	},
+	call: (f) => f(),
 });
 `);
 writeFileSync(path.join(dir, "none9.mjs"), "export default () => ({ no_such_function: (a) => a + 6 });\n");
@@ -378,6 +377,7 @@ try {
 	await socketChecks();
 	await threadChecks();
 	await posixChecks();
+	await forkChecks();
 	await posixFsChecks();
 	await posixFdChecks();
 	await ttyChecks();
@@ -1007,6 +1007,49 @@ async function posixChecks() {
 		await check("posix: with threads: files and a terminal asked for at once, one waiting for a child, the main one for a signal, then a thread for one; exec in a thread", "echo five > /tmp/w/five; /root/work/posix-threads.wasm < /dev/console", { stdout: "posix threads ok\n", code: 3 });
 		await execQuiet("a threaded program", logged);
 	}
+}
+
+/**
+ * pp_fork() (fork.c, fork-threads.zig, fork-callback.wat), for programs that
+ * Binaryen's Asyncify was run on: with $WASM_OPT, the repository's own, or
+ * $PATH's. Without one only what a program is told that it is not for.
+ */
+async function forkChecks() {
+	const plain = "/tmp/w/plain/fork.wasm", fork = "/tmp/w/fork/fork.wasm", threads = "/tmp/w/fork/threads.wasm", back = "/tmp/w/fork/callback.wasm";
+	const src = (f: string) => path.join(root, "test/wasi", f), at = (f: string) => path.join(dir, f);
+	mkdirSync(at("plain"));
+	mkdirSync(at("fork"));
+	cc("wasm32-wasi", src("fork.c"), "plain/fork.wasm", ["-Wl,--export=__stack_pointer", "-Wl,--export=counter"]);
+	await sh("mkdir -p /tmp/w/plain /tmp/w/fork && install -m 755 /mnt/kw/plain/*.wasm /tmp/w/plain/");
+	await check("posix: fork, for a program that it is not for", `${plain} refused`, { stdout: "no fork, refused ok\n", stderr: /^$/, code: 0 });
+	const wasmOpt = [process.env.WASM_OPT, path.join(root, "vendor/toolchain/binaryen/bin/wasm-opt"), ...(process.env.PATH ?? "").split(path.delimiter).map((d) => path.join(d, "wasm-opt"))].find((f) => f && existsSync(f));
+	if (!wasmOpt) return console.log("skip posix: the other checks of fork: no wasm-opt ($WASM_OPT, vendor/toolchain/binaryen, $PATH) to run Asyncify with");
+	console.log(`     Asyncify by ${wasmOpt}`);
+	const asyncify = (from: string, to: string) => execFileSync(wasmOpt, [
+		...["threads", "bulk-memory", "bulk-memory-opt", "mutable-globals", "sign-ext", "nontrapping-float-to-int", "reference-types", "multivalue", "extended-const"].map((f) => `--enable-${f}`),
+		"--asyncify", "--pass-arg=asyncify-imports@posix_v0.fork", "-O1", from, "-o", at(to)]);
+	execFileSync(zig, ["build-exe", src("fork-threads.zig"), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory", "-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory",
+		"--max-memory=67108864", "--export=wasi_thread_start", "--export=__stack_pointer", "--export=__tls_base", `-femit-bin=${at("plain/threads.wasm")}`], { cwd: dir });
+	asyncify(at("plain/fork.wasm"), "fork/fork.wasm");
+	asyncify(at("plain/threads.wasm"), "fork/threads.wasm");
+	asyncify(src("fork-callback.wat"), "fork/callback.wasm");
+	await sh("install -m 755 /mnt/kw/fork/*.wasm /tmp/w/fork/");
+	const run = (name: string, mode: string) => check(`posix: fork: ${name}`, `timeout -s KILL 60 ${fork} ${mode}`, { stdout: `${mode} ok\n`, stderr: /^$/, code: 0 });
+	await run("both go on, each with its own memory and globals", "copy");
+	await run("PP_FORK_SHARED, which is a copy too", "shared");
+	await run("from far down the stack, and children of children", "deep");
+	await run("descriptors, and those that are close-on-fork", "descriptors");
+	await run("signals, masks, alarms, locks", "state");
+	await check("posix: fork: children that exec, trap, are killed, or outlive their parent", `timeout -s KILL 60 ${fork} ends > /tmp/w/fork.out; for i in $(seq 100); do grep -q orphan /tmp/w/fork.out && break; sleep 0.1; done; sort /tmp/w/fork.out`,
+		{ stdout: "ends ok\norphan ok\n", stderr: /^kwwasi: [^\n]*wasm trap: unreachable\n$/, code: 0 });
+	await run("arguments that do not fit", "refused");
+	await check("posix: fork: too little room for the stack is a trap", `${fork} small`, { stdout: "", stderr: /wasm trap: unreachable/, code: 134 });
+	await check("posix: fork: beyond the limit of processes", `chmod 755 /tmp/w /tmp/w/fork; su nobody -s /bin/sh -c 'ulimit -u 1; exec ${fork} limit'`, { stdout: "limit ok\n", stderr: /^$/, code: 0 });
+	if (!messages) await check("posix: fork: from a thread, while others run", `sleep 60 | timeout -s KILL 50 ${threads} & p=$!; wait $p`, { stdout: `has fork 1\n${"child 7, true\n".repeat(3)}child 8\n`, stderr: /^$/, code: 0 });
+	await reserve({ imports: { test_host: new URL(`file://${at("host.mjs")}`) } });
+	await check("posix: fork: under a frame of the embedder's", back, { stdout: "", stderr: /^$/, code: 58 });
+	await reserve();
+	await until(quiet, 5000, "the forked programs' workers to end");
 }
 
 /** The workers of a program that made an exec are gone, without a word in the host's log since `logged`. */

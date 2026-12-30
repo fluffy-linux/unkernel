@@ -241,7 +241,7 @@
  *   who they were. musl has each of them do the call, in a signal handler;
  *   what they wait in goes on after it.
  * - A child (do_spawn_proc()) is made as posix_spawn() does, with vfork's
- *   clone: a program cannot fork, as its memory is not here. It has this
+ *   clone: a copy of the program would be of no use to it. It has this
  *   process's credentials, or the groups, gid and uid asked for, set in the
  *   child just before the exec (become()): the kernel refuses there what it
  *   refuses this user, and the spawn fails with that. The umask, the cwd and
@@ -266,6 +266,14 @@
  *   process group or terminal would be the process's at once: refused. The process's
  *   F_SETLK locks belong to the descriptor table that was left, so the new
  *   program has them after an exec without file actions only.
+ * - A fork (R_FORK, do_fork()) is this process's own fork(), made by the thread that
+ *   serves the wasm thread which asked: so the child has the descriptors, cwd,
+ *   umask, ids, limits, mask and dispositions, and has no other thread, timer, record lock,
+ *   nor signal that came for the parent, all by the kernel, and what is kept here is a copy
+ *   too (forked() drops what is not the child's). The program's memory and
+ *   stack are the host's to copy: the child connects anew and sends
+ *   FORKED, and the host runs a copy of the program on that connection. R_FORK
+ *   is answered once FORKED was sent.
  * - This gives the program nothing that its user lacks: this process has
  *   the caller's credentials (binfmt_misc runs it without its C flag), the
  *   guest's kernel checks each call as it would the user's own program's,
@@ -299,6 +307,12 @@
  *                  9 EV_SIGNAL (empty) a signal that the program catches has
  *                             come; between requests, or before a REPLY,
  *                             on the program's own connection only
+ *                 10 FORKED   the first frame of a forked child's connection:
+ *                             u32 version, the parent's token (TOKEN
+ *                             bytes), u32 pid, u32 ppid, u32 n, n x u32 fd:
+ *                             the descriptors that it has not, as they
+ *                             were close-on-fork. The host answers with MODULE
+ *                             (0, the child's own token)
  *   host -> guest  4 MODULE   u32 1: send the module (DATA until its size,
  *                             then END), 0: the host has it; then the
  *                             program's token (TOKEN bytes)
@@ -436,6 +450,7 @@ enum {
 	OP_THREAD = 7,
 	OP_EXTEND = 8,
 	EV_SIGNAL = 9,
+	OP_FORKED = 10,
 	R_READ = 16,      /* u32 fd, u32 len -> bytes */
 	R_PREAD = 17,     /* u32 fd, u32 len, u64 off -> bytes */
 	R_WRITE = 18,     /* u32 fd, bytes -> u32 n */
@@ -484,6 +499,7 @@ enum {
 	R_FDFLAGS = 60,   /* u32 fd, u32 1: set them to u32 PD_FD_* -> u32 the flags */
 	R_LIMIT = 61,     /* u32 PP_LIMIT_PROCESSES, _PROCESSORS or _MEMORY -> u64 */
 	/* From here on, numbers by section of posix.h: 64 to 79 threads, 80 to 95 ipc, 96 to 111 sockets, 112 to 127 processes, 128 to 143 descriptors. */
+	R_FORK = 126,     /* -> u32 the child's pid; its FORKED came on a connection of its own */
 	R_PPOLL = 128,    /* u32 n, u64 ns (~0: for ever), u32 1: with u64 mask (else 0), n x struct pollfd -> u32 how many are ready, n x u16 revents */
 	R_LISTENERS = 129, /* -> bytes: "ADDRESS:PORT\n" for each address at which the machine listens for TCP */
 };
@@ -1417,6 +1433,7 @@ static int resolve(int dirfd, const char *path, int creating)
 
 static int spawn_thread(uint32_t arg, int *tid);
 static int high(int fd, int at);
+static int connect_host(void);
 static uint64_t kmask(int how, uint64_t set);
 
 /*
@@ -3257,6 +3274,186 @@ static int do_listeners(struct buf *out)
 	return found ? 0 : ENOSYS;
 }
 
+/* ---------------------------------- fork ---------------------------------- */
+
+/* Held while a thread connects to the host, whose descriptor is not marked as this process's own (own[]) from its start, and by do_fork(). */
+static pthread_mutex_t connect_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Which eventfd is open at fd (the kernel's number of it), or -1 for no eventfd. */
+static long eventfd_id(int fd)
+{
+	char path[48], line[128];
+	long id = -1;
+	ssize_t n;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	n = readlink(path, line, sizeof(line) - 1);
+	if (n < 0)
+		return -1;
+	line[n] = 0;
+	if (strcmp(line, "anon_inode:[eventfd]"))
+		return -1;
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+	f = fopen(path, "re");
+	while (f && id < 0 && fgets(line, sizeof(line), f))
+		sscanf(line, "eventfd-id: %ld", &id);
+	if (f)
+		fclose(f);
+	return id;
+}
+
+/* Another eventfd at fd, with its flags; an errno. */
+static int renew_eventfd(int fd)
+{
+	int cloexec = fcntl(fd, F_GETFD), fl = fcntl(fd, F_GETFL), ev = eventfd(0, EFD_CLOEXEC), e = 0;
+
+	if (ev < 0 || fcntl(ev, F_SETFL, fl) < 0 || dup3(ev, fd, cloexec & FD_CLOEXEC ? O_CLOEXEC : 0) < 0)
+		e = errno;
+	if (ev >= 0)
+		close(ev);
+	return e;
+}
+
+/*
+ * In a child of do_fork(), whose one thread this is, with every signal
+ * blocked: what is still the parent's is dropped, and the child gets a
+ * connection of its own. An errno.
+ */
+static int forked(void)
+{
+	struct sockaddr_storage a;
+	struct buf f = { 0 };
+	uint32_t n = 0;
+	size_t count;
+	int e;
+
+	/* It is the program's own thread now, whichever asked. */
+	thread_conn = 0;
+	threaded = 0;
+	/* Signals that came for the parent. */
+	sig_pending = sig_new = 0;
+	sig_quiet = by_kernel = 0;
+	n_notes = 0;
+	/* The parent's connections, which are not to outlive it here. */
+	for (int fd = 0; fd < OWN_MAX; fd++)
+		if (own[fd] && !getsockname(fd, (struct sockaddr *)&a, &(socklen_t){ sizeof(a) }) && a.ss_family == AF_VSOCK) {
+			close(fd);
+			own[fd] = 0;
+		}
+	rx.len = rx_at = 0;
+	/* The eventfds are shared with the parent: its signals are not to be seen here, nor this one's there. The program may have sig_fd at any number. */
+	e = renew_eventfd(sig_ev);
+	if (!e && sig_fd >= 0) {
+		long id = eventfd_id(sig_fd);
+		DIR *d = id < 0 ? NULL : opendir("/proc/self/fd");
+		int was = sig_fd;
+
+		e = renew_eventfd(was);
+		for (struct dirent *at; !e && d && (at = readdir(d));) {
+			int fd = atoi(at->d_name), cloexec;
+
+			if (at->d_name[0] == '.' || fd == was || eventfd_id(fd) != id)
+				continue;
+			cloexec = fcntl(fd, F_GETFD) & FD_CLOEXEC;
+			if (dup3(was, fd, cloexec ? O_CLOEXEC : 0) < 0)
+				e = errno;
+		}
+		if (d)
+			closedir(d);
+	}
+	if (e)
+		return e;
+
+	bframe(&f);
+	bu32(&f, KWWASI_VERSION);
+	bput(&f, token, TOKEN);
+	bu32(&f, getpid());
+	bu32(&f, getppid());
+	count = f.len;
+	bu32(&f, 0);
+	for (int fd = 0; fd < OWN_MAX; fd++)
+		if (clofork[fd]) {
+			close(fd);
+			forget_kind(fd);
+			bu32(&f, fd);
+			n++;
+		}
+	memcpy(f.p + count, &n, 4);
+	memcpy(f.p, (uint32_t[2]){ OP_FORKED, f.len - HDR }, HDR);
+	sock = connect_host();
+	if (sock < 0)
+		e = errno;
+	/* Not send_all(): a failure goes to the parent as an error. */
+	for (size_t at = 0; !e && at < f.len;) {
+		ssize_t w = send(sock, f.p + at, f.len - at, MSG_NOSIGNAL);
+
+		if (w > 0)
+			at += w;
+		else if (!w || errno != EINTR)
+			e = w ? errno : EPIPE;
+	}
+	free(f.p);
+	return e;
+}
+
+/*
+ * R_FORK: this process's fork(), whose errno it is, or EAGAIN for a child that ended before
+ * the host knew of it. Returns in both: in the child, which serves its own
+ * connection from here on, as a request that has no REPLY (host_spoke). The locks are held so that
+ * no other thread is in the middle of what they guard: it is not there in the child to finish it.
+ */
+static int do_fork(struct buf *out)
+{
+	pthread_mutex_t *const locks[] = { &exec_lock, &lim_lock, &sig_lock, &connect_lock };
+	const int n_locks = sizeof(locks) / sizeof(*locks);
+	int p[2], e = 0;
+	uint64_t held;
+	pid_t pid;
+
+	for (int i = 0; i < n_locks; i++)
+		pthread_mutex_lock(locks[i]);
+	held = kmask(SIG_BLOCK, ~LIBC_SIGS);
+	pid = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, p) < 0 ? -1 : 0;
+	if (pid < 0) {
+		e = EAGAIN; /* no descriptor for it, which is no error of fork()'s */
+	} else {
+		notes_lock();
+		pid = fork();
+		if (pid < 0)
+			e = errno;
+		notes_unlock();
+		if (!pid) {
+			close(p[0]);
+			e = forked();
+			send(p[1], &e, sizeof(e), MSG_NOSIGNAL); /* no signal if the parent was killed meanwhile */
+			if (e)
+				_exit(127);
+		}
+		close(p[1]);
+		if (pid) {
+			ssize_t n = 0;
+
+			while (pid > 0 && (n = read(p[0], &e, sizeof(e))) < 0 && errno == EINTR)
+				;
+			close(p[0]);
+			if (pid > 0 && n != sizeof(e))
+				e = EAGAIN;
+			if (pid > 0 && e)
+				while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+					;
+		}
+	}
+	kmask(SIG_SETMASK, held);
+	for (int i = n_locks; i--;)
+		pthread_mutex_unlock(locks[i]);
+	if (!pid)
+		host_spoke = 1;
+	else if (!e)
+		bu32(out, pid);
+	return e;
+}
+
 /* -------------------------------- threads --------------------------------- */
 
 /* ---------------------------------- ipc ----------------------------------- */
@@ -3649,6 +3846,9 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		break;
 	case R_EXEC:
 		e = do_exec(r);
+		break;
+	case R_FORK:
+		e = do_fork(out);
 		break;
 	case R_SETIDS:
 		e = do_setids(r);
@@ -4054,8 +4254,11 @@ static void *wasm_thread(void *p)
 {
 	struct spawn *sp = p;
 	struct buf f = { 0 };
-	int s = connect_host();
+	int s;
 
+	pthread_mutex_lock(&connect_lock);
+	s = connect_host();
+	pthread_mutex_unlock(&connect_lock);
 	thread_conn = 1;
 	if (s < 0) {
 		sp->err = errno;

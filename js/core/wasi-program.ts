@@ -65,6 +65,15 @@
 // instantiation end with an "exit" message; the stack has unwound and the
 // instance is garbage then, so the owner may keep the worker for its next
 // program (wasi-exec.ts, WorkerPool).
+//
+// fork (POSIX_MODULE's; posix.h says which programs it is for): nobody but
+// the program can copy its stack, so its entry is called in a loop (run()).
+// The import has Asyncify unwind the stack into the program's memory; the
+// entry returns; the memory and the globals are copied, kwwasi forks itself
+// (R_FORK), the copy goes to the owner ("forked"), which has a worker run it for
+// kwwasi's child, and the same entry is called again, which rewinds to the
+// call. The child's worker does the same with its copy (start's `fork`). No
+// frame of the program is there while anything waits, so it works with JSPI too.
 // Universal: no node: imports, no DOM.
 
 /** @internal kwwasi.c's protocol version and the frames the owner handles. */
@@ -80,6 +89,7 @@ export const OP_EXTEND = 8;
 /** @internal OP_EXTEND's flag: WASI's paths are from "/", without a guess. */
 export const EXTEND_PATHS = 1;
 export const EV_SIGNAL = 9;
+export const OP_FORKED = 10;
 /** @internal The token in MODULE and THREAD frames (kwwasi.c TOKEN). */
 export const WASI_TOKEN_BYTES = 16;
 const R_READ = 16;
@@ -131,6 +141,7 @@ const R_FDFLAGS = 60;
 const R_LIMIT = 61;
 const R_PPOLL = 128;
 const R_LISTENERS = 129;
+const R_FORK = 126;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -174,12 +185,12 @@ export const POSIX_SECTIONS: Record<"processes" | "files" | "descriptors" | "ter
 	processes: {
 		functions: [
 			"limit", "uname", "start_info", "start_cwd", "start_exe", "getppid", "chdir", "fchdir", "getcwd", "getids", "setuid", "setgid", "setresuid",
-			"setresgid", "getgroups", "setgroups", "setsid", "setpgid", "getpgid", "getsid", "spawn", "exec", "wait", "sigaction", "sigmask", "kill", "sigqueue",
+			"setresgid", "getgroups", "setgroups", "setsid", "setpgid", "getpgid", "getsid", "spawn", "exec", "fork", "wait", "sigaction", "sigmask", "kill", "sigqueue",
 			"sigtake", "sigwait", "sigfd", "alarm", "getrusage", "getrlimit", "setrlimit", "getpriority", "setpriority",
 		],
 		names: "exec.isolated PP_LIMIT_PATH PP_LIMIT_ARGS PP_LIMIT_GROUPS PP_LIMIT_SIGRTMIN PP_LIMIT_SIGRTMAX PP_LIMIT_SIGQUEUE PP_LIMIT_PROCESSES PP_LIMIT_PROCESSORS " +
 			"PP_LIMIT_MEMORY PP_KEEP PP_SPAWN_SEARCH PP_SPAWN_SETSID PP_SPAWN_SETPGROUP PP_SPAWN_SETUID PP_SPAWN_SETGID PP_SPAWN_SETGROUPS PP_SPAWN_SEARCH_ENV " +
-			"PP_SPAWN_SETUMASK PP_SPAWN_SETCTTY PP_SPAWN_FOREGROUND PP_DUP2 PP_CLOSE PP_OPEN PP_BLOCKING PP_CHDIR PP_FCHDIR PP_P_ALL PP_P_PID PP_P_PGID " +
+			"PP_SPAWN_SETUMASK PP_SPAWN_SETCTTY PP_SPAWN_FOREGROUND PP_DUP2 PP_CLOSE PP_OPEN PP_BLOCKING PP_CHDIR PP_FCHDIR PP_FORK_SHARED PP_P_ALL PP_P_PID PP_P_PGID " +
 			"PP_WAIT_NOHANG PP_WAIT_STOPPED PP_WAIT_CONTINUED PP_WAIT_EXITED PP_WAIT_NOWAIT PP_EXITED PP_KILLED PP_STOPPED PP_CONTINUED PP_COREDUMP PP_SIG_DFL " +
 			"PP_SIG_IGN PP_SIG_CATCH PP_SA_NOCLDSTOP PP_SA_NOCLDWAIT PP_SIG_ALL PP_SIG_BLOCK PP_SIG_UNBLOCK PP_SIG_SETMASK PP_SI_OTHER PP_SI_USER PP_SI_QUEUE " +
 			"PP_SI_TIMER PP_SI_CHILD PP_ALARM_KEEP PP_RUSAGE_SELF PP_RUSAGE_CHILDREN PP_RLIMIT_CORE PP_RLIMIT_CPU PP_RLIMIT_DATA PP_RLIMIT_FSIZE PP_RLIMIT_NOFILE " +
@@ -261,8 +272,16 @@ export const settlesPaths = (module: string, name: string): boolean =>
 export const absentModule = (name: string): boolean => /^posix_([a-z0-9_]+_)?v[0-9]+$/.test(name) && !HOST_FUNCTIONS.has(name);
 /** The longest name that `has` looks at, with its NUL. */
 const NAME_ASKED = 256;
-/** Those answered here without a request, in either way of passing them. */
-const LOCAL_CALLS: ReadonlySet<string> = new Set(["has", "start_cwd", "start_exe"]);
+/** Those answered here without a request, in either way of passing them; `fork` makes its own once the program's stack is gone (Program's #forked()). */
+const LOCAL_CALLS: ReadonlySet<string> = new Set(["has", "start_cwd", "start_exe", "fork"]);
+/**
+ * What a program that can fork exports (posix.h, pp_fork()): Asyncify's
+ * functions, and its stack pointer, without which a child would start on another
+ * part of its stack than its parent was. Of its other globals only it knows.
+ */
+const ASYNCIFY = ["asyncify_start_unwind", "asyncify_stop_unwind", "asyncify_start_rewind", "asyncify_stop_rewind", "asyncify_get_state"], STACK_POINTER = "__stack_pointer";
+/** pp_fork()'s least room for the stack, and Asyncify's two words at its start: where it is in the rest, and its end. */
+const FORK_ROOM = 16, FORK_HEADER = 8;
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
 const LINUX_MAX = 1 << 20;
 /** arm64's numbers of the system calls that this side makes or looks at. */
@@ -334,10 +353,11 @@ const ACTION_OPEN = 3, ACTION_CHDIR = 5, ACTIONS = 6, OPEN_CREATE = 4, OPEN_NONB
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 /** Those that the POSIX module's look at. */
-const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENODEV = 19, ENOTTY = 25, ENOSPC = 28, ERANGE = 34;
+const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENOMEM = 12, ENODEV = 19, ENOTTY = 25, ENOSPC = 28, ERANGE = 34;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
+const WASM_PAGE = 65536;
 
 /**
  * @internal The shared channel (one growable SharedArrayBuffer per program):
@@ -676,9 +696,26 @@ export type WasiToProgram =
 		imports?: Record<string, string>;
 		/** The names of all of the embedder's import modules, for `has`. */
 		embedded?: string[];
+		/** The first preopen's number, where it is not the lowest of `preopens` (a forked child's, which may have closed it). */
+		preopen?: number;
+		/** A forked child: go on from its parent's call. */
+		fork?: WasiForkState;
 	}
 	/** kwwasi's REPLY to the last request: i32 Linux errno, then the result. */
 	| { t: "reply"; body: Uint8Array };
+
+/** Where in the program a fork was called: what its child's worker needs beside the memory's shared kind, which is its "start"'s. */
+export interface WasiForkState {
+	/** A copy of the memory, undefined for a shared one. */
+	memory?: ArrayBuffer;
+	/** The values of the exported globals that can be set, by name. */
+	globals: Array<[string, number | bigint]>;
+	/** pp_fork()'s `stack`, and its `pid`. */
+	stack: number;
+	out: number;
+	/** The wasm thread that called, if it is not the program's own: the child's one thread has its frames. */
+	thread?: { tid: number; arg: number };
+}
 
 /** What a program's worker sends its owner. */
 export type WasiFromProgram =
@@ -691,6 +728,8 @@ export type WasiFromProgram =
 	| { t: "done"; cpu?: bigint }
 	/** This thread's `n`th thread-spawn returns `tid`: that thread may start once CH_SPAWNED is `n` (wasi-exec.ts, Program's #held). */
 	| { t: "spawned"; tid: number; n: number }
+	/** This thread forked kwwasi, whose child is `pid`: the program's state for it (`memory`: a shared one, copied), and the preopens it has now. */
+	| { t: "forked"; pid: number; state: WasiForkState; memory?: WebAssembly.Memory; preopens: Array<[number, Uint8Array]>; preopen: number }
 	| { t: "log"; msg: string };
 
 /** What an embedder's import module (WasiExecOptions.imports) is made with. */
@@ -751,6 +790,14 @@ export function serveWasiProgram(port: WasiProgramPort): void {
 	});
 }
 
+/** pp_fork()'s `stack` and `pid`, and what the call answers once the stack is rewound to it. */
+interface Forking {
+	stack: number;
+	out: number;
+	err: number;
+	pid: number;
+}
+
 interface Reply {
 	/** The errno as WASI's, and as Linux's. */
 	err: number;
@@ -792,6 +839,17 @@ class Program {
 	/** START's identity, when the program imports POSIX_MODULE (and so may catch signals). */
 	#posix: { ids: number[]; cwd: Uint8Array; exe: Uint8Array } | undefined;
 	#embedded: string[] = [];
+	/** The program can fork (ASYNCIFY), and is entered: its instance, the globals that a child gets, and this thread's entry. */
+	#forks = false;
+	#instance: WebAssembly.Instance | undefined;
+	#thread: { tid: number; arg: number } | undefined;
+	/** A shared memory's maximum (pages). */
+	#maximum: number | undefined;
+	/** How many calls to the embedder's functions this thread is in, which may call the program back, and so may others while it waits (`#asleep`, #pending). */
+	#outside = 0;
+	#asleep = false;
+	/** A fork in progress. */
+	#fork: Forking | undefined;
 	/** This thread sees kwwasi's EV_SIGNAL in CH_SIGNAL (the shared path, the program's own thread); else #sigtake() asks. */
 	#sigHint = false;
 
@@ -834,6 +892,11 @@ class Program {
 		const { module, name, thread } = start;
 		this.#name = name;
 		this.#posix = start.posix;
+		this.#preopen = start.preopen ?? this.#preopen;
+		this.#maximum = start.memoryType?.maximum;
+		this.#thread = thread ?? start.fork?.thread;
+		const exported = new Map(WebAssembly.Module.exports(module).map((e) => [e.name, e.kind]));
+		this.#forks = ASYNCIFY.every((f) => exported.get(f) === "function") && exported.get(STACK_POINTER) === "global";
 		this.#embedded = start.embedded ?? [];
 		this.#sigHint = !!this.#ctl && !thread;
 		this.#clock = start.clock;
@@ -863,22 +926,114 @@ class Program {
 			this.memory = memory;
 		}
 		try {
-			if (thread) {
-				// Threads run only on the shared path (the owner checked), so this blocks as `_start` does.
-				(instance.exports.wasi_thread_start as (tid: number, arg: number) => void)(thread.tid, thread.arg);
-				this.#port.post({ t: "done", cpu: threadCpuUs ? this.#threadCpu() : undefined });
-				return;
+			this.#instance = instance;
+			if (start.fork) this.#become(start.fork);
+			// A child that a thread forked has that thread's frames, and is as any program else.
+			const of = this.#thread, { _start, wasi_thread_start } = instance.exports as Record<string, (...a: number[]) => void>;
+			const entry = of ? () => wasi_thread_start!(of.tid, of.arg) : _start!;
+			// Shared: the imports block, so the entry runs to its end right here (threads run on that path only, the owner checked); else they suspend.
+			const enter = this.#ch ? entry : WebAssembly.promising(entry);
+			for (;;) {
+				const left = enter() as void | Promise<void>;
+				if (left) await left;
+				if (!this.#fork) break;
+				const again = this.#forked(this.#fork);
+				if (again) await again;
 			}
-			const start = instance.exports._start as () => void;
-			// Shared: the imports block, so `_start` runs to its end right here; else they suspend.
-			if (this.#ch) start();
-			else await WebAssembly.promising(start)();
-			this.#exit(0);
+			if (thread) this.#port.post({ t: "done", cpu: threadCpuUs ? this.#threadCpu() : undefined });
+			else this.#exit(0);
 		} catch (e) {
 			if (e instanceof ProcExit) return this.#exit(e.code);
 			const msg = e instanceof WebAssembly.RuntimeError ? `wasm trap: ${e.message}` : `${(e as Error)?.message ?? e}`;
 			this.#exit(134, `kwwasi: ${name}: ${msg}${thread ? ` (in thread ${thread.tid})` : ""}`, true);
 		}
+	}
+
+	/** Call one of ASYNCIFY's. */
+	#asyncify(name: string, ...args: number[]): void {
+		(this.#instance!.exports[name] as (...a: number[]) => void)(...args);
+	}
+	/** The globals that the program exports and that can be set, those with a number: the others (a vector's, a reference's) have no value here that could be sent. */
+	#globals(): Array<[string, WebAssembly.Global]> {
+		return Object.entries(this.#instance!.exports).filter((e): e is [string, WebAssembly.Global] => {
+			const g = e[1];
+			if (!(g instanceof WebAssembly.Global)) return false;
+			try {
+				const v = g.value;
+				if (typeof v !== "number" && typeof v !== "bigint") return false;
+				g.value = v; // throws for a constant
+				return true;
+			} catch {
+				return false;
+			}
+		});
+	}
+	/**
+	 * pp_fork(u32 flags, void *stack, u32 room, i32 *pid), called twice: the
+	 * first time it has the program unwind its stack, whatever it returns, and
+	 * run() goes on from there; then it is where the rewound stack ends, in the
+	 * parent and in the child. PP_FORK_SHARED makes a copy all the same.
+	 */
+	#forkCall(flags: number, stack: number, room: number, out: number): number {
+		const f = this.#fork;
+		if (f) {
+			this.#fork = undefined;
+			this.#asyncify("asyncify_stop_rewind");
+			return f.err || this.#put32(f.out, f.pid);
+		}
+		// Every frame below has to be the program's, down to the entry: not the embedder's, nor one that came in while the program waits, or before it was entered.
+		if (!this.#forks || !this.#instance || this.#outside || this.#asleep || this.#pending) return E.NOTSUP;
+		stack >>>= 0, room >>>= 0, out >>>= 0;
+		if (!this.#inside(out, 4) || !stack || !this.#inside(stack, room)) return E.FAULT;
+		if (flags & ~1 || stack % 4 || room < FORK_ROOM) return E.INVAL;
+		this.#dv.setUint32(stack, stack + FORK_HEADER, true);
+		this.#dv.setUint32(stack + 4, stack + room, true);
+		this.#fork = { stack, out, err: 0, pid: 0 };
+		this.#asyncify("asyncify_start_unwind", stack);
+		return E.SUCCESS;
+	}
+	/**
+	 * The entry returned with a fork begun: the copy is made and kwwasi asked, and the
+	 * stack is to be rewound by the next call of the entry. The memory first, so
+	 * that there is no child yet if there is no room for it.
+	 */
+	#forked(f: Forking): Maybe<void> {
+		this.#asyncify("asyncify_stop_unwind");
+		const state: WasiForkState = { globals: this.#globals().map(([name, g]) => [name, g.value as number | bigint]), stack: f.stack, out: f.out, thread: this.#thread };
+		let memory: WebAssembly.Memory | undefined;
+		const answer = (err: number, pid = 0) => {
+			f.err = err;
+			f.pid = pid;
+			this.#asyncify("asyncify_start_rewind", f.stack);
+		};
+		try {
+			const from = this.#u8;
+			// Other threads may go on writing to it, as those of a native program do.
+			if (typeof SharedArrayBuffer !== "undefined" && from.buffer as ArrayBufferLike instanceof SharedArrayBuffer) {
+				memory = new WebAssembly.Memory({ initial: from.length / WASM_PAGE, maximum: this.#maximum, shared: true } as WebAssembly.MemoryDescriptor);
+				new Uint8Array(memory.buffer).set(from);
+			} else state.memory = from.slice().buffer;
+		} catch {
+			return answer(wasiErrno(ENOMEM));
+		}
+		return then(this.#call(R_FORK, new Enc()), (r) => {
+			if (r.err) return answer(r.err);
+			const pid = this.#u32(r);
+			this.#port.post({ t: "forked", pid, state, memory, preopens: [...this.#preopens], preopen: this.#preopen }, state.memory && [state.memory]);
+			answer(0, pid);
+		});
+	}
+	/** In a child, before its entry: the instance is the program's as it starts, and becomes its parent's, on the way back to the call. */
+	#become(f: WasiForkState): void {
+		if (f.memory) {
+			const more = f.memory.byteLength - this.memory!.buffer.byteLength;
+			if (more > 0) this.memory!.grow(more / WASM_PAGE);
+			this.#u8.set(new Uint8Array(f.memory));
+		}
+		const globals = new Map(this.#globals());
+		for (const [name, v] of f.globals) globals.get(name)!.value = v;
+		this.#fork = { stack: f.stack, out: f.out, err: 0, pid: 0 };
+		this.#asyncify("asyncify_start_rewind", f.stack);
 	}
 
 	/** kwwasi's reply to the request in flight. */
@@ -949,7 +1104,9 @@ class Program {
 		// setTimeout() drops the fraction of a millisecond, which would end the sleep early.
 		if (!this.#ctl) {
 			const t = hostClockNs();
+			this.#asleep = true;
 			return new Promise((r) => setTimeout(() => {
+				this.#asleep = false;
 				this.#slept += hostClockNs() - t;
 				r();
 			}, Math.ceil(ms)));
@@ -1237,7 +1394,16 @@ class Program {
 			if (imp.module === mod && imp.kind === "function" && typeof made?.[imp.name] !== "function")
 				throw new TypeError(`imports ${mod}.${imp.name}, which the host's import module does not have`);
 		}
-		return made;
+		if (!this.#forks) return made;
+		// They may call the program back, where it cannot fork (#forkCall()).
+		return Object.fromEntries(Object.entries(made).map(([name, f]) => [name, typeof f !== "function" ? f : (...a: unknown[]) => {
+			this.#outside++;
+			try {
+				return f(...a);
+			} finally {
+				this.#outside--;
+			}
+		}]));
 	}
 
 	/** Is [ptr, ptr + len) in the program's memory? Address 0 is, for wasm, but it is C's NULL: only nothing is there. */
@@ -1276,7 +1442,9 @@ class Program {
 			const s = this.#cstr(ptr >>>= 0, NAME_ASKED);
 			if ((!s && !this.#inside(ptr, NAME_ASKED)) || !this.#inside(out >>>= 0, 4)) return E.FAULT;
 			const name = s ? new TextDecoder().decode(s.subarray(0, -1)) : "";
-			this.#dv.setUint32(out, HOST_FUNCTIONS.get(module)!.includes(name) || HOST_NAMES.get(module)!.has(name) || this.#serves(name) ? 1 : 0, true);
+			// Only a program that is made for it can fork.
+			const can = this.#forks || (name !== "fork" && name !== "PP_FORK_SHARED");
+			this.#dv.setUint32(out, can && (HOST_FUNCTIONS.get(module)!.includes(name) || HOST_NAMES.get(module)!.has(name) || this.#serves(name)) ? 1 : 0, true);
 			return E.SUCCESS;
 		};
 	}
@@ -1482,6 +1650,8 @@ class Program {
 			spawn: (ptr: number, size: number, out: number) => this.#launch(ptr >>> 0, size >>> 0, out >>> 0),
 			// (const struct pp_spawn *, u32 size)
 			exec: (ptr: number, size: number) => this.#launch(ptr >>> 0, size >>> 0),
+			// (u32 flags: 1 shared, void *stack, u32 room, i32 *pid)
+			fork: (flags: number, stack: number, room: number, out: number) => this.#forkCall(flags, stack, room, out),
 			// (u32 kind: 0 any, 1 the child `id`, 2 the group `id`, i32 id, u32 flags: 1 do not wait, and which: 2 stopped, 4 continued, 8 ended, 16 leave it,
 			// struct pp_status *, u32 size, u32 *known): i32 pid, u32 state, value, detail (1 a core dump), u64 user, system, as kwwasi has them
 			wait: (kind: number, id: number, flags: number, out: number, size: number, known: number) => this.#struct(out, size, known, 32,

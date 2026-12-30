@@ -45,6 +45,11 @@
 // samples the other threads' workers (WasiProgramEndpoint.cpuUsage, where
 // the platform has it) and adds those that returned (CPU_DONE).
 //
+// Forks: a program that forks is copied by its worker ("forked"), and kwwasi
+// by the guest's kernel, whose child connects with FORKED (the parent's token,
+// the child's pid). Program.#half() brings the two together: the child is
+// a Program of its own, with a token, a worker and START's data of its parent.
+//
 // Ending: proc_exit, a return from `_start` or a trap (in any thread) comes
 // as an "exit" message, sent to kwwasi as EXIT; kwwasi exits with that
 // status, and that worker, idle now, is kept for the next program (at most
@@ -64,8 +69,8 @@
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
 	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
-	absentModule, EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, settlesPaths, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
-	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
+	absentModule, EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_FORKED, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, settlesPaths, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	type WasiForkState, type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
 import { errorText } from "./output.ts";
@@ -555,7 +560,7 @@ async function receiveModule(reader: ByteReader, size: number, identity: Uint8Ar
 	}
 }
 
-/** kwwasi's first frame on a connection: START (a program), or THREAD (one of its threads, wasi-threads). */
+/** kwwasi's first frame on a connection: START (a program), THREAD (one of its threads, wasi-threads), or FORKED (a child that is a copy of a program). */
 async function accept(conn: VsockConnection, ctx: RunContext): Promise<void> {
 	const reader = new ByteReader(conn.readable);
 	const head = await reader.exact(8);
@@ -563,13 +568,26 @@ async function accept(conn: VsockConnection, ctx: RunContext): Promise<void> {
 	const hv = view(head);
 	const op = hv.getUint32(0, true);
 	const len = hv.getUint32(4, true);
-	if ((op !== OP_START && op !== OP_THREAD) || len > MAX_FRAME) {
+	if ((op !== OP_START && op !== OP_THREAD && op !== OP_FORKED) || len > MAX_FRAME) {
 		ctx.log(`[wasi] bad first frame (op ${op}, ${len} bytes)`);
 		return conn.reset();
 	}
 	const payload = await reader.exact(len);
 	if (!payload) return conn.reset();
-	return op === OP_START ? runProgram(conn, reader, payload, ctx) : attachThread(conn, reader, payload, ctx);
+	return op === OP_START ? runProgram(conn, reader, payload, ctx) : op === OP_THREAD ? attachThread(conn, reader, payload, ctx) : attachChild(conn, reader, payload, ctx);
+}
+
+/** FORKED: u32 version, the parent's token, u32 pid, u32 ppid, u32 n, n x u32 fd that the child has not (kwwasi.c). */
+function attachChild(conn: VsockConnection, reader: ByteReader, f: Uint8Array, ctx: RunContext): void {
+	const fv = view(f), at = 4 + WASI_TOKEN_BYTES, u32 = (i: number) => fv.getUint32(at + i * 4, true);
+	const parent = f.length >= at + 12 && fv.getUint32(0, true) === WASI_PROTOCOL_VERSION && f.length === at + 12 + u32(2) * 4
+		? ctx.programs.get(hex(f.subarray(4, at)))
+		: undefined;
+	if (!parent || parent.ended) {
+		ctx.log("[wasi] a child of no running program; connection reset");
+		return conn.reset();
+	}
+	parent.childConnected(conn, reader, { pid: u32(0), ppid: u32(1), closed: Array.from({ length: u32(2) }, (_, i) => u32(3 + i)) });
 }
 
 /** THREAD: u32 version, the program's token, u32 tid, u32 start argument (kwwasi.c). */
@@ -586,6 +604,7 @@ function attachThread(conn: VsockConnection, reader: ByteReader, t: Uint8Array, 
 	prog.run(new Link(conn, reader, ctx, prog.name, () => prog.end()), { tid, arg });
 }
 
+const newToken = () => crypto.getRandomValues(new Uint8Array(WASI_TOKEN_BYTES));
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
 async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint8Array, ctx: RunContext): Promise<void> {
@@ -641,9 +660,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	link.name = name;
 	if (size > ctx.maxModule) return link.exit(126, `kwwasi: ${name}: ${size} bytes, larger than the host takes (${ctx.maxModule})`);
 
-	// MODULE also gives kwwasi the program's token, which its threads' connections bring back (THREAD).
-	const token = new Uint8Array(WASI_TOKEN_BYTES);
-	crypto.getRandomValues(token);
+	// MODULE also gives kwwasi the program's token, which its threads' connections bring back (THREAD), and its children's (FORKED).
+	const token = newToken();
 	// The module: compiled before for this identity, or sent now (always for a file changed just now, UNSETTLED).
 	let compiled: Compiled;
 	const got = unsettled ? undefined : await ctx.cache.acquire(Array.from(identity).join(","));
@@ -978,7 +996,14 @@ class Link {
 }
 
 /** What every thread's "start" brings of its program's START. */
-type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock" | "imports" | "embedded" | "posix">;
+type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock" | "imports" | "embedded" | "posix" | "preopen">;
+
+/** A forked child's two halves (Program.#half()): its connection, and its parent's state; `gone`: its connection ended before that came. */
+interface ForkHalves {
+	conn?: { conn: VsockConnection; reader: ByteReader; pid: number; ppid: number; closed: number[] };
+	copy?: Extract<WasiFromProgram, { t: "forked" }>;
+	gone?: boolean;
+}
 
 /** One of a program's threads: its connection and its worker (tid 0: the program's own, `_start`). */
 interface Part {
@@ -1053,6 +1078,8 @@ class Program {
 	 * program could close.
 	 */
 	#held = new Map<number, true | (() => void)>();
+	/** Forked children by pid of which one half is there. */
+	#children = new Map<number, ForkHalves>();
 
 	constructor(ctx: RunContext, token: string, name: string, compiled: Compiled, start: ProgramStart, memory?: WebAssembly.Memory) {
 		this.#ctx = ctx;
@@ -1068,8 +1095,8 @@ class Program {
 		}
 	}
 
-	/** Run the program on `link` with a worker of its own, or (`thread`) one of its threads. */
-	run(link: Link, thread?: { tid: number; arg: number }): void {
+	/** Run the program on `link` with a worker of its own, or (`thread`) one of its threads; `fork`: go on from there. */
+	run(link: Link, thread?: { tid: number; arg: number }, fork?: WasiForkState): void {
 		const ctx = this.#ctx;
 		let worker: ProgramWorker;
 		try {
@@ -1120,6 +1147,8 @@ class Program {
 						setTimeout(on ? () => this.#hold(tid, true) : returned, SPAWN_GRACE_MS);
 					};
 					returned();
+				} else if (m.t === "forked") {
+					this.#half(m.pid, { copy: m });
 				} else if (m.t === "log") {
 					ctx.log(m.msg);
 				}
@@ -1136,11 +1165,11 @@ class Program {
 			this.end();
 		});
 		const { module, memory: mem } = this.#compiled;
-		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu };
+		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu, fork };
 		if (this.#memory) start.memory = this.#memory;
-		else if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
+		if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
 		const go = () => {
-			worker.ep.post(start);
+			worker.ep.post(start, fork?.memory && [fork.memory]);
 			link.busyStart();
 		};
 		if (thread) this.#hold(thread.tid, go);
@@ -1158,6 +1187,44 @@ class Program {
 		this.#held.delete(tid);
 		if (other !== true) other();
 		else if (what !== true) what();
+	}
+
+	/** FORKED came from a child of this program. */
+	childConnected(conn: VsockConnection, reader: ByteReader, child: { pid: number; ppid: number; closed: number[] }): void {
+		void conn.closed.then(() => {
+			const had = this.#children.get(child.pid);
+			if (had?.conn?.conn === conn) this.#children.set(child.pid, { gone: true });
+		});
+		this.#half(child.pid, { conn: { conn, reader, ...child } });
+	}
+	/**
+	 * One half of the forked child `pid` is there, its connection or its
+	 * parent's state: with both it runs. kwwasi answers R_FORK, upon which the parent's
+	 * worker sends the state, once FORKED was sent; but the two come by different ways.
+	 */
+	#half(pid: number, half: ForkHalves): void {
+		if (this.ended) return half.conn?.conn.reset();
+		const other = this.#children.get(pid), { conn, copy } = { ...(half.conn && other?.gone ? undefined : other), ...half };
+		if (!conn || !copy) {
+			if (copy && other?.gone) this.#children.delete(pid); // killed meanwhile
+			else this.#children.set(pid, { conn, copy });
+			return;
+		}
+		this.#children.delete(pid);
+		const ctx = this.#ctx, token = newToken();
+		const start: ProgramStart = {
+			...this.#start,
+			preopens: copy.preopens.filter(([fd]) => !conn.closed.includes(fd)),
+			preopen: copy.preopen,
+			// Its CPU time is counted from here; what it was at the start is its parent's, but for the two numbers.
+			clock: { ...this.#start.clock, start: hostClockNs() },
+			posix: this.#start.posix && { ...this.#start.posix, ids: [conn.pid, conn.ppid, ...this.#start.posix.ids.slice(2)] },
+		};
+		let child: Program | undefined;
+		const link = new Link(conn.conn, conn.reader, ctx, this.name, () => child?.end());
+		link.send(new Enc().u32(0).bytes(token).frame(OP_MODULE));
+		child = new Program(ctx, hex(token), this.name, this.#compiled, start, copy.memory);
+		child.run(link, undefined, copy.state);
 	}
 
 	/** A thread returned (`cpu`: its CPU time, ns): its connection ends (and kwwasi's pthread for it), its worker can run something else. */
@@ -1212,6 +1279,9 @@ class Program {
 		}
 		this.#parts.clear();
 		this.#held.clear();
+		// Children whose state this program's worker cannot send any more.
+		for (const { conn } of this.#children.values()) conn?.conn.reset();
+		this.#children.clear();
 	}
 }
 
