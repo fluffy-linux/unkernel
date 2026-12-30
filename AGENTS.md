@@ -32,6 +32,7 @@ programs).
 | [.agents/vk.md](.agents/vk.md) | guest Vulkan on WebGPU (kwvk): the ICD, the host renderer, the SPIR-V translator, the relay and headless tests |
 | [.agents/va.md](.agents/va.md) | guest VA-API on WebCodecs (kwva): the libva driver, the host decoder and its codecs (VP9, H.264, AV1, HEVC), decoders other than the modelled one, zero-copy output (dmabuf export into virtio-gpu resources), the relay and headless tests |
 | [.agents/x64.md](.agents/x64.md) | x86-64 and i386 guest binaries: the native x86 front end (src/x64) and the kernel's x86-64 and i386 tasks, the images' x86 libraries on first use, what runs, measurements, references |
+| [.agents/wine.md](.agents/wine.md) | Wine and Proton in the Debian guest: flavours and setup, Direct3D through wined3d, DXVK and vkd3d, headless tests, what works per flavour, the numbered gaps |
 | [.agents/status.md](.agents/status.md) | roadmap and open issues; read only for planning, or when asked |
 
 ## Building and testing

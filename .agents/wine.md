@@ -1,0 +1,238 @@
+# Wine and Direct3D in the guest
+
+Wine runs Windows programs in the Debian guest, in six flavours. Direct3D
+goes through wined3d on guest GL (gl.md), or DXVK, vkd3d and vkd3d-proton on
+guest Vulkan (vk.md). State as of 2026-12-30. Everything here was run unless
+it says "inferred". Not tried: the page's own desktop (wland, Xwayland with
+DRI3, Wine's Wayland driver), audio, SMP, Wine on Alpine, SwiftShader.
+
+## Setup
+
+| Flavour | Wine | Runs | CPU path |
+| --- | --- | --- | --- |
+| `debian-arm64` | Debian's 10.0 | arm64 PE only | A64 |
+| `wow64` | 11.0 x86-64, new WoW64 | x86-64, i386 PE | x86 front end, 64-bit processes only |
+| `amd64` | 11.0 x86-64 + i386, classic WoW64 | x86-64, i386 PE | x86 front end, both modes |
+| `i386` | 11.0 i386 | i386 PE | x86 front end, i386 |
+| `proton-x86_64` | GE-Proton11-20 x86-64 | x86-64, i386 PE | x86 front end |
+| `proton-arm64` | GE-Proton11-20 arm64 with FEX | arm64, x86-64, i386 PE | A64: Wine is arm64 code, FEX translates the program |
+
+`test/wine/pins.sh` pins every download (kept in `vendor/downloads/wine/`),
+with DXVK 1.10.3, 2.7.1 and 3.2.1 (`dxvk-1` to `dxvk-3`) and vkd3d-proton 3.2.
+
+```sh
+kernel/build.sh kernel && kernel/build.sh base && kernel/build.sh distro debian
+vk/icd/build.sh x86_64 && vk/icd/build.sh i386  # also done by the image build
+gl/wasm/build.sh                  # needs meson, ninja and python3-pyyaml
+test/wine/pe/build.sh             # the probes, vendor/build/wine/pe/
+test/wine/opt-disk.sh             # wine-opt.ext4, label kwwine: the Wines and DXVKs
+node test/wine/disk.mjs --prefixes   # wine-data.img: libraries and a prefix each (6 min)
+```
+
+In a guest, `setup.sh FLAVOUR...` (root) does what `disk.mjs` does; it takes
+the disk labelled `kwwine`, or downloads the pins. Then:
+
+- `kw-wine FLAVOUR prog.exe` runs a program in `~/.kw-wine/FLAVOUR`;
+  `. kw-wine-env FLAVOUR` sets the shell up for `wine`.
+- `kw-dxvk FLAVOUR wined3d|dxvk-1|dxvk-2|dxvk-3|vkd3d-proton` picks the
+  Direct3D DLLs of the prefix.
+- Use `wine wineboot`, never `wineboot`: with Proton first in PATH the bare
+  name can still be Debian's arm64 script, which breaks the prefix
+  (kernel32, c000007b).
+- A Proton prefix is a copy of its `default_pfx`, as Valve's script makes it.
+- `kw-wine-env` works around virgl gaps 5 and 6 below when
+  `GALLIUM_DRIVER=virpipe` or `KW_WINE_VIRGL=1`: it overrides Mesa's GL
+  version (3.3 compatibility, GLSL 3.30), hides
+  `GL_ARB_texture_multisample` and shows `GL_ARB_framebuffer_sRGB`.
+- With `LIBGL_ALWAYS_SOFTWARE=1` (the vtest link) Wine 11 needs GLX: `wine reg
+  add 'HKCU\Software\Wine\X11 Driver' /v UseEGL /d N /f`; gap 8.
+
+## Tests
+
+```sh
+node test/wine/smoke.mjs [--flavour F,...] [--steps S,...] [--no-jit]   # Node, llvmpipe, no Vulkan
+node test/wine/browser-check.mjs --gpu --flavour F --probes vk,gl,d3d9,d3d11,d3d12,d3d9@dxvk-1 [--bits 32]
+node test/wine/browser-check.mjs --gpu --flavour F --cmd 'wine ...'     # anything else
+```
+
+`browser-check.mjs` is a headless Chromium with guest GL (vtest under Xvfb)
+and Vulkan; `--gpu` uses the host's GPU, without it SwiftShader. Probes are
+`API@LAYER` (`d3d11@dxvk-1`), `API:vulkan` (wined3d's Vulkan renderer) and
+`vulkaninfo`. Logs and screenshots go to `vendor/build/wine/out*` (`--out`).
+
+## Matrix
+
+Backends: Node columns, llvmpipe and no GPU. The others, Chromium on an AMD
+RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
+
+| | debian-arm64 | wow64 | amd64 | i386 | proton-x86_64 | proton-arm64 |
+| --- | --- | --- | --- | --- | --- | --- |
+| installs | ok | ok | ok | ok | ok | ok |
+| wineboot | ok | ok (1 failure, gap 3) | ok | ok | ok | ok |
+| console PE 64-bit | ok (arm64) | ok | ok (gap 3) | n/a | ok | ok |
+| console PE 32-bit | n/a | ok | ok (gap 3) | ok | ok | ok |
+| window, notepad (Node) | ok | ok | ok | ok | ok (1) | ok |
+| wined3d, llvmpipe (Node): gl, d3d9, d3d11 | ok | ok | gap 3 | ok | ok | ok |
+| GL on virgl | ok | ok | ok | ok | ok | ok, 32-bit ok |
+| wined3d on virgl, d3d11 (FL 10_0) | ok | ok | ok | ok | ok | ok, 32-bit ok |
+| wined3d on virgl, d3d9 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 |
+| wined3d Vulkan renderer | - | gap 9 | - | - | - | - |
+| Vulkan (kwvk) | ok | ok, 32-bit ok | ok | ok | ok | ok, 32-bit ok |
+| d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit gap 10 |
+| DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit gap 2 | ok | ok | ok | ok, 32-bit gap 2 |
+| DXVK 1.10.3 d3d11 | n/a (2) | gap 1 | - | - | - | gap 1 |
+| DXVK 2.7.1, 3.2.1 | n/a (2) | gap 7 | - | - | - | - |
+| vkd3d-proton 3.2 | n/a (2) | gap 7 | - | - | - | - |
+
+(1) In one of three runs no notepad window appeared within 70 s; cause not
+looked into.
+(2) DXVK and vkd3d-proton releases have x86 DLLs only; an arm64 Wine without
+FEX cannot load them (`no Direct3DCreate9`).
+
+The d3d12 probe clears and reads back; it does not draw. A `-` under DXVK is
+expected to match `wow64` (inferred: the features come from the host).
+
+Seconds in Node, one CPU, JIT, on a shared 32-core machine, so read them as
+rough:
+
+| | first prefix | cold `cmd` | warm `cmd /c echo` | x86-64 PE | i386 PE | arm64 PE | d3d9 | d3d11 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| debian-arm64 | 25 | 5.4 | 0.33 | n/a | n/a | 3.3 | 17.3 | 7.8 |
+| wow64 | 29 | 6.1 | 0.35 | 1.7 | 0.3 | n/a | 18.6 | 13.0 |
+| amd64 | 19 | 6.7 | 0.65 | 2.7 | 0.1 | n/a | - | - |
+| i386 | 15 | 5.3 | 0.28 | n/a | 1.3 | n/a | 13.6 | 6.6 |
+| proton-x86_64 | 3.7 + 6.1 copy | 2.7 | 0.39 | 1.7 | 2.2 | n/a | 10.9 | 8.3 |
+| proton-arm64 | 2.1 + 6.6 copy | 1.6 | 0.18 | 1.1 | 2.3 | 1.7 | 10.8 | 7.3 |
+
+`proton-arm64` is the fastest to start and needs no x86 ICD: its arm64 Wine
+uses the base layer's.
+
+## Gaps
+
+`W` stands for `node test/wine/browser-check.mjs --gpu --flavour`. Sizes: S
+under a day, M days, L more (estimates).
+
+### Blocks everything on a path
+
+1. **D3D10 and D3D11 on DXVK 1.10.3: features kwvk lacks.**
+   `W wow64 --probes d3d11@dxvk-1`: `D3D11CoreCreateDevice: Requested feature
+   level not supported`, at every level from 11_0 to 9_1. Its source asks
+   for these, which `vulkaninfo` shows false:
+   - any level: `geometryShader`, `robustBufferAccess`,
+     `shaderStorageImageWriteWithoutFormat`, `fillModeNonSolid`,
+     `shaderCullDistance`
+   - 9_2: `occlusionQueryPrecise`; 9_3: `multiViewport`
+   - 10_0: `shaderImageGatherExtended`, `VK_EXT_transform_feedback` with
+     `geometryStreams`
+   - 11_0: `tessellationShader`; 11_1: `logicOp`, `variableMultisampleRate`,
+     `vertexPipelineStoresAndAtomics`
+
+   WebGPU has no geometry or tessellation stage, stream output, polygon
+   mode or second viewport. Two steps: report what can be done or honestly
+   approximated (robust access is WebGPU's rule; formatless storage writes
+   and cull distance in the translator), M; then emulate or refuse at
+   pipeline creation the stages it cannot have, so that devices are made and
+   programs that never use them run, M, emulation L. Fix in `vk/icd/icd.c`
+   (features), `js/core/vk-host.ts`, `vk/naga`. Unblocks most.
+2. **32-bit programs in the new WoW64 cannot map Vulkan memory.**
+   `W wow64 --bits 32 --probes d3d9@dxvk-1` (also `proton-arm64`):
+   `DxvkMemoryAllocator: Mapping memory failed with
+   VK_ERROR_OUT_OF_HOST_MEMORY`. `vkMapMemory` returns the ICD's malloc'd
+   shadow, above 4 GiB. Wine's win32u maps below it with
+   `VK_EXT_map_memory_placed` (`memoryMapPlaced`, `memoryUnmapReserve`) and
+   `VK_KHR_map_memory2`, or `VK_EXT_external_memory_host`. Fix in
+   `vk/icd/icd.c`: put the shadow in page-aligned mmap memory that
+   `vkMapMemory2` can move to the address given. S to M. Until then 32-bit
+   Vulkan works in `i386` (classic, i386 ICD).
+3. **Random crashes of x86-64 Wine, so far only with the JIT.** Each run a
+   new VM, `node test/wine/smoke.mjs --flavour amd64 --steps
+   prefix,cmd,pe64,pe32,gl`: 9 of 26 runs failed with the JIT, 0 of 8 with
+   `--no-jit`, and 0 of 18 on `wow64` with it. The message is `wineserver
+   crashed, please enable coredumps`, then `wine client error:0: recvmsg:
+   Connection reset by peer`; once `Unhandled page fault on execute access to
+   00000000FF8FDA95` in the program, and the later steps hung. Separately 1
+   of about 14 early `wow64` prefixes failed: in a 32-bit rundll32,
+   `register_fake_dll failed to register tapi32.dll: 800703e6`, then every
+   copy with error 998. A loop of 200 kwhello runs in one session with the
+   JIT did not fail. `amd64` differs from `wow64` by running i386 processes
+   next to the x86-64 wineserver, so compiled code or state shared between
+   the two modes is the first suspect (inferred). Look in `src/x64` and
+   `src/emu`. Size unknown; blocks `amd64`, use `wow64` or `proton-arm64`.
+4. **wined3d d3d9 colours are sRGB encoded on virgl.** `W wow64 --probes
+   d3d9`: `clear: 124 170 231 (want 51 102 204)`, the encoded value. WebGL2
+   always encodes on writes to an sRGB target; desktop GL does only with
+   `GL_FRAMEBUFFER_SRGB`, which wined3d leaves off (the cause is inferred
+   from the value). All d3d9 programs on wined3d are too bright. Fix in
+   `gl/patches/virglrenderer`: decode in the fragment shader, or a linear
+   twin, when the state is off. M.
+5. **virgl offers GL 2.1**, so wined3d stops at feature level 9_3 and
+   `CreateVertexShader` of a vs_4_0 shader fails (80070057); Proton's own
+   shaders fail too (`GLSL 3.30 is not supported`). The override in
+   `kw-wine-env` gives feature level 10_0 and d3d11 draws, but Mesa then
+   claims texture buffers that are missing (`GL_INVALID_ENUM in
+   glBindBufferARB(target GL_TEXTURE_BUFFER_BINDING)`), so programs using
+   them break (inferred). Fix: the caps in virglrenderer, with texture
+   buffers emulated. M to L.
+6. **virgl offers multisample array textures its host refuses.** Without the
+   override, `W wow64 --env MESA_EXTENSION_OVERRIDE= --probes d3d9` hangs at 100% CPU:
+   `vrend_resource_create, Illegal resource parameters, error: Multisample
+   array textures need multisample textures`, then the vtest client is
+   closed. Worked around in `kw-wine-env`; other GL programs still meet it.
+   Fix in `vrend_renderer.c` (accept the array, or do not offer
+   `GL_ARB_texture_multisample`). S.
+7. **DXVK 2 and 3, vkd3d-proton: Vulkan 1.3 and more.**
+   `W wow64 --probes d3d11@dxvk-2`: `Skipping: Device does not support Vulkan
+   1.3`; `d3d9@dxvk-3`: `A Vulkan 1.3 capable setup is required`, exit 3.
+   Beyond gap 1, DXVK 2.7.1's source requires `shaderInt64`,
+   `bufferDeviceAddress`, `descriptorIndexing`, `runtimeDescriptorArray`,
+   `descriptorBinding{SampledImageUpdateAfterBind,UpdateUnusedWhilePending,PartiallyBound}`,
+   `samplerMirrorClampToEdge`, `uniformBufferStandardLayout`,
+   `vulkanMemoryModel`, `maintenance4`, `shaderDemoteToHelperInvocation`,
+   `shaderZeroInitializeWorkgroupMemory`, `synchronization2`, robustness2
+   with `nullDescriptor`, maintenance5 and `VK_KHR_pipeline_library`. 3.2.1
+   adds `shaderInt16`, `shaderInt8`, `scalarBlockLayout`,
+   `inlineUniformBlock`, `computeFullSubgroups`, `subgroupSizeControl`,
+   `depthClipEnable`, `VK_KHR_load_store_op_none` and maintenance6.
+   `W wow64 --probes d3d12@vkd3d-proton`: `vkd3d_init_device_caps: Lacking
+   support for VK_EXT_vertex_attribute_divisor`; next in its source:
+   transform feedback queries, single texel alignment,
+   `samplerMirrorClampToEdge`, robustness2, push descriptors, maintenance5
+   and 6. Pointers and bindless do not map to WebGPU. L; stay on DXVK 1.10.3
+   and Wine's vkd3d.
+
+### Blocks one path
+
+8. **Wine 11's EGL with the vtest link**: `libEGL warning: Not allowed to
+   force software rendering when API explicitly selects a hardware device`,
+   then no pixel format. Use GLX as above; the page's DRI3 path does not set
+   the variable (untested). S, in the launcher's setup.
+9. **wined3d's Vulkan renderer.** `W wow64 --probes d3d9:vulkan`:
+   `vkCreateGraphicsPipelines: vertex stage of shader module 38: validation:
+   Entry point main at Vertex is invalid: Bindings for [5] conflict with other
+   resource`, and nothing is drawn. `d3d11:vulkan` has feature level 9_1 and
+   `CreateVertexShader` fails (80070057); above 9_1 it needs
+   `occlusionQueryPrecise`, for 10_0 also `geometryShader`,
+   `pipelineStatisticsQuery` and `VK_EXT_vertex_attribute_divisor`. First
+   part in `vk/naga`, S to M. Low value next to DXVK.
+10. **Wine's vkd3d**: two UAV clear pipelines cannot be made, `WGSL 7:10:
+    unresolved type 'texture_storage_1d_array'`, and using them loses the
+    device; WebGPU has no such type, use a 2D array in `vk/naga`. S. In
+    `proton-arm64 --bits 32` the d3d12 probe dies on a null read inside
+    kwd3d.exe after `ID3D12Resource_Map` succeeds: probably a null pointer
+    from gap 2 (inferred).
+11. **DXVK 1.10.3 d3d9 approximations** (host notes, the probe passes):
+    `CLAMP_TO_BORDER` as clamp to edge, `unnormalizedCoordinates` ignored,
+    an r32float view of an r32uint image. `js/core/vk-host.ts`. S each
+    except the border, M.
+
+### Performance
+
+12. **Startup**: a first prefix takes 8 to 29 s (by load) on Wine 11, a program after
+    a cold start 5 to 7 s. Ship prefixes ready made, as `disk.mjs --prefixes`
+    does.
+13. **Frame rates** of a clear and present loop are 90 to 300 frames/s with
+    any backend, DXVK's 90 to 140. These time presentation under Xvfb, not
+    drawing; no real program was measured.
+
+Harmless noise: `ZwLoadDriver failed ... winebth`, `do_file_copyW Unsupported
+style(s) 0x10`, `winemenubuilder.exe` not found.
