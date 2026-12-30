@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The Linux module's messages with descriptors, epoll, eventfd, timerfd and
-// file locks (linux.h), from a WASI program: one check per mode
+// The Linux module's messages with descriptors, epoll, eventfd, timerfd,
+// file locks, urgent data, listeners and interfaces (linux.h), from a WASI program: one check per mode
 // (argv[1]), run and judged by test/wasi-binfmt.ts, as linux.c.
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <wasi/api.h>
 #include "posix.h"
 #include "linux.h"
 
@@ -498,6 +499,199 @@ static int do_sigfd(void)
 	return done("sigfd");
 }
 
+enum { NR_ioctl = 29, NR_sched_setaffinity = 122, NR_sched_getaffinity = 123, NR_sendto = 206, NR_recvfrom = 207, NR_getsockopt = 209 };
+enum { L_ESRCH = 3, L_ENODEV = 19, L_ENOTTY = 25, L_ERANGE = 34, L_SIGURG = 23 };
+enum { SETOWN_EX = 15, GETOWN_EX = 16, SIOCATMARK_ = 0x8905, SIOCGIFNAME_ = 0x8910, SIOCGIFINDEX_ = 0x8933, OOB = 1 };
+struct sockaddr4 {
+	uint16_t family, port;
+	uint8_t addr[4], zero[8];
+};
+
+/* A TCP listener on a free port of 127.0.0.1 (`any`: of every address), and that port. With SO_REUSEPORT, and `port`, another one there. */
+static int listener(int any, int *port)
+{
+	struct sockaddr4 a = { AF_INET_, (uint16_t)(*port >> 8 | *port << 8), { any ? 0 : 127, 0, 0, !any }, { 0 } };
+	uint32_t n = sizeof(a);
+	int s = lx_call(NR_socket, lx_imm(AF_INET_), lx_imm(STREAM | L_CLOEXEC), lx_imm(0)), one = 1;
+
+	want("SO_REUSEPORT", lx_call(NR_setsockopt, lx_imm(s), lx_imm(SOL_SOCKET_), lx_imm(15), lx_in(&one, 4), lx_imm(4)), 0);
+	want("bind", lx_call(NR_bind, lx_imm(s), lx_in(&a, sizeof(a)), lx_imm(sizeof(a))), 0);
+	want("getsockname", lx_call(NR_getsockname, lx_imm(s), lx_out(&a, sizeof(a)), lx_inout(&n, 4)), 0);
+	*port = (a.port >> 8 | a.port << 8) & 0xffff;
+	return s;
+}
+/* Two ends of a TCP connection; the second by WASI's sock_accept. */
+static void connected(int c[2])
+{
+	int port = 0, l = listener(0, &port), fd = -1;
+	struct sockaddr4 a = { AF_INET_, (uint16_t)(port >> 8 | port << 8), { 127, 0, 0, 1 }, { 0 } };
+
+	want("listen", lx_call(NR_listen, lx_imm(l), lx_imm(1)), 0);
+	c[0] = lx_call(NR_socket, lx_imm(AF_INET_), lx_imm(STREAM | L_CLOEXEC), lx_imm(0));
+	want("connect", lx_call(NR_connect, lx_imm(c[0]), lx_in(&a, sizeof(a)), lx_imm(sizeof(a))), 0);
+	want("sock_accept", __wasi_sock_accept(l, 0, &fd), 0);
+	c[1] = fd;
+	sys_close(l);
+}
+static uint64_t taken(void)
+{
+	uint64_t got = ~0ull;
+
+	want("sigtake", pp_sigtake(PP_SIG_ALL, &got), 0);
+	return got;
+}
+static int64_t send_to(int fd, const char *data, int flags)
+{
+	return lx_call(NR_sendto, lx_imm(fd), lx_in(data, strlen(data)), lx_imm(strlen(data)), lx_imm(flags), lx_imm(0), lx_imm(0));
+}
+static int64_t recv_from(int fd, char *buf, int n, int flags)
+{
+	memset(buf, 0, n);
+	return lx_call(NR_recvfrom, lx_imm(fd), lx_out(buf, n), lx_imm(n), lx_imm(flags), lx_imm(0), lx_imm(0));
+}
+static int at_mark(int fd)
+{
+	int mark = -1;
+	int64_t e = lx_call(NR_ioctl, lx_imm(fd), lx_imm(SIOCATMARK_), lx_out(&mark, 4));
+
+	return e ? (int)e : mark;
+}
+
+/* Urgent data on TCP: its mark, a poll for it, and its signal to who owns the socket, by either module. */
+static int do_urgent(void)
+{
+	const uint64_t urg = PP_SIGBIT(L_SIGURG);
+	struct pd_pollfd p;
+	struct lx_f_owner_ex who = { 7, 7 };
+	uint32_t ready = 0, kind = 0;
+	int32_t id = 0, group = 0;
+	int c[2], s[2], pid = lx_syscall(NR_getpid, 0, 0);
+	char buf[16];
+
+	want("has them", lx_has_syscall(NR_fcntl, SETOWN_EX) + lx_has_syscall(NR_fcntl, GETOWN_EX) + lx_has_syscall(NR_ioctl, SIOCATMARK_), 3);
+	want("catch", pp_sigaction(L_SIGURG, PP_SIG_CATCH, 0), 0);
+	connected(c);
+	want("one that sock_accept made is close-on-exec", lx_call(NR_fcntl, lx_imm(c[1]), lx_imm(1), lx_imm(0)), 1);
+	p = (struct pd_pollfd){ c[1], PD_POLLPRI, 0 };
+	want("nobody", lx_call(NR_fcntl, lx_imm(c[1]), lx_imm(GETOWN_EX), lx_out(&who, 8)) || who.pid, 0);
+	want("no urgent data", recv_from(c[1], buf, 8, OOB), -L_EINVAL);
+	want("send", send_to(c[0], "abc!", OOB), 4);
+	want("poll", pd_poll(&p, 1, POSIX_FOREVER, 0, &ready) || ready != 1 || p.revents != PD_POLLPRI, 0);
+	want("no signal, as it is nobody's", taken(), 0);
+	want("before the mark", at_mark(c[1]), 0);
+	want("up to it", recv_from(c[1], buf, 16, 0) == 3 && !strcmp(buf, "abc"), 1);
+	want("at the mark", at_mark(c[1]), 1);
+	want("what is urgent", recv_from(c[1], buf, 16, OOB) == 1 && buf[0] == '!', 1);
+	want("once", recv_from(c[1], buf, 16, OOB), -L_EINVAL);
+	want("no data", recv_from(c[1], buf, 16, L_DONTWAIT), -L_EAGAIN);
+
+	want("this process", pd_setown(c[1], PD_OWNER_PID, pid), 0);
+	want("it", lx_call(NR_fcntl, lx_imm(c[1]), lx_imm(GETOWN_EX), lx_out(&who, 8)) || who.type != 1 || who.pid != pid, 0);
+	want("send, by a message", send_with(c[0], "?", 0, 0, 0, 0, OOB), 1);
+	want("the signal ends a wait", pd_poll(&p, 0, 10000000000, 0, &ready), EINTR);
+	want("it", taken(), urg);
+	want("receive, by a message", recv_with(c[1], buf, 16, 0, OOB) == 1 && buf[0] == '?', 1);
+	who = (struct lx_f_owner_ex){ 2, pp_getpgid(0, &group) ? 0 : group };
+	want("its group", lx_call(NR_fcntl, lx_imm(c[1]), lx_imm(SETOWN_EX), lx_in(&who, 8)), 0);
+	want("it", pd_getown(c[1], &kind, &id) || kind != PD_OWNER_PGRP || id != group, 0);
+	want("a thread, to another module", lx_call(NR_fcntl, lx_imm(c[1]), lx_imm(SETOWN_EX), lx_in((&(struct lx_f_owner_ex){ 0, pid }), 8)), 0);
+	want("is neither", pd_getown(c[1], &kind, &id) || kind == PD_OWNER_PID || kind == PD_OWNER_PGRP || id != pid, 0);
+	want("send", send_to(c[0], "?", OOB), 1);
+	want("the signal ends a wait", pd_poll(&p, 0, 10000000000, 0, &ready), EINTR);
+	want("it", taken(), urg);
+	want("another type", lx_call(NR_fcntl, lx_imm(c[1]), lx_imm(SETOWN_EX), lx_in((&(struct lx_f_owner_ex){ 3, pid }), 8)), -L_EINVAL);
+	want("no such process", lx_call(NR_fcntl, lx_imm(c[1]), lx_imm(SETOWN_EX), lx_in((&(struct lx_f_owner_ex){ 1, 0x3fffffff }), 8)), -L_ESRCH);
+	want("half of a struct", lx_call(NR_fcntl, lx_imm(c[1]), lx_imm(SETOWN_EX), lx_in(&who, 4)), -L_EFAULT);
+	want("a mark of a pipe", (pd_pipe(s, 0), at_mark(s[0])), -L_ENOTTY);
+	want("a mark of the host's own", at_mark(512), -L_EBADF);
+
+	// WASI's writes to a socket that nobody reads, and SIGPIPE has its default, which would end this program.
+	sys_close(c[1]);
+	pair(STREAM, s);
+	sys_close(s[1]);
+	want("fd_write", write(s[0], "x", 1) < 0 && errno == EPIPE, 1);
+	want("sock_send", __wasi_sock_send(s[0], &(__wasi_ciovec_t){ (const uint8_t *)"x", 1 }, 1, 0, &(__wasi_size_t){ 0 }), EPIPE);
+	want("no right to seek", __wasi_fd_seek(s[0], 0, __WASI_WHENCE_CUR, &(__wasi_filesize_t){ 0 }), ESPIPE);
+	return done("urgent");
+}
+
+/* How many of the machine's listeners are `line`. */
+static int listens(const char *line)
+{
+	static char all[65536];
+	uint32_t n = 0;
+	int count = 0;
+
+	want("listeners", lx_listeners(all, sizeof(all) - 1, &n), 0);
+	all[n] = 0;
+	want("whole lines", !n || all[n - 1] == '\n', 1);
+	for (char *at = all; (at = strstr(at, line)); at++)
+		count += at == all || at[-1] == '\n';
+	return count;
+}
+static int do_listeners(void)
+{
+	int port = 0, wild = 0, l = listener(0, &port), any = listener(1, &wild), again;
+	uint32_t size = 7, n = 7;
+	char line[64], every[64], buf[64];
+
+	snprintf(line, sizeof(line), "127.0.0.1:%d\n", port);
+	snprintf(every, sizeof(every), "0.0.0.0:%d\n", wild);
+	want("bound is not listening", listens(line) + listens(every), 0);
+	want("listen", lx_call(NR_listen, lx_imm(l), lx_imm(1)) | lx_call(NR_listen, lx_imm(any), lx_imm(1)), 0);
+	want("both", listens(line) == 1 && listens(every) == 1, 1);
+	again = listener(0, &port);
+	want("listen", lx_call(NR_listen, lx_imm(again), lx_imm(1)), 0);
+	want("two at one address, once", listens(line), 1);
+	want("the size", lx_listeners(0, 0, &size) == -L_ERANGE && size >= strlen(line) + strlen(every), 1);
+	memset(buf, '.', sizeof(buf));
+	want("too little", lx_listeners(buf, 5, &n) == -L_ERANGE && n == size && buf[0] == '.', 1);
+	want("no size", lx_listeners(buf, 5, 0), -L_EFAULT);
+	want("no buffer", lx_listeners(0, 5, &n), -L_EFAULT);
+	want("a buffer that is not in the memory", lx_listeners((char *)0xfffffff0u, 64, &n), -L_EFAULT);
+	sys_close(l);
+	sys_close(again);
+	want("closed", listens(line) == 0 && listens(every) == 1, 1);
+	return done("listeners");
+}
+
+/* An interface's name by its number, the processors a program may use, and a socket's timeouts by their newer numbers. */
+static int do_net(void)
+{
+	int s = lx_call(NR_socket, lx_imm(AF_INET_), lx_imm(DGRAM), lx_imm(0));
+	struct lx_ifreq r = { .name = "lo" };
+	uint64_t cpus[16] = { 0 }, none[16] = { 0 }, now[16] = { 0 };
+	int64_t tv[2] = { 0, 150000 }, got[2] = { 7, 7 }, t;
+	uint32_t n = sizeof(got);
+	char buf[8];
+
+	want("has them", lx_has_syscall(NR_ioctl, SIOCGIFNAME_) + lx_has_syscall(NR_sched_setaffinity, 0), 2);
+	want("lo's number", lx_call(NR_ioctl, lx_imm(s), lx_imm(SIOCGIFINDEX_), lx_inout(&r, 40)) || r.index < 1, 0);
+	memset(r.name, 'x', sizeof(r.name));
+	want("its name", lx_call(NR_ioctl, lx_imm(s), lx_imm(SIOCGIFNAME_), lx_inout(&r, 40)) || strcmp(r.name, "lo"), 0);
+	r.index = 9999;
+	want("no such one", lx_call(NR_ioctl, lx_imm(s), lx_imm(SIOCGIFNAME_), lx_inout(&r, 40)), -L_ENODEV);
+
+	want("where it runs", lx_call(NR_sched_getaffinity, lx_imm(0), lx_imm(128), lx_out(cpus, 128)) > 0 && (cpus[0] & 1), 1);
+	want("processor 0", lx_call(NR_sched_setaffinity, lx_imm(0), lx_imm(8), lx_in((&(uint64_t){ 1 }), 8)), 0);
+	want("it", lx_call(NR_sched_getaffinity, lx_imm(0), lx_imm(128), lx_out(now, 128)) > 0 && now[0] == 1, 1);
+	want("none", lx_call(NR_sched_setaffinity, lx_imm(0), lx_imm(128), lx_in(none, 128)), -L_EINVAL);
+	want("a mask that is shorter than it says", lx_call(NR_sched_setaffinity, lx_imm(0), lx_imm(128), lx_in(cpus, 8)), -L_EFAULT);
+	want("no such process", lx_call(NR_sched_setaffinity, lx_imm(0x3fffffff), lx_imm(8), lx_in(cpus, 8)), -L_ESRCH);
+	want("as it was", lx_call(NR_sched_setaffinity, lx_imm(0), lx_imm(128), lx_in(cpus, 128)), 0);
+
+	want("SO_RCVTIMEO_NEW", lx_call(NR_setsockopt, lx_imm(s), lx_imm(SOL_SOCKET_), lx_imm(66), lx_in(tv, 16), lx_imm(16)), 0);
+	want("... is", lx_call(NR_getsockopt, lx_imm(s), lx_imm(SOL_SOCKET_), lx_imm(66), lx_out(got, 16), lx_inout(&n, 4)) || n != 16 || got[0] || got[1] < 150000, 0);
+	t = now_ms();
+	want("in force", recv_from(s, buf, 8, 0), -L_EAGAIN);
+	t = now_ms() - t;
+	want("after its time", t >= 149 && t < 2000, 1);
+	want("SO_SNDTIMEO_NEW", lx_call(NR_setsockopt, lx_imm(s), lx_imm(SOL_SOCKET_), lx_imm(67), lx_in(tv, 16), lx_imm(16)), 0);
+	n = 16;
+	want("... is", lx_call(NR_getsockopt, lx_imm(s), lx_imm(SOL_SOCKET_), lx_imm(67), lx_out(got, 16), lx_inout(&n, 4)) || got[1] < 150000, 0);
+	return done("net");
+}
+
 /* A call that blocks until the signal another process sends (as linux.c's do_signal()). */
 static int do_blocked(const char *mode)
 {
@@ -536,6 +730,20 @@ static int do_blocked(const char *mode)
 		r = read(fd, &n, 8) < 0 && errno == EINTR ? -L_EINTR : 0;
 	} else if (!strcmp(mode, "flock")) {
 		r = flock_(b, EX);
+	} else if (!strcmp(mode, "sock_accept")) {
+		// By WASI's calls, whose EINTR is wasi-libc's.
+		int port = 0, l = listener(0, &port), fd;
+		want("listen", lx_call(NR_listen, lx_imm(l), lx_imm(1)), 0);
+		r = __wasi_sock_accept(l, 0, &fd) == EINTR ? -L_EINTR : 0;
+	} else if (!strcmp(mode, "sock_recv")) {
+		r = __wasi_sock_recv(s[1], &(__wasi_iovec_t){ (uint8_t *)buf, 8 }, 1, 0, &(__wasi_size_t){ 0 }, &(__wasi_roflags_t){ 0 }) == EINTR ? -L_EINTR : 0;
+	} else if (!strcmp(mode, "sock_send") || !strcmp(mode, "fd_write")) {
+		__wasi_ciovec_t v = { (const uint8_t *)buf, sizeof(buf) };
+		__wasi_size_t n;
+		int e;
+		while (!(e = mode[0] == 's' ? __wasi_sock_send(s[0], &v, 1, 0, &n) : __wasi_fd_write(s[0], &v, 1, &n)))
+			;
+		r = e == EINTR ? -L_EINTR : 0;
 	} else if (!strcmp(mode, "ofd")) {
 		r = lk(b, OFD_SETLKW, 0, 0, 1);
 	}
@@ -566,5 +774,18 @@ int main(int argc, char **argv)
 		return do_locks(argv[0]);
 	if (!strcmp(mode, "hold"))
 		return do_hold(argv[2]);
+	if (!strcmp(mode, "urgent"))
+		return do_urgent();
+	if (!strcmp(mode, "listeners"))
+		return do_listeners();
+	if (!strcmp(mode, "listening")) {
+		// Another program's, of every address.
+		char line[32];
+		snprintf(line, sizeof(line), "0.0.0.0:%s\n", argv[2]);
+		printf("%d\n", listens(line));
+		return fails;
+	}
+	if (!strcmp(mode, "net"))
+		return do_net();
 	return do_blocked(mode);
 }

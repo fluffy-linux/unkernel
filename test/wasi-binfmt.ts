@@ -24,10 +24,10 @@
 // identity, spawn, exec, wait, kill, sessions, signals, pipes, uids, inherited
 // descriptors, limits, CPU times, what is refused;
 // posix-threads.zig; preopen.zig: zig's own search for "/"), its files (posix-fs.c: modes, owners, paths, the
-// umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), its terminals (posix-tty.c, posix-tty-jobs.c, on
+// umask, file systems, FIFOs, open, names, locks; posix-fs-child.c: what children and signals do to those), its descriptors (posix-fd.c: poll, owners, what WASI's calls do with them), its terminals (posix-tty.c, posix-tty-jobs.c, on
 // pty.c's terminals, their own and a serial port, beside stty), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
-// file locks; linux-alone.c: without the POSIX module) and an embedder's import
+// file locks, urgent data, listeners; linux-alone.c: without the POSIX module) and an embedder's import
 // module (extra.c), what the POSIX module says it has and what a program
 // gets that imports more, or a POSIX module that is not there (has.c), and that a module is sent only
 // when the host has not compiled it for that file (rewrites in the guest
@@ -70,6 +70,7 @@ const cc = (target: string, src: string, out: string, flags: string[] = []) =>
 	execFileSync(zig, ["cc", "-target", target, "-O2", "-s", ...(target.startsWith("aarch64") ? ["-mcpu=generic", "-static"] : []), ...flags, "-o", path.join(dir, out), src]);
 cc("aarch64-linux-musl", path.join(root, "guest/src/kwwasi.c"), "kwwasi");
 for (const t of ["hello", "cat", "ls", "loop", "trap", "calls", "put", "sock", "fs", "clock", "posix", "posix-fs", "posix-fs-child", "posix-tty", "posix-tty-jobs", "linux", "linux-io", "linux-alone", "extra", "has"]) cc("wasm32-wasi", path.join(root, "test/wasi", `${t}.c`), `${t}.wasm`);
+cc("wasm32-wasi", path.join(root, "test/wasi/posix-fd.c"), "posix-fd.wasm");
 for (const [f, module] of [["no-wasi", "wasi_snapshot_preview1"], ["no-linux", "linux_v0"], ["no-module", "other_proc_v0"], ["no-version", "posix"], ["no-posix", "posix_none_v9"], ["no-section", "posix_proc_v0"]])
 	cc("wasm32-wasi", path.join(root, "test/wasi/has.c"), `${f}.wasm`, [`-DOTHER="${module}"`]);
 /** Modules that import `spawn` of posix_v0, and of one that nobody has, as a global. */
@@ -126,22 +127,6 @@ PP_TIMER_ABSTIME
 PP_SCHED_OTHER
 PP_SCHED_FIFO
 PP_SCHED_RR
-// descriptors
-poll
-getown
-setown
-PD_POLLIN
-PD_POLLPRI
-PD_POLLOUT
-PD_POLLERR
-PD_POLLHUP
-PD_POLLNVAL
-PD_POLLRDNORM
-PD_POLLRDBAND
-PD_POLLWRNORM
-PD_POLLWRBAND
-PD_OWNER_PID
-PD_OWNER_PGRP
 // threads
 thread_self
 thread_kill
@@ -394,6 +379,7 @@ try {
 	await threadChecks();
 	await posixChecks();
 	await posixFsChecks();
+	await posixFdChecks();
 	await ttyChecks();
 	await linuxChecks();
 	await hasChecks();
@@ -1131,6 +1117,26 @@ async function posixFsChecks() {
 }
 
 /**
+ * The descriptors of test/wasi/posix.h beside pipe, dup and their flags (posix-fd.c, which imports nothing
+ * else but WASI): poll, owners, and what preview 1's calls do with them.
+ */
+async function posixFdChecks() {
+	const mods = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path.join(dir, "posix-fd.wasm")))).map((i) => i.module);
+	assert.deepEqual([...new Set(mods)].sort(), ["posix_v0", "wasi_snapshot_preview1"]);
+	const fd = "/root/work/posix-fd.wasm";
+	for (const [mode, what] of [
+		["poll", "what poll tells of pipes, files, terminals and what is not open; times; as many as there may be"],
+		["mask", "poll's signal mask: one held back that it lets through, what is ready first, the mask after it"],
+		["refused", "the order of errors"],
+		["owner", "who is told of urgent data: a process, a group, nobody, one that has ended"],
+		["wasi", "in WASI's calls: the open file's flags, rights to seek, appending, renumbering, PF_EXEC and PF_SEARCH"],
+		["locks", "record locks end with fd_close and with both of fd_renumber's files"],
+		["interrupted", "a signal in the middle of a write that waits for room"],
+	]) await check(`posix-fd: ${what}`, `mkdir /tmp/w/pfd && cd /tmp/w/pfd && timeout -s KILL 30 ${fd} ${mode}; rc=$?; rm -r /tmp/w/pfd; exit $rc`, { stdout: `${mode} ok\n`, code: 0 });
+	await signalled("posix-fd: a signal ends a poll with EINTR, once; sigfd's descriptor in a list", fd, "signal");
+}
+
+/**
  * The terminals of test/wasi/posix.h (posix-tty.c, which imports nothing of
  * its other sections; posix-tty-jobs.c with its processes), on a
  * pseudoterminal of test/wasi/pty.c, beside the guest's own stty.
@@ -1298,7 +1304,10 @@ async function linuxIoChecks() {
 	await check("linux: eventfd and timerfd", `${io} timer`, { stdout: "timer ok\n", code: 0 });
 	await check("linux: the POSIX module's sigfd in epoll", `${io} sigfd`, { stdout: "sigfd ok\n", code: 0 });
 	await check("linux: flock, F_OFD_ and F_SETLK locks", `${io} locks`, { stdout: "locks ok\n", code: 0 });
-	for (const mode of ["ppoll", "recvmsg", "sendmsg", "sendmsg-dgram", "epoll", "timerfd", "flock", "ofd"]) {
+	await check("linux: urgent data: its mark, poll, SIGURG to the owner; no SIGPIPE from a socket", `timeout -s KILL 30 ${io} urgent`, { stdout: "urgent ok\n", code: 0 });
+	await check("linux: listeners, whoever's", `nc -l -p 7014 & p=$!; for i in $(seq 100); do grep -q ':1B66 .* 0A ' /proc/net/tcp && break; sleep 0.05; done; timeout -s KILL 30 ${io} listeners && ${io} listening 7014; kill $p; wait`, { stdout: "listeners ok\n1\n", code: 0 });
+	await check("linux: an interface's name, sched_setaffinity, SO_RCVTIMEO_NEW and SO_SNDTIMEO_NEW", `timeout -s KILL 30 ${io} net`, { stdout: "net ok\n", code: 0 });
+	for (const mode of ["ppoll", "recvmsg", "sendmsg", "sendmsg-dgram", "epoll", "timerfd", "flock", "ofd", "sock_accept", "sock_recv", "sock_send", "fd_write"]) {
 		await signalled(`linux: a signal ends a blocked ${mode} with EINTR`, io, mode);
 	}
 }

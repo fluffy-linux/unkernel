@@ -57,7 +57,7 @@ int main(int argc, char **argv)
 		"exec", "limit", "kill", "wait", "getsid", "getppid", "PP_SPAWN_SETUMASK", "PP_SPAWN_SETCTTY", "PP_OPEN", "PP_BLOCKING", "PP_FCHDIR",
 		"PP_WAIT_EXITED", "PP_COREDUMP", "PP_SA_NOCLDWAIT", "PP_LIMIT_MEMORY", "exec.isolated",
 		"stat", "lock", "getlock", "sync", "PF_CREATE", "PF_NONBLOCK", "PF_NOCTTY", "PF_EXEC", "PF_SEARCH", "PF_RDONLY", "PF_NOSUID", "PF_LOCK_OFD", "PF_TIME_OMIT", "path.unconfined",
-		"pipe", "dup2", "getfd", "setfd", "PD_FD_CLOFORK",
+		"pipe", "dup2", "getfd", "setfd", "PD_FD_CLOFORK", "poll", "getown", "setown", "PD_POLLPRI", "PD_POLLNVAL", "PD_POLLWRBAND", "PD_OWNER_PGRP",
 		"tcgetattr", "tcgetsid", "openpt", "PT_IXANY", "PT_FLUSH_IN", "PT_FFDLY", "open.setctty",
 		// Every module that has functions for a program; "wasi" is the test's to ask, as it depends on how this host runs.
 		"posix_v0", "linux_v0", "wasi_snapshot_preview1", "wasi_unstable",

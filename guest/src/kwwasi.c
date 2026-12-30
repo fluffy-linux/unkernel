@@ -443,7 +443,7 @@ enum {
 	R_SEEK = 20,      /* u32 fd, u32 whence, i64 off -> u64 pos */
 	R_CLOSE = 21,     /* u32 fd */
 	R_FSTAT = 22,     /* u32 fd -> stat */
-	R_FDSTAT = 23,    /* u32 fd -> u32 mode, u32 open flags, u32 isatty, u32 SO_TYPE (0: not a socket) */
+	R_FDSTAT = 23,    /* u32 fd -> u32 mode, u32 open flags, u32 whether it can seek, u32 SO_TYPE (0: not a socket) */
 	R_SETFL = 24,     /* u32 fd, u32 flags (O_APPEND, O_NONBLOCK; O_DSYNC, O_SYNC only as they are) */
 	R_OPENAT = 25,    /* u32 dirfd, u32 flags, path -> u32 fd */
 	R_STATAT = 26,    /* u32 dirfd, u32 at flags, path -> stat */
@@ -484,6 +484,8 @@ enum {
 	R_FDFLAGS = 60,   /* u32 fd, u32 1: set them to u32 PD_FD_* -> u32 the flags */
 	R_LIMIT = 61,     /* u32 PP_LIMIT_PROCESSES, _PROCESSORS or _MEMORY -> u64 */
 	/* From here on, numbers by section of posix.h: 64 to 79 threads, 80 to 95 ipc, 96 to 111 sockets, 112 to 127 processes, 128 to 143 descriptors. */
+	R_PPOLL = 128,    /* u32 n, u64 ns (~0: for ever), u32 1: with u64 mask (else 0), n x struct pollfd -> u32 how many are ready, n x u16 revents */
+	R_LISTENERS = 129, /* -> bytes: "ADDRESS:PORT\n" for each address at which the machine listens for TCP */
 };
 
 /*
@@ -1499,6 +1501,7 @@ static const struct syscall_rule {
 	{ SYS_uname, 1, 0, ANY, { OUT(390) } },
 	{ SYS_sysinfo, 1, 0, ANY, { OUT(112) } },
 	{ SYS_sched_getaffinity, 3, 1, ANY, { I, I, OUTN(1, 1) } },
+	{ SYS_sched_setaffinity, 3, 0, ANY, { I, I, INN(1, 1) } },
 	/* Descriptors. */
 	{ SYS_close, 1, 0, ANY, { F } },
 	{ SYS_dup, 1, 0, ANY, { F } },
@@ -1518,6 +1521,9 @@ static const struct syscall_rule {
 	{ SYS_fcntl, 3, 0, F_OFD_GETLK, { F, I, INOUT(32) } },
 	{ SYS_fcntl, 3, 0, F_OFD_SETLK, { F, I, IN(32) } },
 	{ SYS_fcntl, 3, 0, F_OFD_SETLKW, { F, I, IN(32) } },
+	/* struct f_owner_ex: i32 type, pid. */
+	{ SYS_fcntl, 3, 0, F_SETOWN_EX, { F, I, IN(8) } },
+	{ SYS_fcntl, 3, 0, F_GETOWN_EX, { F, I, OUT(8) } },
 	{ SYS_flock, 2, 0, ANY, { F, I } },
 	/* struct epoll_event is arm64's, not packed: u32 events, 4 bytes, u64 data. */
 	{ SYS_epoll_create1, 1, 0, ANY, { I } },
@@ -1548,7 +1554,9 @@ static const struct syscall_rule {
 	{ SYS_ioctl, 3, 0, TIOCSPTLCK, { F, I, IN(4) } },
 	{ SYS_ioctl, 3, 0, FIONREAD, { F, I, OUT(4) } },
 	{ SYS_ioctl, 3, 0, FIONBIO, { F, I, IN(4) } },
+	{ SYS_ioctl, 3, 0, SIOCATMARK, { F, I, OUT(4) } },
 	{ SYS_ioctl, 3, 0, SIOCGIFINDEX, { F, I, INOUT(40) } },
+	{ SYS_ioctl, 3, 0, SIOCGIFNAME, { F, I, INOUT(40) } },
 	/* Files, where WASI has no call or says less (st_mode, modes, a FIFO, the cwd). */
 	{ SYS_sync, 0, 0, ANY, { I } },
 	{ SYS_openat, 4, 0, ANY, { F, S, I, I } },
@@ -3088,6 +3096,167 @@ static int do_limit(uint32_t which, uint64_t *value)
 	return 0;
 }
 
+/* ------------------------------ descriptors ------------------------------- */
+
+/*
+ * wait_fds() of the program's own list, whose length poll() holds to
+ * RLIMIT_NOFILE: where it leaves no room for the two more, what is looked at
+ * is once each descriptor that is open, of which there are fewer.
+ */
+static int wait_list(struct pollfd *p, uint32_t n, int64_t ns)
+{
+	struct rlimit l;
+	struct pollfd *q;
+	uint32_t *at, m = 0, none = 0;
+	int k;
+
+	if (getrlimit(RLIMIT_NOFILE, &l) < 0 || n + 2ull <= l.rlim_cur)
+		return wait_fds(p, n, ns);
+	/* at[fd]: 1 more than its place in q. */
+	q = calloc(l.rlim_cur + 2, sizeof(*q));
+	at = calloc(l.rlim_cur, sizeof(*at));
+	if (!q || !at) {
+		free(q);
+		free(at);
+		return -ENOMEM;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		int fd = p[i].fd;
+
+		if (fd < 0)
+			continue;
+		if ((rlim_t)fd >= l.rlim_cur || (!at[fd] && fcntl(fd, F_GETFD) < 0)) {
+			p[i].revents = POLLNVAL;
+			none++;
+			continue;
+		}
+		if (!at[fd]) {
+			q[m].fd = fd;
+			at[fd] = ++m;
+		}
+		q[at[fd] - 1].events |= p[i].events;
+	}
+	k = wait_fds(q, m, none ? 0 : ns);
+	if (k >= 0) {
+		k = none;
+		for (uint32_t i = 0; i < n; i++)
+			if (p[i].fd >= 0 && !p[i].revents) {
+				p[i].revents = q[at[p[i].fd] - 1].revents & (p[i].events | POLLERR | POLLHUP | POLLNVAL);
+				k += p[i].revents != 0;
+			}
+	}
+	free(q);
+	free(at);
+	return k;
+}
+
+/*
+ * R_PPOLL: ppoll(). With a mask, that is this thread's from the moment at which
+ * nothing was ready: as on Linux, one held back stays so if there was. Those that only
+ * the mask lets through are noted as it is set (on_signal()), before the wait: so no
+ * wait is needed for them, nor time for one.
+ */
+static int do_ppoll(struct req *r, struct buf *out)
+{
+	uint32_t n = ru32(r);
+	uint64_t ns = ru64(r);
+	uint32_t masked = ru32(r);
+	uint64_t mask = ru64(r), old, held = 0;
+	struct rlimit l = { 0 };
+	struct pollfd *p;
+	int k, e;
+
+	if (r->bad || (uint64_t)(r->end - r->p) != n * 8ull)
+		return EINVAL;
+	/* The program's own limit. */
+	e = do_rlimit(RLIMIT_NOFILE, 0, &l);
+	if (e || n > l.rlim_cur)
+		return e ? e : EINVAL;
+	p = calloc(n + 2ull, sizeof(*p)); /* and wait_fds()'s two */
+	if (!p)
+		return ENOMEM;
+	if (n)
+		memcpy(p, r->p, n * sizeof(*p));
+	for (uint32_t i = 0; i < n; i++) {
+		p[i].fd = poll_fd(p[i].fd);
+		p[i].revents = 0;
+	}
+	/* 146 years are for ever. */
+	k = wait_list(p, n, masked || !ns ? 0 : ns >> 62 ? -1 : (int64_t)ns);
+	if (masked && !k) {
+		syscall(SYS_rt_sigpending, &held, sizeof(held));
+		old = kmask(SIG_SETMASK, mask & ~LIBC_SIGS);
+		held &= ~mask & sig_caught & sig_pending;
+		if (held) {
+			sig_new &= ~held;
+			k = -EINTR;
+		} else if (ns) {
+			k = wait_list(p, n, ns >> 62 ? -1 : (int64_t)ns);
+		}
+		kmask(SIG_SETMASK, old);
+		/* The host knows of what came before the reply. */
+		if (sig_pending && !thread_conn)
+			send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
+	}
+	if (k >= 0) {
+		bu32(out, k);
+		for (uint32_t i = 0; i < n; i++)
+			bput(out, &p[i].revents, 2);
+	}
+	free(p);
+	return k < 0 ? -k : 0;
+}
+
+/*
+ * R_LISTENERS, from /proc/net/tcp and tcp6: on each line an address and a port in
+ * hexadecimal, the first in words as they are in memory, those of the other end, and the
+ * state, 0A for one that listens. Each address once: with SO_REUSEPORT several have it.
+ */
+static int do_listeners(struct buf *out)
+{
+	static const char *const files[] = { "/proc/net/tcp", "/proc/net/tcp6" };
+	size_t base = out->len, cap = 0;
+	char *line = NULL;
+	int found = 0;
+
+	for (int six = 0; six < 2; six++) {
+		FILE *f = fopen(files[six], "re");
+
+		if (!f) {
+			/* A kernel without one of them. */
+			if (errno == ENOENT)
+				continue;
+			free(line);
+			return errno;
+		}
+		found = 1;
+		while (getline(&line, &cap, f) > 0) {
+			uint32_t a[4] = { 0 };
+			unsigned int port, state;
+			char ip[INET6_ADDRSTRLEN], text[INET6_ADDRSTRLEN + 16];
+			size_t n, at = base;
+
+			if ((six ? sscanf(line, " %*[^:]: %8x%8x%8x%8x:%x %*[^ ] %x", &a[0], &a[1], &a[2], &a[3], &port, &state) != 6 :
+				sscanf(line, " %*[^:]: %8x:%x %*[^ ] %x", &a[0], &port, &state) != 3) || state != 0x0a)
+				continue;
+			inet_ntop(six ? AF_INET6 : AF_INET, a, ip, sizeof(ip));
+			n = snprintf(text, sizeof(text), six ? "[%s]:%u\n" : "%s:%u\n", ip, port);
+			while (at < out->len) {
+				size_t have = (uint8_t *)memchr(out->p + at, '\n', out->len - at) - (out->p + at) + 1;
+
+				if (have == n && !memcmp(out->p + at, text, n))
+					break;
+				at += have;
+			}
+			if (at == out->len)
+				bput(out, text, n);
+		}
+		fclose(f);
+	}
+	free(line);
+	return found ? 0 : ENOSYS;
+}
+
 /* -------------------------------- threads --------------------------------- */
 
 /* ---------------------------------- ipc ----------------------------------- */
@@ -3198,7 +3367,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 				type = 0;
 			bu32(out, st.st_mode);
 			bu32(out, flags_to_wire(fl));
-			bu32(out, isatty(fd));
+			bu32(out, lseek(fd, 0, SEEK_CUR) >= 0);
 			bu32(out, type);
 		}
 		break;
@@ -3599,6 +3768,12 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 			bu32(out, flags);
 		break;
 	}
+	case R_PPOLL:
+		e = do_ppoll(r, out);
+		break;
+	case R_LISTENERS:
+		e = do_listeners(out);
+		break;
 	/* Threads. */
 	/* Ipc. */
 	/* Sockets. */

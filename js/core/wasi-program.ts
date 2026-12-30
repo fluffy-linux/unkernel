@@ -129,6 +129,8 @@ const R_WAIT = 58;
 const R_OPEN = 59;
 const R_FDFLAGS = 60;
 const R_LIMIT = 61;
+const R_PPOLL = 128;
+const R_LISTENERS = 129;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -196,9 +198,10 @@ export const POSIX_SECTIONS: Record<"processes" | "files" | "descriptors" | "ter
 	},
 	descriptors: {
 		functions: [
-			"pipe", "dup", "dup2", "getfd", "setfd",
+			"pipe", "dup", "dup2", "poll", "getfd", "setfd", "getown", "setown",
 		],
-		names: "PD_FD_CLOEXEC PD_FD_CLOFORK",
+		names: "PD_POLLIN PD_POLLPRI PD_POLLOUT PD_POLLERR PD_POLLHUP PD_POLLNVAL PD_POLLRDNORM PD_POLLRDBAND PD_POLLWRNORM PD_POLLWRBAND PD_FD_CLOEXEC " +
+			"PD_FD_CLOFORK PD_OWNER_PID PD_OWNER_PGRP",
 	},
 	terminals: {
 		functions: [
@@ -233,7 +236,7 @@ export const POSIX_SECTIONS: Record<"processes" | "files" | "descriptors" | "ter
  */
 export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
 	[POSIX_MODULE, ["has", ...Object.values(POSIX_SECTIONS).flatMap((s) => s.functions)]],
-	[LINUX_MODULE, ["syscall", "sendmsg", "recvmsg", "has_syscall"]],
+	[LINUX_MODULE, ["syscall", "sendmsg", "recvmsg", "has_syscall", "listeners"]],
 ]);
 /**
  * @internal The modules that answer `has` (and so give a program ENOSYS for a
@@ -266,7 +269,9 @@ const LINUX_MAX = 1 << 20;
 const SYS_dup3 = 24, SYS_fcntl = 25, SYS_close = 57, SYS_pipe2 = 59, SYS_kill = 129, SYS_getresuid = 148, SYS_getresgid = 150, SYS_setpgid = 154, SYS_getpgid = 155, SYS_getsid = 156,
 	SYS_setsid = 157, SYS_getgroups = 158, SYS_uname = 160, SYS_getppid = 173, SYS_getcwd = 17, SYS_chdir = 49, SYS_fchdir = 50, SYS_getitimer = 102, SYS_setitimer = 103, SYS_setpriority = 140, SYS_getpriority = 141,
 	SYS_getrusage = 165, SYS_sendmsg = 211, SYS_recvmsg = 212;
-const F_DUPFD_CLOEXEC = 1030;
+const F_DUPFD_CLOEXEC = 1030, F_SETOWN_EX = 15, F_GETOWN_EX = 16;
+/** struct pd_pollfd's `events`: all that there are, and PD_POLLRDBAND, never told; and more elements than Linux lets a process have descriptors (fs.nr_open). */
+const POLL_EVENTS = 0x3ff, POLLRDBAND = 0x80, POLL_MAX = 1 << 20;
 /** ... and those of the files' section. */
 const SYS_mknodat = 33, SYS_mkdirat = 34, SYS_statfs = 43, SYS_fstatfs = 44, SYS_truncate = 45, SYS_utimensat = 88, SYS_fchmod = 52, SYS_fchmodat = 53, SYS_fchownat = 54, SYS_fchown = 55, SYS_openat = 56, SYS_sync = 81,
 	SYS_umask = 166, SYS_statx = 291, SYS_faccessat2 = 439;
@@ -329,7 +334,7 @@ const ACTION_OPEN = 3, ACTION_CHDIR = 5, ACTIONS = 6, OPEN_CREATE = 4, OPEN_NONB
 /** Linux errno values the Linux module's functions give themselves. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 /** Those that the POSIX module's look at. */
-const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENODEV = 19, ENOTTY = 25, ENOSPC = 28;
+const EPERM = 1, ENOENT = 2, ESRCH = 3, ENXIO = 6, EAGAIN = 11, ENODEV = 19, ENOTTY = 25, ENOSPC = 28, ERANGE = 34;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -1785,6 +1790,39 @@ class Program {
 			// (i32 fd, u32 *flags), (i32 fd, u32 flags): 1 close-on-exec, 2 close-on-fork
 			getfd: (fd: number, out: number) => this.#result(out >>>= 0, 4, () => this.#call(R_FDFLAGS, new Enc().u32(fd).u32(0).u32(0)), (r) => this.#put32(out, this.#u32(r))),
 			setfd: (fd: number, flags: number) => flags & ~3 ? E.INVAL : this.#simple(R_FDFLAGS, new Enc().u32(fd).u32(1).u32(flags)),
+			// (struct pd_pollfd *: i32 fd, u16 events, revents, u32 count, u64 ns: ~0 for ever, const u64 *mask or NULL, u32 *ready). The events' numbers are Linux's.
+			poll: (fds: number, count: number, ns: bigint, mask: number, ready: number) => {
+				fds >>>= 0, count >>>= 0, mask >>>= 0, ready >>>= 0;
+				if (!this.#inside(fds, count * 8) || !this.#inside(ready, 4) || (mask && !this.#inside(mask, 8))) return E.FAULT;
+				// The list as it is told, but for what is never told: a descriptor below 0 has no events, whatever they are.
+				const list = count > POLL_MAX ? new Uint8Array() : this.#bytes(fds, count * 8), l = new DataView(list.buffer);
+				const dv = this.#dv;
+				for (let i = 0; i < count; i++) {
+					const at = i * 8, events = dv.getInt32(fds + at, true) < 0 ? 0 : dv.getUint16(fds + at + 4, true);
+					if (events & ~POLL_EVENTS) return E.INVAL;
+					if (list.length) l.setUint16(at + 4, events & ~POLLRDBAND, true);
+				}
+				if (count > POLL_MAX) return E.INVAL;
+				const req = new Enc(24 + list.length).u32(count).u64(ns).u32(mask ? 1 : 0).u64(mask ? dv.getBigUint64(mask, true) : 0n);
+				return then(this.#call(R_PPOLL, req, [list]), (r) => {
+					if (r.err) return r.err;
+					const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength), dv = this.#dv;
+					for (let i = 0; i < count; i++) dv.setUint16(fds + i * 8 + 6, v.getUint16(4 + i * 2, true), true);
+					return this.#put32(ready, this.#u32(r));
+				});
+			},
+			// (i32 fd, u32 *kind: 1 a process, 2 a group, i32 *id), (i32 fd, u32 kind, i32 id): struct f_owner_ex, whose types these are. Linux keeps the type of one who is gone.
+			getown: (fd: number, kind: number, id: number) => {
+				kind >>>= 0, id >>>= 0;
+				if (!this.#inside(kind, 4)) return E.FAULT;
+				return this.#result(id, 4, () => this.#sys(SYS_fcntl, [fd, F_GETOWN_EX, [OUT, 8]]), (r) => {
+					const v = new DataView(r.data.buffer, r.data.byteOffset + 12, 8), who = v.getInt32(4, true);
+					this.#put32(kind, who ? v.getUint32(0, true) : 1);
+					return this.#put32(id, who);
+				});
+			},
+			setown: (fd: number, kind: number, id: number) => (kind !== 1 && kind !== 2) || id < 0 ? E.INVAL :
+				then(this.#sys(SYS_fcntl, [fd, F_SETOWN_EX, [IN, 8]], [new Uint8Array(new Int32Array([kind, id]).buffer)]), (r) => r.err),
 		};
 	}
 
@@ -1947,6 +1985,18 @@ class Program {
 			// (u32 nr, u32 cmd) -> i32: 1 if `syscall` does it (with this ioctl or fcntl command), else 0
 			has_syscall: (nr: number, cmd: number) => nr === SYS_sendmsg || nr === SYS_recvmsg ? 0 :
 				then(this.#call(R_HAS_SYSCALL, new Enc().u32(nr).u32(cmd)), (r) => r.linux ? 0 : 1),
+			// (char *buf, u32 len, u32 *size) -> i32: 0, or -ERANGE for a `len` that is too small
+			listeners: (buf: number, len: number, size: number) => {
+				buf >>>= 0, len >>>= 0, size >>>= 0;
+				if (!this.#inside(buf, len) || !this.#inside(size, 4)) return -EFAULT;
+				return then(this.#call(R_LISTENERS, new Enc()), (r) => {
+					if (r.linux) return -r.linux;
+					this.#put32(size, r.data.length);
+					if (r.data.length > len) return -ERANGE;
+					this.#u8.set(r.data, buf);
+					return 0;
+				});
+			},
 		};
 	}
 
@@ -2181,7 +2231,7 @@ class Program {
 				then(this.#call(R_FDSTAT, new Enc().u32(fd)), (r) => {
 					if (r.err) return r.err;
 					const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
-					const mode = v.getUint32(0, true), fl = v.getUint32(4, true), tty = v.getUint32(8, true), sotype = v.getUint32(12, true);
+					const mode = v.getUint32(0, true), fl = v.getUint32(4, true), seeks = v.getUint32(8, true), sotype = v.getUint32(12, true);
 					let flags = 0;
 					if (fl & O_APPEND) flags |= 1;
 					if (fl & O_DSYNC) flags |= 2;
@@ -2191,8 +2241,8 @@ class Program {
 					// A socket: SOCK_DGRAM (2) is socket_dgram, any other socket_stream.
 					dv.setUint8(out, type === FT_SOCK && sotype === 2 ? FT_SOCK_DGRAM : type);
 					dv.setUint16(out + 2, flags, true);
-					// isatty() in wasi-libc: a character device without seek and tell rights.
-					const rights = type === FT_SOCK ? RIGHTS_SOCKET : tty ? RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL) : RIGHTS_ALL;
+					// No rights to seek and tell where that cannot be done: isatty() in wasi-libc is a character device without them.
+					const rights = type === FT_SOCK ? RIGHTS_SOCKET : seeks ? RIGHTS_ALL : RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL);
 					dv.setBigUint64(out + 8, rights, true);
 					dv.setBigUint64(out + 16, type === FT_SOCK ? RIGHTS_SOCKET : RIGHTS_ALL, true);
 					return E.SUCCESS;

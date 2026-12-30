@@ -82,6 +82,35 @@ struct lx_cmsg {
 };
 #define LX_CMSG_SPACE(n) (sizeof(struct lx_cmsg) + (((n) + 7) & ~7u))
 
+/*
+ * Every address at which a program of this machine listens for TCP
+ * connections, whoever's it is, each once, as "127.0.0.1:80\n" or
+ * "[::1]:80\n", a wildcard as "0.0.0.0:80\n": those of /proc/net/tcp and
+ * tcp6. There is no NUL. `size` gets the length of all of them, also with
+ * -ERANGE (-34), for a `len` that is less: then nothing is written to `buf`,
+ * which may be NULL with a `len` of 0. -ENOSYS on a machine without these files.
+ */
+LX_IMPORT("listeners") int32_t lx_listeners(char *buf, uint32_t len, uint32_t *size);
+
+/*
+ * Of urgent data (MSG_OOB, 1, which the calls that send and receive take on
+ * TCP): fcntl has F_SETOWN_EX and F_GETOWN_EX (15, 16), with this struct, for
+ * who gets SIGURG, and not F_SETOWN and F_GETOWN, which say the same with one
+ * number; ioctl has SIOCATMARK (0x8905), with an int that it sets.
+ */
+struct lx_f_owner_ex {
+	int32_t type, pid; /* type: 0 a thread, 1 a process, 2 a process group */
+};
+/*
+ * ioctl's SIOCGIFINDEX and SIOCGIFNAME (0x8933, 0x8910): the interface's
+ * number by its name, and its name by its number. Any socket will do.
+ */
+struct lx_ifreq {
+	char name[16];
+	int32_t index;
+	uint8_t zero[20];
+};
+
 /* epoll_ctl's and epoll_pwait's struct: arm64's, 16 bytes with 4 of padding (x86-64's is packed, 12). */
 struct lx_epoll_event {
 	uint32_t events, pad;
@@ -99,4 +128,5 @@ struct lx_flock {
 	int32_t pid, pad2; /* pid: 0 for F_OFD_* */
 };
 _Static_assert(sizeof(struct lx_cmsg) == 16 && sizeof(struct lx_epoll_event) == 16 && sizeof(struct lx_itimerspec) == 32 && sizeof(struct lx_flock) == 32, "layout");
+_Static_assert(sizeof(struct lx_f_owner_ex) == 8 && sizeof(struct lx_ifreq) == 40, "layout");
 #endif
