@@ -511,6 +511,14 @@ vk/PROTOCOL.md, Amendments, "Device memory tracking", is the contract.
   the run against 180 (67); per-token readback no longer grows with the
   model. Those fences now signal at their submit (Performance below), as
   the copies write device-only memory.
+- Placed mappings (VK_KHR_map_memory2, VK_EXT_map_memory_placed with
+  memoryUnmapReserve, not memoryMapRangePlaced; Wine puts the memory of
+  32-bit programs in 64-bit processes below 4 GiB with them): on a device
+  made with memoryMapPlaced a shadow is shared anonymous memory instead of
+  malloc's, and a placed vkMapMemory2 maps its pages a second time at the
+  app's address (mremap with an old size of 0). The ICD keeps using them at
+  its own address, so nothing moves under a readback. Test:
+  `test/vk/guest/vk-map.c`.
 - Fences: a fence of a submit that writes no host-visible memory signals
   at the submit (its reply is collected later, an error losing the device
   at the next wait or submit; at most 8 unanswered), the others at the

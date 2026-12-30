@@ -79,8 +79,8 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | wined3d on virgl, d3d9 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 |
 | wined3d Vulkan renderer | - | gap 9 | - | - | - | - |
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
-| d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit gap 10 |
-| DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit gap 2 | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit gap 2 |
+| d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit ok |
+| DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit ok |
 | DXVK 1.10.3 d3d11 | n/a (2) | gap 1 | - | gap 1 | - | gap 1 |
 | DXVK 2.7.1 (3.2.1 on `wow64` only) | n/a (2) | gap 7 | - | gap 7 | - | gap 7 |
 | vkd3d-proton 3.2 | n/a (2) | gap 7 | - | - | - | - |
@@ -113,7 +113,15 @@ uses the base layer's.
 ## Gaps
 
 `W` stands for `node test/wine/browser-check.mjs --gpu --flavour`. Sizes: S
-under a day, M days, L more (estimates).
+under a day, M days, L more (estimates). A closed gap's number is not used
+again.
+
+32-bit programs in the new WoW64 (`wow64`, `proton-arm64`) run in 64-bit
+Unix processes, where win32u must map Vulkan memory below 4 GiB. It does so
+with `VK_EXT_map_memory_placed` and `VK_KHR_map_memory2`, which the ICD has
+(vk.md, Device memory); without them it asks for
+`VK_EXT_external_memory_host`, then for a plain `vkMapMemory`, whose pointer
+above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 
 ### Blocks everything on a path
 
@@ -137,17 +145,6 @@ under a day, M days, L more (estimates).
    pipeline creation the stages it cannot have, so that devices are made and
    programs that never use them run, M, emulation L. Fix in `vk/icd/icd.c`
    (features), `js/core/vk-host.ts`, `vk/naga`. Unblocks most.
-2. **32-bit programs in the new WoW64 cannot map Vulkan memory.**
-   `W wow64 --bits 32 --probes d3d9@dxvk-1` (also `proton-arm64`):
-   `DxvkMemoryAllocator: Mapping memory failed with
-   VK_ERROR_OUT_OF_HOST_MEMORY`. `vkMapMemory` returns the ICD's malloc'd
-   shadow, above 4 GiB. Wine's win32u maps below it with
-   `VK_EXT_map_memory_placed` (`memoryMapPlaced`, `memoryUnmapReserve`) and
-   `VK_KHR_map_memory2`, or `VK_EXT_external_memory_host`. Fix in
-   `vk/icd/icd.c`: put the shadow in page-aligned mmap memory that
-   `vkMapMemory2` can move to the address given. S to M. Until then 32-bit
-   Vulkan works in the classic flavours, `i386`, `amd64` and
-   `proton-x86_64`, with the i386 ICD.
 3. **Random crashes of x86-64 Wine, so far only with the JIT.** Each run a
    new VM, `node test/wine/smoke.mjs --flavour amd64 --steps
    prefix,cmd,pe64,pe32,gl`: 9 of 26 runs failed with the JIT, 0 of 8 with
@@ -220,10 +217,7 @@ under a day, M days, L more (estimates).
    part in `vk/naga`, S to M. Low value next to DXVK.
 10. **Wine's vkd3d**: two UAV clear pipelines cannot be made, `WGSL 7:10:
     unresolved type 'texture_storage_1d_array'`, and using them loses the
-    device; WebGPU has no such type, use a 2D array in `vk/naga`. S. In
-    `proton-arm64 --bits 32` the d3d12 probe dies on a null read inside
-    kwd3d.exe after `ID3D12Resource_Map` succeeds: probably a null pointer
-    from gap 2 (inferred).
+    device; WebGPU has no such type, use a 2D array in `vk/naga`. S.
 11. **DXVK 1.10.3 d3d9 approximations** (host notes, the probe passes):
     `CLAMP_TO_BORDER` as clamp to edge, `unnormalizedCoordinates` ignored,
     an r32float view of an r32uint image. `js/core/vk-host.ts`. S each
