@@ -366,6 +366,107 @@ static int sockets(void)
 	return 0;
 }
 
+/* Whose timer the next `sig` is of; another signal may end the wait. */
+static int32_t timer_of(uint32_t sig)
+{
+	struct pp_siginfo si;
+	uint32_t n;
+	int e;
+
+	while ((e = pp_sigwait(PP_SIGBIT(sig), 5000ull * MS, &si, sizeof(si), &n)) == EINTR)
+		;
+	return e ? -e : si.code == PP_SI_TIMER ? si.timer : -1;
+}
+/* Timers are the parent's, and so is a signal of one that is noted. */
+static int timers(void)
+{
+	struct pp_siginfo si;
+	const uint64_t both = PP_SIGBIT(SIG_USR1) | PP_SIGBIT(SIG_ALRM);
+	uint64_t left[2], old;
+	int32_t t[2], own, pid;
+	uint32_t n;
+
+	want("catch", pp_sigaction(SIG_USR1, PP_SIG_CATCH, 0) | pp_sigaction(SIG_ALRM, PP_SIG_CATCH, 0), 0);
+	want("by the monotonic clock", pp_timer_create(1, SIG_USR1, 5, &t[0]) || pp_timer_settime(t[0], 0, 20 * MS, 20 * MS, 0), 0);
+	want("by CPU time", pp_timer_create(2, SIG_ALRM, 6, &t[1]) || pp_timer_settime(t[1], 0, 1, 1, 0), 0);
+	want("both go off", timer_of(SIG_USR1) == t[0] && timer_of(SIG_ALRM) == t[1], 1);
+	nap(30);
+	pid = do_fork(0);
+	if (!pid) {
+		want("no signal of one", take(), 0);
+		for (int i = 0; i < 2; i++)
+			want("no such timer", pp_timer_gettime(t[i], left) != EINVAL || pp_timer_settime(t[i], 0, 1, 0, 0) != EINVAL || pp_timer_getoverrun(t[i], &n) != EINVAL || pp_timer_delete(t[i]) != EINVAL, 0);
+		nap(60);
+		want("nor later", take(), 0);
+		for (uint32_t i = 0; i < 256; i++)
+			want("as many of its own as there can be", pp_timer_create(1, i ? 0 : SIG_USR1, 7, i ? &t[1] : &own), 0);
+		want("which are all", pp_timer_create(1, 0, 0, &t[1]), EAGAIN);
+		want("it goes off", pp_timer_settime(own, 0, MS, 0, 0) || pp_sigwait(PP_SIG_ALL, 5000ull * MS, &si, sizeof(si), &n) || si.timer != own || si.value != 7, 0);
+		done();
+	}
+	// They would end the wait.
+	want("mask", pp_sigmask(PP_SIG_BLOCK, both, &old), 0);
+	take();
+	joined("the child", pid, PP_EXITED, 0);
+	want("unblock", pp_sigmask(PP_SIG_UNBLOCK, both, &old), 0);
+	take();
+	want("the parent's go on", timer_of(SIG_USR1) != t[0] || pp_timer_gettime(t[0], left) || left[1] != 20 * MS, 0);
+	want("the one by CPU time", timer_of(SIG_ALRM), t[1]);
+	return 0;
+}
+
+#ifdef WORD
+/* The word for signals is a copy's too: each one's own signals set its own. */
+static int word(void)
+{
+	static volatile uint32_t heard;
+	int32_t pid, grandchild, p[2];
+	uint32_t x = 1;
+	char c;
+
+	want("has", has("sigword"), 1);
+	want("catch, a word", pp_sigaction(SIG_USR1, PP_SIG_CATCH, 0) | pp_sigword((uint32_t *)&heard) | pd_pipe(p, 0), 0);
+	pid = do_fork(0);
+	if (!pid) {
+		want("nothing yet", heard, 0);
+		want("its own", pp_kill(who().pid, SIG_USR1) || heard != 1, 0);
+		heard = 0;
+		want("take", take(), PP_SIGBIT(SIG_USR1));
+		write(p[1], "r", 1);
+		for (uint32_t i = 0; !heard && i < 4000000000u; i++)
+			x = x * 1664525 + (x >> 7);
+		want("the parent's, while it computes", heard, 1);
+		heard = 0;
+		want("take", take(), PP_SIGBIT(SIG_USR1));
+		char *more = malloc(8 << 20);
+		memset(more, 1, 8 << 20);
+		grandchild = do_fork(0);
+		if (!grandchild) {
+			want("a copy of a copy", more[(8 << 20) - 1], 1);
+			want("has it too", pp_kill(who().pid, SIG_USR1) || heard != 1, 0);
+			done();
+		}
+		joined("the child's child", grandchild, PP_EXITED, 0);
+		want("which was its own", heard, 0);
+		want("none any more", pp_sigword(0) || pp_kill(who().pid, SIG_USR1) || heard || take() != PP_SIGBIT(SIG_USR1), 0);
+		grandchild = do_fork(0);
+		if (!grandchild) {
+			want("nor in a copy", pp_kill(who().pid, SIG_USR1) || heard, 0);
+			done();
+		}
+		joined("the other one", grandchild, PP_EXITED, 0);
+		done();
+	}
+	want("ready", read(p[0], &c, 1), 1);
+	nap(100);
+	want("a signal for the child", pp_kill(pid, SIG_USR1), 0);
+	joined("the child", pid, PP_EXITED, 0);
+	want("none for the parent", heard, 0);
+	want("its own", pp_kill(who().pid, SIG_USR1) || heard != 1, 0);
+	return 0;
+}
+#endif
+
 /* The ways that a child ends, and one that outlives its parent. */
 static int ends(void)
 {
@@ -493,6 +594,12 @@ int main(int argc, char **argv)
 		r = ipc();
 	else if (!strcmp(mode, "sockets"))
 		r = sockets();
+	else if (!strcmp(mode, "timers"))
+		r = timers();
+#ifdef WORD
+	else if (!strcmp(mode, "word"))
+		r = word();
+#endif
 	else if (!strcmp(mode, "ends"))
 		r = ends();
 	else if (!strcmp(mode, "refused"))

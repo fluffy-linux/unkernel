@@ -106,12 +106,13 @@ for (const [f, want] of [["posix", "posix_v0"], ["posix-more", "posix_v0"], ["po
 }
 
 /**
- * What posix.h declares and this host does not have yet, by the header's
- * sections: functions and constants, one to a line. Whoever adds one to
+ * What posix.h declares and this host does not have: functions and
+ * constants, one to a line. These are not to come: they are what the guest's kernel lacks,
+ * whose configuration (kw_defconfig) has no IPv6. Whoever adds one to
  * POSIX_SECTIONS (js/core/wasi-program.ts) deletes its line.
  */
 const NOT_YET = `
-// sockets: the guest's kernel has no IPv6
+// sockets
 PS_AF_INET6
 PS_IPPROTO_IPV6
 PS_IPV6_UNICAST_HOPS
@@ -166,6 +167,8 @@ console.log(`     requests ${wasi.shared ? "through a SharedArrayBuffer" : "as m
 // As root: the distro images' exec user is uid 1000 (`user`).
 const sh = (cmd: string, input?: string) => vm.exec("sh", ["-c", cmd], { input, user: "root" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Kill the program that /tmp/w/NAME.pid names, and it is gone: an orphan is once the guest's init has waited for it, which it does about once a second. */
+const killed = (name: string) => `p=$(cat /tmp/w/${name}.pid); kill -9 $p && for i in $(seq 50); do kill -0 $p 2>/dev/null || exit 0; sleep 0.1; done; exit 1`;
 /** Wait until `cond` holds (at most `ms`); the time it took, in ms. */
 async function until(cond: () => boolean, ms: number, what: string): Promise<number> {
 	const t = performance.now();
@@ -317,7 +320,7 @@ try {
 		return (b1 - b) / (performance.now() - t);
 	};
 	const busyChecks: [string, number, (r: number) => boolean][] = [["computing", await busyRate(1000), (r) => r > 0.9 && r < 1.05]];
-	await check("kill -9 of a computing program", "kill -9 $(cat /tmp/w/bg.pid) && sleep 0.1 && ! kill -0 $(cat /tmp/w/bg.pid) 2>/dev/null", { code: 0 });
+	await check("kill -9 of a computing program", killed("bg"), { code: 0 });
 	console.log(`ok   its worker gone ${(await until(quiet, 2000, "the killed program's worker to end")).toFixed(0)} ms after the guest saw it die`);
 	busyChecks.push(["none running", await busyRate(300), (r) => r === 0]);
 	// Measured once it made its first request: before, its worker starts (a new one: the kill ended the idle ones), which counts.
@@ -596,7 +599,7 @@ async function threadChecks() {
 	await check("threads: three computing in the background", "/root/work/threads.wasm spin 3 >/dev/null 2>&1 & echo $! > /tmp/w/spin.pid", { code: 0 });
 	await until(() => wasi.stats.threads === 3, 10000, "three threads running");
 	await check("... kwwasi has a pthread for each", "ls /proc/$(cat /tmp/w/spin.pid)/task | wc -l", { stdout: "4\n", code: 0 });
-	await check("kill -9 while threads run", "kill -9 $(cat /tmp/w/spin.pid) && sleep 0.1 && ! kill -0 $(cat /tmp/w/spin.pid) 2>/dev/null", { code: 0 });
+	await check("kill -9 while threads run", killed("spin"), { code: 0 });
 	console.log(`ok   its four workers gone ${(await until(quiet, 2000, "the killed program's workers to end")).toFixed(0)} ms after the guest saw it die`);
 	await check("SIGINT while threads run", "timeout -s INT 1 /root/work/threads.wasm spin 2 >/dev/null; exit $?", { code: 130 });
 	console.log(`ok   its three workers gone ${(await until(quiet, 2000, "the killed program's workers to end")).toFixed(0)} ms after the guest saw it exit`);
@@ -901,6 +904,9 @@ async function forkChecks() {
 	execFileSync(zig, ["build-exe", src("fork-threads.zig"), "-target", "wasm32-wasi", "-mcpu=generic+atomics+bulk_memory", "-fno-single-threaded", "-O", "ReleaseSmall", "--import-memory", "--shared-memory",
 		"--max-memory=67108864", "--export=wasi_thread_start", "--export=__stack_pointer", "--export=__tls_base", `-femit-bin=${at("plain/threads.wasm")}`], { cwd: dir });
 	asyncify(at("plain/fork.wasm"), "fork/fork.wasm");
+	// Apart, as a program with a word for signals has a shared memory of its own.
+	cc("wasm32-wasi", src("fork.c"), "plain/word.wasm", ["-DWORD", "-Wl,--export=__stack_pointer", "-Wl,--export=counter"]);
+	asyncify(at("plain/word.wasm"), "fork/word.wasm");
 	asyncify(at("plain/threads.wasm"), "fork/threads.wasm");
 	cc("wasm32-wasi", src("posix-thread.c"), "plain/thread.wasm", ["-nostdlib", "-fno-builtin", "-mcpu=generic+bulk_memory", "-matomics", "-DFORK", "-Wl,--import-memory,--shared-memory,--max-memory=67108864,--export=__stack_pointer"]);
 	asyncify(at("plain/thread.wasm"), "fork/thread.wasm");
@@ -914,6 +920,8 @@ async function forkChecks() {
 	await run("signals, masks, alarms, locks", "state");
 	await run("semaphores, queues, and what is asked of one or to be undone", "ipc");
 	await run("sockets: a pair, a listener, a descriptor in a message", "sockets");
+	await run("timers", "timers");
+	if (!messages) for (const mode of ["word", "copy", "shared"]) await check(`posix: fork: a program with a word for signals: ${mode}`, `timeout -s KILL 60 /tmp/w/fork/word.wasm ${mode}`, { stdout: `${mode} ok\n`, stderr: /^$/, code: 0 });
 	await check("posix: fork: children that exec, trap, are killed, or outlive their parent", `timeout -s KILL 60 ${fork} ends > /tmp/w/fork.out; for i in $(seq 100); do grep -q orphan /tmp/w/fork.out && break; sleep 0.1; done; sort /tmp/w/fork.out`,
 		{ stdout: "ends ok\norphan ok\n", stderr: /^kwwasi: [^\n]*wasm trap: unreachable\n$/, code: 0 });
 	await run("arguments that do not fit", "refused");
@@ -946,6 +954,7 @@ async function posixThreadChecks() {
 	await check("posix: threads: the first one's locks, signals once it is over, and an exec then",
 		`/root/work/posix-thread.wasm first & echo $! > /tmp/w/first.pid; wait $!`, { stdout: "first ok\n", code: 4 });
 	await check("posix: threads: calls of the ipc's and of sockets, and pd_poll with a mask, which a signal for one ends, or thread_interrupt", `${many} ipc`, { stdout: "ipc ok\n", code: 0 });
+	await check("posix: threads: signals that one holds back, its word for them, timers by its clock", `${many} noted`, { stdout: "owns ok\n", code: 0 });
 	await check("posix: threads: the clock of each", `${many} clocks`, { stdout: "clocks ok\n", code: 0 });
 	await check("posix: threads: how each is scheduled, and who is woken first", `${many} plan`, { stdout: "scheduled ok\n", code: 0 });
 	await until(quiet, 2000, "no program and no thread");

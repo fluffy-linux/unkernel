@@ -178,6 +178,24 @@ __attribute__((noinline)) void down(uint32_t *word, int depth)
 static uint32_t word;
 static int32_t the_pid;
 
+/* The process's schedule, as pp_getscheduler() has it. */
+static int32_t process_schedule(void)
+{
+	uint32_t policy = 9;
+	int32_t priority = 9, e = pp_getscheduler(0, &policy, &priority);
+
+	return e ? -e : (int32_t)policy * 100 + priority;
+}
+/* Computes until `*at` is 1, for some seconds at most: without a call. */
+static int32_t computes_until(uint32_t *at)
+{
+	volatile uint32_t x = 1;
+
+	for (uint32_t i = 0; i < 2000000000u && !LOAD(at); i++)
+		x = x * 1664525 + 1013904223;
+	return LOAD(at);
+}
+
 #ifdef ALONE
 static void burn(uint64_t ns)
 {
@@ -221,6 +239,12 @@ static void alone(int32_t pid)
 	for (int i = 0; i < 20; i++) {
 		WANT(ph_kill(me, USR1), 0);
 		WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
+	}
+	for (int i = 0; i < 20; i++) {
+		WANT(pp_kill(pid, USR1), 0);
+		WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
+		WANT(pp_sigqueue(pid, RT, i), 0);
+		WANT(taken(PP_SIG_ALL), PP_SIGBIT(RT));
 	}
 	WANT(ph_kill(me, USR1), 0);
 	WANT(readable(fd), 1);
@@ -923,6 +947,139 @@ static void ipc(void)
 		say("ipc ok\n");
 }
 
+static int32_t accept_of(uint64_t set, uint64_t ns)
+{
+	struct pp_siginfo i = { 0 };
+	uint32_t n;
+	int32_t e = pp_sigaccept(set, ns, &i, sizeof(i), &n);
+
+	return e ? -e : (int32_t)(i.signal * 100 + i.code);
+}
+static uint64_t pending(void)
+{
+	uint64_t set = ~0ull;
+
+	return pp_sigpending(&set) ? ~0ull : set;
+}
+/* What a thread holds back, its word for signals, and timers by its clock. */
+static uint32_t my_word, its_word;
+static int32_t its_timer;
+static void holds_back(struct start *s)
+{
+	uint64_t left[2] = { 7, 7 };
+
+	mask(PP_SIG_BLOCK, PP_SIGBIT(USR1) | PP_SIGBIT(USR2));
+	step(s, 1);
+	reach(s, 2);
+	WANT(pending(), PP_SIGBIT(USR1) | PP_SIGBIT(USR2));
+	WANT(accept_of(PP_SIGBIT(USR1), 0), USR1 * 100 + PP_SI_USER);
+	WANT(pending(), PP_SIGBIT(USR2));
+	WANT(accept_of(PP_SIGBIT(USR1), MS), -ETIMEDOUT);
+	step(s, 3);
+	WANT(accept_of(PP_SIGBIT(USR1), POSIX_FOREVER), USR1 * 100 + PP_SI_USER);
+	step(s, 4);
+	WANT(accept_of(PP_SIGBIT(USR1), POSIX_FOREVER), -EINTR);
+	/* Noted, the same; and a timer's, which is the process's. */
+	mask(PP_SIG_UNBLOCK, PP_SIGBIT(USR1));
+	WANT(ph_kill(self(), USR1), 0);
+	WANT(pending(), 0);
+	WANT(accept_of(PP_SIGBIT(USR1), 0), USR1 * 100 + PP_SI_USER);
+	WANT(pp_timer_create(1, RT, 0, &its_timer) || pp_timer_settime(its_timer, 0, MS, 0, 0), 0);
+	WANT(accept_of(PP_SIGBIT(RT), 10000 * MS), RT * 100 + PP_SI_TIMER);
+	WANT(pp_timer_delete(its_timer), 0);
+
+	/* The word: of its own signal at once, of another thread's while it computes. */
+	WANT(pp_sigword(&its_word), 0);
+	WANT(LOAD(&its_word), 0);
+	WANT(ph_kill(self(), USR1), 0);
+	WANT(LOAD(&its_word), 1);
+	STORE(&its_word, 0);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
+	step(s, 5);
+	WANT(computes_until(&its_word), 1);
+	STORE(&its_word, 0);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
+	step(s, 6);
+	reach(s, 7);
+	/* The process's, which was the first thread's to hear of. */
+	WANT(LOAD(&its_word), 0);
+	mask(PP_SIG_UNBLOCK, PP_SIGBIT(USR2));
+	step(s, 8);
+	WANT(computes_until(&its_word), 1);
+	STORE(&its_word, 0);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR2));
+	/* One from before, and none any more. */
+	WANT(pp_sigword(0) | ph_kill(self(), USR1), 0);
+	WANT(LOAD(&its_word), 0);
+	WANT(pp_sigword(&its_word), 0);
+	WANT(LOAD(&its_word), 1);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
+	STORE(&its_word, 0);
+
+	/* A timer by its own clock, by both of the clock's names. */
+	for (int i = 0; i < 2; i++) {
+		int32_t t = -1;
+
+		WANT(pp_timer_create(i ? PH_CLOCK(self()) : 3, RT, 0, &t) || pp_timer_settime(t, 0, 10 * MS, 0, 0), 0);
+		for (uint64_t at = now(3); now(3) - at < 20 * MS;)
+			;
+		WANT(pp_timer_gettime(t, left) || left[0] || left[1], 0);
+		WANT(accept_of(PP_SIGBIT(RT), 0), RT * 100 + PP_SI_TIMER);
+		if (!i)
+			WANT(pp_timer_delete(t), 0);
+		its_timer = t;
+	}
+	WANT(pp_timer_settime(its_timer, 0, 100000 * MS, 5, 0), 0);
+	/* Heard of, not taken: the first thread's word tells of it once this one is over. */
+	step(s, 9);
+	WANT(computes_until(&its_word), 1);
+	WANT(LOAD(&my_word), 0);
+}
+static void owns(void)
+{
+	uint64_t left[2] = { 7, 7 };
+	int32_t t;
+
+	WANT(pp_sigaction(USR1, PP_SIG_CATCH, 0) | pp_sigaction(USR2, PP_SIG_CATCH, 0) | pp_sigaction(RT, PP_SIG_CATCH, 0) | pp_sigword(&my_word), 0);
+	mask(PP_SIG_BLOCK, PP_SIGBIT(USR2) | PP_SIGBIT(RT));
+	struct start *s = start(0, holds_back, 3);
+	reach(s, 1);
+	WANT(ph_kill(s->tid, USR1) | pp_kill(the_pid, USR2), 0);
+	WANT(pending(), PP_SIGBIT(USR2));
+	WANT(accept_of(PP_SIGBIT(USR1), 0), -ETIMEDOUT);
+	step(s, 2);
+	waits(s, 3);
+	WANT(accept_of(PP_SIGBIT(USR2), 0), USR2 * 100 + PP_SI_USER);
+	WANT(ph_kill(s->tid, USR1), 0);
+	waits(s, 4);
+	WANT(ph_interrupt(s->tid), 0);
+	waits(s, 5);
+	WANT(LOAD(&my_word), 0);
+	WANT(ph_kill(s->tid, USR1), 0);
+	reach(s, 6);
+	WANT(LOAD(&my_word), 0);
+	WANT(pp_kill(the_pid, USR1), 0);
+	WANT(LOAD(&my_word), 1);
+	STORE(&my_word, 0);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
+	step(s, 7);
+	waits(s, 8);
+	WANT(pp_kill(the_pid, USR2), 0);
+	waits(s, 9);
+	WANT(LOAD(&my_word), 0);
+	WANT(pp_kill(the_pid, USR2), 0);
+	WANT(computes_until(&my_word), 1);
+	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR2));
+	join(s, 0);
+	/* It left: at once. */
+	WANT(pp_timer_settime(its_timer, 0, MS, 0, 0), ESRCH);
+	WANT(pp_timer_gettime(its_timer, left) || left[0] || left[1], 0);
+	WANT(pp_timer_create(PH_CLOCK(s->tid), RT, 0, &t), EINVAL);
+	WANT(pp_timer_delete(its_timer), 0);
+	if (!failures)
+		say("owns ok\n");
+}
+
 static void has_its(struct start *s)
 {
 	s->got = schedule(0);
@@ -930,6 +1087,23 @@ static void has_its(struct start *s)
 	WANT(ph_wait(&word, 0, 20000 * MS), 0);
 	s->set = __atomic_add_fetch(&order, 1, __ATOMIC_SEQ_CST);
 	step(s, 2);
+}
+static void tells_all(struct start *s)
+{
+	(void)s;
+	WANT(schedule(0), 0);
+	WANT(ph_setscheduler(0, PP_SCHED_FIFO, 9), 0);
+	WANT(pp_setscheduler(0, PP_SCHED_RR, 6), 0);
+	WANT(process_schedule(), 206);
+	WANT(schedule(0), 109);
+	/* A program that it starts has the process's too. */
+	static const char *const argv[] = { "posix-more.wasm", "policy", 0 };
+	struct pp_spawn sp = { .path = "/root/work/posix-more.wasm", .argv = argv };
+	struct pp_status st = { 0 };
+	int32_t pid = 0;
+	WANT(pp_spawn(&sp, sizeof(sp), &pid), 0);
+	WANT(pp_wait(PP_P_PID, pid, PP_WAIT_EXITED, &st, sizeof(st), &known), 0);
+	WANT(st.value, 206);
 }
 static void scheduled(void)
 {
@@ -949,6 +1123,15 @@ static void scheduled(void)
 	WANT(schedule(c->tid), 207);
 	WANT(ph_setscheduler(d->tid, PP_SCHED_FIFO, 3), 0);
 	WANT(schedule(d->tid), 103);
+	/* The process's, whichever thread asks, is that of who was told nothing. */
+	WANT(process_schedule(), 0);
+	join(start(3, tells_all, 0), 1);
+	WANT(process_schedule(), 206);
+	WANT(schedule(a->tid), 206);
+	WANT(schedule(c->tid), 207);
+	WANT(schedule(0), 0);
+	WANT(pp_setscheduler(0, PP_SCHED_OTHER, 0), 0);
+	WANT(schedule(a->tid), 0);
 	/* A higher priority is woken first, whoever came first. */
 	struct start *by[] = { c, d, a };
 	for (int i = 0; i < 3; i++) {
@@ -1017,6 +1200,13 @@ static void forks(struct start *s)
 	while (!ph_kill(the_pid, 0))
 		nap(5 * MS);
 	WANT(ph_setscheduler(0, PP_SCHED_FIFO, 5), 0);
+	WANT(pp_setscheduler(0, PP_SCHED_RR, 6), 0);
+	WANT(process_schedule(), 206);
+	/* Its word, which is the child's too, and a timer by its clock, which is not. */
+	static uint32_t heard;
+	int32_t timer = -1;
+	WANT(pp_sigword(&heard), 0);
+	WANT(pp_timer_create(3, USR1, 0, &timer) || pp_timer_settime(timer, 0, 100000 * MS, 0, 0), 0);
 	/* Wakes that the child's words know nothing of. */
 	for (int i = 0; i < 5; i++) {
 		waits(start(1, takes_a_word, 0), 1);
@@ -1026,6 +1216,7 @@ static void forks(struct start *s)
 	hold(12345);
 	mask(PP_SIG_BLOCK, PP_SIGBIT(USR2));
 	WANT(ph_kill(me, USR1) | ph_kill(me, USR2) | ph_interrupt(me), 0);
+	STORE(&heard, 0);
 	pid = forked();
 	if (!pid) {
 		WANT(pp_start_info(&info, sizeof(info), &known), 0);
@@ -1037,6 +1228,10 @@ static void forks(struct start *s)
 		WANT(ph_kill(parent, 0), ESRCH);
 		WANT(schedule(0), 105);
 		WANT(schedule(the_pid), 105);
+		WANT(process_schedule(), 206);
+		WANT(LOAD(&heard), 0);
+		WANT(pp_timer_delete(timer), EINVAL);
+		WANT(pp_timer_create(PH_CLOCK(me), USR1, 0, &timer), EINVAL);
 		WANT(nap(20 * MS), 0);
 		WANT(taken(PP_SIG_ALL), 0);
 		WANT(ph_wait(&word, 0, 30 * MS), ETIMEDOUT);
@@ -1046,7 +1241,9 @@ static void forks(struct start *s)
 		WANT(ph_kill(the_pid, USR2) | nap(20 * MS), 0);
 		mask(PP_SIG_UNBLOCK, PP_SIGBIT(USR2));
 		WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR2));
+		STORE(&heard, 0);
 		WANT(ph_kill(the_pid, USR1), 0);
+		WANT(LOAD(&heard), 1);
 		WANT(nap(10000 * MS), EINTR);
 		WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR1));
 		/* The list is the parent's until it gives its own. */
@@ -1065,6 +1262,7 @@ static void forks(struct start *s)
 	WANT(taken(PP_SIG_ALL), PP_SIGBIT(USR2));
 	WANT(joined(pid), 7);
 	WANT(self(), me);
+	WANT(pp_timer_delete(timer), 0);
 	/* One whose first thread returns, from the frames of this one's, and goes on in its other. */
 	pid = forked();
 	if (!pid) {
@@ -1111,6 +1309,9 @@ void _start(void)
 		break;
 	case 'p': /* plan */
 		scheduled();
+		break;
+	case 'n': /* noted, and held back */
+		owns();
 		break;
 	case 'w':
 		words();

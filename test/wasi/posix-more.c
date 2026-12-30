@@ -315,11 +315,16 @@ static int do_timers(void)
 			timer = timer_of(1, sig, held);
 			t = now(1);
 			want("every 20 ms", pp_timer_settime(timer, 0, 20 * MS, 20 * MS, 0), 0);
+			const uint64_t set = now(1);
 			nap(250 * MS);
+			const uint64_t before = (now(1) - set) / (20 * MS);
 			want("one signal", accept_of(PP_SIG_ALL, 0) || si.signal != (uint32_t)sig || si.value != held || si.timer != timer, 0);
 			between("counted", si.overrun, 250 / 20 - 1 - 1, (now(1) - t) / (20 * MS));
 			want("the same", overrun(timer), si.overrun);
-			want("one signal", accept_of(PP_SIG_ALL, 0), ETIMEDOUT);
+			// But where it has gone off once more just now.
+			int more = accept_of(PP_SIG_ALL, 0);
+			if (more || (now(1) - t) / (20 * MS) == before)
+				want("one signal", more, ETIMEDOUT);
 			want("the next", accept_of(PP_SIG_ALL, 20 * SEC), 0);
 			want("its own", overrun(timer), si.overrun);
 			between("few", si.overrun, 0, 10);
