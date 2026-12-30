@@ -231,13 +231,11 @@ struct kw_fence {
 };
 struct kw_shader {
 	uint32_t id;
-	int base; /* decorates BuiltIn BaseVertex, BaseInstance or DrawIndex */
 	int nw; /* writable storage bindings (set << 16 | binding), -1 unknown */
 	uint32_t w[];
 };
 struct kw_pipe {
 	uint32_t id;
-	int base; /* a stage reads BaseVertex, BaseInstance or DrawIndex (0 on WebGPU) */
 	char *bad; /* created but cannot run on WebGPU ("unusable" reply): why */
 	int nw;
 	uint32_t w[];

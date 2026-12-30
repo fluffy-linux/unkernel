@@ -81,7 +81,7 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit gap 10 |
 | DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit gap 2 | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit gap 2 |
-| DXVK 1.10.3 d3d11 | n/a (2) | gap 1 | - | gap 1 | - | gap 1 |
+| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (2) | ok, 32-bit gap 2 | - | ok | - | ok, 32-bit gap 2 |
 | DXVK 2.7.1 (3.2.1 on `wow64` only) | n/a (2) | gap 7 | - | gap 7 | - | gap 7 |
 | vkd3d-proton 3.2 | n/a (2) | gap 7 | - | - | - | - |
 
@@ -117,26 +117,23 @@ under a day, M days, L more (estimates).
 
 ### Blocks everything on a path
 
-1. **D3D10 and D3D11 on DXVK 1.10.3: features kwvk lacks.**
-   `W wow64 --probes d3d11@dxvk-1`: `D3D11CoreCreateDevice: Requested feature
-   level not supported`, at every level from 11_0 to 9_1. Its source asks
-   for these, which `vulkaninfo` shows false:
-   - any level: `geometryShader`, `robustBufferAccess`,
-     `shaderStorageImageWriteWithoutFormat`, `fillModeNonSolid`,
-     `shaderCullDistance`
-   - 9_2: `occlusionQueryPrecise`; 9_3: `multiViewport`
-   - 10_0: `shaderImageGatherExtended`, `VK_EXT_transform_feedback` with
-     `geometryStreams`
-   - 11_0: `tessellationShader`; 11_1: `logicOp`, `variableMultisampleRate`,
-     `vertexPipelineStoresAndAtomics`
+1. **D3D10 and D3D11 on DXVK 1.10.3: the stages WebGPU lacks.** Devices are
+   made at feature level 11_0 and draw correctly (2026-12-30: cube10 and
+   cube11 0.00% of pixels off; probe11 56 of 67 tests pass, 6 are skipped).
+   The ICD reports features WebGPU has no equivalent of to DXVK only
+   (vk.md); a program that uses one gets a refused pipeline, named on the
+   guest's stderr and in the host's log, and those draws are missing. The
+   five tests that fail:
+   - `geometry_shader`, `geometry_layers`: `geometry shaders are
+     unsupported, but for a pass-through that only selects gl_Layer`. L:
+     emulation as a compute pass before the draw.
+   - `stream_output`: refused for the same reason (DXVK makes a geometry
+     stage for it). M, after that compute pass.
+   - `tessellation`: `tessellation shaders are unsupported`. L.
+   - `query_pipeline_statistics`: reads 0. WebGPU has no such query.
 
-   WebGPU has no geometry or tessellation stage, stream output, polygon
-   mode or second viewport. Two steps: report what can be done or honestly
-   approximated (robust access is WebGPU's rule; formatless storage writes
-   and cull distance in the translator), M; then emulate or refuse at
-   pipeline creation the stages it cannot have, so that devices are made and
-   programs that never use them run, M, emulation L. Fix in `vk/icd/icd.c`
-   (features), `js/core/vk-host.ts`, `vk/naga`. Unblocks most.
+   11_1 needs `logicOp`, `variableMultisampleRate` and
+   `vertexPipelineStoresAndAtomics`, which are not reported.
 2. **32-bit programs in the new WoW64 cannot map Vulkan memory.**
    `W wow64 --bits 32 --probes d3d9@dxvk-1` (also `proton-arm64`):
    `DxvkMemoryAllocator: Mapping memory failed with
@@ -224,10 +221,10 @@ under a day, M days, L more (estimates).
     `proton-arm64 --bits 32` the d3d12 probe dies on a null read inside
     kwd3d.exe after `ID3D12Resource_Map` succeeds: probably a null pointer
     from gap 2 (inferred).
-11. **DXVK 1.10.3 d3d9 approximations** (host notes, the probe passes):
-    `CLAMP_TO_BORDER` as clamp to edge, `unnormalizedCoordinates` ignored,
-    an r32float view of an r32uint image. `js/core/vk-host.ts`. S each
-    except the border, M.
+11. **DXVK 1.10.3 d3d9**: cube9 draws correctly and 29 of probe9's 31 tests
+    pass (2026-12-30; one is skipped). `ff_point_sprite` fails: WebGPU's
+    points are one pixel; needs points drawn as quads, M. An r32float view
+    of an r32uint image uses the image's format. S.
 
 ### Performance
 
@@ -236,7 +233,15 @@ under a day, M days, L more (estimates).
     does.
 13. **Frame rates** of a clear and present loop are 90 to 300 frames/s with
     any backend, DXVK's 90 to 140. These time presentation under Xvfb, not
-    drawing; no real program was measured.
+    drawing. The cubes on DXVK 1.10.3, 300 frames (2026-12-30, one run each
+    on a machine busy with other work, so read them as rough):
 
+    | | cube9 | cube10 | cube11 |
+    | --- | --- | --- | --- |
+    | wow64 | 75.9 | 108.5 | 110.4 |
+    | i386 | 55.5 | 46.1 | 82.8 |
+    | proton-arm64 | 12.9 | 24.6 | 26.4 |
+
+    The proton-arm64 run shared the machine with a build of this tree.
 Harmless noise: `ZwLoadDriver failed ... winebth`, `do_file_copyW Unsupported
 style(s) 0x10`, `winemenubuilder.exe` not found.

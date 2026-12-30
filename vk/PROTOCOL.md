@@ -710,8 +710,7 @@ sides can (Amendments, "External present").
     vkCmdDraw(Indexed)IndirectCount is marked; vkQueueSubmit of it returns
     VK_ERROR_DEVICE_LOST and loses the device. Timeline semaphores:
     Amendments, "Timeline semaphores". Wrong-result approximations that stay warn once on stderr:
-    linear-tiling images the host cannot make linear (treated as optimal), BaseVertex/BaseInstance read as 0 in a draw with non-zero
-    bases, buffer device addresses (0). Errors and these warnings are
+    linear-tiling images the host cannot make linear (treated as optimal), buffer device addresses (0). Errors and these warnings are
     printed whatever `KWVK_DEBUG` says, each distinct line once.
   - Host: vkCmdDispatchIndirect of a pipeline whose workgroup was split
     (dispatchScale) fails the submit; cullMode FRONT_AND_BACK draws nothing

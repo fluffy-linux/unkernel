@@ -1621,7 +1621,6 @@ static API VkResult CALL kw_vkCreateShaderModule(VkDevice dh, const VkShaderModu
 	struct kw_shader *o = calloc(1, sizeof *o + (nw > 0 ? nw : 0) * sizeof(uint32_t));
 	o->id = link_id(d->link);
 	o->nw = nw;
-	o->base = kw_spirv_base(ci->pCode, ci->codeSize / 4);
 	if (nw > 0)
 		memcpy(o->w, tmp, nw * sizeof(uint32_t));
 	struct jb j = {0};
@@ -1656,11 +1655,6 @@ static struct kw_pipe *new_pipe(struct kw_device *d, const VkPipelineShaderStage
 	struct kw_pipe *p = calloc(1, sizeof *p + (total > 0 ? total : 0) * sizeof(uint32_t));
 	p->id = link_id(d->link);
 	p->nw = total;
-	for (uint32_t i = 0; i < n; i++) {
-		struct kw_shader *m = HANDLE(struct kw_shader, st[i].module);
-		if (m && m->base)
-			p->base = 1;
-	}
 	if (total > 0) {
 		int k = 0;
 		for (uint32_t i = 0; i < n; i++) {
@@ -3437,25 +3431,13 @@ static API void CALL kw_vkCmdSetStencilReference(VkCommandBuffer c, VkStencilFac
 	jb_printf(cmd(c, "vkCmdSetStencilReference"), ",\"faceMask\":%u,\"reference\":%u}", f, r);
 }
 
-/* BaseVertex/BaseInstance read 0 on WebGPU: rendering approximations are
- * kept (vkd3d needs VK_KHR_shader_draw_parameters), with this warning */
-static void base_warn(VkCommandBuffer c, const char *call, int nonzero)
-{
-	struct kw_pipe *p = CB(c)->pipe[0];
-	if (nonzero && p && p->base)
-		kw_err("%s: the pipeline's shaders read BaseVertex/BaseInstance, which read 0 on WebGPU: wrong values with a non-zero "
-		       "first vertex, vertex offset or first instance", call);
-}
-
 static API void CALL kw_vkCmdDraw(VkCommandBuffer c, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi)
 {
-	base_warn(c, "vkCmdDraw", fv || fi);
 	mark_written(c, 0);
 	jb_printf(cmd(c, "vkCmdDraw"), ",\"vertexCount\":%u,\"instanceCount\":%u,\"firstVertex\":%u,\"firstInstance\":%u}", vc, ic, fv, fi);
 }
 static API void CALL kw_vkCmdDrawIndexed(VkCommandBuffer c, uint32_t n, uint32_t ic, uint32_t fi, int32_t vo, uint32_t finst)
 {
-	base_warn(c, "vkCmdDrawIndexed", vo || finst);
 	mark_written(c, 0);
 	jb_printf(cmd(c, "vkCmdDrawIndexed"), ",\"indexCount\":%u,\"instanceCount\":%u,\"firstIndex\":%u,\"vertexOffset\":%d,\"firstInstance\":%u}",
 		  n, ic, fi, vo, finst);
@@ -4360,8 +4342,8 @@ static API void CALL kw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhys
 			ZBODY(s, VkPhysicalDeviceSamplerYcbcrConversionFeatures);
 			break;
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
-			/* the capability is accepted (vkd3d requires it); BaseVertex and
-			 * BaseInstance read 0 (a draw with non-zero bases warns) */
+			/* the capability is accepted (vkd3d requires it); the host
+			 * writes the bases per draw, 0 for an indirect one) */
 			((VkPhysicalDeviceShaderDrawParametersFeatures *)s)->shaderDrawParameters = VK_TRUE;
 			break;
 		case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT:
