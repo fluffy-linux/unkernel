@@ -43,7 +43,7 @@
 //
 //   node test/vk/unkernel-check.mjs [--worker] [--skip h,a,b,c,w] [--tests DIR] [--no-push] [--kernel FILE] [--apps] [--snapshot] [--lose] [--cpus N] [--capture-shaders] [--disk FILE]
 //        [--relay FILE] [--wsizes WxH,...] [--wsecs S] [--device-re REGEX] [--cmd SHELL] [--out DIR] [--browser BIN] [--timeout S] [--no-build | --source]
-//        [--mem MIB] [--nogpu] [--gpu] [--profile N] [--gpu-flags FLAGS]
+//        [--mem MIB] [--nogpu] [--gpu] [--profile N] [--gpu-flags FLAGS] [--port N]
 //
 // --gpu-flags FLAGS (or $KW_GPU_FLAGS) replaces the browser flags that pick
 // the WebGPU adapter and the canvases' GL backend, by default SwiftShader's
@@ -262,7 +262,7 @@ const server = createServer(async (req, res) => {
 	res.writeHead(404);
 	res.end();
 });
-await new Promise((r) => server.listen(0, "127.0.0.1", r));
+await new Promise((r) => server.listen(Number(opt("--port", "0")), "127.0.0.1", r));
 const query = new URLSearchParams();
 if (has("--worker")) query.set("worker", "1");
 if (skip.size) query.set("skip", [...skip].join(","));

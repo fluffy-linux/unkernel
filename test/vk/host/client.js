@@ -1195,6 +1195,10 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	if (label === "spirv") await framebufferFetch(renderer, label, shaderBytes);
 	if (label === "spirv") await layered(renderer, label, shaderBytes);
 	if (label === "spirv") await storageAcrossStages(renderer, label, shaderBytes);
+	if (label === "spirv") await viewFormats(renderer, label, shaderBytes);
+	if (label === "spirv") await largePoints(renderer, label, shaderBytes);
+	if (label === "spirv") await borderGather(renderer, label, shaderBytes);
+	if (label === "spirv") await indirectBases(renderer, label, shaderBytes);
 	if (label === "spirv") await attachmentless(renderer, label, shaderBytes);
 	if (label === "spirv") await indirectWritable(renderer, label, shaderBytes);
 	if (label === "spirv") await linearImages(renderer, label);
@@ -2401,6 +2405,219 @@ async function framebufferFetch(renderer, label, shaderBytes) {
 		check(`${label} framebuffer fetch of a D24S8 depth attachment the subpass writes: read from a copy per draw`, near(px.split(",").map(Number), [0, 0, 0, 255]) && copies === 2 && !cl.lost, `${px}; ${copies} copies; lost ${cl.lost}`);
 		cl.conn.close();
 	}
+}
+
+// --- views of another format than their image's (vk-host.ts aliasTexture),
+// which WebGPU has not: read and written by a dispatch, rendered to, copied to
+// between two uses; a float view where the shader has an integer texture
+// (zeros); a BGRA8 view where the shader declares an rgba8 storage image
+async function viewFormats(renderer, label, shaderBytes) {
+	const W = 4, H = 2;
+	const cl = new Client(renderer);
+	cl.chunky = false;
+	const hello = (await cl.req({ op: "hello", version: 1, subgroupSize: 0 })).json;
+	const image = (id, format, usage) => cl.post({ op: "vkCreateImage", id, imageType: 1, format, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage });
+	const view = (id, img, format) => cl.post({ op: "vkCreateImageView", id, image: img, viewType: 1, format, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+	const region = { bufferOffset: 0, bufferRowLength: 0, imageSubresource: { aspectMask: 1, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: W, height: H, depth: 1 } };
+	const read = async () => new Float32Array((await cl.req({ op: "readBuffer", buffer: 31, offset: 0, size: W * H * 4 })).bin.slice().buffer);
+	image(10, 98, 0x7 | 0x8); // R32_UINT
+	view(11, 10, 100);
+	image(12, 100, 0x7 | 0x8 | 0x10); // R32_SFLOAT
+	view(13, 12, 98);
+	cl.post({ op: "vkCreateBuffer", id: 30, size: W * H * 4, usage: 0x3 });
+	cl.post({ op: "vkCreateBuffer", id: 31, size: W * H * 4, usage: 0x3 });
+	cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("viewfmt.comp"));
+	cl.post({ op: "vkCreateDescriptorSetLayout", id: 2, bindings: [2, 3, 2].map((descriptorType, binding) => ({ binding, descriptorType, descriptorCount: 1, stageFlags: 0x20 })) });
+	cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [2] });
+	cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 4, layout: 2 }] });
+	cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [[11, 2], [13, 3], [11, 2]].map(([imageView, descriptorType], dstBinding) => ({ dstSet: 4, dstBinding, descriptorType, imageInfo: [{ sampler: 0, imageView, imageLayout: 1 }] })) });
+	const got = [];
+	try {
+		await cl.req({ op: "vkCreateComputePipelines", id: 5, layout: 3, stage: { stage: 0x20, module: 1, pName: "main" } });
+		const dispatch = [
+			{ c: "vkCmdCopyBufferToImage", srcBuffer: 30, dstImage: 10, regions: [region] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 5 },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 3, firstSet: 0, descriptorSets: [4] },
+			{ c: "vkCmdDispatch", groupCountX: W, groupCountY: H, groupCountZ: 1 },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 12, dstBuffer: 31, regions: [region] },
+		];
+		// the second round: the image changed since its other texture was made
+		for (const k of [1, 10]) {
+			const src = new Float32Array(W * H).map((_, i) => (i + 1) * k);
+			cl.post({ op: "writeBuffer", buffer: 30, offset: 0 }, u8(src));
+			cl.post({ op: "vkQueueSubmit", cmds: dispatch });
+			const f = await read();
+			got.push(f.every((v, i) => v === src[i] * 2) ? "ok" : [...f].join());
+		}
+	} catch (e) {
+		got.push(e.message);
+	}
+	check(`${label} views of another format than the image's: R32_UINT sampled as float, R32_SFLOAT written as uint, zeros where the kind is not the shader's`, got.join() === "ok,ok" && !cl.lost, `${got.join(" / ")}; lost ${cl.lost}`);
+	// rendered to through the R32_UINT view of the float image
+	cl.post({ op: "vkCreateRenderPass", id: 20, attachments: [{ format: 98, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+	cl.post({ op: "vkCreateFramebuffer", id: 21, renderPass: 20, attachments: [13], width: W, height: H, layers: 1 });
+	cl.post({ op: "vkQueueSubmit", cmds: [
+		{ c: "vkCmdBeginRenderPass", renderPass: 20, framebuffer: 21, clearValues: [{ color: { uint32: [0x40490fdb, 0, 0, 0] } }] },
+		{ c: "vkCmdEndRenderPass" },
+		{ c: "vkCmdCopyImageToBuffer", srcImage: 12, dstBuffer: 31, regions: [region] },
+	] });
+	const drawn = await read().then((f) => [...f].join(), (e) => e.message);
+	check(`${label} a view of another format than the image's as an attachment`, drawn === new Float32Array(W * H).fill(Math.PI).join() && !cl.lost, `${drawn}; lost ${cl.lost}`);
+	// the shader has no format for it: rgba8unorm is its default, as where rgba8 is declared
+	if (hello.formats["44"] & 32) {
+		image(40, 44, 0x1 | 0x8);
+		view(41, 40, 44);
+		cl.post({ op: "vkCreateShaderModule", id: 42 }, shaderBytes("store.comp"));
+		cl.post({ op: "vkCreateDescriptorSetLayout", id: 43, bindings: [{ binding: 0, descriptorType: 3, descriptorCount: 1, stageFlags: 0x20 }] });
+		cl.post({ op: "vkCreatePipelineLayout", id: 44, setLayouts: [43] });
+		cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 45, layout: 43 }] });
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 45, dstBinding: 0, descriptorType: 3, imageInfo: [{ sampler: 0, imageView: 41, imageLayout: 1 }] }] });
+		cl.post({ op: "vkCreateComputePipelines", id: 46, layout: 44, stage: { stage: 0x20, module: 42, pName: "main" } });
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 46 },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 44, firstSet: 0, descriptorSets: [45] },
+			{ c: "vkCmdDispatch", groupCountX: W, groupCountY: H, groupCountZ: 1 },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 40, dstBuffer: 31, regions: [region] },
+		] });
+		const px = await cl.req({ op: "readBuffer", buffer: 31, offset: 0, size: W * H * 4 }).then((r) => [...r.bin], (e) => e.message);
+		check(`${label} a B8G8R8A8 storage image where the shader has rgba8`, Array.isArray(px) && [0, 127.5, 255, 255].every((v, i) => Math.abs(px[i + 28] - v) <= 1) && !cl.lost, `${px}; lost ${cl.lost}`);
+	}
+	cl.conn.close();
+}
+
+// --- points larger than a pixel, drawn as quads (vk-points.ts): sizes per
+// vertex, gl_PointCoord from the upper left, gl_VertexIndex and
+// gl_InstanceIndex with bases, a per-instance vertex buffer, both viewport
+// orientations
+async function largePoints(renderer, label, shaderBytes) {
+	const W = 32, H = 32;
+	for (const flip of [false, true]) {
+		const cl = new Client(renderer);
+		cl.chunky = false;
+		await cl.req({ op: "hello", version: 1, subgroupSize: 0 });
+		cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("points.vert"));
+		cl.post({ op: "vkCreateShaderModule", id: 2 }, shaderBytes("points.frag"));
+		cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [] });
+		cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 });
+		cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+		cl.post({ op: "vkCreateRenderPass", id: 12, attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+		cl.post({ op: "vkCreateFramebuffer", id: 13, renderPass: 12, attachments: [11], width: W, height: H, layers: 1 });
+		const y = (px) => (flip ? -1 : 1) * (px / 16 - 1);
+		cl.post({ op: "vkCreateBuffer", id: 20, size: 36, usage: 0x80 });
+		// vertex 0 is not drawn; 8 pixels around (8, 8), 1 pixel at (24.5, 8.5)
+		cl.post({ op: "writeBuffer", buffer: 20, offset: 0 }, u8(new Float32Array([0, 0, 32, 8 / 16 - 1, y(8), 8, 24.5 / 16 - 1, y(8.5), 0])));
+		cl.post({ op: "vkCreateBuffer", id: 21, size: 12, usage: 0x80 });
+		cl.post({ op: "writeBuffer", buffer: 21, offset: 0 }, u8(new Float32Array([9, 0, flip ? -1 : 1])));
+		cl.post({
+			op: "vkCreateGraphicsPipelines", id: 4, layout: 3, renderPass: 12, subpass: 0,
+			viewportState: { viewports: [flip ? { x: 0, y: H, width: W, height: -H, minDepth: 0, maxDepth: 1 } : { x: 0, y: 0, width: W, height: H, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: W, height: H } }] },
+			stages: [{ stage: 1, module: 1, pName: "main" }, { stage: 0x10, module: 2, pName: "main" }],
+			vertexInputState: { vertexBindingDescriptions: [{ binding: 0, stride: 12, inputRate: 0 }, { binding: 1, stride: 4, inputRate: 1 }], vertexAttributeDescriptions: [{ location: 0, binding: 0, format: 106, offset: 0 }, { location: 1, binding: 1, format: 100, offset: 0 }] },
+			inputAssemblyState: { topology: 0 }, rasterizationState: { cullMode: 3 }, multisampleState: { rasterizationSamples: 1 }, colorBlendState: { attachments: [{ colorWriteMask: 15 }] },
+		});
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 12, framebuffer: 13, clearValues: [{ color: { float32: [0, 0, 0, 1] } }] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 4 },
+			{ c: "vkCmdBindVertexBuffers", firstBinding: 0, buffers: [20, 21], offsets: [0, 0] },
+			{ c: "vkCmdDraw", vertexCount: 2, instanceCount: 2, firstVertex: 1, firstInstance: 1 },
+			{ c: "vkCmdEndRenderPass" },
+		] });
+		let got = "";
+		try {
+			const b = (await cl.req({ op: "present", image: 10, readback: 1 })).bin;
+			const at = (x, yy) => [...b.subarray((yy * W + x) * 4, (yy * W + x) * 4 + 3)];
+			// gl_PointCoord at the centre of pixel (x, y) of the point's 8
+			const want = (x, yy, blue) => [(x + 0.5) * 32, (yy + 0.5) * 32, blue * 32];
+			const checks = [[4, 4, want(0, 0, 5)], [11, 5, want(7, 1, 5)], [3, 8, [0, 0, 0]], [12, 8, [0, 0, 0]], [8, 12, [0, 0, 0]], [24, 8, [128, 128, 6 * 32]], [25, 8, [0, 0, 0]], [4, 27, want(0, 7, 9)], [24, 24, [128, 128, 255]]];
+			const bad = checks.filter(([x, yy, w]) => at(x, yy).some((v, i) => Math.abs(v - Math.min(255, w[i])) > 2)).map(([x, yy, w]) => `${x},${yy}: ${at(x, yy)} not ${w}`);
+			got = bad.join("; ") || "ok";
+		} catch (e) {
+			got = e.message;
+		}
+		check(`${label} points of a size as quads, ${flip ? "negative" : "positive"} viewport height`, got === "ok" && !cl.lost, `${got}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+}
+
+// --- BaseVertex, BaseInstance and DrawIndex of indirect draws: from their
+// records, next to push constants changed between the draws
+async function indirectBases(renderer, label, shaderBytes) {
+	const W = 8, H = 2;
+	const cl = new Client(renderer);
+	cl.chunky = false;
+	await cl.req({ op: "hello", version: 1, subgroupSize: 0 });
+	cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("bases.vert"));
+	cl.post({ op: "vkCreateShaderModule", id: 2 }, shaderBytes("flatcolor.frag"));
+	cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [], pushConstantRanges: [{ stageFlags: 1, offset: 0, size: 4 }] });
+	cl.post({ op: "vkCreateImage", id: 10, imageType: 1, format: 37, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage: 0x10 | 0x1 });
+	cl.post({ op: "vkCreateImageView", id: 11, image: 10, viewType: 1, format: 37, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+	cl.post({ op: "vkCreateRenderPass", id: 12, attachments: [{ format: 37, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+	cl.post({ op: "vkCreateFramebuffer", id: 13, renderPass: 12, attachments: [11], width: W, height: H, layers: 1 });
+	cl.post({
+		op: "vkCreateGraphicsPipelines", id: 4, layout: 3, renderPass: 12, subpass: 0,
+		viewportState: { viewports: [{ x: 0, y: 0, width: W, height: H, minDepth: 0, maxDepth: 1 }], scissors: [{ offset: { x: 0, y: 0 }, extent: { width: W, height: H } }] },
+		stages: [{ stage: 1, module: 1, pName: "main" }, { stage: 0x10, module: 2, pName: "main" }],
+		vertexInputState: {}, inputAssemblyState: { topology: 3 }, rasterizationState: { cullMode: 0 }, multisampleState: { rasterizationSamples: 1 }, colorBlendState: { attachments: [{ colorWriteMask: 15 }] },
+	});
+	cl.post({ op: "vkCreateBuffer", id: 20, size: 128, usage: 0x100 | 0x40 });
+	// two records of 2 instances and of 1 (cells 0, 1 and 2), then an indexed one at 48 (cells 0 and 1), its indices 0 to 5 at 96
+	cl.post({ op: "writeBuffer", buffer: 20, offset: 0 }, u8(new Uint32Array([6, 2, 10, 20, 0, 0, 6, 1, 30, 40, 0, 0, 6, 1, 0, 50, 60, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5])));
+	const blue = (v) => ({ c: "vkCmdPushConstants", layout: 3, stageFlags: 1, offset: 0, size: 4, values: [...u8(new Float32Array([v]))] });
+	cl.post({ op: "vkQueueSubmit", cmds: [
+		{ c: "vkCmdBeginRenderPass", renderPass: 12, framebuffer: 13, clearValues: [{ color: { float32: [0, 0, 0, 1] } }] },
+		{ c: "vkCmdBindPipeline", pipelineBindPoint: 0, pipeline: 4 },
+		{ c: "vkCmdBindIndexBuffer", buffer: 20, offset: 96, indexType: 1 },
+		blue(0),
+		{ c: "vkCmdDrawIndirect", buffer: 20, offset: 0, drawCount: 2, stride: 24 },
+		blue(1),
+		{ c: "vkCmdDrawIndexedIndirect", buffer: 20, offset: 48, drawCount: 1, stride: 20 },
+		{ c: "vkCmdEndRenderPass" },
+	] });
+	const got = await cl.req({ op: "present", image: 10, readback: 1 }).then(({ bin }) => [1, 3, 5, 7].map((x) => [...bin.subarray(x * 4, x * 4 + 3)].join()).join(" "), (e) => e.message);
+	check(`${label} BaseVertex, BaseInstance and DrawIndex of indirect draws`, got === "50,60,255 10,20,0 30,40,0 0,0,0" && !cl.lost, `${got}; lost ${cl.lost}`);
+	cl.conn.close();
+}
+
+// --- textureGather with border colours (vk-sampler.ts): the texels past the
+// edge are the border's, compared with the reference where the sampler compares
+async function borderGather(renderer, label, shaderBytes) {
+	const cl = new Client(renderer);
+	cl.chunky = false;
+	await cl.req({ op: "hello", version: 1, subgroupSize: 0 });
+	const image = (id, format, usage, aspectMask) => {
+		cl.post({ op: "vkCreateImage", id, imageType: 1, format, extent: { width: 2, height: 2, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage });
+		cl.post({ op: "vkCreateImageView", id: id + 1, image: id, viewType: 1, format, subresourceRange: { aspectMask, levelCount: 1, layerCount: 1 } });
+	};
+	image(10, 37, 0x6, 1);
+	image(12, 126, 0x26, 2);
+	const border = { magFilter: 1, minFilter: 1, addressModeU: 3, addressModeV: 3, addressModeW: 3 };
+	cl.post({ op: "vkCreateSampler", id: 14, ...border, borderColor: 1000287003, customBorderColor: [0.75, 0.5, 0, 0] });
+	cl.post({ op: "vkCreateSampler", id: 15, ...border, borderColor: 4, compareEnable: 1, compareOp: 3 });
+	cl.post({ op: "vkCreateBuffer", id: 16, size: 16, usage: 0x1 });
+	// green: 0, 51, 102, 153 by rows
+	cl.post({ op: "writeBuffer", buffer: 16, offset: 0 }, new Uint8Array([0, 0, 0, 0, 0, 51, 0, 0, 0, 102, 0, 0, 0, 153, 0, 0]));
+	cl.post({ op: "vkCreateBuffer", id: 17, size: 64, usage: 0x20 });
+	cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("gather.comp"));
+	cl.post({ op: "vkCreateDescriptorSetLayout", id: 2, bindings: [1, 1, 7].map((descriptorType, binding) => ({ binding, descriptorType, descriptorCount: 1, stageFlags: 0x20 })) });
+	cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [2] });
+	cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 4, layout: 2 }] });
+	cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [
+		{ dstSet: 4, dstBinding: 0, descriptorType: 1, imageInfo: [{ sampler: 14, imageView: 11, imageLayout: 5 }] },
+		{ dstSet: 4, dstBinding: 1, descriptorType: 1, imageInfo: [{ sampler: 15, imageView: 13, imageLayout: 5 }] },
+		{ dstSet: 4, dstBinding: 2, descriptorType: 7, bufferInfo: [{ buffer: 17, offset: 0, range: -1 }] },
+	] });
+	const err = await cl.req({ op: "vkCreateComputePipelines", id: 5, layout: 3, stage: { stage: 0x20, module: 1, pName: "main" } }).then(() => "", (e) => e.message);
+	cl.post({ op: "vkQueueSubmit", cmds: [
+		{ c: "vkCmdCopyBufferToImage", srcBuffer: 16, dstImage: 10, regions: [{ bufferOffset: 0, imageSubresource: { aspectMask: 1, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 2, height: 2, depth: 1 } }] },
+		{ c: "vkCmdClearDepthStencilImage", image: 12, depthStencil: { depth: 0.5, stencil: 0 }, ranges: [{ aspectMask: 2, levelCount: 1, layerCount: 1 }] },
+		{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 5 },
+		{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 3, firstSet: 0, descriptorSets: [4] },
+		{ c: "vkCmdDispatch", groupCountX: 1, groupCountY: 1, groupCountZ: 1 },
+	] });
+	const got = err || (await cl.req({ op: "readBuffer", buffer: 17, offset: 0, size: 64 }).then(({ bin }) => [...new Float32Array(bin.slice().buffer)].map((v) => Math.round(v * 100) / 100).join(), (e) => e.message));
+	const want = "0.5,0,0.5,0.5,0.4,0.6,0.2,0,1,0,0,1,0,0.75,0.75,0";
+	check(`${label} textureGather with border colours: a custom one, a comparison, an offset`, got === want && !cl.lost, `${got} (want ${want}); lost ${cl.lost}`);
+	cl.conn.close();
 }
 
 async function flipHint(renderer, label, shaderBytes) {

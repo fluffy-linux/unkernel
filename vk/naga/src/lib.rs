@@ -110,13 +110,15 @@ struct Opts {
 	limits: Option<[u32; 4]>,
 	subgroup_size: Option<u32>,
 	layer_out: Option<u32>,
+	point_size: Option<u32>,
+	point_coord: Option<u32>,
 }
 
 impl Opts {
 	fn parse(s: &str) -> Opts {
 		NO_VALIDATE.store(false, std::sync::atomic::Ordering::Relaxed);
 		STD_LAYOUT.store(false, std::sync::atomic::Ordering::Relaxed);
-		let mut o = Opts { stage: naga::ShaderStage::Vertex, entry: "main".into(), flip_y: false, push_group: 0, draw_params: false, spec: Vec::new(), arrays: Vec::new(), dump: false, link: Vec::new(), storage_formats: Vec::new(), features: Vec::new(), limits: None, subgroup_size: None, layer_out: None };
+		let mut o = Opts { stage: naga::ShaderStage::Vertex, entry: "main".into(), flip_y: false, push_group: 0, draw_params: false, spec: Vec::new(), arrays: Vec::new(), dump: false, link: Vec::new(), storage_formats: Vec::new(), features: Vec::new(), limits: None, subgroup_size: None, layer_out: None, point_size: None, point_coord: None };
 		for line in s.lines() {
 			let Some((k, v)) = line.split_once('=') else { continue };
 			match k {
@@ -138,6 +140,8 @@ impl Opts {
 				}
 				"subgroupSize" => o.subgroup_size = v.parse().ok().filter(|&n: &u32| n > 0),
 				"layerOut" => o.layer_out = v.parse().ok(),
+				"pointSize" => o.point_size = v.parse().ok(),
+				"pointCoord" => o.point_coord = v.parse().ok(),
 				"features" => o.features = v.split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
 				"noValidate" => NO_VALIDATE.store(v == "1", std::sync::atomic::Ordering::Relaxed),
 				"drawParams" => o.draw_params = v == "1",
@@ -326,6 +330,10 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::fold_spec_ops(words);
 	let words = spirv::default_switch_cases(words);
 	let words = if o.draw_params { spirv::draw_parameters(words) } else { words };
+	let words = match o.point_coord {
+		Some(l) => spirv::point_coord_input(words, l),
+		_ => words,
+	};
 	let words = spirv::misc_fixes(words);
 	let words = spirv::nonfinite_constants(spirv::nonfinite_bitcasts(words));
 	let words = spirv::strip_memory_operands(words);
@@ -390,7 +398,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	}
 
 	array_layer_queries(&mut module);
-	drop_point_size(&mut module)?;
+	drop_point_size(&mut module, o.point_size)?;
 	defuse_zero_division(&mut module);
 	if o.stage == naga::ShaderStage::Compute {
 		inline_compute_main(&mut module);
@@ -1025,8 +1033,10 @@ fn split_input_blocks(module: &mut naga::Module) {
 }
 
 // WGSL has no point size: drop gl_PointSize from the entry point's result
-// struct and from the values spv-in's wrapper composes for it.
-fn drop_point_size(module: &mut naga::Module) -> Result<(), String> {
+// struct and from the values spv-in's wrapper composes for it. With opts
+// pointSize it becomes a plain output at that location (points drawn as
+// quads: js/core/vk-points.ts).
+fn drop_point_size(module: &mut naga::Module, keep: Option<u32>) -> Result<(), String> {
 	let is_ps = |b: &Option<naga::Binding>| matches!(b, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize)));
 	for ep in module.entry_points.iter_mut() {
 		let Some(res) = ep.function.result.as_mut() else { continue };
@@ -1038,6 +1048,12 @@ fn drop_point_size(module: &mut naga::Module) -> Result<(), String> {
 		let TypeInner::Struct { members, span } = &t.inner else { continue };
 		let Some(idx) = members.iter().position(|m| is_ps(&m.binding)) else { continue };
 		let mut members = members.clone();
+		if let Some(location) = keep {
+			members[idx].binding = Some(naga::Binding::Location { location, interpolation: Some(naga::Interpolation::Perspective), sampling: Some(naga::Sampling::Center), blend_src: None, per_primitive: false });
+			let new = naga::Type { name: t.name.clone(), inner: TypeInner::Struct { members, span: *span } };
+			replace_type(&mut module.types, ty, new);
+			continue;
+		}
 		members.remove(idx);
 		let new = naga::Type { name: t.name.clone(), inner: TypeInner::Struct { members, span: *span } };
 		replace_type(&mut module.types, ty, new);

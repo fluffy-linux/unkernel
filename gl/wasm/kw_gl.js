@@ -46,6 +46,7 @@
 //                     for the draw (base vertex for per-vertex attributes,
 //                     base instance for instanced ones) and put back after.
 //   framebuffers      glFramebufferTexture3D(OES): framebufferTextureLayer.
+//   polygon mode      WEBGL_polygon_mode (FRONT_AND_BACK, lines or fill).
 //   queries           glGetQueryObjectiv (WebGL2's getQueryParameter).
 //   renderer name     glGetString(GL_RENDERER): WebGL answers "WebKit WebGL";
 //                     the unmasked name (WEBGL_debug_renderer_info) when the
@@ -364,6 +365,16 @@ addToLibrary({
     return 1;
   },
 
+  // --- extensions ---
+
+  // glGetString(GL_EXTENSIONS) has only what emscripten knows. These the
+  // renderer uses too (epoxy.c asks); asking for one turns it on.
+  kw_gl_extension__deps: ['$UTF8ToString'],
+  kw_gl_extension: (ext) => {
+    const e = UTF8ToString(ext).replace(/^GL_/, '');
+    return ['OES_draw_buffers_indexed', 'EXT_texture_mirror_clamp_to_edge'].includes(e) && GLctx.getExtension(e) ? 1 : 0;
+  },
+
   // --- indexed blend ---
 
   glEnableIndexedEXT__deps: ['$kwgl'],
@@ -412,6 +423,10 @@ addToLibrary({
   glFramebufferTexture3DOES: (target, attachment, textarget, texture, level, zoffset) =>
     GLctx.framebufferTextureLayer(target, attachment, GL.textures[texture], level, zoffset),
   glFramebufferTexture3D: 'glFramebufferTexture3DOES',
+
+  // --- rasterizer ---
+
+  glPolygonMode: (face, mode) => GLctx.webglPolygonMode?.polygonModeWEBGL(face, mode),
 
   // --- queries ---
 

@@ -1,0 +1,333 @@
+From d9d04c7b0032f341e082113a18ba979050398774 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 30 Dec 2026 04:32:35 +0000
+Subject: [PATCH] vrend: blend in the border colour on hosts without border
+ clamp
+
+The sampler clamps to the edge there. The fragment shader knows how much of
+a lookup's footprint is outside, and takes that much of the border's colour,
+or of the comparison with it.
+---
+ src/vrend/vrend_renderer.c |  63 ++++++++++++++++++++--
+ src/vrend/vrend_shader.c   | 104 ++++++++++++++++++++++++++++++++++---
+ src/vrend/vrend_shader.h   |   8 +++
+ 3 files changed, 164 insertions(+), 11 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 402d8ae..de406a9 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -534,6 +534,8 @@ struct vrend_linked_shader_program {
+    // ignore elements corresponding to unset bits of shadow_samp_mask
+    GLuint *shadow_samp_mask_locs[PIPE_SHADER_TYPES];
+    GLuint *shadow_samp_add_locs[PIPE_SHADER_TYPES];
++   // of the fragment shader's border colours (key.fs.border), by sampler
++   GLint border_locs[VREND_LOD_BIAS_SAMPLERS];
+ 
+    GLint const_location[PIPE_SHADER_TYPES];
+ 
+@@ -1805,6 +1807,16 @@ static int bind_sampler_locs(struct vrend_linked_shader_program *sprog,
+    sprog->shadow_samp_mask[shader_type] = sinfo->shadow_samp_mask;
+    sprog->samplers_sint_mask[shader_type] = sinfo->samplers_sint_mask;
+    sprog->samplers_uint_mask[shader_type] = sinfo->samplers_uint_mask;
++   if (shader_type == PIPE_SHADER_FRAGMENT)
++      for (int i = 0; i < VREND_LOD_BIAS_SAMPLERS; i++) {
++         char name[16];
++
++         sprog->border_locs[i] = -1;
++         if (sprog->ss[shader_type]->key.fs.border[i]) {
++            snprintf(name, sizeof(name), "fsborder%d", i);
++            sprog->border_locs[i] = vrend_get_uniform_location(sprog, name, shader_type);
++         }
++      }
+ 
+    return next_sampler_id;
+ }
+@@ -2659,6 +2671,28 @@ static void vrend_destroy_dsa_object(void *obj_ptr)
+    FREE(state);
+ }
+ 
++/* What the fragment shader does for a border on a host without border clamp
++ * (VREND_BORDER_*). */
++static uint8_t vrend_sampler_border(const struct vrend_sampler_state *state)
++{
++   const struct pipe_sampler_state *s;
++   uint8_t border;
++
++   if (!state || !vrend_state.use_gles || has_feature(feat_sampler_border_colors))
++      return 0;
++   s = &state->base;
++   border = (s->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER) |
++            (s->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER) << 1 |
++            (s->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER) << 2;
++   if (!border)
++      return 0;
++   if (s->mag_img_filter != PIPE_TEX_FILTER_NEAREST)
++      border |= VREND_BORDER_LINEAR;
++   if (s->compare_mode)
++      border |= VREND_BORDER_COMPARE | s->compare_func << VREND_BORDER_FUNC_SHIFT;
++   return border;
++}
++
+ static GLuint convert_wrap(struct vrend_context *ctx, int wrap)
+ {
+    switch(wrap){
+@@ -2671,9 +2705,8 @@ static GLuint convert_wrap(struct vrend_context *ctx, int wrap)
+        * GL_CLAMP_TO_BORDER, and the pending error then fails the context's
+        * next check, which ends the context. The guest's Mesa offers
+        * OES_texture_border_clamp whatever the host can do (GTK 4's GL
+-       * renderer samples with it), so take the edge texel instead: only
+-       * lookups outside the texture differ (the edge colour instead of the
+-       * border colour). */
++       * renderer samples with it), so take the edge texel instead, and let
++       * the fragment shader blend in the border (key->fs.border). */
+       if (vrend_state.use_gles && !has_feature(feat_sampler_border_colors))
+          return GL_CLAMP_TO_EDGE;
+       return GL_CLAMP_TO_BORDER;
+@@ -2737,7 +2770,7 @@ static void apply_sampler_border_color(GLuint sampler,
+ {
+    if (has_feature(feat_sampler_border_colors)) {
+       glSamplerParameterIuiv(sampler, GL_TEXTURE_BORDER_COLOR, colors);
+-   } else if (colors[0] || colors[1] || colors[2] || colors[3]) {
++   } else if (!vrend_state.use_gles && (colors[0] || colors[1] || colors[2] || colors[3])) {
+       virgl_warn("Sampler border color setting requested but not supported\n");
+    }
+ }
+@@ -5183,6 +5216,7 @@ static inline void vrend_fill_shader_key(struct vrend_sub_context *sub_ctx,
+              state->base.min_mip_filter != PIPE_TEX_MIPFILTER_NONE)
+             key->fs.lod_bias[i] = CLAMP(lrintf(state->base.lod_bias * VREND_LOD_BIAS_SCALE),
+                                         INT8_MIN, INT8_MAX);
++         key->fs.border[i] = vrend_sampler_border(state);
+       }
+    }
+    if (vrend_state.use_gles && type == PIPE_SHADER_FRAGMENT)
+@@ -6222,6 +6256,21 @@ static bool vrend_texture_unit_refused(const struct vrend_sub_context *sub_ctx,
+    return shader_type != PIPE_SHADER_COMPUTE && vrend_view_in_framebuffer(sub_ctx, view);
+ }
+ 
++static void vrend_set_border_color(const struct vrend_sub_context *sub_ctx, int i,
++                                   const struct vrend_sampler_view *view)
++{
++   const struct vrend_sampler_state *state = sub_ctx->views[PIPE_SHADER_FRAGMENT].samplers[i];
++   const GLint loc = sub_ctx->prog->border_locs[i];
++
++   if (loc < 0 || !state)
++      return;
++   /* red stands for alpha, as in vrend_apply_sampler_state */
++   if (vrend_format_is_emulated_alpha(view->format))
++      glUniform4ui(loc, state->base.border_color.ui[3], 0, 0, 0);
++   else
++      glUniform4uiv(loc, 1, state->base.border_color.ui);
++}
++
+ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+                                               int shader_type,
+                                               GLuint next_sampler_id)
+@@ -6252,6 +6301,8 @@ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+       } else if ((dirty & (1 << i)) && tview) {
+          glActiveTexture(GL_TEXTURE0 + next_sampler_id);
+          glUniform1i(sprog->sampler_locs[shader_type][sampler_index], next_sampler_id);
++         if (shader_type == PIPE_SHADER_FRAGMENT && i < VREND_LOD_BIAS_SAMPLERS)
++            vrend_set_border_color(sub_ctx, i, tview);
+ 
+          if (sprog->shadow_samp_mask[shader_type] & (1 << i)) {
+             struct vrend_texture *tex = (struct vrend_texture *)tview->texture;
+@@ -8179,7 +8230,9 @@ void vrend_bind_sampler_states(struct vrend_context *ctx,
+       if (vrend_state.use_gles && shader_type == PIPE_SHADER_FRAGMENT) {
+          const struct vrend_sampler_state *old = ctx->sub->views[shader_type].samplers[start_slot + i];
+ 
+-         /* the bias is in the shader (key->fs.lod_bias) */
++         /* the bias is in the shader (key->fs.lod_bias), and so is a border */
++         if (vrend_sampler_border(old) != vrend_sampler_border(state))
++            ctx->sub->shader_dirty = true;
+          if ((old ? old->base.lod_bias : 0.0f) != (state ? state->base.lod_bias : 0.0f) ||
+              (state && state->base.lod_bias != 0.0f))
+             ctx->sub->shader_dirty = true;
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 7d3c853..c7a893f 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -3145,6 +3145,70 @@ emit_lodq(struct dump_ctx *ctx,
+  * (PACKED, 3 bits a component) applied to the result of a texture
+  * function, as the suffix that replaces WRITEMASK, which every form of the
+  * texture instructions writes right after that result. */
++/* Whether lookups through a sampler blend in its border colour themselves,
++ * with the function that emit_border_function declares. */
++static bool sampler_has_border(const struct dump_ctx *ctx, uint32_t i, enum tgsi_texture_type type)
++{
++   if (ctx->prog_type != TGSI_PROCESSOR_FRAGMENT || i >= VREND_LOD_BIAS_SAMPLERS ||
++       !(ctx->key->fs.border[i] & VREND_BORDER_COORDS))
++      return false;
++   switch (type) {
++   case TGSI_TEXTURE_2D:
++   case TGSI_TEXTURE_2D_ARRAY:
++   case TGSI_TEXTURE_3D:
++      return true;
++   case TGSI_TEXTURE_SHADOW2D:
++   case TGSI_TEXTURE_SHADOW2D_ARRAY:
++      return ctx->key->fs.border[i] & VREND_BORDER_COMPARE;
++   default:
++      return false;
++   }
++}
++
++/* The lookup has clamped to the edge. The weight of the texture at a
++ * coordinate is that of a linear filter's texels inside of it (exact for the
++ * base level), and the rest is the border's. */
++static void emit_border_function(const struct dump_ctx *ctx, struct vrend_glsl_strbufs *glsl_strbufs,
++                                 uint32_t i, const struct vrend_shader_sampler *sampler)
++{
++   static const char *const compare[] = {
++      "false", "ref < b", "ref == b", "ref <= b", "ref > b", "ref != b", "ref >= b", "true"
++   };
++   const uint8_t border = ctx->key->fs.border[i];
++   const bool shadow = samplertype_is_shadow(sampler->tgsi_sampler_type);
++   const int n = sampler->tgsi_sampler_type == TGSI_TEXTURE_3D ? 3 : 2;
++   const char ptc = vrend_shader_samplerreturnconv(sampler->tgsi_sampler_return);
++   char type[8];
++
++   if (shadow)
++      snprintf(type, sizeof(type), "float");
++   else if (ptc == 'i' || ptc == 'u')
++      snprintf(type, sizeof(type), "%cvec4", ptc);
++   else
++      snprintf(type, sizeof(type), "vec4");
++
++   emit_hdrf(glsl_strbufs, "uniform highp uvec4 fsborder%d;\n", i);
++   emit_hdrf(glsl_strbufs, "highp %s fsinborder%d(highp %s t, highp vec%d p, highp ivec%d o%s) {\n",
++             type, i, type, n, n, shadow ? ", highp float ref" : "");
++   emit_hdrf(glsl_strbufs, "  highp vec%d s = vec%d(textureSize(fssamp%d, 0)%s);\n", n, n, i,
++             n == 3 ? "" : ".xy");
++   emit_hdrf(glsl_strbufs, "  p = p * s + vec%d(o);\n", n);
++   if (border & VREND_BORDER_LINEAR)
++      emit_hdrf(glsl_strbufs, "  p = clamp(p + 0.5, 0.0, 1.0) * clamp(s - p + 0.5, 0.0, 1.0);\n");
++   else
++      emit_hdrf(glsl_strbufs, "  p = vec%d(greaterThanEqual(p, vec%d(0.0))) * vec%d(lessThan(p, s));\n", n, n, n);
++   emit_hdrf(glsl_strbufs, "  highp float w = %s * %s", border & 1 ? "p.x" : "1.0", border & 2 ? "p.y" : "1.0");
++   emit_hdrf(glsl_strbufs, "%s;\n", n == 3 && (border & 4) ? " * p.z" : "");
++   if (shadow) {
++      emit_hdrf(glsl_strbufs, "  highp float b = uintBitsToFloat(fsborder%d.x);\n", i);
++      emit_hdrf(glsl_strbufs, "  return mix(%s ? 1.0 : 0.0, t, w);\n}\n",
++                compare[border >> VREND_BORDER_FUNC_SHIFT]);
++   } else if (type[0] != 'v')
++      emit_hdrf(glsl_strbufs, "  return w > 0.5 ? t : %s(fsborder%d);\n}\n", type, i);
++   else
++      emit_hdrf(glsl_strbufs, "  return w == 1.0 ? t : mix(uintBitsToFloat(fsborder%d), t, w);\n}\n", i);
++}
++
+ static const char *lower_texture_swizzle(char buf[static 160], const char *writemask,
+                                          uint16_t packed, enum tgsi_return_type ret)
+ {
+@@ -3212,9 +3276,11 @@ static void translate_tex(struct dump_ctx *ctx,
+ 
+    struct vrend_strbuf bias_buf;
+    struct vrend_strbuf offset_buf;
++   struct vrend_strbuf border_buf;
+ 
+    strbuf_alloc(&bias_buf, 128);
+    strbuf_alloc(&offset_buf, 128);
++   strbuf_alloc(&border_buf, 128);
+ 
+    if (!set_texture_reqs(ctx, inst, sinfo->sreg_index)) {
+       set_buf_error(&ctx->glsl_strbufs);
+@@ -3467,6 +3533,28 @@ static void translate_tex(struct dump_ctx *ctx,
+ 
+    }
+ 
++   /* wrapped around the lookup below; gathers keep the edge's texels */
++   char border_open[24] = "";
++   const char *border_close = "";
++   if (inst->Instruction.Opcode != TGSI_OPCODE_TXF && inst->Instruction.Opcode != TGSI_OPCODE_TG4 &&
++       sampler_has_border(ctx, sinfo->sreg_index, inst->Texture.Texture)) {
++      const bool txp = inst->Instruction.Opcode == TGSI_OPCODE_TXP;
++      const char *coords = inst->Texture.Texture == TGSI_TEXTURE_3D ? "xyz" : "xy";
++
++      snprintf(border_open, sizeof(border_open), "fsinborder%d(", sinfo->sreg_index);
++      strbuf_appendf(&border_buf, ", %s.%s", srcs[0], coords);
++      if (txp)
++         strbuf_appendf(&border_buf, " / %s.w", srcs[0]);
++      strbuf_appendf(&border_buf, "%s", strbuf_get_len(&offset_buf) ? offset_buf.buf :
++                     inst->Texture.Texture == TGSI_TEXTURE_3D ? ", ivec3(0)" : ", ivec2(0)");
++      if (inst->Texture.Texture == TGSI_TEXTURE_SHADOW2D_ARRAY)
++         strbuf_appendf(&border_buf, ", %s.w", srcs[0]);
++      else if (is_shad)
++         strbuf_appendf(&border_buf, txp ? ", %s.z / %s.w" : ", %s.z", srcs[0], srcs[0]);
++      strbuf_appendf(&border_buf, ")");
++      border_close = border_buf.buf;
++   }
++
+    bool has_bias = strbuf_get_len (&bias_buf) != 0;
+    bool has_offset = strbuf_get_len (&offset_buf) != 0;
+    // EXT_texture_shadow_lod defines a few more functions handling bias
+@@ -3651,10 +3739,10 @@ static void translate_tex(struct dump_ctx *ctx,
+                       src->Register.Index, writemask);
+          }
+       } else
+-         emit_buff(&ctx->glsl_strbufs, "%s = %s(%s(vec4(vec4(texture%s(%s, %s%s%s%s)) * %sshadmask%d + %sshadadd%d)%s));\n",
++         emit_buff(&ctx->glsl_strbufs, "%s = %s(%s(vec4(vec4(%stexture%s(%s, %s%s%s%s)%s) * %sshadmask%d + %sshadadd%d)%s));\n",
+                    dst, get_string(dinfo->dstconv), get_string(dtypeprefix),
+-                   tex_ext, srcs[sampler_index], srcs[0],
+-                   src_swizzle, offset, bias,
++                   border_open, tex_ext, srcs[sampler_index], srcs[0],
++                   src_swizzle, offset, bias, border_close,
+                    cname, src->Register.Index,
+                    cname, src->Register.Index, writemask);
+    } else {
+@@ -3692,14 +3780,15 @@ static void translate_tex(struct dump_ctx *ctx,
+                          dinfo->dst_override_no_wm[0] ? "" : writemask);
+          }
+       } else {
+-         emit_buff(&ctx->glsl_strbufs, "%s = %s(%s(texture%s(%s, %s%s%s%s)%s));\n",
++         emit_buff(&ctx->glsl_strbufs, "%s = %s(%s(%stexture%s(%s, %s%s%s%s)%s%s));\n",
+                    dst, get_string(dinfo->dstconv), get_string(dtypeprefix),
+-                   tex_ext, srcs[sampler_index], srcs[0], src_swizzle,
+-                   offset, bias, dinfo->dst_override_no_wm[0] ? "" : writemask);
++                   border_open, tex_ext, srcs[sampler_index], srcs[0], src_swizzle,
++                   offset, bias, border_close, dinfo->dst_override_no_wm[0] ? "" : writemask);
+       }
+    }
+ 
+ cleanup:
++   strbuf_free(&border_buf);
+    strbuf_free(&offset_buf);
+    strbuf_free(&bias_buf);
+ }
+@@ -6573,6 +6662,9 @@ static void emit_sampler_decl(const struct dump_ctx *ctx,
+       emit_hdrf(glsl_strbufs, "uniform %s vec4 %sshadadd%d;\n", precision, sname, i);
+       *shadow_samp_mask |= (1 << i);
+    }
++
++   if (!range && sampler_has_border(ctx, i, sampler->tgsi_sampler_type))
++      emit_border_function(ctx, glsl_strbufs, i, sampler);
+ }
+ 
+ const char *get_internalformat_string(int virgl_format, enum tgsi_return_type *stype)
+diff --git a/src/vrend/vrend_shader.h b/src/vrend/vrend_shader.h
+index 4906919..8f1cc05 100644
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -183,6 +183,13 @@ struct vrend_variable_shader_info {
+ #define VREND_LOD_BIAS_SAMPLERS 16
+ #define VREND_LOD_BIAS_SCALE 8
+ 
++/* vrend_shader_key.fs.border: the coordinates that clamp to the border (bits
++ * 0 to 2), a linear filter, a comparison and its PIPE_FUNC */
++#define VREND_BORDER_COORDS 7
++#define VREND_BORDER_LINEAR (1 << 3)
++#define VREND_BORDER_COMPARE (1 << 4)
++#define VREND_BORDER_FUNC_SHIFT 5
++
+ struct vrend_shader_key {
+    uint64_t out_generic_expected_mask;
+    uint64_t out_texcoord_expected_mask;
+@@ -200,6 +207,7 @@ struct vrend_shader_key {
+       struct {
+          uint8_t surface_component_bits[PIPE_MAX_COLOR_BUFS];
+          int8_t lod_bias[VREND_LOD_BIAS_SAMPLERS]; /* GLES: the samplers', in 1/VREND_LOD_BIAS_SCALE */
++         uint8_t border[VREND_LOD_BIAS_SAMPLERS]; /* hosts without border clamp: VREND_BORDER_* */
+          uint32_t coord_replace;
+          uint8_t swizzle_output_rgb_to_bgr;
+          uint8_t needs_manual_srgb_encode_bitmask;
+-- 
+2.56.1
+

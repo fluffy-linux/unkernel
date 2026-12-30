@@ -71,7 +71,7 @@ const cube = (name, argv, layers) => P(name, "cubes", "d3d", `--frames 60 ${argv
 const wt = (exe, unit, layers, secs, more) => P(`${exe}:${unit}`, "winetest", "probes", unit, layers, secs, { exe: `winetest/${exe}`, winetest: true, ...more });
 const app = (name, dir, exe, argv, layers, secs, more) => P(name, "apps", dir, argv, layers, secs, { exe, app: true, ...more });
 const PROGRAMS = [
-	...["hello", "threads", "files", "seh", "x87"].map((n) => P(n, "sanity", "sanity", "", ["none"], 90)),
+	...["hello", "threads", "files", "seh", "x87", "exit"].map((n) => P(n, "sanity", "sanity", "", ["none"], 90)),
 	P("gdi", "sanity", "sanity", "--frames 5", ["none"], 90),
 	P("sound", "sanity", "sanity", "", ["none"], 90),
 	cube("cubedd", "", W),
@@ -123,7 +123,7 @@ const PROGRAMS = [
 const W11 = { probe11: ["texture_buffer"] }, HLSL = { hlslrt: ["compile_and_run"] };
 const KNOWN = {
 	gl: { "cube11:fl9_1": true, probe11: ["sample_mask", ...W11.probe11], ...HLSL },
-	vk: { "cube11:fl9_1": true, probe9: ["ff_diffuse", "ff_fog", "msaa4_resolve", "srgb", "autogen_mips", "query_occlusion_event"], probe11: ["sampler_border"], ...HLSL },
+	vk: { "cube11:fl9_1": true, probe9: ["ff_diffuse", "ff_fog", "msaa4_resolve", "srgb", "autogen_mips", "query_occlusion_event"], probe11: ["sampler_border", "sampler_border_linear"], ...HLSL },
 	vkd3d: { probe12: ["execute_indirect_draws", "bundle", "cached_pipeline", "render_pass"] },
 	"dxvk-1": HLSL, "dxvk-2": HLSL, "dxvk-3": HLSL,
 };
@@ -313,8 +313,7 @@ async function runCell(cell, port) {
 		rmSync(vm, { recursive: true, force: true });
 		mkdirSync(vm, { recursive: true });
 		const id = (p) => p.name.replace(":", "-");
-		const prep = `wine reg add 'HKCU\\Software\\Wine\\X11 Driver' /v UseEGL /d N /f
-${[...DX, "vkd3d-proton"].includes(cell.layer) ? `kw-dxvk ${cell.flavour} ${cell.layer}` : ""}
+		const prep = `${[...DX, "vkd3d-proton"].includes(cell.layer) ? `kw-dxvk ${cell.flavour} ${cell.layer}` : ""}
 wineserver -w; wineserver -p900; wine cmd /c ver`;
 		const secs = (p) => Math.round((Number(opt("--timeout")) || p.secs) + (p.probe ? 45 * 6 : 0));
 		const steps = [{ name: "prep", cmd: prep, timeout: 300, shotAt: 299 },

@@ -1,0 +1,523 @@
+From 56a4c53ea4ffa92c4c20c004298fffd054bd60eb Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 30 Dec 2026 04:18:15 +0000
+Subject: [PATCH] vrend: give sampler views of layers a texture of their own
+
+A GLES host without texture views, and WebGL2 is one, samples a view with
+the resource's target and all of its layers, so an array viewed as a cube
+map (every cube map of Direct3D 10 and 11) or from a later layer read
+nothing. Offer VIRGL_CAP_TEXTURE_VIEW there and copy the view's layers to
+a texture of its target when a draw samples it and the resource has been
+written since. Formats that cannot be rendered to cannot be copied either:
+six square layers of one get a cube map at once, and each upload goes to
+both.
+
+Uploads of several layers of a compressed array gave the size of one.
+---
+ src/vrend/vrend_renderer.c | 296 +++++++++++++++++++++++++++++++++++--
+ src/vrend/vrend_renderer.h |   4 +
+ 2 files changed, 291 insertions(+), 9 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 62b2711..402d8ae 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -435,6 +435,9 @@ struct global_renderer_state {
+     * result is there and zero */
+    bool emulate_cond_render : 1;
+    bool webgl_polygon_mode : 1;
++   /* sampler views of some layers, or of an array as a cube map, are copies
++    * on a host without texture views */
++   bool emulate_views : 1;
+    /* the host refuses a draw with a texture unit that GLES leaves
+     * undefined (WebGL 2): a used unit holds no texture rather than one
+     * attached to the draw framebuffer or of another base type than its
+@@ -454,6 +457,9 @@ struct global_renderer_state {
+    bool gl_unchecked;
+    bool gl_allocated;
+ 
++   /* emulate_views: to read and draw copies with */
++   GLuint view_fbs[2];
++
+    /* hashes of framebuffers that were complete (vrend_check_framebuffer) */
+    uint64_t complete_fbs[256];
+ };
+@@ -602,6 +608,8 @@ struct vrend_texture {
+    GLuint cur_base, cur_max;
+    /* the same of srgb.other_id */
+    GLuint other_base, other_max;
++   /* and of the base's cube_ids */
++   GLuint cube_base, cube_max;
+ };
+ 
+ struct vrend_surface {
+@@ -663,6 +671,13 @@ struct vrend_sampler_view {
+       uint32_t serial;
+       uint32_t texels;
+    } tbo;
++   /* vrend_state.emulate_views: a view of other layers or another target than
++    * the texture's needs a texture of its own, a copy as of tex_serial */
++   struct {
++      GLuint id;
++      uint32_t serial;
++      bool needed;
++   } copy;
+    bool emulated_rect;
+    struct vrend_resource *texture;
+ };
+@@ -1384,6 +1399,8 @@ static void vrend_destroy_sampler_view(struct vrend_sampler_view *samp)
+ {
+    if (samp->tbo.id)
+       glDeleteTextures(1, &samp->tbo.id);
++   if (samp->copy.id)
++      glDeleteTextures(1, &samp->copy.id);
+    if (has_feature(feat_texture_view) && samp->texture->gl_id != samp->gl_id)
+       glDeleteTextures(1, &samp->gl_id);
+    vrend_resource_reference(&samp->texture, NULL);
+@@ -2807,6 +2824,31 @@ static inline GLenum to_gl_swizzle(enum pipe_swizzle swizzle)
+    }
+ }
+ 
++/* Whether a view needs a copy: the base and max level can be set on the
++ * texture itself, its target and layers cannot. */
++static void vrend_view_copy_init(struct vrend_sampler_view *view)
++{
++   const struct vrend_resource *res = view->texture;
++   const uint32_t first = view->u.tex.first_layer, last = view->u.tex.last_layer;
++
++   if (!has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE) ||
++       has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))
++      return;
++   if ((res->target == GL_TEXTURE_2D || res->target == GL_TEXTURE_2D_ARRAY ||
++        res->target == GL_TEXTURE_CUBE_MAP) &&
++       (view->target == GL_TEXTURE_2D || view->target == GL_TEXTURE_2D_ARRAY ||
++        (view->target == GL_TEXTURE_CUBE_MAP && last == first + 5)) &&
++       last >= first && last < MAX2(res->base.array_size, 1) &&
++       view->u.tex.last_level >= view->u.tex.first_level &&
++       view->u.tex.last_level <= res->base.last_level)
++      view->copy.needed = view->target != res->target || first > 0 ||
++                          (view->target == GL_TEXTURE_2D_ARRAY && last + 1 < res->base.array_size);
++   if (view->copy.needed)
++      view->levels = view->u.tex.last_level - view->u.tex.first_level + 1;
++   else
++      view->target = res->target;
++}
++
+ int vrend_create_sampler_view(struct vrend_context *ctx,
+                               uint32_t handle,
+                               struct vrend_resource *res,
+@@ -2869,6 +2911,9 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+       view->u.tex.last_level = (val1 >> 8) & 0xff;
+    }
+ 
++   if (vrend_state.emulate_views)
++      vrend_view_copy_init(view);
++
+    view->srgb_decode = GL_DECODE_EXT;
+    if (view->format != view->texture->base.format) {
+       if (util_format_is_srgb(view->texture->base.format) &&
+@@ -3514,6 +3559,7 @@ static GLuint vrend_srgb_read(struct vrend_resource *res, bool srgb)
+ /* Something is about to write gl_id, whatever its encoding. */
+ static void vrend_srgb_written(struct vrend_resource *res)
+ {
++   res->tex_serial++;
+    res->srgb.has_content = true;
+    if (!util_format_is_compressed(res->base.format))
+       res->srgb.other_valid = false;
+@@ -3537,6 +3583,7 @@ static void vrend_srgb_write(struct vrend_context *ctx, struct vrend_resource *r
+ {
+    if (!res->srgb.pair || util_format_is_compressed(res->base.format)) {
+       res->srgb.has_content = true;
++      res->tex_serial++;
+       return;
+    }
+    if (res->srgb.cur_srgb != srgb) {
+@@ -3567,6 +3614,8 @@ static void vrend_srgb_attachments(struct vrend_sub_context *sub_ctx, bool rende
+       if (!surf)
+          continue;
+       res = surf->texture;
++      if (!res->srgb.pair && !renderbuffers)
++         res->tex_serial++;
+       if (!res->srgb.pair ||
+           has_bit(res->storage_bits, VREND_STORAGE_GL_RENDERBUFFER) != renderbuffers)
+          continue;
+@@ -3634,8 +3683,191 @@ static void vrend_tbo_update(struct vrend_sub_context *sub_ctx, struct vrend_sam
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+ }
+ 
++static void vrend_view_copy_alloc(struct vrend_sampler_view *view, enum virgl_formats format)
++{
++   const struct vrend_resource *res = view->texture;
++   GLenum internalformat = tex_conv_table[format].internalformat;
++   GLsizei w = u_minify(res->base.width0, view->u.tex.first_level);
++   GLsizei h = u_minify(res->base.height0, view->u.tex.first_level);
++
++   vrend_state.gl_allocated = true;
++   glGenTextures(1, &view->copy.id);
++   glBindTexture(view->target, view->copy.id);
++   if (view->target == GL_TEXTURE_2D_ARRAY)
++      glTexStorage3D(view->target, view->levels, internalformat, w, h,
++                     view->u.tex.last_layer - view->u.tex.first_layer + 1);
++   else
++      glTexStorage2D(view->target, view->levels, internalformat, w, h);
++   glBindTexture(view->target, 0);
++}
++
++/* Give a view its texture, with the texels that the resource has now. */
++static void vrend_view_copy_update(struct vrend_sub_context *sub_ctx, struct vrend_sampler_view *view)
++{
++   struct vrend_resource *res = view->texture;
++   const bool ds = vrend_format_is_ds(res->base.format);
++   const bool srgb = util_format_is_srgb(view->format);
++   const uint32_t first = view->u.tex.first_layer;
++   enum virgl_formats format = res->base.format;
++   GLbitfield bits = 0;
++   GLuint src, id;
++   bool scissor;
++
++   if (res->cube_ids[0] && view->target == GL_TEXTURE_CUBE_MAP) {
++      struct vrend_texture *tex = (struct vrend_texture *)res;
++
++      id = res->cube_ids[res->srgb.pair && srgb != res->srgb.cur_srgb];
++      if (view->gl_id != id) {
++         view->gl_id = id;
++         vrend_dirty_views_of_texture(sub_ctx, res);
++      }
++      if (tex->cube_base != view->u.tex.first_level || tex->cube_max != view->u.tex.last_level) {
++         for (int i = 0; i < 2 && res->cube_ids[i]; i++) {
++            glBindTexture(GL_TEXTURE_CUBE_MAP, res->cube_ids[i]);
++            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_BASE_LEVEL, view->u.tex.first_level);
++            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAX_LEVEL, view->u.tex.last_level);
++         }
++         glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
++         tex->cube_base = view->u.tex.first_level;
++         tex->cube_max = view->u.tex.last_level;
++      }
++      return;
++   }
++
++   if (view->copy.id && view->copy.serial == res->tex_serial)
++      return;
++
++   if (!ds && !vrend_format_can_render(format)) {
++      if (!view->copy.id) {
++         virgl_warn("a view of layers %u to %u of a %s texture needs a copy that this host cannot make\n",
++                    first, view->u.tex.last_layer, util_format_name(format));
++         vrend_view_copy_alloc(view, format);
++         view->gl_id = view->copy.id;
++         vrend_dirty_views_of_texture(sub_ctx, res);
++      }
++      view->copy.serial = res->tex_serial;
++      return;
++   }
++
++   src = vrend_srgb_read(res, srgb);
++   if (res->srgb.pair)
++      format = vrend_srgb_format(res, srgb);
++   if (!view->copy.id) {
++      vrend_view_copy_alloc(view, format);
++      view->gl_id = view->copy.id;
++      vrend_dirty_views_of_texture(sub_ctx, res);
++   }
++   view->copy.serial = res->tex_serial;
++
++   if (!vrend_state.view_fbs[0])
++      glGenFramebuffers(2, vrend_state.view_fbs);
++   if (ds) {
++      const struct util_format_description *desc = util_format_description(format);
++
++      if (util_format_has_depth(desc))
++         bits |= GL_DEPTH_BUFFER_BIT;
++      if (util_format_has_stencil(desc))
++         bits |= GL_STENCIL_BUFFER_BIT;
++      scissor = glIsEnabled(GL_SCISSOR_TEST);
++      if (scissor)
++         glDisable(GL_SCISSOR_TEST);
++   } else
++      glBindTexture(view->target, view->copy.id);
++
++   for (uint32_t level = view->u.tex.first_level; level <= view->u.tex.last_level; level++) {
++      const GLint to = level - view->u.tex.first_level;
++      const GLsizei w = u_minify(res->base.width0, level);
++      const GLsizei h = u_minify(res->base.height0, level);
++
++      for (uint32_t layer = first; layer <= view->u.tex.last_layer; layer++) {
++         const GLenum image = view->target == GL_TEXTURE_CUBE_MAP ?
++                              GL_TEXTURE_CUBE_MAP_POSITIVE_X + (layer - first) : view->target;
++
++         glBindFramebuffer(GL_FRAMEBUFFER, vrend_state.view_fbs[0]);
++         vrend_fb_bind_texture_id(res, src, 0, level, res->target == GL_TEXTURE_2D ? 0 : layer, 0);
++         if (ds) {
++            const GLenum attachment = bits == GL_DEPTH_BUFFER_BIT ? GL_DEPTH_ATTACHMENT :
++                                      bits == GL_STENCIL_BUFFER_BIT ? GL_STENCIL_ATTACHMENT :
++                                      GL_DEPTH_STENCIL_ATTACHMENT;
++
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, vrend_state.view_fbs[1]);
++            if (view->target == GL_TEXTURE_2D_ARRAY)
++               glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, attachment, view->copy.id, to, layer - first);
++            else
++               glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment, image, view->copy.id, to);
++            glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, bits, GL_NEAREST);
++            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment, GL_TEXTURE_2D, 0, 0);
++         } else if (view->target == GL_TEXTURE_2D_ARRAY)
++            glCopyTexSubImage3D(view->target, to, 0, 0, layer - first, 0, 0, w, h);
++         else
++            glCopyTexSubImage2D(image, to, 0, 0, 0, 0, w, h);
++      }
++   }
++
++   glBindFramebuffer(GL_FRAMEBUFFER, vrend_state.view_fbs[0]);
++   glFramebufferTexture2D(GL_FRAMEBUFFER, ds ? GL_DEPTH_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0,
++                          GL_TEXTURE_2D, 0, 0);
++   if (!ds)
++      glBindTexture(view->target, 0);
++   else if (scissor)
++      glEnable(GL_SCISSOR_TEST);
++   glBindFramebuffer(GL_FRAMEBUFFER, vrend_state.gl_owner ? vrend_state.gl_owner->fb_id : 0);
++}
++
++/* Six square layers of a format that cannot be rendered to, so not copied
++ * later: they may be a cube map of the guest's (Direct3D's are arrays with
++ * a cube view), so every upload goes to one too (vrend_cube_upload). */
++static void vrend_cube_init(struct vrend_resource *res)
++{
++   struct vrend_texture *tex = (struct vrend_texture *)res;
++   const enum virgl_formats format = res->base.format;
++
++   if (!vrend_state.emulate_views || res->target != GL_TEXTURE_2D_ARRAY ||
++       has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE) ||
++       res->base.target != PIPE_TEXTURE_2D_ARRAY || res->base.array_size != 6 ||
++       res->base.width0 != res->base.height0 ||
++       vrend_format_is_ds(format) || vrend_format_can_render(format))
++      return;
++   tex->cube_base = 0;
++   tex->cube_max = 1000;
++   glGenTextures(res->srgb.pair ? 2 : 1, res->cube_ids);
++   for (int i = 0; i < 2 && res->cube_ids[i]; i++) {
++      const enum virgl_formats f = i ? vrend_srgb_format(res, !res->srgb.cur_srgb) : format;
++
++      glBindTexture(GL_TEXTURE_CUBE_MAP, res->cube_ids[i]);
++      glTexStorage2D(GL_TEXTURE_CUBE_MAP, res->base.last_level + 1, tex_conv_table[f].internalformat,
++                     res->base.width0, res->base.height0);
++   }
++   glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
++}
++
++/* layer_size: bytes of one layer's box in DATA. Leaves gl_id bound. */
++static void vrend_cube_upload(struct vrend_resource *res, GLint level, GLint x, GLint y, GLint z,
++                              GLsizei w, GLsizei h, GLsizei depth, uint32_t layer_size,
++                              const void *data)
++{
++   const struct vrend_format_table *fmt = &tex_conv_table[res->base.format];
++
++   for (int i = 0; i < 2 && res->cube_ids[i]; i++) {
++      glBindTexture(GL_TEXTURE_CUBE_MAP, res->cube_ids[i]);
++      for (GLsizei k = 0; k < depth && z + k < 6; k++) {
++         const GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + z + k;
++         const char *p = (const char *)data + (size_t)k * layer_size;
++
++         if (util_format_is_compressed(res->base.format))
++            glCompressedTexSubImage2D(face, level, x, y, w, h,
++                                      i ? tex_conv_table[vrend_srgb_format(res, !res->srgb.cur_srgb)].internalformat :
++                                          fmt->internalformat, layer_size, p);
++         else
++            glTexSubImage2D(face, level, x, y, w, h, fmt->glformat, fmt->gltype, p);
++      }
++   }
++   glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
++   glBindTexture(res->target, res->gl_id);
++}
++
+ /* The views that the program samples: their textures in the encoding of the
+- * view, and the texels of buffers. */
++ * view, copies of layers, and the texels of buffers. */
+ static void vrend_prepare_views(struct vrend_sub_context *sub_ctx)
+ {
+    for (int stage = PIPE_SHADER_VERTEX; stage <= sub_ctx->last_shader_idx; stage++) {
+@@ -3651,6 +3883,10 @@ static void vrend_prepare_views(struct vrend_sub_context *sub_ctx)
+ 
+          if (res && vrend_state.emulate_tbo && has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER))
+             vrend_tbo_update(sub_ctx, view);
++         if (view && view->copy.needed) {
++            vrend_view_copy_update(sub_ctx, view);
++            continue;
++         }
+          if (!res || !res->srgb.pair)
+             continue;
+          srgb = util_format_is_srgb(view->format);
+@@ -4292,8 +4528,10 @@ void vrend_set_single_sampler_view(struct vrend_context *ctx,
+       if (vrend_state.lower_tex_swizzle)
+          ctx->sub->shader_dirty = true;
+ 
+-      if (!has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER) &&
+-          !has_bit(view->texture->storage_bits, VREND_STORAGE_GL_RENDERBUFFER)) {
++      if (view->copy.needed) {
++         /* the next draw gives it its texture */
++      } else if (!has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER) &&
++                 !has_bit(view->texture->storage_bits, VREND_STORAGE_GL_RENDERBUFFER)) {
+          /* the next draw picks the texture of the view's encoding */
+          if (view->texture->srgb.pair)
+             view->gl_id = view->texture->gl_id;
+@@ -5481,6 +5719,8 @@ void vrend_clear(struct vrend_context *ctx, unsigned buffers,
+       vrend_srgb_attachments(sub_ctx, true, buffers >> 2);
+       vrend_srgb_attachments(sub_ctx, false, buffers >> 2);
+    }
++   if (sub_ctx->zsurf && (buffers & PIPE_CLEAR_DEPTHSTENCIL))
++      sub_ctx->zsurf->texture->tex_serial++;
+ 
+    vrend_use_program(NULL);
+ 
+@@ -5595,7 +5835,8 @@ void vrend_clear_surface(struct vrend_context *ctx, uint32_t surf_handle,
+       vrend_srgb_write(ctx, surf->texture, util_format_is_srgb(surf->format), false);
+       if (surf->texture->srgb.pair)
+          surf->gl_id = surf->texture->gl_id;
+-   }
++   } else
++      surf->texture->tex_serial++;
+ 
+    if (render_condition_enabled == false)
+       vrend_pause_render_condition(ctx, true);
+@@ -5918,6 +6159,9 @@ static bool vrend_view_in_framebuffer(const struct vrend_sub_context *sub_ctx,
+    const struct vrend_resource *res = view->texture;
+    GLuint first = view->u.tex.first_level, last = view->u.tex.last_level;
+ 
++   if (view->copy.needed)
++      return false;
++
+    /* the attachments are of the other encoding's texture (srgb.pair) */
+    if (res->srgb.pair && view->gl_id != res->gl_id)
+       return false;
+@@ -5957,7 +6201,8 @@ static bool vrend_texture_unit_refused(const struct vrend_sub_context *sub_ctx,
+     * or unsigned integers for a stencil-only view where the host can
+     * sample stencil (not GLES 3.0, WebGL 2: there it still returns depth) */
+    enum virgl_formats format = !has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER) &&
+-                               (view->gl_id == view->texture->gl_id || view->texture->srgb.pair) ?
++                               (view->gl_id == view->texture->gl_id || view->texture->srgb.pair ||
++                                view->copy.needed) ?
+                                (enum virgl_formats)view->texture->base.format : view->format;
+    bool view_sint, view_uint;
+ 
+@@ -6808,8 +7053,11 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+ 
+    if (vrend_state.srgb_pairs || vrend_state.emulate_tbo)
+       vrend_prepare_views(sub_ctx);
+-   if (vrend_state.srgb_pairs)
++   if (vrend_state.srgb_pairs) {
+       vrend_srgb_attachments(sub_ctx, false, 0);
++      if (sub_ctx->zsurf)
++         sub_ctx->zsurf->texture->tex_serial++;
++   }
+ 
+    vrend_use_program(sub_ctx->prog);
+ 
+@@ -8759,6 +9007,8 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+       vrend_state.strict_texture_units && !has_feature(feat_texture_view) &&
+       !has_feature(feat_srgb_write_control) && !has_feature(feat_texture_srgb_decode);
+ 
++   vrend_state.emulate_views = vrend_state.srgb_pairs;
++
+    /* disable for format testing */
+    if (has_feature(feat_debug_cb)) {
+       glEnable(GL_DEBUG_OUTPUT);
+@@ -9962,8 +10212,10 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
+    gt->cur_base = -1;
+    gt->cur_max = 10000;
+    /* not for the second texture of a pair, made with the other format */
+-   if (format == pr->format && !image_oes)
++   if (format == pr->format && !image_oes) {
+       vrend_srgb_init(gr, format);
++      vrend_cube_init(gr);
++   }
+    return 0;
+ }
+ 
+@@ -10027,6 +10279,8 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+       glDeleteTextures(1, &res->gl_id);
+       if (res->srgb.other_id)
+          glDeleteTextures(1, &res->srgb.other_id);
++      if (res->cube_ids[0])
++         glDeleteTextures(res->cube_ids[1] ? 2 : 1, res->cube_ids);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_RENDERBUFFER)) {
+       glDeleteRenderbuffers(1, &res->gl_id);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+@@ -10649,7 +10903,7 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+                 res->target == GL_TEXTURE_CUBE_MAP_ARRAY)
+                glCompressedTexSubImage3D(res->target, info->level, x, y, info->box->z,
+                                          info->box->width, info->box->height, info->box->depth,
+-                                         other, comp_size, data);
++                                         other, comp_size * info->box->depth, data);
+             else
+                glCompressedTexSubImage2D(res->target == GL_TEXTURE_CUBE_MAP ?
+                                          GL_TEXTURE_CUBE_MAP_POSITIVE_X + info->box->z : res->target,
+@@ -10657,6 +10911,14 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+                                          other, comp_size, data);
+             glBindTexture(res->target, res->gl_id);
+          }
++         if (res->cube_ids[0])
++            vrend_cube_upload(res, info->level, x, y, info->box->z,
++                              info->box->width, info->box->height, info->box->depth,
++                              compressed ? comp_size : need_temp ? send_size / info->box->depth : layer_stride,
++                              data);
++         /* the size is of all layers */
++         if (compressed && info->box->depth > 1 && res->target != GL_TEXTURE_CUBE_MAP)
++            comp_size *= info->box->depth;
+          if (res->target == GL_TEXTURE_CUBE_MAP) {
+             GLenum ctarget = GL_TEXTURE_CUBE_MAP_POSITIVE_X + info->box->z;
+             if (compressed) {
+@@ -11707,6 +11969,10 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+       goto cleanup;
+    }
+ 
++   if (dst_res->cube_ids[0])
++      vrend_cube_upload(dst_res, dst_level, dstx, dsty, dstz, src_box->width, src_box->height,
++                        src_box->depth, slice_size, tptr + slice_offset);
++
+    for (; i < cube_slice; i++) {
+       GLenum ctarget = dst_res->target == GL_TEXTURE_CUBE_MAP ?
+                           (GLenum)(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i) : dst_res->target;
+@@ -11715,6 +11981,18 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+             glCompressedTexSubImage1D(ctarget, dst_level, dstx,
+                                       src_box->width,
+                                       glformat, slice_size, tptr + slice_offset);
++         } else if (ctarget == GL_TEXTURE_2D_ARRAY || ctarget == GL_TEXTURE_3D) {
++            glCompressedTexSubImage3D(ctarget, dst_level, dstx, dsty, dstz,
++                                      src_box->width, src_box->height, src_box->depth,
++                                      glformat, slice_size * src_box->depth, tptr + slice_offset);
++            if (dst_res->srgb.other_id) {
++               glBindTexture(dst_res->target, dst_res->srgb.other_id);
++               glCompressedTexSubImage3D(ctarget, dst_level, dstx, dsty, dstz,
++                                         src_box->width, src_box->height, src_box->depth,
++                                         tex_conv_table[vrend_srgb_format(dst_res, !dst_res->srgb.cur_srgb)].internalformat,
++                                         slice_size * src_box->depth, tptr + slice_offset);
++               glBindTexture(dst_res->target, dst_res->gl_id);
++            }
+          } else {
+             glCompressedTexSubImage2D(ctarget, dst_level, dstx, dsty,
+                                       src_box->width, src_box->height,
+@@ -14297,7 +14575,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
+    if (has_feature(feat_fb_no_attach))
+       caps->v2.capability_bits |= VIRGL_CAP_FB_NO_ATTACH;
+ 
+-   if (has_feature(feat_texture_view))
++   if (has_feature(feat_texture_view) || vrend_state.emulate_views)
+       caps->v2.capability_bits |= VIRGL_CAP_TEXTURE_VIEW;
+ 
+    if (has_feature(feat_txqs))
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index 8aca4a7..d1ad664 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -93,6 +93,10 @@ struct vrend_resource {
+ 
+    GLuint tbo_tex_id;/* tbos have two ids to track */
+    uint32_t buffer_serial; /* counts the writes to a buffer (vrend_state.emulate_tbo) */
++   uint32_t tex_serial;    /* and to a texture (vrend_state.emulate_views) */
++   /* six square layers that cannot be copied on the GPU: cube maps with the
++    * same bytes, of gl_id's encoding and of srgb.other_id's */
++   GLuint cube_ids[2];
+ 
+    /* the texture of the format's other encoding (vrend_srgb_can_pair) */
+    struct {
+-- 
+2.56.1
+

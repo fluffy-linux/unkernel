@@ -1,0 +1,287 @@
+From 7ce8ee55e8b5708504aacd6f49a7a6ec8e0db3a3 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 30 Dec 2026 04:15:42 +0000
+Subject: [PATCH] vrend: put off GL error checks, and ask for each
+ framebuffer's status once
+
+glGetError and glCheckFramebufferStatus are round trips on WebGL. With
+VIRGL_RENDERER_COARSE_GL_ERRORS errors are now checked after a command
+buffer that allocated storage, whose GL_OUT_OF_MEMORY is that context's,
+and else when the embedder calls virgl_renderer_check_gl_errors().
+---
+ src/virglrenderer.h        |  14 ++++-
+ src/vrend/vrend_decode.c   |   4 +-
+ src/vrend/vrend_renderer.c | 118 +++++++++++++++++++++++++++++++++++--
+ src/vrend/vrend_renderer.h |   7 ++-
+ 4 files changed, 131 insertions(+), 12 deletions(-)
+
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 2d5bb26..f42026e 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -177,12 +177,20 @@ struct virgl_renderer_callbacks {
+ #define VIRGL_RENDERER_SINGLE_GL_CONTEXT (1 << 15)
+ 
+ /*
+- * Check host GL errors once per command buffer instead of after each
+- * command, for hosts where glGetError is a round trip (WebGL). An error is
+- * still charged to the context that caused it, but not to a command.
++ * For hosts where glGetError is a round trip (WebGL): host GL errors are
++ * checked after a command buffer that allocated storage, the only kind that
++ * should run out of memory, and else when the embedder calls
++ * virgl_renderer_check_gl_errors(), which it must do some time after
++ * commands or transfers. An error is still charged to the context that caused
++ * it if no other ran since the last check, but not to a command.
+  */
+ #define VIRGL_RENDERER_COARSE_GL_ERRORS (1 << 16)
+ 
++/* Whether GL calls were made that no check has followed (always false without
++ * VIRGL_RENDERER_COARSE_GL_ERRORS), and that check. */
++VIRGL_EXPORT bool virgl_renderer_gl_errors_unchecked(void);
++VIRGL_EXPORT void virgl_renderer_check_gl_errors(void);
++
+ VIRGL_EXPORT int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks *cb);
+ VIRGL_EXPORT void virgl_renderer_poll(void); /* force fences */
+ 
+diff --git a/src/vrend/vrend_decode.c b/src/vrend/vrend_decode.c
+index b8e2cbc..eb484b8 100644
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -1695,7 +1695,7 @@ static int vrend_decode_ctx_transfer_3d(struct virgl_context *ctx,
+    struct vrend_decode_ctx *dctx = (struct vrend_decode_ctx *)ctx;
+    int ret = vrend_renderer_transfer_iov(dctx->grctx, res->res_id, info,
+                                          transfer_mode);
+-   return vrend_check_no_error(dctx->grctx) || ret ? ret : EINVAL;
++   return vrend_check_no_error_coarse(dctx->grctx) || ret ? ret : EINVAL;
+ }
+ 
+ static int vrend_decode_ctx_get_blob(struct virgl_context *ctx,
+@@ -2099,7 +2099,7 @@ static int vrend_decode_ctx_submit_cmd(struct virgl_context *ctx,
+ 
+       ret = decode_table[cmd](gdctx->grctx, buf, len);
+       if ((!coarse_errors || buf_offset >= buf_total) &&
+-          !vrend_check_no_error(gdctx->grctx) && !ret)
++          !vrend_check_no_error_coarse(gdctx->grctx) && !ret)
+          ret = EINVAL;
+       if (ret) {
+          virgl_error("context %d failed to dispatch %s: %d\n",
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 774d57f..62b2711 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -446,6 +446,16 @@ struct global_renderer_state {
+ 
+    /* host GL errors that were not fatal (no CHECK_GL_ERRORS) */
+    uint32_t host_gl_errors;
++
++   /* coarse_gl_errors: GL calls were made since the last glGetError, by
++    * unchecked_ctx alone or (NULL) by several or the embedder; storage was
++    * allocated since */
++   struct vrend_context *unchecked_ctx;
++   bool gl_unchecked;
++   bool gl_allocated;
++
++   /* hashes of framebuffers that were complete (vrend_check_framebuffer) */
++   uint64_t complete_fbs[256];
+ };
+ 
+ struct sysval_uniform_block {
+@@ -3590,6 +3600,7 @@ static void vrend_tbo_update(struct vrend_sub_context *sub_ctx, struct vrend_sam
+                    (uint64_t)view->u.buf.last_element - view->u.buf.first_element + 1;
+ 
+       view->tbo.texels = MIN3(n, avail, vrend_state.max_texture_buffer_size);
++      vrend_state.gl_allocated = true;
+       glGenTextures(1, &view->tbo.id);
+       glBindTexture(GL_TEXTURE_2D, view->tbo.id);
+       if (!fmt->internalformat || !fmt->glformat) {
+@@ -3688,13 +3699,54 @@ static void vrend_srgb_init(struct vrend_resource *res, enum virgl_formats forma
+    }
+ }
+ 
++static uint64_t vrend_hash_attachment(uint64_t h, const struct vrend_surface *surf)
++{
++   const struct pipe_resource *pr = surf ? &surf->texture->base : NULL;
++   const uint32_t v[] = {
++      surf ? surf->gl_id : 0, surf ? surf->texture->gl_id : 0,
++      surf ? surf->format : 0, surf ? surf->level : 0,
++      surf ? surf->first_layer : 0, surf ? surf->last_layer : 0,
++      surf ? surf->nr_samples : 0,
++      pr ? pr->target : 0, pr ? pr->format : 0, pr ? pr->width0 : 0,
++      pr ? pr->height0 : 0, pr ? pr->array_size : 0, pr ? pr->nr_samples : 0,
++   };
++
++   for (unsigned i = 0; i < ARRAY_SIZE(v); i++) {
++      h = (h ^ v[i]) * UINT64_C(0x100000001b3);
++      h ^= h >> 29;
++   }
++   return h;
++}
++
++/* Log an incomplete framebuffer. The status is a round trip on WebGL and
++ * guests change framebuffers several times a frame, so ask once for each set
++ * of attachments that is complete. */
++static void vrend_check_framebuffer(struct vrend_context *ctx)
++{
++   struct vrend_sub_context *sub_ctx = ctx->sub;
++   uint64_t h = vrend_hash_attachment(UINT64_C(0xcbf29ce484222325), sub_ctx->zsurf);
++   uint64_t *known;
++   GLenum status;
++
++   for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++)
++      h = vrend_hash_attachment(h, sub_ctx->surf[i]);
++   known = &vrend_state.complete_fbs[h % ARRAY_SIZE(vrend_state.complete_fbs)];
++   if (*known == h)
++      return;
++
++   status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++   if (status == GL_FRAMEBUFFER_COMPLETE)
++      *known = h;
++   else
++      virgl_error("Failed to complete framebuffer 0x%x %s\n", status, ctx->debug_name);
++}
++
+ void vrend_set_framebuffer_state(struct vrend_context *ctx,
+                                  uint32_t nr_cbufs, uint32_t surf_handle[PIPE_MAX_COLOR_BUFS],
+                                  uint32_t zsurf_handle)
+ {
+    struct vrend_surface *surf, *zsurf;
+    uint32_t old_num;
+-   GLenum status;
+    GLint new_height = -1;
+    bool new_fbo_origin_upper_left = false;
+ 
+@@ -3780,11 +3832,8 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
+ 
+    vrend_hw_emit_framebuffer_state(sub_ctx);
+ 
+-   if (sub_ctx->nr_cbufs > 0 || sub_ctx->zsurf) {
+-      status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+-      if (status != GL_FRAMEBUFFER_COMPLETE)
+-         virgl_error("Failed to complete framebuffer 0x%x %s\n", status, ctx->debug_name);
+-   }
++   if (sub_ctx->nr_cbufs > 0 || sub_ctx->zsurf)
++      vrend_check_framebuffer(ctx);
+ 
+    sub_ctx->shader_dirty = true;
+    sub_ctx->blend_state_dirty = true;
+@@ -8354,6 +8403,10 @@ bool vrend_check_no_error(struct vrend_context *ctx)
+    bool ok = true;
+    GLenum err;
+ 
++   vrend_state.gl_unchecked = false;
++   vrend_state.gl_allocated = false;
++   vrend_state.unchecked_ctx = NULL;
++
+    err = glGetError();
+    if (err == GL_NO_ERROR)
+       return true;
+@@ -8382,6 +8435,53 @@ bool vrend_check_no_error(struct vrend_context *ctx)
+    return ok;
+ }
+ 
++static void vrend_note_gl(struct vrend_context *ctx)
++{
++   if (!vrend_state.gl_unchecked)
++      vrend_state.unchecked_ctx = ctx;
++   else if (vrend_state.unchecked_ctx != ctx)
++      vrend_state.unchecked_ctx = NULL;
++   vrend_state.gl_unchecked = true;
++}
++
++void vrend_renderer_note_host_gl(void)
++{
++   vrend_note_gl(NULL);
++}
++
++bool vrend_check_no_error_coarse(struct vrend_context *ctx)
++{
++   if (!vrend_state.coarse_gl_errors || vrend_state.gl_allocated)
++      return vrend_check_no_error(ctx);
++   vrend_note_gl(ctx);
++   return true;
++}
++
++bool virgl_renderer_gl_errors_unchecked(void)
++{
++   return vrend_state.gl_unchecked;
++}
++
++void virgl_renderer_check_gl_errors(void)
++{
++   GLenum err;
++
++   if (!vrend_state.gl_unchecked)
++      return;
++   if (vrend_state.unchecked_ctx) {
++      vrend_check_no_error(vrend_state.unchecked_ctx);
++      return;
++   }
++   /* no telling whose: count and log, but fail no context for it */
++   vrend_state.gl_unchecked = false;
++   while ((err = glGetError()) != GL_NO_ERROR) {
++      const uint32_t n = ++vrend_state.host_gl_errors;
++      if (n <= 8 || !(n & (n - 1)))
++         virgl_error("GL error 0x%x in one of several contexts: the host dropped a call (%u so far)\n",
++                     err, n);
++   }
++}
++
+ const struct virgl_resource_pipe_callbacks *
+ vrend_renderer_get_pipe_callbacks(void)
+ {
+@@ -8903,6 +9003,8 @@ void vrend_destroy_context(struct vrend_context *ctx)
+ {
+    bool switch_0 = (ctx == vrend_state.current_ctx);
+    struct vrend_context *cur = vrend_state.current_ctx;
++   if (vrend_state.unchecked_ctx == ctx)
++      vrend_state.unchecked_ctx = NULL;
+    if (switch_0) {
+       vrend_state.current_ctx = NULL;
+       vrend_state.current_hw_ctx = NULL;
+@@ -9294,6 +9396,7 @@ static void vrend_create_buffer(struct vrend_resource *gr, uint32_t width, uint3
+       buffer_storage_flags |= GL_MAP_COHERENT_BIT;
+ 
+    gr->storage_bits |= VREND_STORAGE_GL_BUFFER;
++   vrend_state.gl_allocated = true;
+    glGenBuffersARB(1, &gr->gl_id);
+    glBindBufferARB(gr->target, gr->gl_id);
+ 
+@@ -9658,6 +9761,8 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
+    const bool format_can_texture_storage = has_feature(feat_texture_storage) &&
+         (tex_conv_table[format].flags & VIRGL_TEXTURE_CAN_TEXTURE_STORAGE);
+ 
++   vrend_state.gl_allocated = true;
++
+    if (format_can_texture_storage)
+       gr->storage_bits |= VREND_STORAGE_GL_IMMUTABLE;
+ 
+@@ -12272,6 +12377,7 @@ static void vrend_srgb_convert_renderbuffer(struct vrend_context *ctx, struct vr
+    bool srgb = !res->srgb.cur_srgb;
+    struct vrend_resource *copy = keep ? vrend_resolve_renderbuffer(ctx, res) : NULL;
+ 
++   vrend_state.gl_allocated = true;
+    glBindRenderbuffer(GL_RENDERBUFFER, res->gl_id);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, res->base.nr_samples,
+                                     tex_conv_table[vrend_srgb_format(res, srgb)].internalformat,
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index c73b15f..8aca4a7 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -221,8 +221,13 @@ bool vrend_check_no_error(struct vrend_context *ctx);
+ /* Host GL errors that only dropped a call: without CHECK_GL_ERRORS every one
+  * but GL_OUT_OF_MEMORY, which still puts the context in error. */
+ uint32_t vrend_renderer_host_gl_errors(void);
+-/* GL errors are checked once per command buffer (VREND_USE_COARSE_GL_ERRORS) */
++/* GL errors are not checked after each command (VREND_USE_COARSE_GL_ERRORS) */
+ bool vrend_renderer_coarse_gl_errors(void);
++/* The check after a command buffer or transfer of CTX: put off with
++ * VREND_USE_COARSE_GL_ERRORS, unless storage was allocated. */
++bool vrend_check_no_error_coarse(struct vrend_context *ctx);
++/* The embedder made GL calls of its own. */
++void vrend_renderer_note_host_gl(void);
+ 
+ const struct virgl_resource_pipe_callbacks *
+ vrend_renderer_get_pipe_callbacks(void);
+-- 
+2.56.1
+

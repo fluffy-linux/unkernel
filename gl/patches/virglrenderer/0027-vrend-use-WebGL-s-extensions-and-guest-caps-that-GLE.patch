@@ -1,0 +1,304 @@
+From 54f7106c3e2c3d41e3d7b6bd6d6279e2e6e91cd9 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 30 Dec 2026 01:51:17 +0000
+Subject: [PATCH] vrend: use WebGL's extensions, and guest caps that GLES hosts
+ can keep
+
+- Dual source blending and clip distances by WebGL's extension names; the
+  output indices are layouts in the shader (WebGL has no
+  glBindFragDataLocationIndexed), and the user clip plane code is only in
+  shaders drawn with planes on.
+- WEBGL_polygon_mode for lines, no enable of fixed index restart (an error
+  in WebGL, which always restarts).
+- The smooth point and line ranges are the aliased ones: a core profile
+  reads those, and points were clamped to one pixel.
+- A query of a type that the host lacks counts nothing instead of ending
+  the context, and a multisample array of one layer is a renderbuffer.
+---
+ src/vrend/vrend_renderer.c | 77 +++++++++++++++++++++++++++++---------
+ src/vrend/vrend_shader.c   | 20 +++++++---
+ src/vrend/vrend_shader.h   |  2 +
+ 3 files changed, 77 insertions(+), 22 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index f6a5f79..774d57f 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -270,11 +270,11 @@ static const  struct {
+    FEAT(conditional_render_inverted, 45, UNAVAIL,  "GL_ARB_conditional_render_inverted" ),
+    FEAT(conservative_depth, 42, UNAVAIL, "GL_ARB_conservative_depth", "GL_EXT_conservative_depth" ),
+    FEAT(cube_map_array, 40, 32,  "GL_ARB_texture_cube_map_array", "GL_EXT_texture_cube_map_array", "GL_OES_texture_cube_map_array" ),
+-   FEAT(cull_distance, 45, UNAVAIL, "GL_ARB_cull_distance", "GL_EXT_clip_cull_distance" ),
++   FEAT(cull_distance, 45, UNAVAIL, "GL_ARB_cull_distance", "GL_EXT_clip_cull_distance", "GL_WEBGL_clip_cull_distance" ),
+    FEAT(debug_cb, UNAVAIL, UNAVAIL, NULL), /* special case */
+    FEAT(draw_instance, 31, 30,  "GL_ARB_draw_instanced" ),
+    FEAT(draw_parameters, 46, UNAVAIL, "ARB_shader_draw_parameters"),
+-   FEAT(dual_src_blend, 33, UNAVAIL,  "GL_ARB_blend_func_extended", "GL_EXT_blend_func_extended" ),
++   FEAT(dual_src_blend, 33, UNAVAIL,  "GL_ARB_blend_func_extended", "GL_EXT_blend_func_extended", "GL_WEBGL_blend_func_extended" ),
+    FEAT(depth_clamp, 32, UNAVAIL, "GL_ARB_depth_clamp", "GL_EXT_depth_clamp", "GL_NV_depth_clamp"),
+    FEAT(enhanced_layouts, 44, UNAVAIL, "GL_ARB_enhanced_layouts"),
+    FEAT(egl_image, UNAVAIL, UNAVAIL, "GL_OES_EGL_image"),
+@@ -434,6 +434,7 @@ struct global_renderer_state {
+    /* no conditional rendering: draws are dropped here, when the query's
+     * result is there and zero */
+    bool emulate_cond_render : 1;
++   bool webgl_polygon_mode : 1;
+    /* the host refuses a draw with a texture unit that GLES leaves
+     * undefined (WebGL 2): a used unit holds no texture rather than one
+     * attached to the draw framebuffer or of another base type than its
+@@ -2031,10 +2032,7 @@ static bool vrend_link_separable_shader(struct vrend_sub_context *sub_ctx,
+             if (!vrend_state.use_gles) {
+                glBindFragDataLocationIndexed(shader->program_id, 0, 0, "fsout_c0");
+                glBindFragDataLocationIndexed(shader->program_id, 0, 1, "fsout_c1");
+-            } else {
+-               glBindFragDataLocationIndexedEXT(shader->program_id, 0, 0, "fsout_c0");
+-               glBindFragDataLocationIndexedEXT(shader->program_id, 0, 1, "fsout_c1");
+-            }
++            } /* on GLES the shader has the layout (key->fs.dual_src) */
+          } else {
+             vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_DUAL_SRC_BLEND, 0);
+          }
+@@ -2174,10 +2172,7 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+             if (!vrend_state.use_gles) {
+                glBindFragDataLocationIndexed(fs_id, 0, 0, "fsout_c0");
+                glBindFragDataLocationIndexed(fs_id, 0, 1, "fsout_c1");
+-            } else {
+-               glBindFragDataLocationIndexedEXT(fs_id, 0, 0, "fsout_c0");
+-               glBindFragDataLocationIndexedEXT(fs_id, 0, 1, "fsout_c1");
+-            }
++            } /* on GLES the shader has the layout (key->fs.dual_src) */
+          } else {
+             vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_DUAL_SRC_BLEND, 0);
+          }
+@@ -5912,7 +5907,8 @@ static bool vrend_texture_unit_refused(const struct vrend_sub_context *sub_ctx,
+     * texture of its own; a depth/stencil texture returns floats (depth),
+     * or unsigned integers for a stencil-only view where the host can
+     * sample stencil (not GLES 3.0, WebGL 2: there it still returns depth) */
+-   enum virgl_formats format = view->gl_id == view->texture->gl_id || view->texture->srgb.pair ?
++   enum virgl_formats format = !has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER) &&
++                               (view->gl_id == view->texture->gl_id || view->texture->srgb.pair) ?
+                                (enum virgl_formats)view->texture->base.format : view->format;
+    bool view_sint, view_uint;
+ 
+@@ -5926,6 +5922,8 @@ static bool vrend_texture_unit_refused(const struct vrend_sub_context *sub_ctx,
+    }
+    if (view_sint != samp_sint || view_uint != samp_uint)
+       return true;
++   if (has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER))
++      return false;
+ 
+    return shader_type != PIPE_SHADER_COMPUTE && vrend_view_in_framebuffer(sub_ctx, view);
+ }
+@@ -6846,7 +6844,10 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+ 
+    if (info->primitive_restart) {
+       if (vrend_state.use_gles) {
++         /* WebGL has no such enable, it always restarts */
++#ifndef __EMSCRIPTEN__
+          glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
++#endif
+       } else if (has_feature(feat_gl_prim_restart)) {
+          glEnable(GL_PRIMITIVE_RESTART);
+          glPrimitiveRestartIndex(info->restart_index);
+@@ -6959,7 +6960,10 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+ 
+    if (info->primitive_restart) {
+       if (vrend_state.use_gles) {
++         /* WebGL has no such enable, it always restarts */
++#ifndef __EMSCRIPTEN__
+          glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
++#endif
+       } else if (has_feature(feat_gl_prim_restart)) {
+          glDisable(GL_PRIMITIVE_RESTART);
+       } else if (has_feature(feat_nv_prim_restart)) {
+@@ -7585,6 +7589,13 @@ static void vrend_hw_emit_rs(struct vrend_context *ctx)
+    }
+ 
+ 
++#ifdef __EMSCRIPTEN__
++   /* WEBGL_polygon_mode: one mode for both faces, no points */
++   if (vrend_state.webgl_polygon_mode && state->fill_front == state->fill_back &&
++       state->fill_front != PIPE_POLYGON_MODE_POINT) {
++      glPolygonMode(GL_FRONT_AND_BACK, translate_fill(state->fill_front));
++   } else
++#endif
+    if (vrend_state.use_gles == true) {
+       if (state->fill_front != PIPE_POLYGON_MODE_FILL) {
+          report_gles_warn(ctx, GLES_WARN_POLYGON_MODE);
+@@ -8632,6 +8643,7 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+    vrend_state.strict_texture_units = true;
+ #endif
+ 
++   vrend_state.webgl_polygon_mode = epoxy_has_gl_extension("GL_WEBGL_polygon_mode");
+    vrend_state.emulate_cond_render = vrend_state.strict_texture_units && vrend_state.use_gles &&
+       !has_feature(feat_gl_conditional_render) && !has_feature(feat_nv_conditional_render);
+    vrend_state.emulate_tbo = vrend_state.strict_texture_units && vrend_state.use_gles &&
+@@ -9057,7 +9069,9 @@ static int check_resource_valid(const struct vrend_renderer_resource_create_args
+          snprintf(errmsg, 256, "Multisample textures not 2D (target:%d)", args->target);
+          return -1;
+       }
+-      if (vrend_state.ms_renderbuffers && args->target != PIPE_TEXTURE_2D) {
++      /* an array of one layer is a renderbuffer like any other: wined3d makes
++       * one per device for the units that nothing is bound to */
++      if (vrend_state.ms_renderbuffers && args->target != PIPE_TEXTURE_2D && args->array_size > 1) {
+          snprintf(errmsg, 256, "Multisample array textures need multisample textures");
+          return -1;
+       }
+@@ -9658,7 +9672,7 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
+ 
+    if (pr->nr_samples > 1 && vrend_state.ms_renderbuffers && !image_oes) {
+       internalformat = tex_conv_table[format].internalformat;
+-      if (internalformat == 0 || pr->target != PIPE_TEXTURE_2D)
++      if (internalformat == 0 || (pr->target != PIPE_TEXTURE_2D && pr->array_size > 1))
+          return EINVAL;
+       gr->target = GL_RENDERBUFFER;
+       gr->storage_bits &= ~VREND_STORAGE_GL_IMMUTABLE;
+@@ -12720,8 +12734,13 @@ static bool vrend_check_query(struct vrend_query *query)
+    bool ret;
+ 
+    state.result_size = vrend_is_timer_query(query->gltype) ? 8 : 4;
+-   ret = vrend_get_one_query_result(query->id, state.result_size == 8,
+-         &state.result);
++   if (!query->gltype) {
++      state.result_size = 8;
++      state.result = 0;
++      ret = true;
++   } else
++      ret = vrend_get_one_query_result(query->id, state.result_size == 8,
++            &state.result);
+    if (ret == false)
+       return false;
+ 
+@@ -13226,8 +13245,19 @@ int vrend_create_query(struct vrend_context *ctx, uint32_t handle,
+       break;
+    }
+ 
++   /* a guest driver offers queries that the host lacks under a GL version
++    * override (timestamps are in 3.3): such a query counts nothing (gltype 0),
++    * where an error would end the whole context */
++   if (err && vrend_state.use_gles) {
++      VREND_DEBUG(dbg_query, ctx, "Query type %d is not supported: its result is 0\n", q->type);
++      q->gltype = 0;
++      q->index = 0;
++      err = 0;
++   }
++
+    if (!err) {
+-      glGenQueries(1, &q->id);
++      if (q->gltype)
++         glGenQueries(1, &q->id);
+       if (!vrend_renderer_object_insert(ctx, q, handle, VIRGL_OBJECT_QUERY)) {
+          glDeleteQueries(1, &q->id);
+          err = ENOMEM;
+@@ -13309,6 +13339,9 @@ int vrend_begin_query(struct vrend_context *ctx, uint32_t handle)
+    if (!q)
+       return EINVAL;
+ 
++   if (!q->gltype)
++      return 0;
++
+    if (q->index > 0 && !has_feature(feat_transform_feedback3))
+       return EINVAL;
+ 
+@@ -13337,6 +13370,9 @@ int vrend_end_query(struct vrend_context *ctx, uint32_t handle)
+    if (!q)
+       return EINVAL;
+ 
++   if (!q->gltype)
++      return 0;
++
+    if (q->index > 0 && !has_feature(feat_transform_feedback3))
+       return EINVAL;
+ 
+@@ -13945,7 +13981,14 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
+    caps->v2.min_aliased_line_width = range[0];
+    caps->v2.max_aliased_line_width = range[1];
+ 
+-   if (gl_ver > 0) {
++   if (vrend_state.use_gles) {
++      /* a core profile's GL_POINT_SIZE_RANGE and GL_LINE_WIDTH_RANGE are
++       * these: without them the guest has points of one pixel */
++      caps->v2.min_smooth_point_size = caps->v2.min_aliased_point_size;
++      caps->v2.max_smooth_point_size = caps->v2.max_aliased_point_size;
++      caps->v2.min_smooth_line_width = caps->v2.min_aliased_line_width;
++      caps->v2.max_smooth_line_width = caps->v2.max_aliased_line_width;
++   } else if (gl_ver > 0) {
+       glGetFloatv(GL_SMOOTH_POINT_SIZE_RANGE, range);
+       caps->v2.min_smooth_point_size = range[0];
+       caps->v2.max_smooth_point_size = range[1];
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index b1695b6..7d3c853 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -2452,6 +2452,7 @@ static void emit_clip_dist_movs(const struct dump_ctx *ctx,
+       prefix = "gl_out[gl_InvocationID].";
+ 
+    if (ctx->num_out_clip_dist == 0 &&
++       (!ctx->cfg->use_gles || ctx->key->user_clip_planes) &&
+        ctx->is_last_vertex_stage &&
+        ctx->num_outputs + 2 <= MAX_VARYING) {
+       emit_buff(glsl_strbufs, "if (clip_plane_enabled) {\n");
+@@ -6301,8 +6302,14 @@ static void emit_header(const struct dump_ctx *ctx, struct vrend_glsl_strbufs *g
+       emit_ver_extf(glsl_strbufs, "#version %d es\n", ctx->cfg->glsl_version);
+ 
+       if ((ctx->shader_req_bits & SHADER_REQ_CLIP_DISTANCE) ||
+-          (ctx->cfg->has_cull_distance && ctx->num_out_clip_dist == 0)) {
++          (ctx->cfg->has_cull_distance && ctx->num_out_clip_dist == 0 &&
++           ctx->key->user_clip_planes)) {
++#ifdef __EMSCRIPTEN__
++         /* WebGL's name for it */
++         emit_ext(glsl_strbufs, "ANGLE_clip_cull_distance", "require");
++#else
+          emit_ext(glsl_strbufs, "EXT_clip_cull_distance", "require");
++#endif
+       }
+ 
+       if (ctx->shader_req_bits & SHADER_REQ_SAMPLER_MS)
+@@ -6316,7 +6323,7 @@ static void emit_header(const struct dump_ctx *ctx, struct vrend_glsl_strbufs *g
+             emit_ext(glsl_strbufs, "EXT_shader_framebuffer_fetch", "require");
+          if (ctx->shader_req_bits & SHADER_REQ_BLEND_EQUATION_ADVANCED)
+             emit_ext(glsl_strbufs, "KHR_blend_equation_advanced", "require");
+-         if (ctx->cfg->has_dual_src_blend)
++         if (ctx->key->fs.dual_src)
+             emit_ext(glsl_strbufs, "EXT_blend_func_extended", "require");
+       }
+ 
+@@ -7468,9 +7475,12 @@ static void emit_ios_fs(const struct dump_ctx *ctx,
+             char prefix[64] = "";
+ 
+             if (ctx->cfg->use_gles &&
+-                ctx->outputs[i].name == TGSI_SEMANTIC_COLOR &&
+-                !ctx->cfg->has_dual_src_blend)
+-               sprintf(prefix, "layout(location = %d)", ctx->outputs[i].sid);
++                ctx->outputs[i].name == TGSI_SEMANTIC_COLOR) {
++               if (ctx->key->fs.dual_src)
++                  sprintf(prefix, "layout(location = 0, index = %d)", ctx->outputs[i].sid);
++               else
++                  sprintf(prefix, "layout(location = %d)", ctx->outputs[i].sid);
++            }
+ 
+             emit_ios_generic(ctx, glsl_strbufs, generic_ios, texcoord_ios, io_out, prefix, &ctx->outputs[i],
+                               ctx->outputs[i].fbfetch_used ? "inout" : "out", "");
+diff --git a/src/vrend/vrend_shader.h b/src/vrend/vrend_shader.h
+index 87ae80b..4906919 100644
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -211,6 +211,7 @@ struct vrend_shader_key {
+          uint32_t prim_is_points : 1;
+          uint32_t lower_left_origin : 1;
+          uint32_t available_color_in_bits : 4;
++         uint32_t dual_src : 1; /* GLES: the outputs are the two sources of buffer 0 */
+       } fs;
+ 
+       struct {
+@@ -246,6 +247,7 @@ struct vrend_shader_key {
+    uint8_t require_input_arrays : 1;
+    uint8_t require_output_arrays : 1;
+    uint8_t use_pervertex_in : 1;
++   uint8_t user_clip_planes : 1; /* GLES: glClipPlane planes are on */
+ };
+ 
+ #define VREND_TBO_SHIFT 12
+-- 
+2.56.1
+

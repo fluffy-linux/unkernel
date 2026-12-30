@@ -19,12 +19,15 @@
 //   imguidx11   many colours, most of them off the background
 //
 //   node test/wine/page-check.mjs [--gpu] [--port N] [--dport N] [--tiles A,B]
-//        [--icd FILE] [--mem MB] [--shots DIR] [--timeout S] [--verbose]
+//        [--defaults] [--cpus N] [--mem MB] [--distro NAME]
+//        [--icd FILE] [--shots DIR] [--timeout S] [--verbose]
 //
 // --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (slow). --port: the
 // dev server's, --dport: DevTools' (default --port + 1). --tiles: only
-// these. --icd: an aarch64 libvulkan_kw.so put over the image's. --shots:
-// a PNG per tile. Exit 0 all passed, 1 a check failed, 2 it did not run.
+// these. --defaults: the CPUs, memory and distro a visitor of the page gets
+// (4 CPUs and the SMP kernel on a desktop), else Debian on one CPU with 2 GiB;
+// --cpus, --mem and --distro set one of them. --icd: an aarch64
+// libvulkan_kw.so put over the image's. --shots: a PNG per tile. Exit 0 all passed, 1 a check failed, 2 it did not run.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -129,7 +132,7 @@ try {
 	const until = async (f, ms, step = 250) => {
 		for (const end = performance.now() + ms; ;) { const v = await f(); if (v || performance.now() > end) return v; await sleep(step); }
 	};
-	const guest = async (cmd, s = 120) => JSON.parse(await evaluate(`KW.vm.exec("bash", ["-lc", ${JSON.stringify(cmd)}], { timeout: ${s * 1000} }).then((r) => JSON.stringify({ code: r.exitCode, out: r.stdout + r.stderr }))`));
+	const guest = async (cmd, s = 120, sh = "bash") => JSON.parse(await evaluate(`KW.vm.exec("${sh}", ["-lc", ${JSON.stringify(cmd)}], { timeout: ${s * 1000} }).then((r) => JSON.stringify({ code: r.exitCode, out: r.stdout + r.stderr }))`));
 	const windows = async () => JSON.parse(await evaluate("JSON.stringify(KW.wayland.windows())"));
 	const rectOf = async (key) => JSON.parse(await evaluate(`(() => { const el = KW.wayland.container().querySelector('[data-wland-window="${key}"]'); const c = el && [...el.querySelectorAll("canvas")].map((x) => x.getBoundingClientRect()).sort((a, b) => b.width * b.height - a.width * a.height)[0]; return JSON.stringify(c && c.width > 50 ? { x: c.x, y: c.y, width: c.width, height: c.height } : null); })()`));
 	const none = { width: 1, height: 1, rgba: new Uint8Array(4) }; // of a window that is gone: fails every check
@@ -158,15 +161,19 @@ try {
 
 	for (const d of ["Inspector", "Runtime", "Page"]) await send(`${d}.enable`);
 	// localhost, not 127.0.0.1: the page's network relay takes this origin.
-	await send("Page.navigate", { url: `http://localhost:${port}/?distro=debian&cpus=1&mem=${opt("--mem", "2048")}&autosuspend=0&askleave=0&desktop=unkernel` });
+	const url = new URL(`http://localhost:${port}/?autosuspend=0&askleave=0&desktop=unkernel`);
+	for (const [k, v] of flag("--defaults") ? [] : [["distro", "debian"], ["cpus", "1"], ["mem", "2048"]]) url.searchParams.set(k, v);
+	for (const k of ["distro", "cpus", "mem"]) if (args.includes(`--${k}`)) url.searchParams.set(k, opt(`--${k}`));
+	await send("Page.navigate", { url: url.href });
 	if (!(await until(() => evaluate(`typeof KW !== "undefined" && !!KW.ready`).catch(() => false), 60000))) throw new Error("the page did not load");
 	await evaluate("KW.ready().then(() => 1)");
-	say("the guest is up");
+	say(`the guest is up${url.search}: ${(await guest(". /etc/os-release; echo $ID, $(nproc) CPUs, $(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo) MiB", 120, "sh")).out.trim()}`);
 	if (icd) {
 		const b64 = readFileSync(resolve(icd)).toString("base64");
 		await evaluate(`KW.vm.exec("sh", ["-c", "base64 -d > /tmp/icd.so && sudo install -m 755 /tmp/icd.so /usr/lib/kw/libvulkan_kw.so"], { input: ${JSON.stringify(b64)} }).then((r) => { if (r.exitCode) throw new Error("--icd: " + r.stderr); return 1; })`);
 	}
 
+	let offered = true; // this distro and boot have the tile
 	/** Click a tile; the first `count` windows of its app ids, with a canvas each. */
 	const launch = async (tile, ids) => {
 		const at = performance.now();
@@ -179,7 +186,7 @@ try {
 			if (!b) return "no tile";
 			if (b.getAttribute("aria-disabled") === "true") return "not available: " + b.title;
 			b.click(); return ""; })()`);
-		if (r) { report(`${tile} tile`, false, r); return null; }
+		if (r) { report(`${tile} tile`, false, r); offered = false; return null; }
 		const found = await until(async () => {
 			const w = await windows();
 			const all = ids.map((i) => w.find((x) => x.appId.toLowerCase() === i));
@@ -228,6 +235,7 @@ try {
 			}
 		} else if (tile === "winarch") {
 			const ws = await launch(tile, ["winarch-arm64.exe", "winarch-x64.exe", "winarch-x86.exe"]);
+			if (!offered) { offered = true; continue; }
 			const out = await guest("cd ~/.apps/winarch && for a in arm64 x64 x86; do timeout 60 ./wine.sh -a $a/hello hello-$a 2>/dev/null; done", 200);
 			const hello = out.out.match(/hello: \w+ program|hello: PASS/g) ?? [];
 			report("winarch hello", hello.length === 6 && new Set(hello).size === 4, hello.join(", "));
@@ -285,10 +293,13 @@ try {
 				await key("Escape", "Escape", 27);
 				report(`${tile} Esc closes it`, await until(async () => !(await windows()).some((x) => x.key === w.key), 15000), "");
 			}
+			if (!offered) { offered = true; continue; }
 			const s = await guest(`cd ~/.apps/${tile} && ${env}timeout 170 ./wine.sh -a ${program} ${tile} --frames 60`, 200);
 			const said = s.out.split("\n").filter((l) => /^cube\d+: /.test(l) && !/frame 1 ok/.test(l)).map((l) => l.trim());
 			report(`${tile} --frames 60`, /: PASS/.test(s.out), said.slice(-4).join(" | ") || s.out.slice(-1500));
 		}
+		if (!offered) { offered = true; continue; }
+		say(`${tile}: ${(await guest("awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo")).out.trim()} MiB available, ${(await guest("sudo dmesg | grep -ciE 'out of memory|oom-kill'")).out.trim()} OOM lines`);
 		await close(tile);
 	}
 	console.log(fails ? `${fails} FAILED` : "all passed");

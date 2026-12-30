@@ -1,0 +1,128 @@
+From 3670621f3eb0ad92f0cf8c15ec389d27ad2ae88b Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 30 Dec 2026 01:51:17 +0000
+Subject: [PATCH] vrend: conditional rendering without the host's
+
+A strict GLES host has no conditional rendering, which GL 3.0 needs. The
+renderer drops draws, clears and blits itself once the query's result is
+there and zero; until then it draws. It cannot wait for the result, so the
+wait modes draw too.
+---
+ src/vrend/vrend_renderer.c | 52 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 9abaca4..1ac9f6c 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -854,6 +854,11 @@ struct vrend_sub_context {
+ 
+    uint32_t cond_render_q_id;
+    GLenum cond_render_gl_mode;
++   /* vrend_state.emulate_cond_render: the query's handle, and what its
++    * result says once it is there */
++   uint32_t cond_render_handle;
++   bool cond_render_known;
++   bool cond_render_skip;
+ 
+    struct vrend_image_view image_views[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t images_used_mask[PIPE_SHADER_TYPES];
+@@ -950,6 +955,8 @@ struct vrend_context {
+ 
+ static int get_glsl_version(void);
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause);
++static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *result);
++static bool vrend_cond_render_skips(struct vrend_sub_context *sub_ctx);
+ static void vrend_update_viewport_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_update_scissor_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_destroy_query_object(void *obj_ptr);
+@@ -5398,6 +5405,9 @@ void vrend_clear(struct vrend_context *ctx, unsigned buffers,
+    if (ctx->in_error)
+       return;
+ 
++   if (vrend_cond_render_skips(sub_ctx))
++      return;
++
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
+@@ -6624,6 +6634,33 @@ void vrend_link_program_hook(struct vrend_context *ctx, uint32_t *handles)
+    ctx->sub->prog = prev_prog;
+ }
+ 
++/* Whether emulated conditional rendering drops what follows. The renderer
++ * cannot wait for a query (a WebGL result comes with a later task), so until
++ * the result is there everything is drawn, in the modes that ask for the
++ * wait too. */
++static bool vrend_cond_render_skips(struct vrend_sub_context *sub_ctx)
++{
++   struct vrend_query *q;
++   uint64_t result = 0, part;
++
++   if (!sub_ctx->cond_render_handle)
++      return false;
++   if (sub_ctx->cond_render_known)
++      return sub_ctx->cond_render_skip;
++
++   q = vrend_object_lookup(sub_ctx->object_hash, sub_ctx->cond_render_handle, VIRGL_OBJECT_QUERY);
++   if (!q || !q->gltype || !vrend_get_one_query_result(q->id, false, &result))
++      return false;
++   for (uint32_t i = 0; i < q->num_done; i++) {
++      if (!vrend_get_one_query_result(q->done_ids[i], false, &part))
++         return false;
++      result |= part;
++   }
++   sub_ctx->cond_render_known = true;
++   sub_ctx->cond_render_skip = result == 0;
++   return sub_ctx->cond_render_skip;
++}
++
+ int vrend_draw_vbo(struct vrend_context *ctx,
+                    const struct pipe_draw_info *info,
+                    uint32_t cso, uint32_t indirect_handle,
+@@ -6637,6 +6674,9 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+    if (ctx->in_error)
+       return ENOTRECOVERABLE;
+ 
++   if (vrend_cond_render_skips(sub_ctx))
++      return 0;
++
+    if (info->instance_count && !has_feature(feat_draw_instance))
+       return EINVAL;
+ 
+@@ -12382,6 +12422,9 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+       return;
+    }
+ 
++   if (info->render_condition_enable && vrend_cond_render_skips(ctx->sub))
++      return;
++
+    if (info->render_condition_enable == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -13454,6 +13497,12 @@ void vrend_render_condition(struct vrend_context *ctx,
+    struct vrend_query *q;
+    GLenum glmode = 0;
+ 
++   if (vrend_state.emulate_cond_render) {
++      ctx->sub->cond_render_handle = condition ? 0 : handle; /* no inverted cap */
++      ctx->sub->cond_render_known = false;
++      return;
++   }
++
+    if (handle == 0) {
+       if (ctx->sub->cond_render_q_id != 0) {
+          if (has_feature(feat_gl_conditional_render))
+@@ -13665,7 +13714,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+       set_format_bit(&caps->v1.vertexbuffer, VIRGL_FORMAT_R11G11B10_FLOAT);
+ 
+    if (has_feature(feat_nv_conditional_render) ||
+-       has_feature(feat_gl_conditional_render))
++       has_feature(feat_gl_conditional_render) ||
++       vrend_state.emulate_cond_render)
+       caps->v1.bset.conditional_render = 1;
+ 
+    if (has_feature(feat_indep_blend))
+-- 
+2.56.1
+
