@@ -6,6 +6,13 @@
 # mount at /opt/wine in the Debian guest (.agents/wine.md, On the page).
 #
 #   guest/wine/build.sh [OUT.erofs]
+#   guest/wine/build.sh recipe    the same tree as a recipe instead, for a page
+#                                 without the image: web/src/apps/wine/
+#                                 (recipe.json, programs.bin, id.ts; in git),
+#                                 by which the page makes it out of the
+#                                 upstream archives (upstream.py). After any
+#                                 change to what is below, or to a file it
+#                                 takes from test/wine/
 #
 # It holds a cut-down GE-Proton for arm64 (test/wine/pins.sh; arm64 Wine,
 # x86-64 and i386 programs through FEX's DLLs), without what DROP lists
@@ -23,8 +30,9 @@
 set -euo pipefail
 . "$(dirname "$0")/../../kernel/tools/env.sh"
 . "$root/test/wine/pins.sh"
+recipe=
+if [ "${1:-}" = recipe ]; then recipe=1 && shift; else mkfs="$("$root/guest/tools/erofs-utils.sh")/mkfs.erofs"; fi
 out="${1:-$build/wine/wine-arm64.erofs}"
-mkfs="$("$root/guest/tools/erofs-utils.sh")/mkfs.erofs"
 
 # Left out of both the arm64 and the i386 DLLs (names in lib/wine/ARCH-windows).
 DROP='
@@ -142,8 +150,26 @@ for a in aarch64:arm64 x86_64:x64 i686:x86; do
 	for g in sanity d3d; do cp "$vendor/wine-tests/$g/${a%:*}"/*.exe "$tree/apps/${a#*:}/"; done
 	for d in 9 11 12; do cp "$vendor/wine-tests/apps/imgui/${a%:*}/imgui-dx$d.exe" "$tree/apps/${a#*:}/"; done
 done
+tar -xzOf "$vendor/downloads/imgui-1.93.1.tar.gz" imgui-1.93.1/LICENSE.txt >"$tree/apps/LICENSE.imgui"
 chmod -R u+w,go+rX "$tree"
 du -sm --apparent-size "$tree"/*
+
+if [ -n "$recipe" ]; then
+	# One of the Dear ImGui builds is enough in git.
+	find "$tree/apps" -name 'imgui-*.exe' ! -path '*/x64/imgui-dx11.exe' -delete
+	d=$root/web/src/apps/wine
+	mkdir -p "$d"
+	pins=()
+	for n in proton-arm64 dxvk-1; do
+		url=$(awk -v n=$n '$1 == n { print $3 }' <<<"$WINE_PINS")
+		pins+=("$url=$(get $n)")
+	done
+	python3 -I "$root/guest/wine/upstream.py" "$tree" "$d/recipe.json" "$epoch" "$d/programs.bin" "${pins[@]}"
+	id=$(sed -n '1s/^{"id":"\([0-9a-f]*\)".*/\1/p' "$d/recipe.json")
+	printf '%s\n' '// SPDX-License-Identifier: MIT' '// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>' \
+		"// recipe.json's id, so that the page knows it without loading the recipe (guest/wine/build.sh recipe)." "export const WINE_ID = \"$id\";" >"$d/id.ts"
+	exit
+fi
 
 say "mkfs.erofs"
 "$mkfs" --quiet --workers="$(nproc)" -L kwwine-arm64 -U clear -T "$epoch" --force-uid=1000 --force-gid=1000 -zzstd,level=19 -C"${KW_WINE_CLUSTER:-262144}" "$out.tmp" "$tree"

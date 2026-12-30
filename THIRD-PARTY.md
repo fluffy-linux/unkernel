@@ -138,3 +138,12 @@ among them [wland](https://github.com/pithings/wland) (MPL-2.0 AND MIT;
 source in that repository and its npm package),
 [wterm](https://wterm.dev/) (Apache-2.0), React (MIT) and the Geist fonts
 (SIL Open Font License 1.1).
+
+It also has unkernel's Windows test programs (`web/src/apps/wine/programs.bin`,
+sources in [test/wine/apps](test/wine/apps)), built with llvm-mingw, whose
+mingw-w64 and LLVM runtimes are linked in, and with them an example of
+[Dear ImGui](https://github.com/ocornut/imgui) 1.93.1 (MIT, Copyright (c)
+2014-2026 Omar Cornut; its license text is in that archive as
+`apps/LICENSE.imgui`). Wine (GE-Proton) and DXVK are not in the page: it
+fetches them from their own GitHub releases when an app needs them, unless
+it was built with a Wine image (`guest/wine/build.sh`), which has both.
