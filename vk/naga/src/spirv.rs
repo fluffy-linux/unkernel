@@ -10,7 +10,7 @@
 // of combined samplers (naga then rejects).
 // Output interface blocks also get per-member Locations here.
 
-use crate::HashMap;
+use crate::{HashMap, HashSet};
 
 const OP_NAME: u32 = 5;
 const OP_ENTRY_POINT: u32 = 15;
@@ -855,6 +855,20 @@ pub fn fold_spec_ops(words: Vec<u32>) -> Vec<u32> {
 					114 => sa as u64,        // SConvert: sign-extended
 					126 => sa.wrapping_neg() as u64,
 					200 => !a,
+					// Bit fields: offset and count may have any integer type.
+					202 | 203 => {
+						let (o, c) = (b()?, arg(2)?.1);
+						if c == 0 {
+							0
+						} else if o + c > w0 as u64 {
+							return None;
+						} else if sop == 202 {
+							sext((a >> o) & mask(c as u32), c as u32) as u64
+						} else {
+							(a >> o) & mask(c as u32)
+						}
+					}
+					205 => a.count_ones() as u64,
 					128 => a.wrapping_add(b()?),
 					130 => a.wrapping_sub(b()?),
 					132 => a.wrapping_mul(b()?),
@@ -1069,6 +1083,147 @@ pub fn fold_spec_ops(words: Vec<u32>) -> Vec<u32> {
 		i += n;
 	}
 	out[3] = bound;
+	out
+}
+
+// Instructions of functions whose operands are all constants (baked spec
+// constants above all), evaluated: DXVK's shaders test bits of a spec
+// constant (OpBitFieldUExtract, OpIEqual) to choose between a colour and a
+// comparison sampler that share a binding, and only the used one may be
+// left. Each becomes an OpSpecConstantOp before the first function, which
+// fold_spec_ops evaluates; one it cannot stays where it was. An OpSelect
+// with a constant condition becomes a copy of the operand it takes, so that
+// what the other one reads goes. The branches are pruned on naga's IR.
+pub fn fold_constant_instructions(words: Vec<u32>) -> Vec<u32> {
+	const OP_CONSTANT_TRUE: u32 = 41;
+	const OP_CONSTANT_FALSE: u32 = 42;
+	const OP_CONSTANT_COMPOSITE: u32 = 44;
+	const OP_SPEC_CONSTANT_OP: u32 = 52;
+	const OP_FUNCTION: u32 = 54;
+	const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+	const OP_COPY_OBJECT: u32 = 83;
+	const OP_SELECT: u32 = 169;
+	// result type, result, then: which operands are ids (None: not foldable)
+	fn ids(o: u32) -> Option<usize> {
+		Some(match o {
+			113 | 114 | 126 | 128 | 130 | 132 | 134 | 135 | 137..=139 | 164..=168 | OP_SELECT | 170..=179 | 194..=200 | 202 | 203 | 205 => usize::MAX,
+			OP_COMPOSITE_CONSTRUCT => usize::MAX,
+			79 => 2,
+			81 => 1,
+			_ => return None,
+		})
+	}
+	let mut keep: HashSet<u32> = HashSet::default(); // results that did not fold
+	loop {
+		let mut consts: HashSet<u32> = HashSet::default();
+		let mut hoisted: Vec<u32> = Vec::new();
+		let mut first = 0;
+		let mut body: Vec<u32> = Vec::new();
+		let mut i = 5;
+		while i < words.len() {
+			let n = (words[i] >> 16) as usize;
+			let a = &words[i + 1..i + n];
+			let o = words[i] & 0xffff;
+			if o == OP_FUNCTION && first == 0 {
+				first = i;
+			}
+			if first == 0 {
+				if (OP_CONSTANT_TRUE..=OP_CONSTANT_COMPOSITE).contains(&o) || o == 46 {
+					consts.insert(a[1]);
+				}
+				i += n;
+				continue;
+			}
+			let known = |k: usize| a.len() > 2 && a[2..].iter().take(k).all(|x| consts.contains(x));
+			if ids(o).is_some_and(known) && !keep.contains(&a[1]) {
+				if o == OP_COMPOSITE_CONSTRUCT {
+					hoisted.extend(inst(OP_CONSTANT_COMPOSITE, a));
+				} else {
+					let mut x = vec![a[0], a[1], o];
+					x.extend(&a[2..]);
+					hoisted.extend(inst(OP_SPEC_CONSTANT_OP, &x));
+				}
+				consts.insert(a[1]);
+			} else {
+				body.extend_from_slice(&words[i..i + n]);
+			}
+			i += n;
+		}
+		if hoisted.is_empty() {
+			return words;
+		}
+		let mut out = words[..first].to_vec();
+		out.extend(hoisted);
+		out.extend(body);
+		let out = fold_spec_ops(out);
+		let mut bools: HashMap<u32, bool> = HashMap::default();
+		let mut all: HashMap<u32, bool> = HashMap::default(); // vectors of one value
+		let mut failed = false;
+		let mut res: Vec<u32> = Vec::with_capacity(out.len());
+		res.extend_from_slice(&out[..5]);
+		let mut i = 5;
+		while i < out.len() {
+			let n = (out[i] >> 16) as usize;
+			let a = &out[i + 1..i + n];
+			match out[i] & 0xffff {
+				OP_SPEC_CONSTANT_OP => {
+					failed = true;
+					keep.insert(a[1]);
+				}
+				o @ (OP_CONSTANT_TRUE | OP_CONSTANT_FALSE) => {
+					bools.insert(a[1], o == OP_CONSTANT_TRUE);
+				}
+				OP_CONSTANT_COMPOSITE if a.len() > 2 => {
+					if let Some(&v) = bools.get(&a[2]) {
+						if a[2..].iter().all(|x| bools.get(x) == Some(&v)) {
+							all.insert(a[1], v);
+						}
+					}
+				}
+				OP_SELECT if a.len() == 5 => {
+					if let Some(&v) = bools.get(&a[2]).or(all.get(&a[2])) {
+						res.extend(inst(OP_COPY_OBJECT, &[a[0], a[1], if v { a[3] } else { a[4] }]));
+						i += n;
+						continue;
+					}
+				}
+				_ => {}
+			}
+			res.extend_from_slice(&out[i..i + n]);
+			i += n;
+		}
+		if !failed {
+			return res;
+		}
+	}
+}
+
+// OpSwitch cases that go to the default's block: dropped, the default takes
+// them. spv-in makes each an empty case that falls through to the next in
+// its order, which need not be the default (DXVK's d3d9 fog and sampler
+// type switches: 0 and the default are one block, 0 ran 1's).
+pub fn default_switch_cases(words: Vec<u32>) -> Vec<u32> {
+	const OP_SWITCH: u32 = 251;
+	const OP_TYPE_INT: u32 = 21;
+	// literals take as many words as the selector's type: 64-bit selectors are left alone
+	let mut wide = false;
+	let mut out = words[..5].to_vec();
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		let a = &words[i + 1..i + n];
+		wide |= words[i] & 0xffff == OP_TYPE_INT && a[1] > 32;
+		if words[i] & 0xffff == OP_SWITCH && !wide {
+			let mut x = a[..2].to_vec();
+			for c in a[2..].chunks_exact(2).filter(|c| c[1] != a[1]) {
+				x.extend(c);
+			}
+			out.extend(inst(OP_SWITCH, &x));
+		} else {
+			out.extend_from_slice(&words[i..i + n]);
+		}
+		i += n;
+	}
 	out
 }
 
@@ -2974,19 +3129,54 @@ fn hoist_undefs(words: Vec<u32>) -> Vec<u32> {
 	out
 }
 
+// The Centroid and Sample decorations of inputs without an interpolation of
+// their own, as opts.link entries: spv-in makes such an input perspective,
+// center (its default overwrites the sampling: DXVK's d3d9 colours).
+pub fn perspective_samplings(words: &[u32]) -> Vec<(u32, String, String)> {
+	let mut loc: HashMap<u32, u32> = HashMap::default();
+	let mut smp: Vec<(u32, &str)> = Vec::new();
+	let mut own: HashSet<u32> = HashSet::default();
+	let mut i = 5;
+	while i < words.len() {
+		let n = (words[i] >> 16) as usize;
+		if words[i] & 0xffff == OP_DECORATE && n >= 3 {
+			let v = words[i + 1];
+			match words[i + 2] {
+				DEC_LOCATION => {
+					loc.insert(v, words[i + 3]);
+				}
+				13 | 14 => {
+					own.insert(v);
+				}
+				16 => smp.push((v, "centroid")),
+				17 => smp.push((v, "sample")),
+				_ => {}
+			}
+		}
+		i += n;
+	}
+	smp.iter().filter(|(v, _)| !own.contains(v)).filter_map(|(v, s)| Some((*loc.get(v)?, "perspective".into(), s.to_string()))).collect()
+}
+
 // Dual-source blending (`layout(location = 0, index = 1) out`): WGSL needs
 // @blend_src on both outputs, so the other location-0 output gets Index 0.
+// Index 0 alone (DXVK decorates every output with it) is the default, which
+// WGSL refuses without its pair: dropped.
 fn dual_source_index(words: Vec<u32>) -> Vec<u32> {
 	const DEC_INDEX: u32 = 32;
 	let mut indexed: Vec<u32> = Vec::new();
 	let mut loc0: Vec<u32> = Vec::new();
 	let mut outputs: Vec<u32> = Vec::new();
+	let mut second = false;
 	let mut i = 5;
 	while i < words.len() {
 		let n = (words[i] >> 16) as usize;
 		if words[i] & 0xffff == OP_DECORATE && n >= 4 {
 			match (words[i + 2], words[i + 3]) {
-				(DEC_INDEX, _) => indexed.push(words[i + 1]),
+				(DEC_INDEX, x) => {
+					indexed.push(words[i + 1]);
+					second |= x != 0;
+				}
 				(DEC_LOCATION, 0) => loc0.push(words[i + 1]),
 				_ => {}
 			}
@@ -2998,6 +3188,18 @@ fn dual_source_index(words: Vec<u32>) -> Vec<u32> {
 	}
 	if indexed.is_empty() {
 		return words;
+	}
+	if !second {
+		let mut out = words[..5].to_vec();
+		let mut i = 5;
+		while i < words.len() {
+			let n = (words[i] >> 16) as usize;
+			if !(words[i] & 0xffff == OP_DECORATE && n >= 4 && words[i + 2] == DEC_INDEX) {
+				out.extend_from_slice(&words[i..i + n]);
+			}
+			i += n;
+		}
+		return out;
 	}
 	let mut extra = Vec::new();
 	for v in loc0 {

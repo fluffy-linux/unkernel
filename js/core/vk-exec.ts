@@ -9,7 +9,7 @@
 // fails the whole submit (VkDeviceLost: the guest's device is lost) rather
 // than being skipped.
 
-import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, VkDeviceLost, linearCopy, type Conn, type LinearTexels } from "./vk-host.ts";
+import { BU, TU, DT, UNUSED, alignDown, alignUp, isWhole, dkey, feedbackUnsupported, subpassReadOnly, pipelineVariant, computeVariant, effectiveExt, noGpu, querySetOf, MAX_QUERIES, VkDeviceLost, linearCopy, type Conn, type LinearTexels } from "./vk-host.ts";
 import { encodeClear, formatCaps, gpuBytes, hasDepth, hasStencil, srgbTwin, texFormatInfo } from "./vk-formats.ts";
 
 const ALIGN = 256;
@@ -215,7 +215,10 @@ class Exec {
 		this.pushBG = c.dev.createBindGroup({ layout: c.pushBGL, entries: [{ binding: 0, resource: { buffer: this.up.buf, offset: 0, size: 256 } }] });
 	}
 
-	occlusionPool?: any;
+	/** the query set of the render pass's occlusion queries, when they are all in one */
+	occlusionSet?: any;
+	/** the render pass counts its occlusion queries in parts (queryPart): a layered one, or one with queries of several sets */
+	parted = false;
 
 	endPass(): void {
 		if (this.activeQuery !== undefined) {
@@ -223,7 +226,8 @@ class Exec {
 			this.activeQuery = undefined;
 			this.partOf = undefined;
 		}
-		this.occlusionPool = undefined;
+		this.occlusionSet = undefined;
+		this.parted = false;
 		if (this.pass) this.pass.end();
 		this.pass = null;
 		this.passKind = "";
@@ -324,25 +328,22 @@ class Exec {
 		}
 		// occlusion queries inside this pass: WebGPU wants their query set at the pass's start
 		let queries = 0;
+		const sets = new Set<any>();
 		for (let i = this.index + 1; i < this.cmds.length; i++) {
 			const k = this.cmds[i];
 			const kc = k?.c;
 			if (kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
 			if (kc === "vkCmdBeginQuery") {
 				const p = this.c.objs.get(k.queryPool);
-				if (layered) {
-					if (p?.t === "queryPool" && p.type === 0) queries++;
-					continue;
-				}
-				if (p?.t === "queryPool" && p.type === 0 && p.set) {
-					desc.occlusionQuerySet = p.set;
-					this.occlusionPool = p;
-				}
-				break;
+				if (p?.t !== "queryPool" || p.type !== 0) continue;
+				queries++;
+				if (!layered) sets.add(querySetOf(this.c, p, k.query | 0));
 			}
 		}
+		this.parted = layered || sets.size > 1;
+		if (sets.size === 1) desc.occlusionQuerySet = this.occlusionSet = [...sets][0];
 		// a layered pass counts them in parts (queryPart): the one toLayer goes on with, and those that begin
-		if (layered && (resume || !rp.layer) && queries + (cont ? 1 : 0)) desc.occlusionQuerySet = this.querySet(queries + (cont ? 1 : 0));
+		if (this.parted && (resume || !rp.layer) && queries + (cont ? 1 : 0)) desc.occlusionQuerySet = this.querySet(queries + (cont ? 1 : 0));
 		if (!resume && !rp.layer) {
 			this.prepareFans();
 			this.argsAside();
@@ -1270,7 +1271,7 @@ class Exec {
 	 * per layer drawn), where a WebGPU query holds the last pass's count only.
 	 */
 	querySet(n: number): any {
-		const max = 4096; // WebGPU's largest query set
+		const max = MAX_QUERIES;
 		if (n > max) throw new Error(`subpass ${this.rp!.subpass}: ${n} occlusion queries in a layered render pass (${max} supported)`);
 		if (!this.partSet || this.partSet.used + n > max) {
 			this.partSet = { set: this.dev.createQuerySet({ type: "occlusion", count: max, label: "kwvk layered queries" }), used: 0 };
@@ -1765,7 +1766,7 @@ class Exec {
 					this.touchAvail(p, q);
 					break;
 				}
-				if (this.passKind === "render" && this.rp!.layers > 1) {
+				if (this.passKind === "render" && this.parted) {
 					if (this.activeQuery !== undefined) this.pass.endOcclusionQuery();
 					// its result is made at the subpass's end (sumParts), not in the pool's query set
 					this.touchAvail(p, q);
@@ -1773,9 +1774,9 @@ class Exec {
 					this.queryPart({ p, q });
 					break;
 				}
-				if (this.passKind !== "render" || this.occlusionPool !== p) throw new Error("occlusion queries must begin inside a render pass (one pool per pass)");
+				if (this.passKind !== "render" || this.occlusionSet !== querySetOf(this.c, p, q)) throw new Error("occlusion queries must begin inside a render pass");
 				if (this.activeQuery !== undefined) this.pass.endOcclusionQuery();
-				this.pass.beginOcclusionQuery(q);
+				this.pass.beginOcclusionQuery(q % MAX_QUERIES);
 				this.activeQuery = q;
 				this.touch(p, q);
 				break;
@@ -1790,7 +1791,7 @@ class Exec {
 			case "vkCmdWriteTimestamp":
 			case "vkCmdWriteTimestamp2": {
 				const { p, q } = this.queryPool(k);
-				if (!p.set || p.type !== 2) {
+				if (!p.kind || p.type !== 2) {
 					this.touchAvail(p, q);
 					break;
 				}
@@ -1802,7 +1803,7 @@ class Exec {
 				if (this.passKind === "compute") this.endPass();
 				// a pass of its own, written at its start (after the work before it), with one
 				// no-op dispatch: backends that sample at stage boundaries may not sample an empty pass
-				const tp = this.enc.beginComputePass({ label: "kwvk timestamp", timestampWrites: { querySet: p.set, beginningOfPassWriteIndex: q } });
+				const tp = this.enc.beginComputePass({ label: "kwvk timestamp", timestampWrites: { querySet: querySetOf(this.c, p, q), beginningOfPassWriteIndex: q % MAX_QUERIES } });
 				tp.setPipeline(nopPipeline(this.c));
 				tp.dispatchWorkgroups(1);
 				tp.end();
@@ -1820,7 +1821,7 @@ class Exec {
 				const w = wide ? 8 : 4;
 				const stride = k.stride || w * (avail ? 2 : 1);
 				if (stride & 3 || (k.dstOffset || 0) & 3) throw new Error("unaligned query copy");
-				resolveQueries(this.dev, this.enc, p, first, n, this.scratch);
+				resolveQueries(this.c, this.enc, p, first, n, this.scratch);
 				const one = this.up.alloc(new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), 4);
 				for (let i = 0; i < n; i++) {
 					const at = (k.dstOffset || 0) + i * stride;
@@ -2055,7 +2056,7 @@ export function runSubmit(c: Conn, cmds: any[]): Promise<void> {
 
 /**
  * Resolve the queries of pool p in [first, first + n) that the query set
- * holds values of into p.results, with one resolveQuerySet. Queries are
+ * holds values of into p.results, with a resolveQuerySet per set. Queries are
  * resolved when they are read (getQueryPoolResults, vkCmdCopyQueryPoolResults),
  * not by the submits that wrote them: WebGPU converts timestamps to
  * nanoseconds at the resolve, and a backend's conversion may change between
@@ -2063,28 +2064,33 @@ export function runSubmit(c: Conn, cmds: any[]): Promise<void> {
  * timestamps of one read, whichever submits wrote them, take one conversion.
  * The resolve buffer goes to `scratch` (destroyed by the caller).
  */
-export function resolveQueries(dev: any, enc: any, p: any, first: number, n: number, scratch: any[]): void {
-	if (!p.set || first < 0) return;
-	let lo = -1, hi = -1;
-	for (let i = first; i < first + n; i++) {
-		if (!p.written[i]) continue;
-		if (lo < 0) lo = i;
-		hi = i;
-	}
-	if (lo < 0) return;
-	const buf = dev.createBuffer({ size: (hi - lo + 1) * 8, usage: BU.QUERY_RESOLVE | BU.COPY_SRC, label: "kwvk query resolve" });
-	scratch.push(buf);
-	enc.resolveQuerySet(p.set, lo, hi - lo + 1, buf, 0);
-	// only the written runs: the others between them may hold values from before a reset
-	for (let i = lo; i <= hi; ) {
-		if (!p.written[i]) {
-			i++;
-			continue;
+export function resolveQueries(c: Conn, enc: any, p: any, first: number, n: number, scratch: any[]): void {
+	if (!p.kind || first < 0) return;
+	// a resolve per query set (querySetOf)
+	for (let from = first; from < first + n; ) {
+		const end = Math.min(first + n, (Math.floor(from / MAX_QUERIES) + 1) * MAX_QUERIES);
+		let lo = -1, hi = -1;
+		for (let i = from; i < end; i++) {
+			if (!p.written[i]) continue;
+			if (lo < 0) lo = i;
+			hi = i;
 		}
-		let j = i;
-		while (j + 1 <= hi && p.written[j + 1]) j++;
-		enc.copyBufferToBuffer(buf, (i - lo) * 8, p.results, i * 8, (j - i + 1) * 8);
-		i = j + 1;
+		from = end;
+		if (lo < 0) continue;
+		const buf = c.dev.createBuffer({ size: (hi - lo + 1) * 8, usage: BU.QUERY_RESOLVE | BU.COPY_SRC, label: "kwvk query resolve" });
+		scratch.push(buf);
+		enc.resolveQuerySet(querySetOf(c, p, lo), lo % MAX_QUERIES, hi - lo + 1, buf, 0);
+		// only the written runs: the others between them may hold values from before a reset
+		for (let i = lo; i <= hi; ) {
+			if (!p.written[i]) {
+				i++;
+				continue;
+			}
+			let j = i;
+			while (j + 1 <= hi && p.written[j + 1]) j++;
+			enc.copyBufferToBuffer(buf, (i - lo) * 8, p.results, i * 8, (j - i + 1) * 8);
+			i = j + 1;
+		}
 	}
 }
 

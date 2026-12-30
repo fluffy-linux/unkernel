@@ -292,6 +292,8 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::mark_storage_image_access(words, &o.storage_formats, &keep_rw);
 	let words = spirv::bake_spec_constants(words, &o.spec);
 	let words = spirv::fold_spec_ops(words);
+	let words = spirv::fold_constant_instructions(words);
+	let words = spirv::default_switch_cases(words);
 	let words = spirv::misc_fixes(words);
 	let words = spirv::strip_memory_operands(words);
 	// Subgroup builtins without subgroup operations: arithmetic on the local
@@ -339,6 +341,10 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 		strict_capabilities: false,
 		block_ctx_dump_prefix: None,
 	};
+	let mut link = o.link.clone();
+	if o.stage == naga::ShaderStage::Fragment {
+		link.extend(spirv::perspective_samplings(&words));
+	}
 	let mut module = naga::front::spv::Frontend::new(words.into_iter(), &popts)
 		.parse()
 		.map_err(|e| format!("SPIR-V parse: {}", err_chain(&e)))?;
@@ -376,7 +382,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
 	read_write_storage_images(&module, &o.features)?;
 	split_input_blocks(&mut module);
-	flat_integer_varyings(&mut module, &o.link);
+	flat_integer_varyings(&mut module, &link);
 	for (_, f) in module.functions.iter_mut() {
 		fix_switch_fallthrough(&mut f.body);
 	}
@@ -909,7 +915,7 @@ fn fix_switch_fallthrough(block: &mut naga::Block) {
 
 // Vulkan needs Flat only on integer fragment inputs, WGSL on both sides.
 fn flat_integer_varyings(module: &mut naga::Module, link: &[(u32, String, String)]) {
-	let fix = |b: &mut Option<naga::Binding>, inner: &TypeInner| {
+	let fix = |b: &mut Option<naga::Binding>, inner: &TypeInner, link: &[(u32, String, String)]| {
 		if let Some(naga::Binding::Location { location, interpolation, sampling, .. }) = b {
 			if matches!(inner.scalar_kind(), Some(ScalarKind::Sint | ScalarKind::Uint | ScalarKind::Bool)) {
 				*interpolation = Some(naga::Interpolation::Flat);
@@ -936,20 +942,22 @@ fn flat_integer_varyings(module: &mut naga::Module, link: &[(u32, String, String
 		let mut tys = Vec::new();
 		for arg in ep.function.arguments.iter_mut() {
 			let inner = module.types[arg.ty].inner.clone();
-			fix(&mut arg.binding, &inner);
-			tys.push(arg.ty);
+			fix(&mut arg.binding, &inner, link);
+			tys.push((arg.ty, link));
 		}
 		if let Some(r) = ep.function.result.as_mut() {
+			// a fragment stage's outputs are colours, not varyings
+			let link = if ep.stage == naga::ShaderStage::Fragment { &[] } else { link };
 			let inner = module.types[r.ty].inner.clone();
-			fix(&mut r.binding, &inner);
-			tys.push(r.ty);
+			fix(&mut r.binding, &inner, link);
+			tys.push((r.ty, link));
 		}
-		for ty in tys {
+		for (ty, link) in tys {
 			let mut t = module.types[ty].clone();
 			let TypeInner::Struct { members, .. } = &mut t.inner else { continue };
 			for m in members.iter_mut() {
 				let inner = module.types[m.ty].inner.clone();
-				fix(&mut m.binding, &inner);
+				fix(&mut m.binding, &inner, link);
 			}
 			replace_type(&mut module.types, ty, t);
 		}
@@ -1255,7 +1263,41 @@ fn prune_constant_ifs(block: &mut naga::Block, ex: &naga::Arena<naga::Expression
 			_ => None,
 		}
 	};
+	// a switch on a constant (DXVK's d3d9 picks a sampler's 2D, 3D or cube
+	// texture, which share a binding, so): only the case it takes, as the
+	// default, its breaks kept
+	let int = |h: naga::Handle<naga::Expression>| -> Option<naga::SwitchValue> {
+		// spv-in switches on a bitcast to i32
+		let (e, signed) = match &ex[h] {
+			naga::Expression::As { expr, kind: ScalarKind::Sint, convert: None } => (&ex[*expr], true),
+			e => (e, false),
+		};
+		let e = match e {
+			naga::Expression::Constant(c) => &gexp[consts[*c].init],
+			e => e,
+		};
+		match e {
+			naga::Expression::Literal(naga::Literal::I32(v)) => Some(naga::SwitchValue::I32(*v)),
+			naga::Expression::Literal(naga::Literal::U32(v)) if signed => Some(naga::SwitchValue::I32(*v as i32)),
+			naga::Expression::Literal(naga::Literal::U32(v)) => Some(naga::SwitchValue::U32(*v)),
+			_ => None,
+		}
+	};
 	for st in block.iter_mut() {
+		if let naga::Statement::Switch { selector, cases } = st {
+			if let Some(v) = int(*selector) {
+				if let Some(at) = cases.iter().position(|c| c.value == v).or(cases.iter().position(|c| c.value == naga::SwitchValue::Default)) {
+					let mut body = naga::Block::new();
+					for c in &mut cases[at..] {
+						body.append(&mut c.body);
+						if !c.fall_through {
+							break;
+						}
+					}
+					*cases = vec![naga::SwitchCase { value: naga::SwitchValue::Default, body, fall_through: false }];
+				}
+			}
+		}
 		if let naga::Statement::If { condition, accept, reject } = st {
 			if let Some(b) = value(*condition) {
 				let mut keep = std::mem::take(if b { accept } else { reject });

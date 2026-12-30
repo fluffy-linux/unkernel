@@ -6,7 +6,9 @@
 # reference results:
 #   host.sh RENDERER program.exe [args...]
 # RENDERER: gl (wined3d on OpenGL), vk (wined3d on Vulkan), dxvk (DXVK and
-# vkd3d-proton). Environment:
+# vkd3d-proton), kwvk (DXVK 1.10.3 on guest Vulkan's native ICD: 64-bit only,
+# vk/icd/build.sh native first, and test/vk/relay.mjs running where KWVK_LINK
+# says, tcp:127.0.0.1:10210 by default; no guest, so it is quick). Environment:
 #   KW_GPU        a pattern of the Vulkan driver to use: radeon (default), lvp
 #   DISPLAY_KIND  gpu: a rootful Xwayland in a headless weston, with the DRI3
 #                 that RADV and radeonsi need (default); xvfb: software only
@@ -50,7 +52,13 @@ prefix=$prefixes/$mode
 exec {lock}> "$base/${OTHER:+other-}$mode.lock"   # one at a time per prefix
 flock "$lock"
 
-icds=$(ls /usr/share/vulkan/icd.d/*"${KW_GPU:-radeon}"*.json | paste -sd:)
+if [ "$mode" = kwvk ]; then
+    icds=$root/vendor/build/vk/native/kw_icd.json
+    export KWVK_LINK=${KWVK_LINK:-tcp:127.0.0.1:10210}
+    DISPLAY_KIND=${DISPLAY_KIND:-xvfb}
+else
+    icds=$(ls /usr/share/vulkan/icd.d/*"${KW_GPU:-radeon}"*.json | paste -sd:)
+fi
 w() {   # a command in the prefix, as the right user
     "${as[@]}" env HOME="$prefixes" XDG_RUNTIME_DIR="$prefixes" WINEPREFIX="$prefix" WINEDEBUG="${WINEDEBUG:--all}" \
         WINEDLLOVERRIDES='mscoree,mshtml=;winemenubuilder.exe=d' VK_DRIVER_FILES="$icds" DISPLAY="${DISPLAY-}" \
@@ -61,6 +69,14 @@ if ! "${as[@]}" test -f "$prefix/.kw-ready"; then
     DISPLAY='' w wineboot -i >/dev/null 2>&1
     case $mode in
     vk) DISPLAY='' w wine reg add 'HKCU\Software\Wine\Direct3D' /v renderer /d vulkan /f >/dev/null ;;
+    kwvk)
+        fetch 8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6 dxvk-1.10.3.tar.gz \
+            https://github.com/doitsujin/dxvk/releases/download/v1.10.3/dxvk-1.10.3.tar.gz
+        tar -xzf "$downloads/dxvk-1.10.3.tar.gz" -C "$base"
+        for d in d3d9 d3d10 d3d10_1 d3d10core d3d11 dxgi; do
+            "${as[@]}" cp "$base/dxvk-1.10.3/x64/$d.dll" "$prefix/drive_c/windows/system32/"
+            DISPLAY='' w wine reg add 'HKCU\Software\Wine\DllOverrides' /v $d /d native /f >/dev/null
+        done ;;
     dxvk)
         fetch 18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c dxvk-3.2.1.tar.gz \
             https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz

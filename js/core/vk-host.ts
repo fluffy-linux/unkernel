@@ -258,6 +258,21 @@ export class VkResultError extends Error {
 export const VK_ERROR_FEATURE_NOT_PRESENT = -8;
 export const VK_ERROR_FORMAT_NOT_SUPPORTED = -11;
 
+/** WebGPU's largest query set. */
+export const MAX_QUERIES = 4096;
+
+/** The query set that holds query q of a pool, at q % MAX_QUERIES (undefined: the pool reads as zeros). */
+export function querySetOf(c: Conn, p: any, q: number): any {
+	if (!p.kind) return undefined;
+	const i = Math.floor(q / MAX_QUERIES);
+	let set = p.sets[i];
+	if (!set) {
+		set = p.sets[i] = c.dev.createQuerySet({ type: p.kind, count: Math.min(MAX_QUERIES, p.count - i * MAX_QUERIES), label: `kwvk queries ${p.id}` });
+		c.r.gpuCreated();
+	}
+	return set;
+}
+
 /** A linear-tiling image's texels: its texture and their buffer, rows pitch bytes apart (vk/PROTOCOL.md, Amendments, "Linear-tiling images"). */
 export interface LinearTexels {
 	tex: any;
@@ -934,7 +949,7 @@ export class Conn implements VkConnection {
 		// its external id now resolves to null, and is never given to another image
 		if (o.t === "image" && o.exportId) this.exported.delete(o.exportId);
 		if (o.t === "queryPool") {
-			if (o.set) this.r.gpuDestroy(o.set);
+			for (const set of o.sets) if (set) this.r.gpuDestroy(set);
 			this.r.gpuDestroy(o.results);
 		}
 		if (o.t === "bufferView") this.r.gpuDestroy(o.params);
@@ -2421,17 +2436,16 @@ const handlers: Record<string, Handler> = {
 
 	vkCreateQueryPool(c, msg) {
 		const count = msg.queryCount | 0;
-		if (!(count >= 1 && count <= 4096)) throw new Error(`queryCount ${msg.queryCount} out of range (1..4096)`);
+		if (!(count >= 1 && count <= 1 << 18)) throw new Error(`queryCount ${msg.queryCount} out of range (1..${1 << 18})`);
 		const type = msg.queryType | 0;
-		let set: any;
-		if (type === 0) set = c.dev.createQuerySet({ type: "occlusion", count, label: `kwvk queries ${msg.id}` });
-		else if (type === 2 && c.dev.features.has("timestamp-query")) set = c.dev.createQuerySet({ type: "timestamp", count, label: `kwvk queries ${msg.id}` });
-		else c.log(`kwvk: vkCreateQueryPool: query type ${type} ${type === 2 ? "without timestamp-query" : ""} reads as zeros`);
-		if (set) c.r.gpuCreated();
+		// WebGPU's query sets hold 4096 at most (DXVK's pools are 16384): a set
+		// per 4096 queries, made when one is first used (querySetOf)
+		const kind = type === 0 ? "occlusion" : type === 2 && c.dev.features.has("timestamp-query") ? "timestamp" : undefined;
+		if (!kind) c.log(`kwvk: vkCreateQueryPool: query type ${type} ${type === 2 ? "without timestamp-query" : ""} reads as zeros`);
 		const results = c.dev.createBuffer({ size: count * 8, usage: BU.COPY_SRC | BU.COPY_DST, label: `kwvk query results ${msg.id}` });
 		c.r.gpuCreated();
 		// written: the query set holds the query's value (resolved when read); seq: order of the writes
-		c.put(msg.id, { t: "queryPool", type, count, set, results, avail: new Uint8Array(count), written: new Uint8Array(count), seq: new Float64Array(count), clock: 0 });
+		c.put(msg.id, { t: "queryPool", id: msg.id, type, count, kind, sets: [], results, avail: new Uint8Array(count), written: new Uint8Array(count), seq: new Float64Array(count), clock: 0 });
 		return undefined;
 	},
 
@@ -2456,12 +2470,12 @@ const handlers: Record<string, Handler> = {
 		const stage = c.dev.createBuffer({ size: n * 8, usage: BU.MAP_READ | BU.COPY_DST });
 		const e = c.dev.createCommandEncoder();
 		const scratch: any[] = [];
-		resolveQueries(c.dev, e, p, first, n, scratch);
+		resolveQueries(c, e, p, first, n, scratch);
 		e.copyBufferToBuffer(p.results, first * 8, stage, 0, n * 8);
 		c.dev.queue.submit([e.finish()]);
 		const available = [...p.avail.subarray(first, first + n)];
 		// the timestamps written, in the order they were written
-		const order = p.type === 2 && p.set ? [...Array(n).keys()].filter((i) => p.written[first + i]).sort((a, b) => p.seq[first + a] - p.seq[first + b]) : [];
+		const order = p.type === 2 && p.kind ? [...Array(n).keys()].filter((i) => p.written[first + i]).sort((a, b) => p.seq[first + a] - p.seq[first + b]) : [];
 		return {
 			defer: Promise.all([stage.mapAsync(MAP_READ), c.checked]).then(() => {
 				const out = new Uint8Array(stage.getMappedRange().slice(0));
