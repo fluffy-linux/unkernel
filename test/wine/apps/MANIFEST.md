@@ -144,7 +144,7 @@ differences):
 | `ddraw_test.exe ddraw2` | 25935 / 2 | 25935 / 2 |
 | `ddraw_test.exe ddraw4` | 29088 / 0 | 29088 / 0 |
 | `ddraw_test.exe ddraw7` | 33539 / 0 | 33152 / 0 |
-| `ddraw_test.exe ddrawmodes` | 1764 / 0 | no summary, exit 1 |
+| `ddraw_test.exe ddrawmodes` | 1764 / 0 | 1764 / 0 |
 | `ddraw_test.exe dsurface` | 1199 / 9 | 1199 / 9 |
 | `ddraw_test.exe refcount` | 96 / 0 | 96 / 0 |
 | `ddraw_test.exe visual` | 294 / 2 | 294 / 2 |
@@ -155,8 +155,7 @@ differences):
 | `d3dcompiler_47_test.exe hlsl_d3d11` | 1064 / 0 | 1064 / 0 |
 | `d3dcompiler_47_test.exe reflection` | 1348 / 0 | 1348 / 0 |
 
-`d3d8` x86_64 cannot start without a 64-bit d3d8.dll. `ddrawmodes` on x86_64
-printed no totals; the cause is not known. In the guest start with `d3d9
+`d3d8` x86_64 cannot start without a 64-bit d3d8.dll. In the guest start with `d3d9
 stateblock`, `d3d12 d3d12` and `ddraw refcount`: short, and clean on the host. The
 `visual` and `d3d11` units draw hundreds of thousands of pixels; expect them to be
 slow.
