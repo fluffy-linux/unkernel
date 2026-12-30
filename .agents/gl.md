@@ -303,7 +303,8 @@ In order, each with its reason in the commit message:
     `virgl_renderer_check_gl_errors()`, which `kw_virgl.c` does within 100 ms.
     An error found then is charged to the context if only one ran since the
     last check, and else logged without a name (`GL error 0x502 in one of
-    several contexts`). `glCheckFramebufferStatus` is asked once for each set
+    several contexts`); the check after an allocation logs what another
+    context left as its own. `glCheckFramebufferStatus` is asked once for each set
     of attachments that was complete (the last 256, by hash).
 29. sampler views of some layers, or with another target than the texture's
     (`vrend_state.emulate_views`, a strict GLES host without texture views):

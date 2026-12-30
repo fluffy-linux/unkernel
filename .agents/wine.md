@@ -212,7 +212,7 @@ out.
 | --- | --- | --- | --- | --- | --- |
 | sanity | ok, x86 but for gap 17 | ok | ok | ok | ok |
 | `gl`: 11 cubes, probe9, modes | ok, 3 archs | ok | ok | ok | ok |
-| `gl`: probe11 | 7 fail (a) | 7 fail (a) | 7 fail (a) | 7 fail (a) | 7 fail (a) |
+| `gl`: probe11 | 5 fail (a) | 5 fail (a) | 5 fail (a) | 5 fail (a) | 5 fail (a) |
 | `dxvk-1`: 8 cubes | ok | ok | ok | ok | ok |
 | `dxvk-1`: probe9 | ok | ok | ok | ok | ok |
 | `dxvk-1`: probe11 (57 pass) | gap 1 | gap 1 | gap 1 | gap 1 | gap 1 |
@@ -220,7 +220,7 @@ out.
 | `vkd3d`: cube12, DXIL, cubevk, probe12 | ok (b) | ok (b) | ok (b) | ok (b) | ok (b) |
 
 x86-64 and i386 programs both, but `gl` on `wow64` x86-64 only.
-(a) `texture_cube`, `sampler_border`, `sample_mask`, `geometry_shader`,
+(a) `sample_mask` (the host's Wine too), `geometry_shader`,
 `geometry_layers`, `stream_output`, `query_pipeline_statistics`.
 (b) Without geometry and tessellation (gaps 1, 10) and what the host's Wine
 fails too.
@@ -381,9 +381,9 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
 
     `cube11 --frames 2400` on wined3d and virgl draws 119 and 134 frames/s
     in `wow64`, 137 and 145 in `proton-arm64` (2026-12-30, load average
-    about 20). Of the host's time 25 to 30% is GL calls that wait
-    for the GPU process (`getError`, `readPixels`,
-    `checkFramebufferStatus`, from virglrenderer), and the guest walks page
+    about 20). The host waits for the GPU process for
+    0.7 ms a frame there, mostly for the pixels that Xvfb needs (`cube9`
+    and `cube11`, load average 20 to 33), and the guest walks page
     tables 500,000 times a second, since a switch between processes
     flushes the TLB.
 
