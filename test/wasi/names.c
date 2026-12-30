@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Functions that no host has, named as what every JavaScript object has: ENOSYS (52) from WASI.
-// With -DMODULE="NAME", toString of that import module alone: exit 126, no host has it.
+// Functions that no host has, named as what every JavaScript object has: ENOSYS (52) from WASI, and
+// with -DFROM="NAME" from that import module (posix_v0, or one of its kind).
+// With -DMODULE="NAME", toString of that import module alone: exit 126, but where an embedder's has it.
 #include <stdint.h>
 #include <stdio.h>
 
@@ -14,7 +15,10 @@ int main(void)
 	return 0;
 }
 #else
-#define IMPORT(name) __attribute__((import_module("wasi_snapshot_preview1"), import_name(name)))
+#ifndef FROM
+#define FROM "wasi_snapshot_preview1"
+#endif
+#define IMPORT(name) __attribute__((import_module(FROM), import_name(name)))
 IMPORT("toString") int32_t to_string(void);
 IMPORT("constructor") int32_t constructor(int32_t);
 IMPORT("__proto__") int32_t proto(void);

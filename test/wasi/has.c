@@ -73,7 +73,7 @@ int main(int argc, char **argv)
 		// The guest's kernel has no IPv6.
 		"PS_AF_INET6", "PS_IPPROTO_IPV6", "PS_IPV6_V6ONLY", "PS_IPV6_JOIN_GROUP" };
 	static const char *const none[] = {
-		"", "no_such_function", "toString", "pp_exec", "exec ", "EXEC", "exec.none", "PP_IMPORT", "POSIX_IMPORT", "syscall", "posix_none_v9", "posix_v9", "posix", "posix_v0.exec",
+		"", "no_such_function", "toString", "constructor", "__proto__", "hasOwnProperty", "valueOf", "pp_exec", "exec ", "EXEC", "exec.none", "PP_IMPORT", "POSIX_IMPORT", "syscall", "posix_none_v9", "posix_v9", "posix", "posix_v0.exec",
 		"posix_proc_v0", "env", "memory", "thread-spawn", "fd_read", "wasi_snapshot_preview2", "wasi_snapshot_preview1.fd_read",
 	};
 	static char longest[70000];

@@ -28,7 +28,7 @@
 // pty.c's terminals, their own and a serial port, beside stty), its sockets (posix-socket.c), the Linux module (linux.c: sockets, the cwd, what is
 // refused; linux-io.c: messages with descriptors, epoll, eventfd, timerfd,
 // file locks, urgent data, listeners; linux-alone.c: without the POSIX module) and an embedder's import
-// module (extra.c), what the POSIX module says it has and what a program
+// module (extra.c), names that every JavaScript object has (names.c), what the POSIX module says it has and what a program
 // gets that imports more, or a POSIX module that is not there (has.c), and that a module is sent only
 // when the host has not compiled it for that file (rewrites in the guest
 // and on the host). Each program runs in a worker of its own:
@@ -43,6 +43,7 @@
 // computing, one waiting for its stdin, one blocked writing to a full pipe,
 // and on the shared path one with two threads computing),
 // stops, resumes it and checks that kwwasi tells them they are gone. A host
+// that parks the guest while a program, a thread or a forked child connects sees it connect again. A host
 // of its own on kwwasi's port, and guests of its own, check kwwasi's side of the protocol's ends.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -50,7 +51,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameS
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createKernel, FakeSerialBackend, nodeFs, serveWasiPrograms, type VsockConnection } from "../js/node.ts";
+import { createKernel, decodeVsockHeader, FakeSerialBackend, KernelInstance, nodeFs, serveWasiPrograms, type VsockConnection } from "../js/node.ts";
 import { serveWasiProgramsWith } from "../js/core/wasi-exec.ts";
 import { Enc, HOST_FUNCTIONS, HOST_NAMES, WASI_PROTOCOL_VERSION, wasiErrno, type WasiProgramEndpoint } from "../js/core/wasi-program.ts";
 import { spawnNodeWasi } from "../js/node/wasi.ts";
@@ -81,7 +82,8 @@ for (const [f, module] of [["no-global", "posix_v0"], ["no-global9", "posix_none
 	...section(3, 1, 0), ...section(7, 1, ...str("_start"), 0, 0), ...section(10, 1, 2, 0, 0x0b)]));
 cc("wasm32-wasi", path.join(root, "test/wasi/posix-socket.c"), "posix-socket-linux.wasm", ["-DLINUX"]);
 cc("wasm32-wasi", path.join(root, "test/wasi/p0.c"), "p0.wasm", ["-nostdlib", "-fno-builtin"]);
-for (const [f, mod] of [["constructor", "constructor"], ["proto", "__proto__"], ["host", "test_host"]] as const) cc("wasm32-wasi", path.join(root, "test/wasi/names.c"), `names-${f}.wasm`, [`-DMODULE="${mod}"`]);
+for (const [f, mod] of [["constructor", "constructor"], ["proto", "__proto__"], ["host", "test_host"], ["linux", "linux_v0"]] as const) cc("wasm32-wasi", path.join(root, "test/wasi/names.c"), `names-${f}.wasm`, [`-DMODULE="${mod}"`]);
+for (const mod of ["wasi_unstable", "posix_v0", "posix_none_v9"]) cc("wasm32-wasi", path.join(root, "test/wasi/names.c"), `names-${mod}.wasm`, [`-DFROM="${mod}"`]);
 // Two modules of the same size that print different things.
 for (const v of ["A", "B"]) cc("wasm32-wasi", path.join(root, "test/wasi/ver.c"), `ver${v}.wasm`, [`-DVARIANT="${v}"`]);
 assert.equal(statSync(path.join(dir, "verA.wasm")).size, statSync(path.join(dir, "verB.wasm")).size);
@@ -152,6 +154,8 @@ writeFileSync(path.join(dir, "host.mjs"), `export default (ctx) => ({
 });
 `);
 writeFileSync(path.join(dir, "none9.mjs"), "export default () => ({ no_such_function: (a) => a + 6 });\n");
+writeFileSync(path.join(dir, "own.mjs"), "export default () => ({ toString: () => 42 });\n");
+writeFileSync(path.join(dir, "class.mjs"), "export default () => new (class { call(f) { return f(); } })();\n");
 writeFileSync(path.join(dir, "partial.mjs"), "export default () => ({ add: (a, b) => a + b });\n");
 
 const mounts = () => ({ "/mnt/kw": { fs: nodeFs(dir), readOnly: true } });
@@ -252,11 +256,14 @@ try {
 		"mkdir -p /tmp/w/priv/sub && echo x > /tmp/w/priv/sub/f && chmod 700 /tmp/w/priv && cd /tmp/w/priv && su nobody -s /bin/sh -c '/tmp/w/cat.wasm sub/f'",
 		{ stderr: /sub\/f: Permission denied/, code: 1 });
 	await cwdChecks();
+	await parkedConnect("a program parked while it connects to the host connects again", 0, "/root/work/names.wasm", { stdout: "52 52 52 52\n", stderr: /^$/, code: 0 });
 	await fsChecks();
 	await moduleChecks();
 	await clockChecks();
 	await check("preview 0 (wasi_unstable): fd_seek's whence, filestat, poll_oneoff", "cd / && /root/work/p0.wasm", { stdout: "p0 ok\n", code: 0 });
 	await check("WASI functions no host has, named as Object.prototype's: ENOSYS", "/root/work/names.wasm", { stdout: "52 52 52 52\n", code: 0 });
+	for (const mod of ["wasi_unstable", "posix_v0", "posix_none_v9"]) await check(`... of ${mod}`, `/root/work/names-${mod}.wasm`, { stdout: "52 52 52 52\n", code: 0 });
+	await check("... of the Linux module: exit 126", "/root/work/names-linux.wasm", { stdout: "", stderr: /: imports linux_v0\.toString; only /, code: 126 });
 	await socketChecks();
 	await threadChecks();
 	await posixChecks();
@@ -416,6 +423,32 @@ try {
 } finally {
 	await vm.stop();
 	rmSync(dir, { recursive: true, force: true });
+}
+
+/**
+ * check() with the guest parked every 20 ms, as each snapshot does once, which ends a connect() with EINTR (guest/src/kwconnect.h):
+ * kwwasi's connection after the first `skip` is held until it asks for another, and then the host gets both.
+ */
+async function parkedConnect(name: string, skip: number, cmd: string, want: Parameters<typeof check>[2]) {
+	if (!(vm instanceof KernelInstance)) return console.log(`skip ${name}: the kernel is in a worker`);
+	const dev = vm.kernel.vsock, onPacket = dev.onPacket!, held: Uint8Array[] = [];
+	let seen = 0;
+	dev.onPacket = (pkt) => {
+		const h = decodeVsockHeader(pkt);
+		if (h.op !== 1 /* REQUEST */ || h.dstPort !== 1021 || seen++ < skip) return onPacket(pkt);
+		if (held.push(pkt) < 2) return;
+		dev.onPacket = onPacket;
+		for (const p of held) onPacket(p);
+	};
+	const parks = sh("rm -f /tmp/enough; while [ ! -e /tmp/enough ]; do echo 1 > /proc/kwpark; usleep 20000; done");
+	try {
+		await check(name, cmd, want);
+		assert.equal(held.length, 2, "interrupted, then asked again");
+	} finally {
+		dev.onPacket = onPacket;
+		await sh("touch /tmp/enough");
+		await parks;
+	}
 }
 
 /**
@@ -607,6 +640,7 @@ async function threadChecks() {
 		{ stdout: /^(thread \d: sum \d+\n){8}tids positive and unique\nfiles left: 0\n$/, code: 0 });
 	await threadCpuChecks();
 	await check("threads: 500 that return at once, each joined", "timeout -s KILL 60 /root/work/threads.wasm short 500", { stdout: "500 short threads joined\n", code: 0 });
+	await parkedConnect("threads: one parked while it connects to the host connects again", 1, "timeout -s KILL 60 /root/work/threads.wasm short 1", { stdout: "1 short threads joined\n", code: 0 });
 	// This host's, not wasi-threads': a thread starts late enough for Zig's std, whose join() waits forever for one that ended before its spawn() had returned (threads.zig).
 	await check("... without the program's care for zig's race", "timeout -s KILL 60 /root/work/threads.wasm bare 200", { stdout: "200 short threads joined\n", code: 0 });
 	await check("threads: one blocked reading stdin while four do file calls", "cd / && (sleep 2; echo late) | /root/work/threads.wasm stdin 4",
@@ -952,6 +986,7 @@ async function forkChecks() {
 	if (!messages) for (const mode of ["word", "copy", "shared"]) await check(`posix: fork: a program with a word for signals: ${mode}`, `timeout -s KILL 60 /tmp/w/fork/word.wasm ${mode}`, { stdout: `${mode} ok\n`, stderr: /^$/, code: 0 });
 	await check("posix: fork: children that exec, trap, are killed, or outlive their parent", `timeout -s KILL 60 ${fork} ends > /tmp/w/fork.out; for i in $(seq 100); do grep -q orphan /tmp/w/fork.out && break; sleep 0.1; done; sort /tmp/w/fork.out`,
 		{ stdout: "ends ok\norphan ok\n", stderr: /^kwwasi: [^\n]*wasm trap: unreachable\n$/, code: 0 });
+	await parkedConnect("posix: fork: a child parked while it connects to the host connects again", 1, `timeout -s KILL 60 ${fork} shared`, { stdout: "shared ok\n", stderr: /^$/, code: 0 });
 	await run("arguments that do not fit", "refused");
 	await check("posix: fork: too little room for the stack is a trap", `${fork} small`, { stdout: "", stderr: /wasm trap: unreachable/, code: 134 });
 	await check("posix: fork: beyond the limit of processes", `chmod 755 /tmp/w /tmp/w/fork; su nobody -s /bin/sh -c 'ulimit -u 1; exec ${fork} limit'`, { stdout: "limit ok\n", stderr: /^$/, code: 0 });
@@ -959,6 +994,8 @@ async function forkChecks() {
 	if (!messages) await check("posix: fork: from a thread when the first is over: numbers, signals, words, schedules, locks and ends of the child's threads", "timeout -s KILL 60 /tmp/w/fork/thread.wasm forks", { stdout: "the child's last\nforks ok\n", stderr: /^$/, code: 0 });
 	await reserve({ imports: { test_host: new URL(`file://${at("host.mjs")}`) } });
 	await check("posix: fork: under a frame of the embedder's", back, { stdout: "", stderr: /^$/, code: 58 });
+	await reserve({ imports: { test_host: new URL(`file://${at("class.mjs")}`) } });
+	await check("... whose module is an object of a class", back, { stdout: "", stderr: /^$/, code: 58 });
 	await reserve();
 	await until(quiet, 5000, "the forked programs' workers to end");
 }
@@ -1337,6 +1374,9 @@ async function importChecks() {
 		{ stdout: "add 42, name /root/work/extra.wasm tid 0\n".repeat(2), code: 0 });
 	await check("... which `has` knows then", "/root/work/has.wasm test_host", { stdout: "0 1\n", code: 0 });
 	await check("... Object.prototype's functions are not its own", "/root/work/names-host.wasm", { stdout: "", stderr: /imports test_host\.toString, which the host's import module does not have/, code: 126 });
+	await reserve({ imports: { test_host: url("own.mjs"), ["__proto__"]: url("own.mjs") } });
+	await check("... but those that it has are, also when it is named __proto__, which `has` knows then",
+		"/root/work/names-host.wasm && /root/work/names-proto.wasm && /root/work/has.wasm __proto__ && /root/work/has.wasm constructor", { stdout: "42\n42\n0 1\n0 0\n", stderr: /^$/, code: 0 });
 	await reserve({ imports: { ["__proto__"]: url("host.mjs") } });
 	await check("... nor when it is named __proto__", "/root/work/names-proto.wasm", { stdout: "", stderr: /imports __proto__\.toString, which the host's import module does not have/, code: 126 });
 	await reserve({ imports: { test_host: url("partial.mjs") } });

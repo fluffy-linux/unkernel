@@ -1665,14 +1665,20 @@ class Program {
 		}
 		if (!this.#forks) return made;
 		// They may call the program back, where it cannot fork (#forkCall()).
-		return Object.fromEntries(Object.entries(made).map(([name, f]) => [name, typeof f !== "function" ? f : (...a: unknown[]) => {
-			this.#outside++;
-			try {
-				return f(...a);
-			} finally {
-				this.#outside--;
-			}
-		}]));
+		const wrapped = Object.create(null) as Record<string, (...a: unknown[]) => unknown>;
+		for (const imp of WebAssembly.Module.imports(module)) {
+			if (imp.module !== mod || imp.kind !== "function") continue;
+			const f = made[imp.name] as (...a: unknown[]) => unknown; // also one from a class
+			wrapped[imp.name] = (...a) => {
+				this.#outside++;
+				try {
+					return f(...a);
+				} finally {
+					this.#outside--;
+				}
+			};
+		}
+		return wrapped as WebAssembly.ModuleImports;
 	}
 
 	/** Is [ptr, ptr + len) in the program's memory? Address 0 is, for wasm, but it is C's NULL: only nothing is there. */
