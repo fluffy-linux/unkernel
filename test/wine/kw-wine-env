@@ -23,6 +23,11 @@ proton-*)
 	if [ "$f" = proton-arm64 ]; then t="aarch64-linux-gnu"; else t="x86_64-linux-gnu i386-linux-gnu"; fi
 	for a in $t; do LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/opt/wine/$f/files/lib/$a"; done
 	export LD_LIBRARY_PATH
+	# and FEX as it does: its settings (x87 at double precision, else very
+	# slow; FEX_X87REDUCEDPRECISION=0 for the 80 bits), translated code kept
+	if [ "$f" = proton-arm64 ]; then
+		export FEX_APP_CONFIG_LOCATION="${FEX_APP_CONFIG_LOCATION-/opt/wine/$f/files/share/fex-emu/}" FEX_DISKCACHE="${FEX_DISKCACHE-1}"
+	fi
 	# no Steam client to talk to
 	export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;steam.exe,lsteamclient=;winemenubuilder.exe=d"
 	;;

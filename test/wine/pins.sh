@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # Pinned upstream builds of Wine and its Direct3D layers (.agents/wine.md),
-# sourced by opt-disk.sh (host) and setup.sh (guest). A line is
+# sourced by opt-disk.sh and guest/wine/build.sh (host) and setup.sh (guest). A line is
 # NAME SHA256 URL: the archive's one top directory becomes /opt/wine/NAME.
 # wow64: one 64-bit Wine that runs 32-bit PE in the new WoW64 mode; amd64:
 # the classic pair of a 64-bit and a 32-bit Wine; i386: 32-bit only.
