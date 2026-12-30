@@ -790,7 +790,8 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   (`Conn.storageVariant`), the texture builtin's result blended with the
   border by the weight a linear filter would give it (of level 0 when the
   shader does not name the level), the comparison made with the border for
-  a comparison sampler. Not for textureGather, cube maps (Vulkan has no
+  a comparison sampler; a gather's texels past the edge are the border's (or
+  compared with it). Not for cube maps (Vulkan has no
   border there with seamless filtering) and samplers that are a function's
   parameters (logged once).
 - Views of another format than the image's (2026-12-30, `Conn.aliasTexture`,

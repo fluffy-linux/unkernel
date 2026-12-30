@@ -1197,6 +1197,7 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	if (label === "spirv") await storageAcrossStages(renderer, label, shaderBytes);
 	if (label === "spirv") await viewFormats(renderer, label, shaderBytes);
 	if (label === "spirv") await largePoints(renderer, label, shaderBytes);
+	if (label === "spirv") await borderGather(renderer, label, shaderBytes);
 	if (label === "spirv") await indirectBases(renderer, label, shaderBytes);
 	if (label === "spirv") await attachmentless(renderer, label, shaderBytes);
 	if (label === "spirv") await indirectWritable(renderer, label, shaderBytes);
@@ -2574,6 +2575,48 @@ async function indirectBases(renderer, label, shaderBytes) {
 	] });
 	const got = await cl.req({ op: "present", image: 10, readback: 1 }).then(({ bin }) => [1, 3, 5, 7].map((x) => [...bin.subarray(x * 4, x * 4 + 3)].join()).join(" "), (e) => e.message);
 	check(`${label} BaseVertex, BaseInstance and DrawIndex of indirect draws`, got === "50,60,255 10,20,0 30,40,0 0,0,0" && !cl.lost, `${got}; lost ${cl.lost}`);
+	cl.conn.close();
+}
+
+// --- textureGather with border colours (vk-sampler.ts): the texels past the
+// edge are the border's, compared with the reference where the sampler compares
+async function borderGather(renderer, label, shaderBytes) {
+	const cl = new Client(renderer);
+	cl.chunky = false;
+	await cl.req({ op: "hello", version: 1, subgroupSize: 0 });
+	const image = (id, format, usage, aspectMask) => {
+		cl.post({ op: "vkCreateImage", id, imageType: 1, format, extent: { width: 2, height: 2, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage });
+		cl.post({ op: "vkCreateImageView", id: id + 1, image: id, viewType: 1, format, subresourceRange: { aspectMask, levelCount: 1, layerCount: 1 } });
+	};
+	image(10, 37, 0x6, 1);
+	image(12, 126, 0x26, 2);
+	const border = { magFilter: 1, minFilter: 1, addressModeU: 3, addressModeV: 3, addressModeW: 3 };
+	cl.post({ op: "vkCreateSampler", id: 14, ...border, borderColor: 1000287003, customBorderColor: [0.75, 0.5, 0, 0] });
+	cl.post({ op: "vkCreateSampler", id: 15, ...border, borderColor: 4, compareEnable: 1, compareOp: 3 });
+	cl.post({ op: "vkCreateBuffer", id: 16, size: 16, usage: 0x1 });
+	// green: 0, 51, 102, 153 by rows
+	cl.post({ op: "writeBuffer", buffer: 16, offset: 0 }, new Uint8Array([0, 0, 0, 0, 0, 51, 0, 0, 0, 102, 0, 0, 0, 153, 0, 0]));
+	cl.post({ op: "vkCreateBuffer", id: 17, size: 64, usage: 0x20 });
+	cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("gather.comp"));
+	cl.post({ op: "vkCreateDescriptorSetLayout", id: 2, bindings: [1, 1, 7].map((descriptorType, binding) => ({ binding, descriptorType, descriptorCount: 1, stageFlags: 0x20 })) });
+	cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [2] });
+	cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 4, layout: 2 }] });
+	cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [
+		{ dstSet: 4, dstBinding: 0, descriptorType: 1, imageInfo: [{ sampler: 14, imageView: 11, imageLayout: 5 }] },
+		{ dstSet: 4, dstBinding: 1, descriptorType: 1, imageInfo: [{ sampler: 15, imageView: 13, imageLayout: 5 }] },
+		{ dstSet: 4, dstBinding: 2, descriptorType: 7, bufferInfo: [{ buffer: 17, offset: 0, range: -1 }] },
+	] });
+	const err = await cl.req({ op: "vkCreateComputePipelines", id: 5, layout: 3, stage: { stage: 0x20, module: 1, pName: "main" } }).then(() => "", (e) => e.message);
+	cl.post({ op: "vkQueueSubmit", cmds: [
+		{ c: "vkCmdCopyBufferToImage", srcBuffer: 16, dstImage: 10, regions: [{ bufferOffset: 0, imageSubresource: { aspectMask: 1, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: 2, height: 2, depth: 1 } }] },
+		{ c: "vkCmdClearDepthStencilImage", image: 12, depthStencil: { depth: 0.5, stencil: 0 }, ranges: [{ aspectMask: 2, levelCount: 1, layerCount: 1 }] },
+		{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 5 },
+		{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 3, firstSet: 0, descriptorSets: [4] },
+		{ c: "vkCmdDispatch", groupCountX: 1, groupCountY: 1, groupCountZ: 1 },
+	] });
+	const got = err || (await cl.req({ op: "readBuffer", buffer: 17, offset: 0, size: 64 }).then(({ bin }) => [...new Float32Array(bin.slice().buffer)].map((v) => Math.round(v * 100) / 100).join(), (e) => e.message));
+	const want = "0.5,0,0.5,0.5,0.4,0.6,0.2,0,1,0,0,1,0,0.75,0.75,0";
+	check(`${label} textureGather with border colours: a custom one, a comparison, an offset`, got === want && !cl.lost, `${got} (want ${want}); lost ${cl.lost}`);
 	cl.conn.close();
 }
 
