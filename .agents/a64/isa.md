@@ -40,7 +40,7 @@ kernel never decodes an MRS.
   TCO, TPIDR2_EL0, every EL1 register.
 - **Hints** (CRn = 2, Rt = 31) are NOPs: WFE, WFI (Linux sets nTWE/nTWI;
   returning at once is a permitted wake-up), YIELD, SEV, SEVL, CSDB, the
-  PAC hints, BTI, unallocated hints. MSR (immediate), CFINV/XAFLAG/AXFLAG,
+  PAC hints, BTI, unallocated hints. MSR (immediate), XAFLAG/AXFLAG,
   WFET/WFIT and a hint with Rt != 31 are ILLEGAL.
 - **Barriers**: DMB and DSB (any option) are `c.barrier` (a full barrier
   on SMP: a seq_cst RMW of `Hart.fence_word`), ISB nothing, CLREX closes
@@ -68,6 +68,7 @@ kernel never decodes an MRS.
 | SHA3 | SHA3 | SHA3 = 1 | EOR3, BCAX, RAX1, XAR |
 | DOTPROD | ASIMDDP | DP = 1 | SDOT, UDOT (vector, by element) |
 | LRCPC | LRCPC, ILRCPC | (ISAR1) LRCPC = 2 | LDAPUR*, STLUR* |
+| FLAGM | FLAGM | TS = 1 | CFINV, RMIF, SETF8, SETF16 (not FEAT_FlagM2's AXFLAG, XAFLAG) |
 
 JSCVT adds FJCVTZS. Its HWCAP is JSCVT (bit 13) and its ID field is
 ID_AA64ISAR1_EL1.JSCVT (1 when enabled). LRCPC adds LDAPUR and STLUR

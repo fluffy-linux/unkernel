@@ -647,7 +647,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  };
  
  enum kw_access {
-@@ -271,6 +284,149 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+@@ -272,6 +285,149 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
   */
  void kw_host_reset(struct kw_cpu *cpu);
  
@@ -1839,7 +1839,7 @@ diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
 diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 --- a/arch/wasm/kernel/cpu.c
 +++ b/arch/wasm/kernel/cpu.c
-@@ -191,6 +191,11 @@ static int c_show(struct seq_file *m, void *v)
+@@ -192,6 +192,11 @@ static int c_show(struct seq_file *m, void *v)
  {
  	unsigned long cpu_id = (unsigned long)v - 1;
  

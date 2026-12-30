@@ -99,6 +99,8 @@ pub const Ext = struct {
     /// (bits 3..0 = N, Z, C, V).
     ccmp: bool = false,
     def: u4 = 0,
+    /// The flags are those with C inverted (CFINV; not with .exact).
+    inv: bool = false,
     /// l_nzcv already holds the flags `kind` describes (sync: nothing to do).
     synced: bool = true,
     /// Bit k: the flags op k of the member writes are dead (overwritten
@@ -141,8 +143,8 @@ const Fx = enum {
     none,
     /// writes all four flags, reads none
     write,
-    /// CCMP/CCMN: reads them only when its own flags are live (else it
-    /// emits nothing)
+    /// CCMP/CCMN, CFINV, SETF, RMIF of some flags: reads them only when its
+    /// own flags are live (else it emits nothing)
     ccmp,
     /// ADCS/SBCS: reads C whenever it emits anything, writes all four
     adcs,
@@ -184,7 +186,7 @@ fn effect(e: *Emit, o: Op) Fx {
         },
         // followed branches: no flags, no exit (ops.zig)
         .branch => if (o.h == .b_f or o.h == .bl_f) .none else .use,
-        .none => if (o.aux() & 0xffff_ffe0 == 0xd51b_4200) .write // MSR NZCV
+        .none => if (gen.flagsOnly(e, o.aux())) |all| (if (all) .write else .ccmp) // MSR NZCV, FlagM
         else if (genPure(o.aux()) or vecPure(e, o.aux()) or (if (crc.decode(o.aux())) |x| crc.enabled(e, x) else false)) .none else .use,
         else => .use,
     };
@@ -197,6 +199,7 @@ pub const LazyState = struct {
     bk: ?u64 = null,
     ccmp: bool = false,
     def: u4 = 0,
+    inv: bool = false,
     synced: bool = true,
 };
 
@@ -217,6 +220,7 @@ pub fn saveState(e: *const Emit) LazyState {
         .bk = x.bk,
         .ccmp = x.ccmp,
         .def = x.def,
+        .inv = x.inv,
         .synced = x.synced,
     };
 }
@@ -226,6 +230,7 @@ pub fn restoreState(e: *Emit, s: LazyState) void {
     e.x.alu.bk = s.bk;
     e.x.alu.ccmp = s.ccmp;
     e.x.alu.def = s.def;
+    e.x.alu.inv = s.inv;
     e.x.alu.synced = s.synced;
 }
 
@@ -407,7 +412,13 @@ fn produced(e: *Emit, at: At, kind: Kind, bk: ?u64, ccmp: bool, def: u4) void {
     e.x.alu.bk = bk;
     e.x.alu.ccmp = ccmp;
     e.x.alu.def = def;
+    e.x.alu.inv = false;
     e.x.alu.synced = kind == .exact;
+    eager(e, at);
+}
+
+/// The materialisation at once of `produced`.
+fn eager(e: *Emit, at: At) void {
     const last = at.k < 64 and e.x.alu.last & (@as(u64, 1) << @intCast(at.k)) != 0;
     if (last and (!at.self_loop or e.rg != null) and !e.x.alu.synced) {
         e.site = 3;
@@ -422,7 +433,22 @@ pub fn exactNow(e: *Emit) void {
     e.x.alu.kind = .exact;
     e.x.alu.bk = null;
     e.x.alu.ccmp = false;
+    e.x.alu.inv = false;
     e.x.alu.synced = true;
+}
+
+/// CFINV: lazy flags stay lazy (`Ext.inv`).
+pub fn cfinv(e: *Emit, at: At) void {
+    if (isDead(e, at)) return;
+    if (e.x.alu.kind == .exact) {
+        e.get(cm.l_nzcv);
+        e.k64(1 << 29);
+        e.op(W.i64_xor);
+        return e.set(cm.l_nzcv);
+    }
+    e.x.alu.inv = !e.x.alu.inv;
+    e.x.alu.synced = false;
+    eager(e, at);
 }
 
 pub fn sync(e: *Emit) void {
@@ -617,19 +643,27 @@ fn testMask(e: *Emit, mask: u16, exact: bool) void {
     e.op(W.i32_and);
 }
 
+/// The mask (ops.condMask) that holds for NZCV when `mask` holds for NZCV
+/// with C inverted: C is bit 1 of the mask's index.
+fn invertC(mask: u16) u16 {
+    return ((mask & 0x3333) << 2) | ((mask >> 2) & 0x3333);
+}
+
 /// Push an i32: 1 if the condition with mask `mask` (ops.condMask) holds
 /// for the current flags, else 0.
 pub fn cond(e: *Emit, mask: u16) void {
     const x = &e.x.alu;
     if (mask == 0xffff) return e.k32(1);
-    const c = condOf(mask) orelse {
+    // In terms of the flags before CFINV inverted C.
+    const m = if (x.inv) invertC(mask) else mask;
+    const c = condOf(m) orelse {
         // Not a condition code's mask: test it against the whole word.
         return testMask(e, mask, false);
     };
     if (x.kind == .exact) return testMask(e, mask, true);
     inner(e, c);
     if (x.ccmp) {
-        e.k32(@intCast((mask >> x.def) & 1));
+        e.k32(@intCast((m >> x.def) & 1));
         e.get(l_fc);
         e.op(W.i32_wrap);
         e.op(W.select);
@@ -692,6 +726,10 @@ fn materialise(e: *Emit) void {
         e.get(l_fc);
         e.op(W.i32_wrap);
         e.op(W.select);
+    }
+    if (x.inv) {
+        e.k64(1 << 29);
+        e.op(W.i64_xor);
     }
 }
 
@@ -1219,14 +1257,23 @@ fn wAdc(r: std.Random, n: u32, m: u32) u32 { // ADC, ADCS, SBC, SBCS
     return 0x1a00_0000 | kt.sf(r) | (r.uintLessThan(u32, 2) << 30) | (s << 29) | (m << 16) | (n << 5) | (if (s != 0) dstz(r) else kt.dst(r));
 }
 
-/// Flag producers, consumers and what lies between them: hand-backs (MRS and
-/// MSR NZCV, an FP op), side exits (B.cond), a fault (a load from x23's
+fn wCfinv(_: std.Random, _: u32, _: u32) u32 {
+    return 0xd500_401f;
+}
+/// RMIF (any mask), SETF8, SETF16; rarely with a reserved bit set.
+fn wFlagM(r: std.Random, n: u32, _: u32) u32 {
+    const bad = if (r.uintLessThan(u32, 64) == 0) @as(u32, 1) << @intCast(r.uintLessThan(u32, 16)) else 0;
+    return bad ^ (if (r.boolean()) 0xba00_0400 | (r.uintLessThan(u32, 64) << 15) | r.uintLessThan(u32, 16) else 0x3a00_080d | (r.uintLessThan(u32, 2) << 14)) | (n << 5);
+}
+
+/// Flag producers, consumers and what lies between them: MRS and MSR NZCV,
+/// the FlagM forms, an interpreter call (an FP op), side exits (B.cond), a fault (a load from x23's
 /// unmapped page, rarely: it ends the program).
 pub fn soup(r: std.Random, out: []u32, pc: u64) usize {
     _ = pc;
     const n = src(r);
     const m = src(r);
-    out[0] = switch (r.uintLessThan(u32, 40)) {
+    out[0] = switch (r.uintLessThan(u32, 46)) {
         0...3 => wAddsI(r, n, m),
         4...6 => wAddSubsR(r, n, m),
         7...8 => wAddsRR(r, n, m),
@@ -1240,12 +1287,20 @@ pub fn soup(r: std.Random, out: []u32, pc: u64) usize {
         31 => 0xd51b_4200 | n, // msr nzcv, xn
         32 => 0x1e60_2800 | (r.uintLessThan(u32, 32) << 16) | (r.uintLessThan(u32, 32) << 5) | r.uintLessThan(u32, 32), // fadd d
         33...35 => 0x5400_0000 | ((1 + r.uintLessThan(u32, 3)) << 5) | r.uintLessThan(u32, 16), // b.cond a few words on
+        40...42 => wCfinv(r, n, m),
+        43...45 => wFlagM(r, n, m),
         36 => if (r.uintLessThan(u32, 8) == 0) 0xf940_0000 | (23 << 5) | kt.dst(r) else wLogicR(r, n, m), // ldr xd, [x23]: faults
         else => wLogicR(r, n, m),
     };
     return 1;
 }
 
+test "a64 jit alu: CFINV after every producer, lazy and exact" {
+    try kt.kind(.generic, Mix(wCfinv), .{});
+}
+test "a64 jit alu: RMIF, SETF8, SETF16" {
+    try kt.kind(.generic, Mix(wFlagM), .{});
+}
 test "a64 jit alu: nop" {
     try kt.kind(.nop, kt.one(kt.nop), .{});
 }

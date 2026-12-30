@@ -16,7 +16,7 @@ the [x86-64 psABI feature levels](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blo
 [RFC 8032's known answers](https://www.rfc-editor.org/rfc/rfc8032.html#section-7.1),
 Intel XED revision `0bcb6237345c5066726dcc08b3d87928df3b5b26`.
 
-The x86 contract is part of `include/kw_emu.h` (ABI 9: `struct
+The x86 contract is part of `include/kw_emu.h` (ABI 10: `struct
 kw_x64_regs`, the x86 state in `struct kw_cpu`, segment caches, the
 interrupt shadow and the entropy completion event). The A64 register
 layout and its semantics are the same as without the x86 front end. The

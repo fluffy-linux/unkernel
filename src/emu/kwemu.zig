@@ -23,7 +23,7 @@ const builtin = @import("builtin");
 const core = @import("../cpu/core.zig");
 const c = @import("kw_h");
 
-pub const abi_version: u32 = 9;
+pub const abi_version: u32 = 10;
 /// The smallest size of `struct kw_cpu`, and the largest (`Layout`).
 pub const cpu_size: usize = 9 << 20;
 pub const cpu_size_max: usize = 24 << 20;

@@ -75,6 +75,9 @@ fn exception(s: c.St, inst: u32) c.Exit {
     };
 }
 
+/// CFINV (FEAT_FlagM): invert the carry flag.
+pub const cfinv_word: u32 = 0xd500_401f;
+
 fn system(s: c.St, inst: u32) c.Error!c.Exit {
     const l = c.bit(inst, 21);
     const op0 = c.bits(inst, 20, 19);
@@ -86,7 +89,11 @@ fn system(s: c.St, inst: u32) c.Error!c.Exit {
     if (op0 == 0) {
         // MSR (immediate) PSTATE fields (CRn = 4: EL0 may set none of them
         // in ARMv8.0, Linux leaves SCTLR_EL1.UMA clear), WFET/WFIT (CRn = 1),
-        // CFINV/XAFLAG/AXFLAG: not ARMv8.0 or not EL0.
+        // XAFLAG/AXFLAG (FEAT_FlagM2): not ARMv8.0 or not EL0.
+        if (inst == cfinv_word and c.has(s, .flagm)) { // CFINV
+            s.r.nzcv ^= c.C;
+            return .next;
+        }
         if (l or op1 != 3 or rt != 31) return c.ill(s, inst);
         switch (crn) {
             // Hints: every one is a NOP here, including WFE and WFI (Linux
@@ -189,7 +196,7 @@ pub const id_aa64mmfr0: u64 = 0x0000_0111_ff00_0000;
 /// follows common.implemented and kw_set_isa like AT_HWCAP does): AES 1
 /// (2 with PMULL; PMULL without AES cannot be expressed and shows 0), SHA1
 /// 1, SHA2 1 (2 with SHA512, which needs SHA2), CRC32 1, Atomic 2 (LSE),
-/// SHA3 1, DP 1 (DOTPROD). RDM, SM3/SM4, FHM, TS, RNDR are 0.
+/// SHA3 1, DP 1 (DOTPROD), TS 1 (FLAGM). RDM, SM3/SM4, FHM, RNDR are 0.
 pub fn idAa64isar0(s: c.St) u64 {
     var v: u64 = 0;
     if (c.has(s, .aes)) v |= @as(u64, if (c.has(s, .pmull)) 2 else 1) << 4;
@@ -199,6 +206,7 @@ pub fn idAa64isar0(s: c.St) u64 {
     if (c.has(s, .lse)) v |= 2 << 20;
     if (c.has(s, .sha3)) v |= 1 << 32;
     if (c.has(s, .dotprod)) v |= 1 << 44;
+    if (c.has(s, .flagm)) v |= 1 << 52;
     return v;
 }
 

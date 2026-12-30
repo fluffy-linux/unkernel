@@ -509,7 +509,7 @@ MTE, PAC, BTI, GCS or POE.
   (HWCAP_LRCPC, bit 15, and HWCAP_ILRCPC, bit 26, listed as `lrcpc` and
   `ilrcpc`: one KW_ISA_* bit for LDAPUR/STLUR, ID_AA64ISAR1_EL1.LRCPC = 2),
   SHA3 (bit 17), DOTPROD (HWCAP_ASIMDDP, bit 20, listed as `asimddp`;
-  `dotprod` also names it in `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
+  `dotprod` also names it in `kw.isa=`), SHA512 (bit 21), FLAGM (bit 27). The `/proc/cpuinfo` `Features` line lists
   the same names in HWCAP order, with arm64's other fields for kwemu's
   MIDR_EL1 (implementer 0x00, architecture 8, variant 0x0, part 0x000,
   revision 0) and BogoMIPS from `loops_per_jiffy` (2000.00). User space

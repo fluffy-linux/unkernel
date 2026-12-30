@@ -54,6 +54,12 @@ pub const Kind = enum(u8) {
     mrs_nzcv,
     /// NZCV = Xt bits 31..28 (MSR)
     msr_nzcv,
+    /// C inverted (CFINV; FLAGM only, as the next two)
+    cfinv,
+    /// The flags of `mask` (bits 31..28) = (Xn ROR shift) << 28 (RMIF)
+    rmif,
+    /// N, Z, V of Wn's low byte or (h) halfword, C kept (SETF8, SETF16)
+    setf,
     /// Xt = the constant k (MRS DCZID_EL0, CTR_EL0, CNTFRQ_EL0)
     mrs_k,
     /// NZCV = compare of Sn/Dn with Sm/Dm or +0 (FCMP, FCMPE)
@@ -158,6 +164,10 @@ pub fn decode(raw: u32) ?Fast {
         0x9eaf_0000 => return .{ .kind = .ins64, .d = d, .n = n, .h = 1 }, // fmov vd.d[1], xn
         else => {},
     }
+    // FEAT_FlagM (`flagsOnly`, `emit`: only while the CPU has it)
+    if (raw == branch.cfinv_word) return .{ .kind = .cfinv };
+    if (raw & 0xffe0_7c10 == 0xba00_0400) return .{ .kind = .rmif, .n = n, .shift = @intCast(bits(raw, 20, 15)), .mask = @as(u64, raw & 15) << 28 };
+    if (raw & 0xffff_bc1f == 0x3a00_080d) return .{ .kind = .setf, .n = n, .h = @intCast(bits(raw, 14, 14)) };
     // MRS Xt, <reg> (L = 1, op0 = 3, op1 = 3)
     switch (raw & 0xffff_ffe0) {
         0xd53b_4400 => return .{ .kind = .mrs_fp, .d = d, .h = 0 }, // FPCR
@@ -315,6 +325,23 @@ fn vlo(r: u8) u8 {
     return ops.v0_slot + 2 * r;
 }
 
+fn flagm(e: *Emit) bool {
+    return e.cpu().priv.a64.isa & c.featureBit(.flagm) != 0;
+}
+
+/// A word that only writes flags, reads them only when its own are live and
+/// cannot leave: true if it writes all four (MSR NZCV, RMIF), false if it
+/// keeps or inverts some (CFINV, RMIF, SETF8, SETF16); else null.
+pub fn flagsOnly(e: *Emit, raw: u32) ?bool {
+    const f = decode(raw) orelse return null;
+    return switch (f.kind) {
+        .msr_nzcv => true,
+        .rmif => if (flagm(e)) f.mask == 0xf000_0000 else null,
+        .cfinv, .setf => if (flagm(e)) false else null,
+        else => null,
+    };
+}
+
 pub fn usage(f: Fast) Use {
     return switch (f.kind) {
         .to_x => cm.rd(vlo(f.n)).with(cm.wr(xs(f.d))),
@@ -326,6 +353,8 @@ pub fn usage(f: Fast) Use {
         .mrs_fp, .mrs_k => cm.wr(xs(f.d)),
         .mrs_nzcv => cm.wr(xs(f.d)).with(.{ .flags_read = true }),
         .msr_nzcv => cm.rd(xs(f.n)).with(.{ .flags_write = true }),
+        .cfinv => .{ .flags_read = true, .flags_write = true },
+        .rmif, .setf => cm.rd(xs(f.n)).with(.{ .flags_read = true, .flags_write = true }),
         .fccmp => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(.{ .flags_read = true, .flags_write = true }),
         .fcmp => cm.rd(vlo(f.n)).with(if (f.zero) .{} else cm.rd(vlo(f.m))).with(.{ .flags_write = true }),
         .farith, .fminmax => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))),
@@ -492,6 +521,64 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             cm.get(e, xs(f.n));
             e.k64(0xf000_0000);
             e.op(W.i64_and);
+            e.set(cm.l_nzcv);
+            alu.exactNow(e);
+        },
+        .cfinv => {
+            if (!flagm(e)) return e.handBack(at.k, at.pc);
+            alu.cfinv(e, at);
+        },
+        .rmif => {
+            if (!flagm(e)) return e.handBack(at.k, at.pc);
+            if (f.mask == 0 or alu.isDead(e, at)) return;
+            cm.get(e, xs(f.n));
+            e.k64((28 + 64 - @as(u64, f.shift)) & 63);
+            e.op(W.i64_rotl);
+            e.k64(f.mask);
+            e.op(W.i64_and);
+            if (f.mask != 0xf000_0000) {
+                alu.nzcv(e);
+                e.k64(0xf000_0000 & ~f.mask);
+                e.op(W.i64_and);
+                e.op(W.i64_or);
+            }
+            e.set(cm.l_nzcv);
+            alu.exactNow(e);
+        },
+        .setf => {
+            if (!flagm(e)) return e.handBack(at.k, at.pc);
+            if (alu.isDead(e, at)) return;
+            const top: u64 = if (f.h != 0) 15 else 7;
+            alu.nzcv(e);
+            e.k64(1 << 29);
+            e.op(W.i64_and);
+            // N: the top bit to bit 31
+            cm.get(e, xs(f.n));
+            e.k64(31 - top);
+            e.op(W.i64_shl);
+            e.k64(1 << 31);
+            e.op(W.i64_and);
+            e.op(W.i64_or);
+            // Z
+            cm.get(e, xs(f.n));
+            e.k64((@as(u64, 2) << @intCast(top)) - 1);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i64_ext_u);
+            e.k64(30);
+            e.op(W.i64_shl);
+            e.op(W.i64_or);
+            // V: the top bit and the one above it differ; both to bit 28
+            cm.get(e, xs(f.n));
+            e.k64(28 - top);
+            e.op(W.i64_shl);
+            cm.get(e, xs(f.n));
+            e.k64(27 - top);
+            e.op(W.i64_shl);
+            e.op(W.i64_xor);
+            e.k64(1 << 28);
+            e.op(W.i64_and);
+            e.op(W.i64_or);
             e.set(cm.l_nzcv);
             alu.exactNow(e);
         },

@@ -22,10 +22,10 @@ and bisecting.
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/include/asm/elf.h   |  73 ++++++++++++
+ arch/wasm/include/asm/elf.h   |  73 +++++++++++
  arch/wasm/include/asm/hwcap.h |  25 ++++
- arch/wasm/kernel/cpu.c        | 219 ++++++++++++++++++++++++++++++++++
- 3 files changed, 317 insertions(+)
+ arch/wasm/kernel/cpu.c        | 220 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 318 insertions(+)
  create mode 100644 arch/wasm/include/asm/elf.h
  create mode 100644 arch/wasm/include/asm/hwcap.h
  create mode 100644 arch/wasm/kernel/cpu.c
@@ -142,7 +142,7 @@ diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/cpu.c
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,220 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/bits.h>
@@ -203,6 +203,7 @@ new file mode 100644
 +	{ "asimddp",	HWCAP_ASIMDDP,	KW_ISA_DOTPROD,	"dotprod" },
 +	{ "sha512",	HWCAP_SHA512,	KW_ISA_SHA512 },
 +	{ "ilrcpc",	HWCAP_ILRCPC,	KW_ISA_LRCPC },	/* the same bit as lrcpc */
++	{ "flagm",	HWCAP_FLAGM,	KW_ISA_FLAGM },
 +};
 +
 +/*
@@ -231,7 +232,7 @@ new file mode 100644
 + * "-feat" turns one off, "+feat" (or "feat") turns one back on if kwemu
 + * implements it; the names are those of the Features line (aes, pmull,
 + * sha1, sha2, crc32, atomics, fphp, asimdhp, jscvt, lrcpc, sha3, asimddp,
-+ * sha512, ilrcpc; "lse" is atomics, "dotprod" asimddp and "fp16" fphp
++ * sha512, ilrcpc, flagm; "lse" is atomics, "dotprod" asimddp and "fp16" fphp
 + * too). For example
 + * kw.isa=armv8, kw.isa=-pmull, kw.isa=-lse, kw.isa=armv8,+crc32 or
 + * kw.isa=+fp16.

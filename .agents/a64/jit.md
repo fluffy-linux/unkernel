@@ -26,7 +26,7 @@ What is translated:
 | `bits.zig` | ubfm, sbfm, bfm, extr, variable shifts, madd, maddl, umulh, smulh, udiv, sdiv, rev1 |
 | `mem.zig` | every load and store kind |
 | `branch.zig` | side exits, terminators, b_f/bl_f, br/blr, goto; the region hooks `selfLoop`, `targets`, `memberTail`, `indirect` |
-| `generic.zig` | frequent `generic` ops inline: FP/general moves, MOVI, DUP, UMOV, INS, vector logic, MRS of FPCR/FPSR/NZCV/DCZID, FCMP, scalar FP arithmetic and conversions with fast paths, loads into XZR, SVC |
+| `generic.zig` | frequent `generic` ops inline: FP/general moves, MOVI, DUP, UMOV, INS, vector logic, MRS of FPCR/FPSR/NZCV/DCZID, MSR NZCV, CFINV, RMIF, SETF8/SETF16, FCMP, scalar FP arithmetic and conversions with fast paths, loads into XZR, SVC |
 | `atomic.zig` | exclusives, LDAR/STLR, LSE LD<op>/SWP/CAS, CLREX, barriers, DC ZVA |
 | `vec.zig` | with SIMD: integer AdvSIMD (SDOT/UDOT included), AdvSIMD FP fast paths, permutes, LD1-4/ST1-4 (multiple structures and single lane), LD1R-LD4R, V-register pairs, AES, PMULL, SHA1, SHA256, SHA512, SHA3 |
 | `crc.zig` | CRC32B/H/W/X, CRC32CB/CH/CW/CX |
@@ -261,6 +261,12 @@ a self-loop block, whose back edge may skip it). A backward scan in
 and before anything that can leave (an op of another family counts as
 both): they emit only their register result, or nothing. ADCS/SBCS pack
 NZCV exactly. A `generic` call leaves NZCV exact (`alu.exactNow`).
+CFINV keeps lazy flags lazy: it flips `e.x.alu.inv`, with which `cond`
+asks for the mask with C inverted (CMP + CFINV + B.HS is one `lt_u`) and
+`materialise` flips C at its end. MSR NZCV and RMIF of all four flags
+count as producers, CFINV, SETF and the other RMIFs as CCMP does: dead,
+they emit nothing (`generic.flagsOnly`). FEX writes the x86 carry this way
+all the time (wine.md, Performance).
 
 ## Memory (`mem.zig`)
 
@@ -445,7 +451,8 @@ with a NaN 31-33 and 23-25 ns; FMADD D with a NaN 27-30 and 21-28 ns.
 needed), chosen from a stats kernel's counts: FMOV between general and FP
 registers (W/S, X/D, X/V.D[1]), UMOV, INS (general) of a 64-bit lane, DUP
 (general), MOVI/MVNI (and FMOV vector immediate), AND/BIC/ORR/ORN/EOR
-(vector), MRS of FPCR, FPSR, NZCV and DCZID_EL0, FCMP/FCMPE and
+(vector), MRS of FPCR, FPSR, NZCV and DCZID_EL0, MSR NZCV, CFINV, RMIF,
+SETF8/SETF16, FCMP/FCMPE and
 FCCMP/FCCMPE (an executed comparison hands back on a subnormal operand
 with FPCR.FZ set; NaN operands are handled inline). musl's soft long double in printf and its
 memset are the main users. SVC (any immediate) leaves with pc past it and

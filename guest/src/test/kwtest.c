@@ -238,6 +238,7 @@ static const struct a64_feat {
 	{ "asimddp", 1UL << 20, 1, 0x4e819420 },	/* sdot v0.4s, v1.16b, v1.16b */
 	{ "sha512", 1UL << 21, 1, 0xcec08020 },	/* sha512su0 v0.2d, v1.2d */
 	{ "ilrcpc", 1UL << 26, 1, 0xd94003e0 },	/* ldapur x0, [sp] */
+	{ "flagm", 1UL << 27, 1, 0xd500401f },	/* cfinv */
 };
 #define NFEAT (int)(sizeof(a64_feats) / sizeof(a64_feats[0]))
 #define A64_RET 0xd65f03c0u
@@ -505,7 +506,7 @@ static void isa_checks(void)
 	/*
 	 * ID_AA64ISAR0_EL1 (kwemu's answer) says what AT_HWCAP says: AES (2 with
 	 * PMULL), SHA1, SHA2 (2 with SHA512), CRC32, Atomic (2), SHA3, DP
-	 * (asimddp); SHA512 only together with SHA2 (kw.isa=-sha2 drops both).
+	 * (asimddp), TS (flagm); SHA512 only together with SHA2 (kw.isa=-sha2 drops both).
 	 * ID_AA64ISAR1_EL1: JSCVT, LRCPC (2 with ilrcpc, which kwemu lists only
 	 * together with lrcpc).
 	 */
@@ -532,6 +533,8 @@ static void isa_checks(void)
 			want_isar0 |= 1UL << 32;
 		if (hwcap & (1UL << 20))
 			want_isar0 |= 1UL << 44;
+		if (hwcap & (1UL << 27))
+			want_isar0 |= 1UL << 52;
 		CHECK(isar0 == want_isar0 && (!(hwcap & (1UL << 21)) || (hwcap & (1UL << 6))),
 		      "ID_AA64ISAR0_EL1 %#lx matches AT_HWCAP (want %#lx); SHA512 only with SHA2", isar0, want_isar0);
 	}

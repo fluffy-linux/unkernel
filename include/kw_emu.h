@@ -17,8 +17,8 @@
  * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
  * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
  * extensions, LSE atomics, SHA-512, SHA-3, JSCVT, the dot product, the
- * RCpc loads and stores with an immediate offset and half-precision
- * arithmetic are optional features (KW_ISA_*, below), enabled only when
+ * RCpc loads and stores with an immediate offset, half-precision
+ * arithmetic and the flag manipulation instructions are optional features (KW_ISA_*, below), enabled only when
  * this build implements them.
  * .agents/a64.md lists which instructions are implemented; every other
  * encoding raises KW_EV_ILLEGAL.
@@ -90,7 +90,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 9
+#define KW_ABI_VERSION 10
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -242,7 +242,7 @@ uint32_t kw_abi_version(void);
 
 /*
  * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
- * (they map to the AT_HWCAP bits the kernel reports). Bits 12..63 are
+ * (they map to the AT_HWCAP bits the kernel reports). Bits 13..63 are
  * reserved. An instruction of a feature that is not implemented, or not
  * enabled, raises KW_EV_ILLEGAL like any other unknown encoding.
  * kw_isa_supported() says which ones this build implements.
@@ -263,6 +263,7 @@ uint32_t kw_abi_version(void);
 					   HWCAP_ILRCPC). LDAPR (FEAT_LRCPC) runs without it */
 #define KW_ISA_FP16	(1ULL << 11)	/* half-precision FP and AdvSIMD arithmetic, FPCR.FZ16
 					   (HWCAP_FPHP, HWCAP_ASIMDHP) */
+#define KW_ISA_FLAGM	(1ULL << 12)	/* CFINV, RMIF, SETF8, SETF16 (HWCAP_FLAGM) */
 
 /* The KW_ISA_* features this kwemu build implements. */
 uint64_t kw_isa_supported(void);
