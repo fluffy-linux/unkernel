@@ -269,6 +269,63 @@ static int state(void)
 	return 0;
 }
 
+static int64_t value(int32_t sem)
+{
+	uint32_t v = 99;
+	int e = pi_sem_getvalue(sem, &v);
+
+	return e ? -(int64_t)e : v;
+}
+
+/* What was opened of posix.h's ipc before the fork: a semaphore's number and a queue's descriptor are both processes', what was asked of a queue and what an end undoes are the parent's. */
+static int ipc(void)
+{
+	struct pi_sembuf op = { .num = 0, .op = 3, .flags = PI_UNDO };
+	struct pp_siginfo si;
+	struct pi_sem sv;
+	int32_t first, s, back, q, set, pid;
+	uint64_t old[2];
+	uint32_t n, len, pr;
+	char b[16] = "";
+	const char *argv[] = { "none", NULL };
+	struct pp_spawn none = { .path = "/none", .argv = argv, .actions = &(struct pp_action){ .op = PP_CLOSE, .fd = 200 }, .n_actions = 1 };
+
+	pi_sem_unlink("/fork0"), pi_sem_unlink("/fork1"), pi_sem_unlink("/fork2"), pi_mq_unlink("/fork");
+	want("semaphores", pi_sem_open("/fork0", PF_CREATE, 0600, 0, &first) || pi_sem_open("/fork1", PF_CREATE, 0600, 0, &s) || pi_sem_open("/fork2", PF_CREATE, 0600, 0, &back), 0);
+	want("one is closed", pi_sem_close(first), 0);
+	want("a queue, a set", pi_mq_open("/fork", PF_READ | PF_WRITE | PF_CREATE, 0600, 4, 16, &q) || pi_semget(0, 1, 0, 0600, &set), 0);
+	want("signals", pp_sigaction(40, PP_SIG_CATCH, 0) | pp_sigaction(SIG_ALRM, PP_SIG_CATCH, 0), 0);
+	// It has waited, for which the host may keep something that the child has not.
+	want("a wait", pp_alarm(20 * MS, 0, old) || pi_sem_wait(s, 0, POSIX_FOREVER) != EINTR || take() != PP_SIGBIT(SIG_ALRM), 0);
+	want("ask", pi_mq_notify(q, 40, 7), 0);
+	want("to be undone", pi_semop(set, &op, 1, 0), 0);
+	pid = do_fork(0);
+	if (!pid) {
+		want("the numbers", value(s) == 0 && value(back) == 0 && value(first) == -EINVAL, 1);
+		want("a wait ends for a signal", pp_alarm(20 * MS, 0, old) || pi_sem_wait(s, 0, POSIX_FOREVER) != EINTR || take() != PP_SIGBIT(SIG_ALRM), 0);
+		want("the parent goes on", pi_sem_post(back), 0);
+		want("the parent's post", pi_sem_wait(s, 0, POSIX_FOREVER), 0);
+		want("the parent asked, not this one", pi_mq_notify(q, PI_NOTIFY_NONE, 0) || pi_mq_notify(q, 40, 8) != EBUSY, 0);
+		want("a failed exec", pp_exec(&none, sizeof(none)), ENOENT);
+		want("a message", pi_mq_send(q, "child", 5, 1, POSIX_FOREVER), 0);
+		want("the parent's", pi_sem_wait(s, 0, POSIX_FOREVER) || pi_mq_receive(q, b, 16, POSIX_FOREVER, &len, &pr) || len != 6 || memcmp(b, "parent", 6), 0);
+		want("no signal here", take(), 0);
+		want("closed here", pi_sem_close(back) || value(back) != -EINVAL || close(q), 0);
+		done();
+	}
+	want("the child's post", pi_sem_wait(back, 0, POSIX_FOREVER), 0);
+	want("go on", pi_sem_post(s), 0);
+	want("told of the child's message", pp_sigwait(PP_SIGBIT(40), 20000ull * MS, &si, sizeof(si), &n) || si.code != PP_SI_MESGQ || si.value != 7 || si.pid != pid, 0);
+	want("which is here", pi_mq_receive(q, b, 16, POSIX_FOREVER, &len, &pr) || len != 5 || memcmp(b, "child", 5), 0);
+	want("ask again", pi_mq_notify(q, 0, 0) || pi_mq_notify(q, PI_NOTIFY_NONE, 0), 0);
+	want("another message", pi_mq_send(q, "parent", 6, 1, POSIX_FOREVER) || pi_sem_post(s), 0);
+	joined("the child", pid, PP_EXITED, 0);
+	want("still open here", value(back), 0);
+	want("the child's end undid nothing", pi_semval(set, 0, &sv, sizeof(sv), &n) || sv.value != 3, 0);
+	want("end", pi_sem_unlink("/fork0") || pi_sem_unlink("/fork1") || pi_sem_unlink("/fork2") || pi_mq_unlink("/fork") || pi_semctl(set, PI_RMID, 0, 0, 0), 0);
+	return 0;
+}
+
 /* The ways that a child ends, and one that outlives its parent. */
 static int ends(void)
 {
@@ -392,6 +449,8 @@ int main(int argc, char **argv)
 		r = descriptors();
 	else if (!strcmp(mode, "state"))
 		r = state();
+	else if (!strcmp(mode, "ipc"))
+		r = ipc();
 	else if (!strcmp(mode, "ends"))
 		r = ends();
 	else if (!strcmp(mode, "refused"))

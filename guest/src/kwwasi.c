@@ -3307,6 +3307,9 @@ static int do_listeners(struct buf *out)
 
 /* Held while a thread connects to the host, whose descriptor is not marked as this process's own (own[]) from its start, and by do_fork(). */
 static pthread_mutex_t connect_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Of the semaphores by name (sems[]). */
+static pthread_mutex_t sems_lock = PTHREAD_MUTEX_INITIALIZER;
+static void ipc_forked(void);
 
 /* Which eventfd is open at fd (the kernel's number of it), or -1 for no eventfd. */
 static long eventfd_id(int fd)
@@ -3351,7 +3354,6 @@ static int renew_eventfd(int fd)
  */
 static int forked(void)
 {
-	struct sockaddr_storage a;
 	struct buf f = { 0 };
 	uint32_t n = 0;
 	size_t count;
@@ -3364,9 +3366,10 @@ static int forked(void)
 	sig_pending = sig_new = 0;
 	sig_quiet = by_kernel = 0;
 	n_notes = 0;
-	/* The parent's connections, which are not to outlive it here. */
+	ipc_forked();
+	/* The parent's connections, which are not to outlive it here, and what its threads wait with. */
 	for (int fd = 0; fd < OWN_MAX; fd++)
-		if (own[fd] && !getsockname(fd, (struct sockaddr *)&a, &(socklen_t){ sizeof(a) }) && a.ss_family == AF_VSOCK) {
+		if (own[fd] && fd != root_fd && fd != sig_ev && fd != sig_fd) {
 			close(fd);
 			own[fd] = 0;
 		}
@@ -3434,7 +3437,7 @@ static int forked(void)
  */
 static int do_fork(struct buf *out)
 {
-	pthread_mutex_t *const locks[] = { &exec_lock, &lim_lock, &sig_lock, &connect_lock };
+	pthread_mutex_t *const locks[] = { &exec_lock, &lim_lock, &sig_lock, &connect_lock, &sems_lock };
 	const int n_locks = sizeof(locks) / sizeof(*locks);
 	int p[2], e = 0;
 	uint64_t held;
@@ -3561,12 +3564,9 @@ static void waiter_end(void *p)
 	free(w);
 }
 
-static void ipc_fork(void), ipc_fork_parent(void), ipc_fork_child(void);
-
 static void ipc_init(void)
 {
 	pthread_key_create(&waiter_key, waiter_end);
-	pthread_atfork(ipc_fork, ipc_fork_parent, ipc_fork_child);
 	ksigaction(SIG_NUDGE, &(struct ksigaction){ .handler = on_nothing }, NULL);
 }
 static pthread_once_t ipc_once = PTHREAD_ONCE_INIT;
@@ -3883,27 +3883,15 @@ struct sem {
 };
 static struct sem **sems;
 static size_t n_sems;
-static pthread_mutex_t sems_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void ipc_fork(void)
+/* In do_fork()'s child, which has this thread alone: it blocks for nobody, no mq_notify() is its own, and nobody is in a call with a semaphore. The descriptors are forked()'s to close. */
+static void ipc_forked(void)
 {
-	pthread_mutex_lock(&sems_lock);
-}
-
-static void ipc_fork_parent(void)
-{
-	pthread_mutex_unlock(&sems_lock);
-}
-
-/* The child has this thread alone, and no mq_notify(). */
-static void ipc_fork_child(void)
-{
-	pthread_mutex_unlock(&sems_lock);
 	n_mq_notes = 0;
+	for (size_t i = 0; i < n_sems; i++)
+		if (sems[i])
+			sems[i]->refs = 1;
 	if (waiter) {
-		if (waiter->ev < OWN_MAX)
-			own[waiter->ev] = 0;
-		close(waiter->ev);
 		pthread_setspecific(waiter_key, NULL);
 		free(waiter);
 		waiter = NULL;

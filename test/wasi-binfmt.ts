@@ -1003,6 +1003,7 @@ async function forkChecks() {
 	await run("from far down the stack, and children of children", "deep");
 	await run("descriptors, and those that are close-on-fork", "descriptors");
 	await run("signals, masks, alarms, locks", "state");
+	await run("semaphores, queues, and what is asked of one or to be undone", "ipc");
 	await check("posix: fork: children that exec, trap, are killed, or outlive their parent", `timeout -s KILL 60 ${fork} ends > /tmp/w/fork.out; for i in $(seq 100); do grep -q orphan /tmp/w/fork.out && break; sleep 0.1; done; sort /tmp/w/fork.out`,
 		{ stdout: "ends ok\norphan ok\n", stderr: /^kwwasi: [^\n]*wasm trap: unreachable\n$/, code: 0 });
 	await run("arguments that do not fit", "refused");
