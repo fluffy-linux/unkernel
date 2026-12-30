@@ -17,7 +17,7 @@
 //   node test/wine/browser-check.mjs --flavour NAME [--probes A,B,...] [--gpu]
 //        [--bits 32] [--cmd SHELL] [--env NAME=VALUE]... [--mem MIB] [--cpus N]
 //        [--timeout S] [--out DIR] [--capture-shaders] [--files DIR] [--disk FILE]
-//        [--steps-file JSON] [--sound] [--port N]
+//        [--steps-file JSON] [--sound] [--port N] [--tree DIR]
 //
 // --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (test/chromium.ts).
 // --timeout: seconds per step (default 300). --cmd: SHELL (as the user, the
@@ -27,7 +27,8 @@
 // steps: [{ name, cmd, timeout, shotAt, get: [GUEST PATH] }] }; each file of
 // `get` is written to --out as STEP.BASENAME, and the check ends when a step
 // is a minute over its time. --sound: a sound card whose output goes nowhere.
-// --port: of its HTTP server on 127.0.0.1 (default a free one). Writes a .log and a .png
+// --tree: another worktree whose js/ and vendor/build to test (its ICDs and
+// kernel, but this one's scripts and Wine disks). --port: of its HTTP server on 127.0.0.1 (default a free one). Writes a .log and a .png
 // (the X screen at the end or after 20 s) per step to --out (default
 // vendor/build/wine/browser). The disks are read over HTTP and never
 // written. The ICDs of vendor/build/vk (vk/icd/build.sh, also x86_64 and
@@ -43,14 +44,15 @@ import { decodeXwd, encodePng } from "./xwd.mjs";
 
 process.removeAllListeners("warning"); // stripTypeScriptTypes is experimental
 const here = dirname(fileURLToPath(import.meta.url));
-const root = resolve(here, "../..");
-const build = process.env.KW_BUILD ? resolve(process.env.KW_BUILD) : join(root, "vendor/build");
 const args = process.argv.slice(2);
 const opt = (name, dflt) => (args.includes(name) ? args[args.indexOf(name) + 1] : dflt);
+const root = resolve(opt("--tree", join(here, "../..")));
+const own = process.env.KW_BUILD ? resolve(process.env.KW_BUILD) : join(here, "../../vendor/build");
+const build = args.includes("--tree") ? join(root, "vendor/build") : own;
 const all = (name) => args.flatMap((a, i) => (a === name ? [args[i + 1]] : []));
 const flavour = opt("--flavour", "wow64");
 const probes = opt("--probes", "vk,gl,d3d9,d3d11,d3d12").split(",");
-const out = resolve(opt("--out", join(build, "wine/browser")));
+const out = resolve(opt("--out", join(own, "wine/browser")));
 mkdirSync(out, { recursive: true });
 const arch = { "debian-arm64": "aarch64", i386: "i386" }[flavour] ?? (opt("--bits") === "32" ? "i386" : "x86_64");
 
@@ -60,7 +62,7 @@ const add = (as, path) => {
 	else files[as] = path;
 };
 for (const f of ["kw-wine", "kw-wine-env", "kw-dxvk"]) add(f, join(here, f));
-add("pe", join(build, `wine/pe/${arch}`));
+add("pe", join(own, `wine/pe/${arch}`));
 if (opt("--files")) add("files", resolve(opt("--files")));
 const given = opt("--steps-file") ? JSON.parse(readFileSync(opt("--steps-file"), "utf8")) : null;
 for (const [as, path] of Object.entries(given?.files ?? {})) add(`files/${as}`, path);
@@ -106,9 +108,9 @@ const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [
 
 const images = {
 	"unkernel.wasm": opt("--kernel", join(build, "bundle/unkernel.wasm")),
-	"debian.erofs": join(build, "distro/debian.erofs"),
-	"wine-data.img": opt("--disk", join(build, "wine/wine-data.img")),
-	"wine-opt.ext4": join(build, "wine/wine-opt.ext4"),
+	"debian.erofs": join(own, "distro/debian.erofs"),
+	"wine-data.img": opt("--disk", join(own, "wine/wine-data.img")),
+	"wine-opt.ext4": join(own, "wine/wine-opt.ext4"),
 };
 for (const f of Object.values(images)) if (!existsSync(f)) console.error(`no ${f} (node test/wine/disk.mjs --prefixes)`), process.exit(2);
 const pageLog = join(out, "page.log"), consoleLog = join(out, "console.log");
