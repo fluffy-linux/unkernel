@@ -51,6 +51,14 @@ if [ "$GALLIUM_DRIVER" = virpipe ] || [ -n "$KW_WINE_VIRGL" ] ||
 	export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE-330}"
 	export MESA_EXTENSION_OVERRIDE="${MESA_EXTENSION_OVERRIDE--GL_ARB_texture_multisample}"
 fi
+# wined3d's command stream thread only costs switches where there is one CPU
+# (.agents/wine.md, Performance); WINE_D3D_CONFIG=csmt=1 keeps it.
+if [ "$(nproc)" = 1 ]; then
+	case $WINE_D3D_CONFIG in
+	*csmt=*) ;;
+	*) export WINE_D3D_CONFIG="${WINE_D3D_CONFIG:+$WINE_D3D_CONFIG,}csmt=0" ;;
+	esac
+fi
 mkdir -p "$(dirname "$WINEPREFIX")" # wine makes the last directory only
 # The guest's sound card (kwsnd) plays one stream at a time, and Wine opens
 # one per program and API: mix them (dmix), or the second gets "device in

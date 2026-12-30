@@ -166,7 +166,7 @@ function command(p, cell) {
 	const env = [];
 	// the Direct3D of the layer, whatever the prefix has (a Proton prefix, DXVK)
 	if (["gl", "vk", "vkd3d"].includes(layer)) env.push(`export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;${D3D}=b"`);
-	if (layer === "vk") env.push("export WINE_D3D_CONFIG=renderer=vulkan");
+	if (layer === "vk") env.push('export WINE_D3D_CONFIG="renderer=vulkan${WINE_D3D_CONFIG:+,$WINE_D3D_CONFIG}"');
 	if (DX.includes(layer) || layer === "vkd3d-proton") env.push("export DXVK_LOG_LEVEL=${DXVK_LOG_LEVEL:-warn} DXVK_LOG_PATH=none");
 	env.push('export WINEDEBUG="${KW_WINEDEBUG:--all,err+all,fixme-all,+loaddll}"');
 	if (p.env) env.push(`export ${p.env}`);

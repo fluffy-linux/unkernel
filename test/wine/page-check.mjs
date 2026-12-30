@@ -20,13 +20,15 @@
 //
 //   node test/wine/page-check.mjs [--gpu] [--port N] [--dport N] [--tiles A,B]
 //        [--defaults] [--cpus N] [--mem MB] [--distro NAME]
-//        [--icd FILE] [--shots DIR] [--timeout S] [--verbose]
+//        [--timedemo ENV,...] [--icd FILE] [--shots DIR] [--timeout S] [--verbose]
 //
 // --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (slow). --port: the
 // dev server's, --dport: DevTools' (default --port + 1). --tiles: only
 // these. --defaults: the CPUs, memory and distro a visitor of the page gets
 // (4 CPUs and the SMP kernel on a desktop), else Debian on one CPU with 2 GiB;
-// --cpus, --mem and --distro set one of them. --icd: an aarch64
+// --cpus, --mem and --distro set one of them. --timedemo: then windoom's frame
+// rate over the first 1000 tics of Freedoom's demo, once per ENV ("" as the
+// tile runs it, DXVK=1, WINE_D3D_CONFIG=csmt=1, ...); passes nor fails. --icd: an aarch64
 // libvulkan_kw.so put over the image's. --shots: a PNG per tile. Exit 0 all passed, 1 a check failed, 2 it did not run.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -55,6 +57,17 @@ const secs = () => ((performance.now() - t0) / 1000).toFixed(1);
 const say = (s) => console.log(`[${secs()}] ${s}`);
 let fails = 0;
 const report = (name, ok, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name}  ${detail}`); if (!ok) fails++; };
+
+/** The first 1000 tics of DEMO1 in run-set.mjs's freedoom1.wad, in base64. */
+function shortDemo() {
+	const b = readFileSync(resolve(here, "../../vendor/wine-tests/apps/chocolate-doom/data/freedoom1.wad")), dir = b.readUInt32LE(8);
+	for (let e = dir; e < dir + 16 * b.readUInt32LE(4); e += 16) {
+		if (b.toString("latin1", e + 8, e + 14) !== "DEMO1\0") continue;
+		const at = b.readUInt32LE(e);
+		return Buffer.concat([b.subarray(at, at + 13 + 4 * 1000), Buffer.from([0x80])]).toString("base64"); // header, tics, end
+	}
+	throw new Error("no DEMO1 in freedoom1.wad");
+}
 
 /** Decode an 8-bit RGB or RGBA PNG (Page.captureScreenshot's) to { width, height, rgba }. */
 function decodePng(buf) {
@@ -273,6 +286,11 @@ try {
 					const n = changed(a, await picture(await rectOf(w.key)));
 					report("windoom turns on the right arrow", a !== none && n > a.width * a.height / 4, `${n} pixels changed`);
 					await shot(`${tile}-turned`);
+					for (const env of flag("--timedemo") ? opt("--timedemo").split(",") : []) {
+						await guest("cd ~/.apps/windoom && . /opt/wine/bin/kw-wine-env proton-arm64 && timeout 20 wineserver -k; sleep 1", 40);
+						const r = await guest(`cd ~/.apps/windoom/doom && echo ${shortDemo()} | base64 -d > short.lmp && ${env} SDL_RENDER_DRIVER=direct3d timeout 240 ../wine.sh ./chocolate-doom.exe -iwad freedoom1.wad -window -geometry 640x480 -nosound -nogui -timedemo short 2>&1 | grep -a -o 'timed .*'`, 260);
+						say(`windoom --timedemo ${env || "(plain)"}: ${r.out.trim() || "no result"}`);
+					}
 				}
 			}
 		} else {
