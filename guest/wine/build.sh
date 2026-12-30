@@ -68,6 +68,7 @@ mkdir -p "$work/src" "$w/lib/wine" "$w/share"
 tar -xf "$(get proton-arm64)" -C "$work/src" --strip-components=1 --wildcards \
 	'*/files/bin*' '*/files/lib/wine/aarch64-*' '*/files/lib/wine/i386-windows' '*/files/share/wine/fonts' \
 	'*/files/share/wine/nls' '*/files/share/wine/wine.inf' '*/files/share/wine/winmd' '*/files/share/default_pfx_arm64' '*/LICENSE*'
+wine_fix proton-arm64 "$work/src"
 s=$work/src/files
 mv "$s"/bin* "$w/"
 mv "$s"/lib/wine/* "$w/lib/wine/"
