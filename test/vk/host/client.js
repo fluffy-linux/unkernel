@@ -1618,6 +1618,28 @@ async function layeredPasses(renderer, label, shaderBytes) {
 		cl.conn.close();
 	}
 	{
+		// queries begun and ended outside render passes (vkd3d): over a layered pass, over two passes of
+		// which the first draws, over a pass that draws nothing, over no pass, and one inside a pass after them
+		const cl = await setup();
+		cl.post({ op: "vkCreateQueryPool", id: 30, queryType: 0, queryCount: 5 });
+		const q = (query, ...cmds) => [{ c: "vkCmdBeginQuery", queryPool: 30, query, flags: 0 }, ...cmds.flat(), { c: "vkCmdEndQuery", queryPool: 30, query }];
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdResetQueryPool", queryPool: 30, firstQuery: 0, queryCount: 5 },
+			scissor(full), ...q(0, [begin(), ...draw(10, 2), end]), ...q(1, [begin(), ...draw(9, 1), end], [begin(), end]), ...q(2, [begin(), end]), ...q(3),
+			begin(), ...q(4, draw(9, 1)), ...draw(10, 2), end, down,
+		] });
+		let got = "";
+		try {
+			got = [...new BigUint64Array((await cl.req({ op: "getQueryPoolResults", queryPool: 30, firstQuery: 0, queryCount: 5 })).bin.slice().buffer)].join();
+		} catch (e) {
+			got = e.message;
+		}
+		const [mid] = await texels(cl, [8, 8]);
+		const drawn = near(mid[0], [0, 128, 0, 255]) && near(mid[1], [64, 128, 0, 255]) && near(mid[2], [128, 128, 0, 255]) && mid[3] === BLUE;
+		check(`${label} occlusion queries begun outside render passes: every pass between begin and end counted`, got === "1,1,0,0,1" && drawn && !cl.lost, `${got}; ${mid.join(" | ")}; lost ${cl.lost}`);
+		cl.conn.close();
+	}
+	{
 		// WebGPU has no multisampled array textures: the image is refused at its first use, named
 		const cl = new Client(renderer);
 		cl.chunky = false;

@@ -413,7 +413,8 @@ sides can (Amendments, "External present").
     0), PIPELINE_STATISTICS (1) reads 0. Commands: `vkCmdResetQueryPool
     {queryPool, firstQuery, queryCount}`, `vkCmdBeginQuery {queryPool,
     query, flags}` / `vkCmdEndQuery {queryPool, query}` (occlusion: inside
-    a render pass, one pool per render pass, as WebGPU wants),
+    a render pass, one pool per render pass, as WebGPU wants; or begun and
+    ended outside render passes, counting every pass between them),
     `vkCmdWriteTimestamp {pipelineStage, queryPool, query}` (outside render
     passes; inside one it reads 0. WebGPU has timestamps only at pass
     boundaries: each is a pass of its own, written at its start, after
