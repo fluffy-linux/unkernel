@@ -33,6 +33,7 @@
 //   FAIL    a test failed, or the picture is wrong
 //   CRASH   an unhandled exception      HANG   no end within its time
 //   START   the program did not get as far as its first test
+//   BLANK   it ran for its time, but its last picture is the empty desktop
 //   LOST    the VM or the page died with it
 // A probe with failures, a crash or a hang runs what did not pass again, each
 // test in a process of its own, and those results count.
@@ -106,8 +107,8 @@ const PROGRAMS = [
 	...["triangle", "gears"].map((a) => app(`vkd3d-${a}`, "apps/vkd3d-demos/ARCH", `vkd3d-${a}`, "", D12, 40, { runs: true })),
 	app("doom", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo '..\\data\\short'", [...W, ...DX], 300, { env: "SDL_RENDER_DRIVER=direct3d", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
 	app("doom:d3d11", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo '..\\data\\short'", [...W, ...DX], 300, { env: "SDL_RENDER_DRIVER=direct3d11", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
-	...[["map", "02.Quake3Map", "a"], ["terrain", "12.TerrainRendering", "a"], ["occlusion", "26.OcclusionQuery", "a"], ["shaders", "10.Shaders", "a\\ny"]].map(([n, exe, keys]) =>
-		app(`irrlicht:${n}`, "apps/irrlicht", `irrlicht-1.8.5/bin/Win32-VisualStudio/${exe}`, "", [...W, ...DX], 60, { runs: true, stdin: `${keys}\\n`, archs: ["i686"] })),
+	...[["map", "02.Quake3Map", "b"], ["terrain", "12.TerrainRendering", "b"], ["occlusion", "26.OcclusionQuery", "b"], ["shaders", "10.Shaders", "b\\ny"], ["gl", "02.Quake3Map", "a"]].map(([n, exe, keys]) =>
+		app(`irrlicht:${n}`, "apps/irrlicht", `irrlicht-1.8.5/bin/Win32-VisualStudio/${exe}`, "", n === "gl" ? ["gl"] : [...W, ...DX], 60, { runs: true, stdin: `${keys}\\n`, archs: ["i686"] })),
 	...[["d3d9", [...W, ...DX]], ["d3d11", [...W, ...DX]], ["gl", ["gl"]]].map(([r, layers]) =>
 		app(`fteqw:${r}`, "apps/fteqw", "ARCH/fteqw", `-basedir '..\\data\\lite' -window -width 640 -height 480 +set vid_renderer ${r} +set pkg_autoupdate 0 -condebug +set log_enable 1 +timedemo demo1`, layers, 420, { runs: true, tail: "data/lite/fte/qconsole.log", want: /[0-9]+ frames +[0-9.]+ seconds +[0-9.]+ fps/ })),
 	...[["fr08", "fr08v101", 60], ["kkrieger", "pno0001", 180]].map(([n, exe, secs]) => app(n, `apps/${n}`, `i686/${exe}`, "", [...W, ...DX], secs, { runs: true, archs: ["i686"], keys: true, optional: true })),
@@ -354,6 +355,9 @@ wineserver -w; wineserver -p900; wine cmd /c ver`;
 					if (existsSync(f) && statSync(f).size > 54) writeFileSync(join(dir, `${to}.png`), bmpToPng(f));
 				}
 			} else if (existsSync(join(vm, `${n}.png`))) writeFileSync(join(dir, `${n}.png`), readFileSync(join(vm, `${n}.png`)));
+			// one that only had to stay alive, and left the screen as it was before it
+			const shot = (f) => (existsSync(join(vm, f)) ? readFileSync(join(vm, f)) : Buffer.alloc(0));
+			if (x.p.runs && !x.p.want && r.status === "pass" && shot("prep.png").length && shot(`${n}.png`).equals(shot("prep.png"))) r.status = "BLANK";
 			save(x, r);
 		}
 		const rest = todo.filter((x) => !done(x));
