@@ -44,6 +44,9 @@ const f = (v: number) => {
 	return /[.e]/.test(s) ? `${s}f` : `${s}.0f`;
 };
 
+/** WGSL: the reference value `d` compared with the border's depth. */
+const borderCompare = (p: SamplerPatch) => (COMPARE_OP[p.compare!] ? `select(0.0f, 1.0f, d ${COMPARE_OP[p.compare!]} ${f(p.color![0])})` : p.compare === "always" ? "1.0f" : "0.0f");
+
 /**
  * Rewrite the texture builtins that sample with a patched sampler.
  * `patches`: by the sampler's "group:binding" in the WGSL. `args` splits a
@@ -52,9 +55,10 @@ const f = (v: number) => {
  */
 export function patchSamplers(wgsl: string, patches: Map<string, SamplerPatch>, args: (t: string, at: number) => string[], missed: () => void): string {
 	const textures = new Map<string, string>();
+	const ints = new Map<string, string>(); // the integer ones' texel type
 	const samplers = new Map<string, SamplerPatch>();
-	for (const m of wgsl.matchAll(/@group\((\d+)\)\s*@binding\((\d+)\)\s*var\s+(\w+)\s*:\s*(texture_\w+|sampler\w*)/g)) {
-		if (m[4]!.startsWith("texture")) textures.set(m[3]!, m[4]!);
+	for (const m of wgsl.matchAll(/@group\((\d+)\)\s*@binding\((\d+)\)\s*var\s+(\w+)\s*:\s*(texture_\w+|sampler\w*)(?:<([iu]32))?/g)) {
+		if (m[4]!.startsWith("texture")) textures.set(m[3]!, m[4]!), m[5] && ints.set(m[3]!, m[5]);
 		else {
 			const p = patches.get(`${m[1]}:${m[2]}`);
 			if (p) samplers.set(m[3]!, p);
@@ -73,7 +77,35 @@ export function patchSamplers(wgsl: string, patches: Map<string, SamplerPatch>, 
 		if (!n) known.set(key, (n = make()));
 		return n;
 	};
+	// a gather: the texels past the edge are the border's (or it compared), each by its own position
+	const patchGather = (fn: string, a: string[]): string | undefined => {
+		const first = /^\d/.test(a[0]!) ? 1 : 0; // the component
+		const [tex, smp, coord] = a.slice(first) as [string, string, string];
+		const p = samplers.get(smp);
+		if (!p) return undefined;
+		const type = textures.get(tex);
+		if (!type) return missed(), undefined;
+		if (!p.border || type.includes("cube")) return undefined;
+		const compare = fn === "textureGatherCompare";
+		const at = first + 3 + (type.includes("array") ? 1 : 0);
+		const scalar = ints.get(tex) ?? "f32";
+		const offset = a[at + (compare ? 1 : 0)];
+		const k = first ? Number.parseInt(a[0]!) : 0;
+		const value = compare ? borderCompare(p) : scalar === "f32" ? f(p.color![k]!) : `${scalar}(${Math.trunc(p.color![k]!)})`;
+		const sig = [`s: vec4<${scalar}>`, "c: vec2<f32>"];
+		const pass = [`${fn}(${a.join(", ")})`, coord];
+		if (compare) sig.push("d: f32"), pass.push(a[at]!);
+		if (offset) sig.push("o: vec2<i32>"), pass.push(offset);
+		const name = memo(["g", tex, smp, compare, !!offset, k].join(), () => {
+			let body = `let n = vec2<f32>(textureDimensions(${tex})); let t = floor(c * n - 0.5f)${offset ? " + vec2<f32>(o)" : ""}; var w = vec4<bool>(true);`;
+			if (p.border![0]) body += " let x = t.x + vec4<f32>(0.0f, 1.0f, 1.0f, 0.0f); w = w & (x >= vec4<f32>(0.0f)) & (x < vec4<f32>(n.x));";
+			if (p.border![1]) body += " let y = t.y + vec4<f32>(1.0f, 1.0f, 0.0f, 0.0f); w = w & (y >= vec4<f32>(0.0f)) & (y < vec4<f32>(n.y));";
+			return helper(sig.join(", "), `vec4<${scalar}>`, `${body} return select(vec4<${scalar}>(${value}), s, w);`);
+		});
+		return `${name}(${pass.join(", ")})`;
+	};
 	const patchCall = (fn: string, a: string[]): string | undefined => {
+		if (fn.startsWith("textureGather")) return patchGather(fn, a);
 		const p = samplers.get(a[1]!);
 		if (!p) return undefined;
 		const tex = a[0]!;
@@ -111,7 +143,7 @@ export function patchSamplers(wgsl: string, patches: Map<string, SamplerPatch>, 
 		if (compare) sig.push("d: f32"), pass.push(a[at]!);
 		if (offset) sig.push(`o: vec${axes}<i32>`), pass.push(offset);
 		if (level) sig.push("l: f32"), pass.push(depth ? `f32(${level})` : level);
-		const border = !depth ? `vec4<f32>(${p.color!.map(f).join(", ")})` : !compare ? f(p.color![0]) : COMPARE_OP[p.compare!] ? `select(0.0f, 1.0f, d ${COMPARE_OP[p.compare!]} ${f(p.color![0])})` : p.compare === "always" ? "1.0f" : "0.0f";
+		const border = !depth ? `vec4<f32>(${p.color!.map(f).join(", ")})` : compare ? borderCompare(p) : f(p.color![0]);
 		const name = memo(["b", tex, a[1], compare, !!offset, !!level].join(), () => {
 			const get = (v: string, k: number) => (axes === 1 ? v : `${v}.${"xyz"[k]}`);
 			let body = `let n = ${vec}(textureDimensions(${tex}${level ? ", u32(max(l, 0.0f))" : ""})); let t = c * n${offset ? ` + ${vec}(o)` : ""}; var w = 1.0f;`;
@@ -127,7 +159,7 @@ export function patchSamplers(wgsl: string, patches: Map<string, SamplerPatch>, 
 	};
 	let out = "";
 	let from = 0;
-	for (const m of wgsl.matchAll(/\btextureSample(?:Bias|Level|Grad|Compare|CompareLevel)?\s*\(/g)) {
+	for (const m of wgsl.matchAll(/\btexture(?:Sample(?:Bias|Level|Grad|Compare|CompareLevel)?|Gather(?:Compare)?)\s*\(/g)) {
 		if (m.index < from) continue;
 		const open = m.index + m[0].length;
 		const a = args(wgsl, open);

@@ -161,6 +161,11 @@ function depthClearOf(v: any): { depth: number; stencil: number } {
 	return { depth: d.depth ?? 1, stencil: d.stencil ?? 0 };
 }
 
+/** VkImageSubresourceLayers as a range (Exec.wrote). */
+function subRange(s: any, layers?: number): any {
+	return { baseMipLevel: s.mipLevel || 0, levelCount: 1, baseArrayLayer: s.baseArrayLayer || 0, layerCount: layers ?? s.layerCount ?? 1 };
+}
+
 interface Bound {
 	pipe?: any;
 	groups: string[];
@@ -201,6 +206,8 @@ class Exec {
 	cmds: any[];
 	stateVer = 0;
 	drawMemo?: { key: string; v: any; refined: any; p: any };
+	/** what the current subpass writes of images with views of another format (aliasSubpass) */
+	aliasWrites?: Map<any, boolean>;
 	/** textures to destroy once the submit is done */
 	scratch: any[] = [];
 	/** inside run()'s loop over a layered render pass's layers */
@@ -252,6 +259,125 @@ class Exec {
 		return this.c.get(id, "buffer");
 	}
 
+	// --- views of another format than their image's (vk-host.ts aliasTexture) ---
+
+	/** The levels and layers of a view, as [level, first layer or 0, layers or slices, index of the subresource]. */
+	private viewSubs(img: any, r: any, f: (mip: number, layer: number, i: number) => void): void {
+		const all = (n: number | undefined) => n === undefined || isWhole(n) || n === UNUSED;
+		const m0 = r.baseMipLevel || 0;
+		const l0 = img.is3D ? 0 : r.baseArrayLayer || 0;
+		const m1 = Math.min(img.mipLevels, all(r.levelCount) ? Infinity : m0 + r.levelCount);
+		const l1 = img.is3D ? 1 : Math.min(img.layers, all(r.layerCount) ? Infinity : l0 + r.layerCount);
+		for (let m = m0; m < m1; m++) for (let l = l0; l < l1; l++) f(m, l, m * img.layers + l);
+	}
+
+	/** A command writes a subresource range of an image: its other textures are behind. */
+	wrote(img: any, r: any = {}): void {
+		if (img?.gens) this.viewSubs(img, r, (_m, _l, i) => (img.gens[i] = ++img.gen));
+	}
+
+	private aliasCopy(img: any, a: any, mip: number, layer: number, back: boolean): void {
+		const w = Math.max(1, img.width >> mip), h = Math.max(1, img.height >> mip);
+		const d = img.is3D ? Math.max(1, img.depth >> mip) : 1;
+		const bytesPerRow = alignUp(w * img.info.bpb, 256);
+		const size = bytesPerRow * h * d;
+		if (!this.aliasBuf || this.aliasBuf.size < size) {
+			this.aliasBuf = this.dev.createBuffer({ size, usage: BU.COPY_SRC | BU.COPY_DST, label: "kwvk view format copy" });
+			this.scratch.push(this.aliasBuf);
+		}
+		const tex = (texture: any) => ({ texture, mipLevel: mip, origin: [0, 0, layer] });
+		const buf = { buffer: this.aliasBuf, bytesPerRow, rowsPerImage: h };
+		this.enc.copyTextureToBuffer(tex(back ? a.tex : img.tex), buf, [w, h, d]);
+		this.enc.copyBufferToTexture(buf, tex(back ? img.tex : a.tex), [w, h, d]);
+		this.c.stats.viewFormatCopies++;
+	}
+	aliasBuf?: any;
+
+	/** Before work that uses a view: the subresources its own texture is behind in, copied from the image. */
+	aliasIn(v: any): void {
+		if (!v.alias) return;
+		const img = v.image, a = this.c.aliasTexture(img, v.tex);
+		this.viewSubs(img, v.range, (m, l, i) => {
+			if (a.gens[i] === img.gens[i]) return;
+			if (this.passKind === "compute") this.endPass();
+			this.aliasCopy(img, a, m, l, false);
+			a.gens[i] = img.gens[i];
+		});
+	}
+
+	/** After work that wrote (or may have) through a view: back into the image, if the view has a texture of its own. */
+	aliasOut(v: any, levels?: number): void {
+		const img = v.image;
+		if (!img?.gens) return;
+		const r = levels ? { ...v.range, levelCount: levels } : v.range;
+		if (!v.alias) return this.wrote(img, r);
+		const a = this.c.aliasTexture(img, v.tex);
+		if (this.passKind === "compute") this.endPass();
+		this.viewSubs(img, r, (m, l, i) => {
+			this.aliasCopy(img, a, m, l, true);
+			a.gens[i] = img.gens[i] = ++img.gen;
+		});
+	}
+
+	/** The image views a descriptor set holds, and whether as storage images (kept until the set is written). */
+	setViews(set: any): [any, boolean][] {
+		let l = set.cache.get("views");
+		if (!l) {
+			l = [];
+			for (const d of set.desc.values()) {
+				const v = d.imageView && this.c.objs.get(d.imageView);
+				if (v?.t === "imageView") l.push([v, d.type === DT.STORAGE_IMAGE]);
+			}
+			set.cache.set("views", l);
+		}
+		return l;
+	}
+
+	/** Before a subpass's render passes: aliasIn of its attachments and of what its draws bind; what they write is noted for finishSubpass. */
+	aliasSubpass(sp: any): void {
+		const rp = this.rp!;
+		const out = new Map<any, boolean>();
+		const view = (a: number) => {
+			if (a === undefined || a === UNUSED) return;
+			const v = this.c.get(rp.fb.views[a], "imageView");
+			if (!v.image.gens) return;
+			this.aliasIn(v);
+			out.set(v, true);
+		};
+		sp.colors.forEach(view);
+		sp.resolves?.forEach(view);
+		view(sp.depth);
+		const seen = new Set<any>();
+		const sets = [...this.gfx.sets];
+		const use = () => {
+			for (const set of sets) {
+				if (!set || seen.has(set)) continue;
+				seen.add(set);
+				for (const [v, storage] of this.setViews(set)) {
+					if (!v.image.gens) continue;
+					this.aliasIn(v);
+					if (storage) out.set(v, true);
+				}
+			}
+		};
+		for (let i = this.index + 1; i < this.cmds.length; i++) {
+			const k = this.cmds[i];
+			const kc = k?.c;
+			if (typeof kc !== "string" || kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
+			if (kc === "vkCmdBindDescriptorSets" && k.pipelineBindPoint !== 1) (k.descriptorSets || []).forEach((id: number, j: number) => (sets[(k.firstSet || 0) + j] = id ? this.c.objs.get(id) : undefined));
+			else if (DRAWS.has(kc)) use();
+		}
+		this.aliasWrites = out.size ? out : undefined;
+	}
+
+	/** At a subpass's end, outside its last render pass: its occlusion queries' sums and what it wrote through views of another format. */
+	finishSubpass(): void {
+		this.endPass();
+		this.sumParts();
+		if (this.aliasWrites) for (const v of this.aliasWrites.keys()) this.aliasOut(v, 1);
+		this.aliasWrites = undefined;
+	}
+
 	// --- render passes ---------------------------------------------------
 
 	/**
@@ -268,6 +394,7 @@ class Exec {
 		const sp = pass.subpasses[rp.subpass];
 		if (!sp) throw new Error(`no subpass ${rp.subpass}`);
 		if (!resume) this.fbCopies.clear();
+		if (!resume && !rp.layer && this.c.aliased) this.aliasSubpass(sp);
 		const view = (a: number) => this.c.viewFor(this.c.get(rp.fb.views[a], "imageView"), "att", undefined, undefined, rp.layer);
 		const first = (a: number) => pass.first.get(a) === rp.subpass;
 		const last = (a: number) => pass.last.get(a) === rp.subpass;
@@ -621,17 +748,28 @@ class Exec {
 	 */
 	argsAside(): void {
 		this.drawArgs.clear();
+		this.drawBases.clear();
+		// the push constants and pipeline as the subpass's commands set them, for the records' bases (drawBases)
+		let p = this.gfx.pipeline;
+		const push = this.push.slice();
+		const bases: { i: number; group: number; at: number[]; push: Uint8Array }[] = [];
 		const jobs: { i: number; buf: any; off: number; size: number }[] = [];
 		for (let i = this.index + 1; i < this.cmds.length; i++) {
 			const k = this.cmds[i];
 			const kc = k?.c;
 			if (typeof kc !== "string" || kc === "vkCmdEndRenderPass" || kc === "vkCmdEndRenderPass2" || kc === "vkCmdEndRendering" || kc === "vkCmdNextSubpass" || kc === "vkCmdNextSubpass2") break;
+			if (kc === "vkCmdBindPipeline") {
+				const o = this.c.objs.get(k.pipeline);
+				if (o?.t === "pipeline" && o.kind !== "compute") p = o;
+			} else if (kc === "vkCmdPushConstants" && (k.offset || 0) + (k.values?.length || 0) <= 256) push.set(k.values || [], k.offset || 0);
 			if (kc !== "vkCmdDrawIndirect" && kc !== "vkCmdDrawIndexedIndirect") continue;
 			const b = this.c.objs.get(k.buffer);
 			if (b?.t !== "buffer" || !b.buf || !(b.buf.usage & BU.STORAGE)) continue;
 			const r = indirectRecords(k, b.size);
 			if (!r.n || (k.offset || 0) % 4) continue;
 			const size = alignUp((r.n - 1) * r.stride + r.rec, 4);
+			// BaseVertex (firstVertex) and BaseInstance: the record's last two words but DrawIndex
+			if (p?.usesBase && p.layout.pushGroup >= 0) bases.push({ i, group: jobs.length, at: Array.from({ length: r.n }, (_, j) => j * r.stride + r.rec - 8), push: push.slice() });
 			jobs.push({ i, buf: b.buf, off: k.offset || 0, size });
 		}
 		if (!jobs.length) return;
@@ -641,14 +779,36 @@ class Exec {
 			total += alignUp(j.size, 4);
 			return o;
 		});
-		const out = this.dev.createBuffer({ size: Math.max(16, total), usage: BU.INDIRECT | BU.COPY_DST, label: "kwvk indirect records" });
+		const out = this.dev.createBuffer({ size: Math.max(16, total), usage: BU.INDIRECT | BU.COPY_SRC | BU.COPY_DST, label: "kwvk indirect records" });
 		this.scratch.push(out);
 		jobs.forEach((j, n) => {
 			this.enc.copyBufferToBuffer(j.buf, j.off, out, at[n]!, j.size);
 			this.drawArgs.set(j.i, { buf: out, off: at[n]! });
 		});
 		this.c.stats.indirectCopies += jobs.length;
+		const n = bases.reduce((s, x) => s + x.at.length, 0);
+		if (!n) return;
+		// a push constant block per record, the two words copied into it from the records' copy
+		const buf = this.dev.createBuffer({ size: n * ALIGN, usage: BU.UNIFORM | BU.COPY_DST, mappedAtCreation: true, label: "kwvk indirect draw parameters" });
+		this.scratch.push(buf);
+		const map = new Uint8Array(buf.getMappedRange());
+		let o = 0;
+		const copies: [number, number][] = [];
+		const bg = this.dev.createBindGroup({ layout: this.c.pushBGL, entries: [{ binding: 0, resource: { buffer: buf, offset: 0, size: 256 } }] });
+		for (const x of bases) {
+			this.drawBases.set(x.i, { bg, off: o });
+			x.at.forEach((r, j) => {
+				map.set(x.push, o);
+				new DataView(map.buffer, map.byteOffset).setUint32(o + 248, j, true);
+				copies.push([at[x.group]! + r, o + 240]);
+				o += ALIGN;
+			});
+		}
+		buf.unmap();
+		for (const [from, to] of copies) this.enc.copyBufferToBuffer(out, from, buf, to, 8);
 	}
+	/** indirect draws of the subpass whose shaders read BaseVertex or BaseInstance: their records' push constant blocks (argsAside), by command index */
+	drawBases = new Map<number, { bg: any; off: number }>();
 
 	prepareFans(): void {
 		this.fanLists.clear();
@@ -801,6 +961,45 @@ class Exec {
 		return { buf: c.plainIndex.buf, offset: 0, format: "uint32" };
 	}
 
+	/** An indexed or indirect draw of points: not as quads (drawPoints), so one pixel each. */
+	pointsPixels(): void {
+		const p = this.gfx.pipeline;
+		if (p?.pointSize && (effectiveExt(p, this.ext).topology ?? p.topology) === 0) this.c.log("kwvk: an indexed or indirect draw of points: one pixel each, whatever gl_PointSize is (logged once)");
+	}
+
+	/** the draw flushDraw sets up is of points as quads: the viewport's size, and which instance it draws */
+	pointDraw?: { size: [number, number]; instance: number };
+
+	/**
+	 * A draw of points whose vertex stage writes their size, as quads
+	 * (vk-points.ts): each point an instance of a strip of four vertices,
+	 * the vertex buffers stepped per instance, the draw's own instances one
+	 * draw each with the per-instance buffers at that instance's element.
+	 * False: not such a draw.
+	 */
+	drawPoints(k: any): boolean {
+		const p = this.gfx.pipeline;
+		if (!p?.pointSize || (effectiveExt(p, this.ext).topology ?? p.topology) !== 0) return false;
+		const vp = this.viewport;
+		const size: [number, number] = [Math.max(1, Math.abs(vp?.width ?? this.rp!.width)), Math.max(1, Math.abs(vp?.height ?? this.rp!.height))];
+		const first = k.firstVertex || 0;
+		let n = k.vertexCount;
+		for (const b of p.buffers) if (b.desc.stepMode === "vertex") n = Math.min(n, this.elements(b) - first);
+		if (n < k.vertexCount) this.c.log(`kwvk: ${k.c}: more points than a vertex buffer holds: only those are drawn (logged once)`);
+		if (n <= 0) return true;
+		const instances = this.instances(k);
+		for (let i = 0; i < instances; i++) {
+			const instance = (k.firstInstance || 0) + i;
+			this.pointDraw = { size, instance };
+			try {
+				if (this.flushDraw(false)) this.pass.draw(4, n, 4 * instance, first);
+			} finally {
+				this.pointDraw = undefined;
+			}
+		}
+		return true;
+	}
+
 	flushDraw(indexed: boolean, ibOverride?: { buf: any; offset: number; format: string }): boolean {
 		if (this.passKind !== "render") throw new Error("draw outside a render pass");
 		const p0 = this.gfx.pipeline;
@@ -810,7 +1009,7 @@ class Exec {
 		if (nas && (p0.msg.multisampleState?.rasterizationSamples || 1) !== nas) throw new Error(`subpass ${this.rp!.subpass} has no attachments and pipelines of ${nas} and ${p0.msg.multisampleState?.rasterizationSamples || 1} samples draw in it: unsupported`);
 		const ib = ibOverride || this.ib;
 		// back-to-back draws with no other command between them reuse the last variant lookup
-		const memo = `${this.stateVer}|${indexed}|${!!ibOverride}`;
+		const memo = `${this.stateVer}|${indexed}|${!!ibOverride}|${this.pointDraw?.size}`;
 		let v: any;
 		let refined: any;
 		let p = p0;
@@ -824,6 +1023,7 @@ class Exec {
 			if (this.viewport && this.viewport.height < 0) dyn.noFlip = true;
 			dyn.ext = this.ext;
 			if (this.rp!.layer) dyn.layer = this.rp!.layer;
+			if (this.pointDraw) dyn.points = this.pointDraw.size;
 			p = this.c.storageVariant(p0, this.gfx.sets);
 			refined = this.c.refine(p.layout, this.gfx.sets);
 			v = pipelineVariant(this.c, p, sp, dyn, indexed ? ib?.format : undefined, refined);
@@ -857,6 +1057,12 @@ class Exec {
 		p.buffers.forEach((b: any, slot: number) => {
 			const vb = this.vbs.get(b.binding);
 			if (!vb) throw new Error(`vertex binding ${b.binding} not bound`);
+			if (this.pointDraw && b.desc.stepMode === "instance") {
+				const stride = (p.dynamic.has(1000267005) ? this.ext.strides?.[b.binding] : undefined) ?? b.desc.arrayStride;
+				this.bound.vbs[slot] = undefined;
+				this.pass.setVertexBuffer(slot, vb.buf, vb.offset + this.pointDraw.instance * stride);
+				return;
+			}
 			if (this.bound.vbs[slot] === vb) return;
 			this.bound.vbs[slot] = vb;
 			this.pass.setVertexBuffer(slot, vb.buf, vb.offset);
@@ -909,7 +1115,7 @@ class Exec {
 					let f = this.fbCopies.get(a);
 					if (!f) {
 						const img = v.image;
-						const why = img.is3D ? "it is a 3D image" : feedbackUnsupported(img.format, img.samples);
+						const why = av.alias || v.alias ? "a view of another format than the image's is used" : img.is3D ? "it is a 3D image" : feedbackUnsupported(img.format, img.samples);
 						if (why) throw new Error(`subpass ${rp.subpass}: a draw reads attachment ${a} as an input attachment while the subpass writes it, and ${why}: unsupported`);
 						const w = Math.max(1, img.width >> mip);
 						const h = Math.max(1, img.height >> mip);
@@ -964,6 +1170,9 @@ class Exec {
 		this.c.stats.dispatches++;
 		p = this.c.storageVariant(p, this.comp.sets);
 		const refined = this.c.refine(p.layout, this.comp.sets);
+		if (this.c.aliased)
+			for (const set of this.comp.sets)
+				if (set) for (const [v] of this.setViews(set)) if (v.image.gens) this.aliasIn(v);
 		// copies aside (outside the pass) before the pass and pipeline are set
 		this.imageWordsIn(refined || p.layout, this.comp);
 		const over = this.aliasFix(refined || p.layout, this.comp);
@@ -1148,13 +1357,19 @@ class Exec {
 
 	/** After a dispatch: the writable misaligned bindings' scratch copies back where the app bound them (aliasFix), and image atomics' words into their images (imageWordsIn). */
 	copyBack(): void {
+		if (this.c.aliased)
+			for (const set of this.comp.sets)
+				if (set) for (const [v, storage] of this.setViews(set)) if (storage && v.image.gens) this.aliasOut(v, 1);
 		if (!this.backs.length && !this.imageBacks.length) return;
 		this.endPass();
 		for (const k of this.backs.splice(0)) {
 			if (k.off % 4 || k.size % 4) this.byteCopy(k.sc, 0, k.buf, k.off, k.size, false);
 			else this.enc.copyBufferToBuffer(k.sc, 0, k.buf, k.off, k.size);
 		}
-		for (const w of this.imageBacks.splice(0)) this.enc.copyBufferToTexture({ buffer: w.buf, bytesPerRow: w.pitch * 4, rowsPerImage: w.h }, { texture: w.tex, mipLevel: w.mip, origin: { x: 0, y: 0, z: w.z } }, [w.w, w.h, w.d]);
+		for (const w of this.imageBacks.splice(0)) {
+			this.enc.copyBufferToTexture({ buffer: w.buf, bytesPerRow: w.pitch * 4, rowsPerImage: w.h }, { texture: w.tex, mipLevel: w.mip, origin: { x: 0, y: 0, z: w.z } }, [w.w, w.h, w.d]);
+			this.wrote(w.img, { baseMipLevel: w.mip, levelCount: 1, baseArrayLayer: w.z, layerCount: w.d });
+		}
 	}
 
 	outside(): void {
@@ -1191,6 +1406,7 @@ class Exec {
 		const bytesPerRow = Math.ceil(rowLen / info.bw) * bpb;
 		const rowsPerImage = Math.ceil(imgH / info.bh);
 		const base = r.bufferOffset || 0;
+		if (toImage) this.wrote(img, subRange(sub));
 		if (info.widen) {
 			this.widenCopy(toImage, b.buf, base, bytesPerRow, rowsPerImage, img, sub.mipLevel || 0, [off.x || 0, off.y || 0, z0], w, h, d);
 			return;
@@ -1287,6 +1503,7 @@ class Exec {
 		const e = r.extent || {};
 		const si = s.info;
 		const di = d.info;
+		this.wrote(d, subRange(ds, s.is3D && !d.is3D ? e.depth : undefined));
 		const bx = Math.ceil((e.width ?? 0) / si.bw);
 		const by = Math.ceil((e.height ?? 0) / si.bh);
 		const n = s.is3D ? e.depth || 1 : ss.layerCount || 1;
@@ -1465,6 +1682,7 @@ class Exec {
 
 	clearImage(imgId: number, ranges: any[], color: any, ds: any): void {
 		const img = this.c.get(imgId, "image");
+		if (img.gens) for (const r of ranges || [{}]) this.wrote(img, r);
 		// an image WebGPU cannot render to (a format without RENDER_ATTACHMENT on
 		// this device): the value encoded and copied in
 		if (!ds && img.info.widen) {
@@ -1542,6 +1760,7 @@ class Exec {
 		const src = this.c.get(k.srcImage, "image");
 		const dst = this.c.get(k.dstImage, "image");
 		for (const r of k.regions || []) {
+			this.wrote(dst, subRange(r.dstSubresource || {}));
 			const so = r.srcOffsets;
 			const dO = r.dstOffsets;
 			const ss = r.srcSubresource || {};
@@ -1609,6 +1828,7 @@ class Exec {
 			const e = r.extent || {};
 			const ss = r.srcSubresource || {};
 			const ds = r.dstSubresource || {};
+			this.wrote(dst, subRange(ds));
 			const sw = Math.max(1, src.width >> (ss.mipLevel || 0));
 			const sh = Math.max(1, src.height >> (ss.mipLevel || 0));
 			const dw = Math.max(1, dst.width >> (ds.mipLevel || 0));
@@ -1723,8 +1943,7 @@ class Exec {
 				this.beginRendering(k);
 				break;
 			case "vkCmdEndRendering":
-				this.endPass();
-				this.sumParts();
+				this.finishSubpass();
 				this.rp = undefined;
 				break;
 			case "vkCmdSetCullMode":
@@ -1767,16 +1986,14 @@ class Exec {
 				break;
 			case "vkCmdNextSubpass2":
 			case "vkCmdNextSubpass":
-				this.endPass();
-				this.sumParts();
+				this.finishSubpass();
 				this.rp!.subpass++;
 				this.rp!.layer = 0;
 				this.beginSubpass();
 				break;
 			case "vkCmdEndRenderPass2":
 			case "vkCmdEndRenderPass":
-				this.endPass();
-				this.sumParts();
+				this.finishSubpass();
 				this.rp = undefined;
 				break;
 			case "vkCmdBindPipeline": {
@@ -1970,6 +2187,7 @@ class Exec {
 			}
 			case "vkCmdDraw":
 				this.drawParams(k.firstVertex || 0, k.firstInstance || 0);
+				if (this.drawPoints(k)) break;
 				if (this.wire()) {
 					if (!(k.vertexCount >= 0 && k.vertexCount <= 1 << 22)) throw new Error("wireframe vertex count out of range");
 					if (this.flushDraw(true, this.wireIndices(this.wire(), k.vertexCount))) this.pass.drawIndexed(6 * triangles(this.wire(), k.vertexCount), this.instances(k), 0, k.firstVertex || 0, k.firstInstance || 0);
@@ -1986,6 +2204,7 @@ class Exec {
 				break;
 			case "vkCmdDrawIndexed":
 				this.drawParams(k.vertexOffset || 0, k.firstInstance || 0);
+				this.pointsPixels();
 				if (this.fan() || this.wire()) {
 					// rewritten as a list before the pass (prepareFans), for the index buffer bound now
 					const f = this.fanLists.get(this.index);
@@ -2002,7 +2221,9 @@ class Exec {
 			case "vkCmdDrawIndexedIndirect": {
 				const indexed = k.c === "vkCmdDrawIndexedIndirect";
 				this.drawParams(0, 0);
-				if (this.gfx.pipeline?.usesBase) this.c.log("kwvk: indirect draw: the shader reads BaseVertex/BaseInstance/DrawIndex, which read 0 there");
+				this.pointsPixels();
+				const bases = this.drawBases.get(this.index);
+				if (this.gfx.pipeline?.usesBase && !bases) this.c.log("kwvk: indirect draw: the shader reads BaseVertex/BaseInstance/DrawIndex, which read 0 there");
 				this.flushDraw(indexed);
 				const ab = this.buffer(k.buffer);
 				const { n, stride } = indirectRecords(k, ab.size);
@@ -2013,6 +2234,10 @@ class Exec {
 				if (this.fan()) this.c.log("kwvk: indirect draws of triangle fans are unsupported (drawn as lists)");
 				if (this.wire()) this.c.log("kwvk: indirect draws of wireframes are unsupported (drawn as lines between pairs of vertices)");
 				for (let i = 0; i < n; i++) {
+					if (bases) {
+						this.pass.setBindGroup(this.gfx.pipeline.layout.pushGroup, bases.bg, [bases.off + i * ALIGN]);
+						this.bound.push = undefined;
+					}
 					if (indexed) this.pass.drawIndexedIndirect(b, base + i * stride);
 					else this.pass.drawIndirect(b, base + i * stride);
 				}
