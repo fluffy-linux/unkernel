@@ -104,8 +104,8 @@ const PROGRAMS = [
 	...["dx9", "dx10", "dx11", "opengl3", "dx12"].map((a) =>
 		app(`imgui-${a}`, "apps/imgui/ARCH", `imgui-${a}`, "", a === "dx12" ? D12 : a === "opengl3" ? ["gl"] : [...W, ...DX], 120, { env: "KW_FRAMES=100" })),
 	...["triangle", "gears"].map((a) => app(`vkd3d-${a}`, "apps/vkd3d-demos/ARCH", `vkd3d-${a}`, "", D12, 40, { runs: true })),
-	app("doom", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo demo1", [...W, ...DX], 420, { env: "SDL_RENDER_DRIVER=direct3d", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
-	app("doom:d3d11", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo demo1", [...W, ...DX], 420, { env: "SDL_RENDER_DRIVER=direct3d11", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
+	app("doom", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo '..\\data\\short'", [...W, ...DX], 300, { env: "SDL_RENDER_DRIVER=direct3d", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
+	app("doom:d3d11", "apps/chocolate-doom", "ARCH/chocolate-doom", "-iwad '..\\data\\freedoom1.wad' -window -geometry 640x480 -timedemo '..\\data\\short'", [...W, ...DX], 300, { env: "SDL_RENDER_DRIVER=direct3d11", runs: true, want: /timed (\d+) gametics in (\d+) realtics[^\n]*/ }),
 	...[["map", "02.Quake3Map", "a"], ["terrain", "12.TerrainRendering", "a"], ["occlusion", "26.OcclusionQuery", "a"], ["shaders", "10.Shaders", "a\\ny"]].map(([n, exe, keys]) =>
 		app(`irrlicht:${n}`, "apps/irrlicht", `irrlicht-1.8.5/bin/Win32-VisualStudio/${exe}`, "", [...W, ...DX], 60, { runs: true, stdin: `${keys}\\n`, archs: ["i686"] })),
 	...[["d3d9", [...W, ...DX]], ["d3d11", [...W, ...DX]], ["gl", ["gl"]]].map(([r, layers]) =>
@@ -128,6 +128,18 @@ const KNOWN = {
 // What WebGL2 and WebGPU have no stage for (.agents/wine.md): not looked for
 // as a gap, but listed apart from what upstream fails.
 const STAGES = { probe11: ["geometry_shader", "geometry_layers", "stream_output", "tessellation"], probe12: ["geometry_shader", "tessellation"] };
+
+// The first 1000 tics of Freedoom's 7117-tic demo: the whole one takes so
+// long in the guest that slow and hung look the same.
+const wad = join(tests, "apps/chocolate-doom/data/freedoom1.wad"), shortDemo = join(dirname(wad), "short.lmp");
+if (existsSync(wad) && !existsSync(shortDemo)) {
+	const b = readFileSync(wad), dir = b.readUInt32LE(8);
+	for (let i = 0; i < b.readUInt32LE(4); i++) {
+		const e = dir + 16 * i, at = b.readUInt32LE(e);
+		if (b.toString("latin1", e + 8, e + 16).replace(/\0.*/, "") !== "DEMO1") continue;
+		writeFileSync(shortDemo, Buffer.concat([b.subarray(at, at + 13 + 4 * 1000), Buffer.from([0x80])])); // header, tics, end
+	}
+}
 
 if (args.includes("--list")) {
 	for (const p of PROGRAMS) console.log(`${p.suite.padEnd(9)} ${p.name.padEnd(28)} ${p.layers.join(" ")}`);
