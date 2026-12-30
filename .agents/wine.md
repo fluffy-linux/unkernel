@@ -207,8 +207,11 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
    force software rendering when API explicitly selects a hardware device`,
    then no pixel format. Use GLX as above; the page's DRI3 path does not set
    the variable (untested). S, in the launcher's setup.
-9. **wined3d's Vulkan renderer, d3d11.** `W wow64 --probes d3d9:vulkan`
-   passes (2026-12-30), `d3d11:vulkan` has feature level 9_1 and
+9. **wined3d's Vulkan renderer.** `W wow64 --probes d3d9:vulkan` passes
+   (2026-12-30), but `cube9.exe` lacks its cube: Wine 11.0's vkd3d-shader
+   refuses the shaders (`E9000: ... Input mask 0xf reads components not
+   written in output mask 0x3`; this machine's Wine 11.23 with RADV passes).
+   `d3d11:vulkan` has feature level 9_1 and
    `CreateVertexShader` fails (80070057); above 9_1 it needs
    `occlusionQueryPrecise`, for 10_0 also `geometryShader`,
    `pipelineStatisticsQuery` and `VK_EXT_vertex_attribute_divisor`. Low
