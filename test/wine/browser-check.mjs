@@ -11,7 +11,8 @@
 //   d3d9 d3d11 d3d12          Wine's own wined3d (GL) and vkd3d
 //   d3d9@dxvk-1 d3d11@dxvk-2 d3d12@vkd3d-proton ...   the same program on
 //                  that layer (kw-dxvk), in the same prefix
-//   vulkaninfo     the native one of the flavour's architecture
+//   d3d11:vulkan   wined3d on its Vulkan renderer
+//   vulkaninfo     the guest's arm64 one, all of it
 //
 //   node test/wine/browser-check.mjs --flavour NAME [--probes A,B,...] [--gpu]
 //        [--bits 32] [--cmd SHELL] [--env NAME=VALUE]... [--mem MIB] [--cpus N]
@@ -71,6 +72,8 @@ for i in $(seq 100); do [ -S /tmp/.X11-unix/X9 ] && break; sleep 0.1; done
 ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
 // Xvfb has no DRI3: Mesa renders on the vtest link (gl.md)
 const env = `. /etc/profile; export DISPLAY=:9 GALLIUM_DRIVER=virpipe LIBGL_ALWAYS_SOFTWARE=1 ${all("--env").map((e) => `'${e.replaceAll("'", "'\\''")}'`).join(" ")}; . kw-wine-env ${flavour}`;
+// Wine 11's EGL asks Mesa for a hardware device, which refuses LIBGL_ALWAYS_SOFTWARE
+const useGlx = "wine reg add 'HKCU\\Software\\Wine\\X11 Driver' /v UseEGL /d N /f >/dev/null 2>&1; ";
 const wrap = (name, cmd) => ({
 	name,
 	cmd: `${env}
@@ -84,9 +87,9 @@ kill $s 2>/dev/null; exit $r`,
 const steps = args.includes("--cmd")
 	? [wrap("cmd", opt("--cmd"))]
 	: probes.map((p) => {
-			if (p === "vulkaninfo") return wrap(p, `VK_LOADER_DEBUG=error,warn ${arch === "aarch64" || flavour === "proton-arm64" ? "" : `/mnt/wine-test/files/vulkaninfo-${arch} || `}vulkaninfo`);
-			const [api, layer] = p.split("@");
-			return wrap(p, `${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
+			if (p === "vulkaninfo") return wrap(p, "env -u VK_DRIVER_FILES vulkaninfo");
+			const [prog, layer] = p.split("@"), [api, renderer] = prog.split(":");
+			return wrap(p, `${useGlx}${layer ? layer.split("+").map((l) => `kw-dxvk ${flavour} ${l};`).join(" ") : ""} ${renderer ? `WINED3D_CONFIG=renderer=${renderer}` : ""} wine /mnt/wine-test/pe/kwd3d.exe ${api}`);
 		});
 const config = { files: Object.keys(files), setup, steps: steps.flatMap((s) => [s, { name: `${s.name}-shot`, cmd: "f=/tmp/early.xwd; [ -s $f ] || { DISPLAY=:9 xwd -root -silent -out $f; }; cat $f; rm -f $f" }]), mem: Number(opt("--mem", "3072")), cpus: Number(opt("--cpus", "1")), capture: args.includes("--capture-shaders") };
 
@@ -131,16 +134,16 @@ const server = createServer(async (req, res) => {
 			if (args.includes("--verbose") || /adapter|setup exit|error/i.test(body)) console.log(`page: ${body}`);
 		} else if (p === "/console") appendFileSync(consoleLog, body);
 		else if (p.startsWith("/file/") && /^[\w.-]+$/.test(p.slice(6))) writeFileSync(join(out, p.slice(6)), body);
-		else if (p.startsWith("/step/") && /^[\w.@+-]+$/.test(p.slice(6))) {
+		else if (p.startsWith("/step/") && /^[\w.@+:-]+$/.test(p.slice(6))) {
 			const name = p.slice(6);
 			if (name.endsWith("-shot")) {
 				try {
-					writeFileSync(join(out, `${name.slice(0, -5)}.png`), encodePng(decodeXwd(body)));
+					writeFileSync(join(out, `${name.slice(0, -5).replace(":", "-")}.png`), encodePng(decodeXwd(body)));
 				} catch {}
 				return;
 			}
 			const code = url.searchParams.get("code");
-			writeFileSync(join(out, `${name}.log`), body);
+			writeFileSync(join(out, `${name.replace(":", "-")}.log`), body);
 			if (code !== "0") failed++;
 			console.log(`${code === "0" ? "ok  " : "FAIL"} ${flavour} ${name}: exit ${code}, ${(url.searchParams.get("ms") / 1000).toFixed(1)} s`);
 			console.log(body.toString().trim().split("\n").slice(args.includes("--cmd") ? -60 : -14).map((l) => `     ${l.slice(0, 220)}`).join("\n"));
