@@ -38,9 +38,10 @@ esac
 # host renderer takes GLSL 3.30, and a multisample array texture that the
 # host refuses, which hangs wined3d at its first device (.agents/wine.md).
 if [ "$GALLIUM_DRIVER" = virpipe ] || [ -n "$KW_WINE_VIRGL" ]; then
-	export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE-3.3COMPAT}"
+	# not 3.3COMPAT: Wine 11 has no alpha test left in a compatibility context
+	export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE-3.3}"
 	export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE-330}"
-	export MESA_EXTENSION_OVERRIDE="${MESA_EXTENSION_OVERRIDE--GL_ARB_texture_multisample +GL_ARB_framebuffer_sRGB +GL_EXT_framebuffer_sRGB}"
+	export MESA_EXTENSION_OVERRIDE="${MESA_EXTENSION_OVERRIDE--GL_ARB_texture_multisample}"
 fi
 mkdir -p "$(dirname "$WINEPREFIX")" # wine makes the last directory only
 # A Proton prefix starts as a copy of Proton's own (its script's copy_pfx:

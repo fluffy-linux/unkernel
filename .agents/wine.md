@@ -42,8 +42,9 @@ the disk labelled `kwwine`, or downloads the pins. Then:
 - A Proton prefix is a copy of its `default_pfx`, as Valve's script makes it.
 - `kw-wine-env` works around virgl gaps 5 and 6 below when
   `GALLIUM_DRIVER=virpipe` or `KW_WINE_VIRGL=1`: it overrides Mesa's GL
-  version (3.3 compatibility, GLSL 3.30), hides
-  `GL_ARB_texture_multisample` and shows `GL_ARB_framebuffer_sRGB`.
+  version (3.3, GLSL 3.30; not `3.3COMPAT`, with which wined3d gets a
+  compatibility context, where Wine 11 does no alpha test) and hides
+  `GL_ARB_texture_multisample`.
 - With `LIBGL_ALWAYS_SOFTWARE=1` (the vtest link) Wine 11 needs GLX: `wine reg
   add 'HKCU\Software\Wine\X11 Driver' /v UseEGL /d N /f`; gap 8.
 
@@ -76,7 +77,7 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | wined3d, llvmpipe (Node): gl, d3d9, d3d11 | ok | ok | gap 3 | ok | ok | ok |
 | GL on virgl | ok | ok | ok | ok | ok | ok, 32-bit ok |
 | wined3d on virgl, d3d11 (FL 10_0) | ok | ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
-| wined3d on virgl, d3d9 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 |
+| wined3d on virgl, d3d9 | - | ok | - | - | - | ok |
 | wined3d Vulkan renderer | - | gap 9 | - | - | - | - |
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit gap 10 |
@@ -162,13 +163,14 @@ under a day, M days, L more (estimates).
    next to the x86-64 wineserver, so compiled code or state shared between
    the two modes is the first suspect (inferred). Look in `src/x64` and
    `src/emu`. Size unknown; blocks `amd64`, use `wow64` or `proton-arm64`.
-4. **wined3d d3d9 colours are sRGB encoded on virgl.** `W wow64 --probes
-   d3d9`: `clear: 124 170 231 (want 51 102 204)`, the encoded value. WebGL2
-   always encodes on writes to an sRGB target; desktop GL does only with
-   `GL_FRAMEBUFFER_SRGB`, which wined3d leaves off (the cause is inferred
-   from the value). All d3d9 programs on wined3d are too bright. Fix in
-   `gl/patches/virglrenderer`: decode in the fragment shader, or a linear
-   twin, when the state is off. M.
+4. **D3D features wined3d cannot get from WebGL2.** `probe9.exe --isolate`
+   and `probe11.exe --isolate` (`test/wine/apps`) on `proton-arm64`: 28 of 31
+   d3d9 tests pass; `ff_user_clip_plane` ends the context
+   (`GL_EXT_clip_cull_distance : extension is not supported`),
+   `ff_point_sprite` and `autogen_mips` draw wrong. d3d11 at feature level
+   10_0 fails `blend_dual_source`, `texture_cube`, `texture_buffer`,
+   `sampler_border`, `clip_distance`, `wireframe`, `sample_mask`,
+   `geometry_shader`, `geometry_layers` and `stream_output`.
 5. **virgl offers GL 2.1**, so wined3d stops at feature level 9_3 and
    `CreateVertexShader` of a vs_4_0 shader fails (80070057); Proton's own
    shaders fail too (`GLSL 3.30 is not supported`). The override in

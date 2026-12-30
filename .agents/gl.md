@@ -246,6 +246,28 @@ In order, each with its reason in the commit message:
     swap cancelled itself out, and an integer texture with a 0 or 1 in its
     swizzle gave a shader that did not compile (`vec4 * uvec4`), which put
     the context in error (by Bruno Wieczorek).
+23. sRGB pairs (`vrend_state.srgb_pairs`, a strict host with one GL context
+    and no texture views, `GL_EXT_sRGB_write_control` or
+    `GL_EXT_texture_sRGB_decode`: WebGL2). There the conversion belongs to
+    the texture's format, so a linear view of an sRGB resource
+    (`GL_FRAMEBUFFER_SRGB` off, `EXT_texture_sRGB_decode`'s skip) was encoded
+    on writes and decoded on reads all the same. wined3d makes every D3D9
+    texture and target sRGB and chooses with those two, so all its D3D9
+    colours were wrong. A resource whose format has both encodings
+    (RGBA8 family) now gets a second texture of the other one when a view
+    first needs it, and the bytes are copied between them through a pixel
+    buffer, unconverted; `gl_id` is always the one written last, and an
+    encoding no view has used is dropped, so a resource used one way keeps
+    one texture and is never copied. Blending and filtering are therefore
+    right in both modes, which converting in the shaders would not give.
+    S3TC textures cannot be read back: an sRGB one has a linear one beside it
+    from the start and every upload goes to both (twice the memory). A
+    multisample renderbuffer changes its storage, and what it held is resolved
+    and drawn back. Copies and equal-size blits take the source's encoding.
+    A resource drawn in one encoding and sampled in the other costs a copy
+    per change (all levels and layers). With it the caps offer
+    `VIRGL_CAP_SRGB_WRITE_CONTROL` (Mesa: `GL_EXT_framebuffer_sRGB`).
+    `vrend_renderer_resource_get_info` (present, video) gives the linear one.
 
 ## Single GL context
 
