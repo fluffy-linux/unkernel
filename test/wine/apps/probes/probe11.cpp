@@ -661,6 +661,13 @@ TEST(texture_buffer) {
     full(PS(ps_tbuffer));
     expect(7, 7, blue);
 }
+TEST(texture_unbound) { // a slot the shader samples and nothing is bound to reads 0
+    sampler();
+    constants(0);
+    full(PS(ps_tex));
+    expect(7, 7, 0, "");
+    if (dev->GetDeviceRemovedReason() != S_OK) bad("device removed");
+}
 TEST(sampler_border) {
     uint32_t px = blue;
     D3D11_SUBRESOURCE_DATA d = {&px, 4, 0};

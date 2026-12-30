@@ -32,8 +32,8 @@ AMD RX 9070 XT, Mesa 26.3.2:
 - `dxvk`: DXVK 3.2.1 and vkd3d-proton 3.2 on RADV. Our programs were also run
   this way on lavapipe (`KW_GPU=lvp`).
 
-**aarch64 programs are built, never run**: this machine is x86-64. They come
-from the same sources; a failure there may be the program's fault.
+**aarch64 programs have no host run**: this machine is x86-64. They come from
+the same sources and pass in the guest what the x86-64 ones do.
 
 A failure listed here is the upstream translator's own, on a real GPU: not a
 gap of the guest. Anything else that fails in the guest is worth a look.
@@ -175,7 +175,7 @@ None exits by itself unless said, so stop it after some seconds (the guest's
 | `vkd3d-demos/ARCH/vkd3d-teapot.exe` | all three | D3D12, **tessellation** | 78 KB | same | i686 ok | i686, x86_64 ok | needs hull and domain shaders: not on kwvk |
 | `chocolate-doom/{i686,x86_64}/` | two | SDL2: D3D9, D3D11, D3D12, GL | 65 MB with data | [Chocolate Doom](https://www.chocolate-doom.org) 3.1.0 / 3.1.1, GPL-2.0; Freedoom 0.13.0, BSD | ok, D3D12 falls back | ok | recognisable, light on the GPU |
 | `fteqw/{i686/fteqw,x86_64/fteqw64}.exe` | two | D3D9, D3D11, GL, Vulkan | 63 MB with data | [FTEQW](https://github.com/fte-team/fteqw) 2025-09-27, GPL-2.0; LibreQuake 0.09-beta lite, BSD | i686 ok, all four | ok, all four | one scene through four APIs |
-| `irrlicht/irrlicht-1.8.5/bin/Win32-VisualStudio/*.exe` | i686 | D3D8, D3D9, GL | 15 MB | [Irrlicht](https://irrlicht.sourceforge.io) 1.8.5, zlib | ok | ok | 2000s engine: fixed function, SM 1 to 2, occlusion queries |
+| `irrlicht/irrlicht-1.8.5/bin/Win32-VisualStudio/*.exe` | i686 | D3D9, GL | 15 MB | [Irrlicht](https://irrlicht.sourceforge.io) 1.8.5, zlib | ok | ok | 2000s engine: fixed function, SM 1 to 2, occlusion queries |
 | `fr08/i686/fr08v101.exe` | i686 | D3D8 | 64 KB | [fr-08: .the .product](https://files.scene.org/view/demos/groups/farb-rausch/fr08_final.zip), free to pass on unmodified | ok | ok | the famous 64k intro |
 | `kkrieger/i686/pno0001.exe` | i686 | D3D9, SM 1.x | 96 KB | [.kkrieger beta](https://files.scene.org/view/demos/groups/farb-rausch/kkrieger-beta.zip), freeware, free to pass on unmodified | ok | **crashes** | a 96 KB shooter |
 | `chaostheory/i686/chaostheory.exe` | i686 | D3D9 | 64 KB | [Conspiracy: Chaos Theory](https://conspiracy.hu), no licence text | ok | ok | 64k intro |
@@ -204,10 +204,10 @@ How to run them:
   `-condebug +set log_enable 1 +timedemo demo1` writes `4528 frames N seconds F fps`
   to `data/lite/fte/qconsole.log`. Host: 5000 fps, d3d9.
 - **Irrlicht**, in its directory: examples ask on the console for a driver;
-  `a` is Direct3D 9, `b` Direct3D 8, `c` OpenGL. `echo a | 02.Quake3Map.exe`.
+  `a` is OpenGL, `b` Direct3D 9 (this DLL has no Direct3D 8). `echo b | 02.Quake3Map.exe`.
   Seen working: `02.Quake3Map`, `12.TerrainRendering`, `26.OcclusionQuery`,
-  `10.Shaders` (which asks a second question: `printf 'a\ny\n'`).
-  `08.SpecialFx` asks about shadows first (`y`, then `a`); not seen working.
+  `10.Shaders` (which asks a second question: `printf 'b\ny\n'`).
+  `08.SpecialFx` asks about shadows first (`y`, then `b`); not seen working.
 - **Demoscene**: they need a sound device. Without one `fr08` and
   `kkrieger` crash at once; `host.sh` has `AUDIO=1` for a null one. `fr08`,
   `chaostheory` and `debris` open a dialog, Return starts them; `kkrieger`
