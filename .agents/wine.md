@@ -298,5 +298,13 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     | i386 | 26, 56 | 41, 46 | 33, 83 |
     | proton-arm64 | 13, 34 | 25, 32 | 26, 35 |
 
+    `cube11 --frames 2400` on wined3d and virgl draws 119 and 134 frames/s
+    in `wow64`, 137 and 145 in `proton-arm64` (2026-12-30, load average
+    about 20). Of the host's time 25 to 30% is GL calls that wait
+    for the GPU process (`getError`, `readPixels`,
+    `checkFramebufferStatus`, from virglrenderer), and the guest walks page
+    tables 500,000 times a second, since a switch between processes
+    flushes the TLB.
+
 Harmless noise: `ZwLoadDriver failed ... winebth`, `do_file_copyW Unsupported
 style(s) 0x10`, `winemenubuilder.exe` not found.
