@@ -120,6 +120,9 @@ with `opengl` and `software`. With `direct3d11` it dies as its first frame
 is drawn: `Unhandled page fault on read access to 0000000005C60C70 at address
 00006FFFF94CBC70`, wined3d.dll + 0x21BC70 (three of three runs; the cause is
 not known, `cube11` and Dear ImGui are fine there). With DXVK's it runs on.
+In `browser-check.mjs` (vtest, no compositor) `direct3d11` on wined3d plays
+(2026-12-30, no crash in six runs, also with a renderer without texture
+buffers), so it is not the program alone; not run again on the page.
 
 Wine's first window came 46 to 166 s after the click (load again), about 35 s
 of it apt; an app after that takes 11 to 50 s.
@@ -229,9 +232,13 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
    `sampler_border` (no border colour: the edge texel instead),
    `sample_mask`, `query_pipeline_statistics`, `geometry_shader`,
    `geometry_layers` and `stream_output` (no geometry shaders).
+   The cubes all draw right there: 600 frames, `proton-arm64` (arm64) and
+   `wow64` (32-bit), frames/s with the machine's load at 45 to 60: cube8 100
+   and 67, cube9 102 and 78, cube10 68 and 66, cube11 69 and 61, cubegl 99
+   and 96.
 5. **virgl offers GL 3.1** (2.1 where WebGL lacks
    `OES_draw_buffers_indexed`), and wined3d wants a 3.2 core context: in the
-   compatibility context it falls back to it does no alpha test. So
+   compatibility context that it falls back to, it does no alpha test. So
    `kw-wine-env` overrides the version with 3.3, which gives feature level
    10_0. Beyond the caps that claims geometry shaders, which fail to link, and
    timer queries, which count nothing. Geometry shaders stop an honest 3.2.
