@@ -240,7 +240,7 @@ Programs, frames/s, x86-64 unless said:
 | Chocolate Doom, DXVK, d3d9 / 11 | 10 / 6 (before FEX's settings), 32-bit 21 / 22 | 48 / 16 to 52, 32-bit 44 / 46 | d3d11 25 |
 | Chocolate Doom, `gl`, d3d9 / 11 | 20 / 17 | 10 / 10 | - |
 | FTEQW, `gl`, d3d9 / d3d11 / OpenGL | 25 / 15 / 66 | under 11 / under 11 / 66 | - |
-| FTEQW, DXVK, d3d9 / d3d11 | 12 / 47 | 16 / 53 | 38 / - |
+| FTEQW, DXVK, d3d9 / d3d11 | 12 / 43, 47 | 16 / 42, 53, 32-bit - / 36 | 38 / - |
 
 Irrlicht's map, terrain, occlusion and shader examples (32-bit, Direct3D 9 on
 DXVK) draw on `wow64` and `proton-arm64`; under load the first two can take
@@ -389,9 +389,9 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     flushes the TLB.
 
 18. **Games on DXVK under Xvfb** depend on the machine's load more than on
-    the flavour (Results): measure again on a quiet one. Each frame is read back from the GPU there (FTEQW: 3.3
-    GB in 2664 frames), which the page's Xwayland should not need
-    (inferred): measure there first.
+    the flavour (Results): measure again on a quiet one. Each frame is read
+    back from the GPU there (FTEQW: 3.3 GB in 2664 frames), which the page's
+    Xwayland should not need (inferred): measure there first.
 
 Harmless noise: `ZwLoadDriver failed ... winebth`, `do_file_copyW Unsupported
 style(s) 0x10`, `winemenubuilder.exe` not found.
