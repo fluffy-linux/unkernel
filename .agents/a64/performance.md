@@ -519,6 +519,13 @@ reserve).
   guest's address randomisation decides it per process, and a full
   block-table set does the same to compiled blocks; frequencies and
   costs per workload: kwemu.md, Numbers, Variance between runs.
+- **NZCV written by FEX** (2026-12-30): FEX turns x86's carry around with
+  MRS, EOR and MSR NZCV. With MSR NZCV compiled in line, calls to the
+  interpreter in Chocolate Doom under Wine fell from 11 M to 0.74 M a
+  second, and its frame rate rose from 22 to 28.5 (medians of 6, load 15-29).
+  FEAT_FlagM, for which FEX emits CFINV and RMIF instead, added nothing with
+  sound (41.5 and 42) and 70.5 to 75 without (medians of 6, ranges 64-72 and
+  72-77, load 7-23). wine.md, Performance, has the rest.
 - **Perl kernels** (2026-12-03, `work.pl 8`, the Debian perl 5.40.1,
   UP bundle, 1 CPU, 1024 MiB, later runs, medians of 9 over 3 boots):
   39.85 s (37.57-41.65) in headless Chromium 158 on the page's main

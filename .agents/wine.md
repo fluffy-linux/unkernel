@@ -160,8 +160,8 @@ Chocolate Doom 3.1.1 (x86-64) plays on SDL's `direct3d` (wined3d) and starts
 with `opengl` and `software`; with `direct3d11` on wined3d it ran for 45 s
 twice without an error.
 
-Wine's first window came 35 to 166 s after the click (load again), about 35 s
-of it apt; an app after that takes 6 to 50 s.
+Wine's first window came 35 to 166 s after the click (load again; Performance
+has where a quiet host spends it); an app after that takes 6 to 50 s.
 
 A visitor's defaults pass too, every tile (`--defaults`, 2026-12-30): 4 CPUs
 and 2 GiB, 1.7 of it still free; the sizes that smaller devices get, 4 CPUs
@@ -393,14 +393,77 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     in `wow64`, 137 and 145 in `proton-arm64` (2026-12-30, load average
     about 20). The host waits for the GPU process for
     0.7 ms a frame there, mostly for the pixels that Xvfb needs (`cube9`
-    and `cube11`, load average 20 to 33), and the guest walks page
-    tables 500,000 times a second, since a switch between processes
-    flushes the TLB.
+    and `cube11`, load average 20 to 33).
+
+    x86-64 on one CPU, three runs each (2026-12-30, load average 4 to 7, AMD
+    RX 9070 XT):
+
+    | | proton-arm64 | wow64 |
+    | --- | --- | --- |
+    | cube11, DXVK | 56 to 58 | 97 to 112 |
+    | cube11, `gl` | 108 to 124 | 107 to 116 |
+    | Dear ImGui d3d11, DXVK | 30 to 32 | 62 to 67 |
+    | Dear ImGui d3d11, `gl` | 38 to 42 | 53 to 62 |
 
 18. **Games on DXVK under Xvfb** depend on the machine's load more than on
     the flavour (Results): measure again on a quiet one. Each frame is read
     back from the GPU there (FTEQW: 3.3 GB in 2664 frames), which the page's
     Xwayland should not need (inferred): measure there first.
+
+**Doom on the page** (`page-check.mjs --tiles windoom --timedemo ENV,...`:
+frames/s over the first 1000 tics of Freedoom's demo, as the tile runs it, no
+sound; 2026-12-30, headless Chromium, AMD RX 9070 XT; load average 8 at the
+first run, not recorded for the others):
+
+| Guest | plain | `csmt=1` | `csmt=0` | `DXVK=1` |
+| --- | --- | --- | --- | --- |
+| 4 CPUs (a visitor's default) | 190, 179 | 203 | 134 | 103 |
+| 1 CPU | as `csmt=0` | 47, 47, 47 | 154, 139, 121 | 81 |
+
+- wined3d hands its GL calls to a thread (`csmt`). On one CPU that thread and
+  the program only take turns, so `kw-wine-env` sets `WINE_D3D_CONFIG=csmt=0`
+  there; with more CPUs it stays on. Under Xvfb, one CPU, `gl`: Doom 45 to 65
+  (`wow64` 46 to 75), cube11 106 to 112, Dear ImGui 36 to 39 (medians of 3 or
+  4; load average 5 to 9). The cubes and probes give the same results either
+  way on `gl` and `vk`.
+- wined3d beats DXVK for Doom's Direct3D 9 on the page, so the tile keeps it.
+- FEX moves x86's carry through NZCV. `MSR NZCV` in the JIT and FEAT_FlagM
+  (a64/performance.md) took Doom on DXVK under Xvfb, one CPU, from 25 to
+  41 frames/s with sound (medians of 5, load average 5 to 10) and from 67.5 to 75
+  without (medians of 6, load average 7 to 23). On four CPUs they made no
+  difference that shows (63 to 68 before, 64 to 69 after; the page 186 to 197
+  on a kernel without them).
+- Doom's music (an OPL synthesizer, `SDLAudioP2`) is 74 to 80% of the
+  instructions a run with sound executes; the page's tile has `-nosound`.
+
+**The first window on the page** (Doom, 4 CPUs, 2026-12-30) comes 37 to 39 s
+after the click. In one run watched every half second, apt took about 27 s of
+that (60.8 MB fetched in 1 s, the rest reading lists, unpacking and setting
+up), a second `apt-get install` that finds everything there 1.5 s, unpacking
+Doom 1 s, and Wine from its prefix to the window 5 to 6 s.
+
+`browser-check.mjs --profile DELAY,SECONDS --cdp-port N` (and `run-set.mjs`)
+profiles the page, the kernel and the guest's processes while a program runs;
+with the stats kernel (`kernel/build.sh stats`) also the TLB and block
+counters.
+
+Not done, with what is known:
+
+- **A TLB per address space.** Each switch of address space flushes the TLB
+  (kwemu.md). Doom on `gl` under Xvfb, one CPU, `csmt=0`: 11,000 flushes, a
+  million page walks and 1.4 million block revalidations a second, but
+  `flushAll` and `translate` themselves are under 2% of the time; what the
+  walks and revalidations cost inside the run loop is not known. 23% of the
+  guest's instructions there are the vtest bridge, which the page does not
+  have, and DXVK flushes about 1,100 times a second. Count on the page first.
+- **The packages in the image.** Having apt's packages in the Debian or Wine
+  image would save most of the 27 s above, for a larger download.
+- **FEX without TSO** (`FEX_TSOENABLED=0`): no gain (medians of 42 and 42.5
+  frames/s with sound, 75 and 73.5 without, 6 runs each), and unsafe for
+  programs with threads.
+- **FEX's code cache, fsync or ntsync**: not measured. About 90% of the
+  instructions of a running Doom are in code FEX has generated already, so a
+  code cache could only help the start.
 
 Harmless noise: `ZwLoadDriver failed ... winebth`, `do_file_copyW Unsupported
 style(s) 0x10`, `winemenubuilder.exe` not found.
