@@ -110,6 +110,12 @@ low and vary; "alone" is the program without a tile on a quieter host:
 | Direct3D 11 (DXVK) | x86-64 | DXVK 1.10.3, kwvk | ok | 30 | 15 | - |
 | Direct3D 12 | x86-64 | Wine's vkd3d, kwvk | ok | 13 to 30 | 17 to 28 | 116 |
 
+Chocolate Doom 3.1.1 (x86-64) plays on SDL's `direct3d` (wined3d) and starts
+with `opengl` and `software`. With `direct3d11` it dies as its first frame
+is drawn: `Unhandled page fault on read access to 0000000005C60C70 at address
+00006FFFF94CBC70`, wined3d.dll + 0x21BC70 (three of three runs; the cause is
+not known, `cube11` and Dear ImGui are fine there). With DXVK's it runs on.
+
 Wine's first window came 46 to 166 s after the click (load again), about 35 s
 of it apt; an app after that takes 11 to 50 s.
 

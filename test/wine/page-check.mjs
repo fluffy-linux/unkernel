@@ -132,7 +132,8 @@ try {
 	const guest = async (cmd, s = 120) => JSON.parse(await evaluate(`KW.vm.exec("bash", ["-lc", ${JSON.stringify(cmd)}], { timeout: ${s * 1000} }).then((r) => JSON.stringify({ code: r.exitCode, out: r.stdout + r.stderr }))`));
 	const windows = async () => JSON.parse(await evaluate("JSON.stringify(KW.wayland.windows())"));
 	const rectOf = async (key) => JSON.parse(await evaluate(`(() => { const el = KW.wayland.container().querySelector('[data-wland-window="${key}"]'); const c = el && [...el.querySelectorAll("canvas")].map((x) => x.getBoundingClientRect()).sort((a, b) => b.width * b.height - a.width * a.height)[0]; return JSON.stringify(c && c.width > 50 ? { x: c.x, y: c.y, width: c.width, height: c.height } : null); })()`));
-	const picture = async (clip) => decodePng(Buffer.from((await send("Page.captureScreenshot", { format: "png", ...(clip ? { clip: { ...clip, scale: 1 } } : {}) })).result.data, "base64"));
+	const none = { width: 1, height: 1, rgba: new Uint8Array(4) }; // of a window that is gone: fails every check
+	const picture = async (clip) => clip === null ? none : decodePng(Buffer.from((await send("Page.captureScreenshot", { format: "png", ...(clip ? { clip: { ...clip, scale: 1 } } : {}) })).result.data, "base64"));
 	const shot = async (name) => { if (shots) writeFileSync(join(shots, `${name}.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).result.data, "base64")); };
 	const click = async (x, y) => {
 		await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
@@ -231,7 +232,7 @@ try {
 			const hello = out.out.match(/hello: \w+ program|hello: PASS/g) ?? [];
 			report("winarch hello", hello.length === 6 && new Set(hello).size === 4, hello.join(", "));
 			for (const w of ws ?? []) {
-				const bg = await until(async () => { const p = await picture(await rectOf(w.key)); return near(pixel(p, p.width - 8, p.height - 8), [32, 48, 80]) ? p : null; }, 60000, 1000);
+				const bg = await until(async () => { const p = await picture(await rectOf(w.key)); return near(pixel(p, Math.max(0, p.width - 8), Math.max(0, p.height - 8)), [32, 48, 80]) ? p : null; }, 60000, 1000);
 				if (!bg) { report(`${w.appId} pixels`, false, "never its own background"); continue; }
 				report(`${w.appId} pixels`, colours(bg).n > 3, `background 32,48,80, ${colours(bg).n} colours`);
 			}
@@ -262,7 +263,7 @@ try {
 					for (let i = 0; i < 20; i++) await key("ArrowRight", "ArrowRight", 39);
 					await sleep(1000);
 					const n = changed(a, await picture(await rectOf(w.key)));
-					report("windoom turns on the right arrow", n > a.width * a.height / 4, `${n} pixels changed`);
+					report("windoom turns on the right arrow", a !== none && n > a.width * a.height / 4, `${n} pixels changed`);
 					await shot(`${tile}-turned`);
 				}
 			}
@@ -270,14 +271,14 @@ try {
 			const [program, env] = CUBES[tile];
 			const w = (await launch(tile, [`${tile}.exe`]))?.[0];
 			if (w) {
-				const look = async () => { const p = await picture(await rectOf(w.key)), x = colours(p); return { p, corner: pixel(p, 8, p.height - 8), ...x }; };
+				const look = async () => { const p = await picture(await rectOf(w.key)), x = colours(p); return { p, corner: pixel(p, Math.min(8, p.width - 1), Math.max(0, p.height - 8)), ...x }; };
 				const good = (x) => near(x.corner, [32, 48, 80]) && x.n >= 16 && x.off > x.p.width * x.p.height / 20;
 				let last;
 				const ok = await until(async () => { last = await look(); return good(last); }, 120000, 1000);
 				await sleep(2000);
 				const next = await look(), moved = last.p && changed(last.p, next.p);
 				report(`${tile} pixels`, ok, `corner ${last.corner} (32,48,80), ${last.n} colours, ${last.off} pixels off the background`);
-				report(`${tile} animates`, moved > 1000, `${moved} pixels changed`);
+				report(`${tile} animates`, next.p !== none && moved > 1000, `${moved} pixels changed`);
 				await sleep(8000);
 				say(`${tile}: title "${(await windows()).find((x) => x.key === w.key)?.title}"`);
 				await shot(tile);
