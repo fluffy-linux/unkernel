@@ -28,7 +28,8 @@
 //
 // A result is one of
 //   pass    exit 0
-//   known   only what fails upstream too (KNOWN: the manifest's host runs)
+//   known   only what fails upstream too (KNOWN: the manifest's host runs), or
+//           needs a shader stage that WebGL2 and WebGPU lack (STAGES)
 //   FAIL    a test failed, or the picture is wrong
 //   CRASH   an unhandled exception      HANG   no end within its time
 //   START   the program did not get as far as its first test
@@ -114,11 +115,19 @@ const PROGRAMS = [
 
 // What fails on a real GPU under Wine 11.23 too (MANIFEST.md): per layer, a
 // probe's tests or `true` for the whole program; the totals of a Wine test.
+// Wine 11.0 has two more than 11.23 (run on the same machine with llvmpipe,
+// 2026-12-30): a buffer texture, and its HLSL compiler lacks stores to
+// structured buffers (E5017).
+const W11 = { probe11: ["texture_buffer"] }, HLSL = { hlslrt: ["compile_and_run"] };
 const KNOWN = {
-	gl: { "cube11:fl9_1": true, probe11: ["sample_mask"] },
-	vk: { "cube11:fl9_1": true, probe9: ["ff_diffuse", "ff_fog", "msaa4_resolve", "srgb", "autogen_mips", "query_occlusion_event"], probe11: ["sampler_border"] },
+	gl: { "cube11:fl9_1": true, probe11: ["sample_mask", ...W11.probe11], ...HLSL },
+	vk: { "cube11:fl9_1": true, probe9: ["ff_diffuse", "ff_fog", "msaa4_resolve", "srgb", "autogen_mips", "query_occlusion_event"], probe11: ["sampler_border"], ...HLSL },
 	vkd3d: { probe12: ["execute_indirect_draws", "bundle", "cached_pipeline", "render_pass"] },
+	"dxvk-1": HLSL, "dxvk-2": HLSL, "dxvk-3": HLSL,
 };
+// What WebGL2 and WebGPU have no stage for (.agents/wine.md): not looked for
+// as a gap, but listed apart from what upstream fails.
+const STAGES = { probe11: ["geometry_shader", "geometry_layers", "stream_output", "tessellation"], probe12: ["geometry_shader", "tessellation"] };
 
 if (args.includes("--list")) {
 	for (const p of PROGRAMS) console.log(`${p.suite.padEnd(9)} ${p.name.padEnd(28)} ${p.layers.join(" ")}`);
@@ -234,7 +243,9 @@ function judge(p, cell, code, ms, text, notes) {
 		r.passed = names.filter((n) => state[n] === "PASS").length;
 		r.skipped = names.filter((n) => state[n] === "SKIP");
 		r.failed = Object.fromEntries(bad.map((n) => [n, `${state[n] === "FAIL" ? "" : `${state[n]} `}${why[n]}`]));
-		const gaps = bad.filter((n) => !(Array.isArray(known) && known.includes(n)));
+		const limits = bad.filter((n) => STAGES[p.name]?.includes(n));
+		if (limits.length) r.limits = limits;
+		const gaps = bad.filter((n) => !(Array.isArray(known) && known.includes(n)) && !limits.includes(n));
 		if (!names.length) r.status = code === 124 ? "HANG" : code === 0 ? "pass" : "START";
 		else if (gaps.length) r.status = r.passed ? "FAIL" : "START";
 		else if (bad.length) r.status = "known";
@@ -258,6 +269,11 @@ function judge(p, cell, code, ms, text, notes) {
 		return r;
 	}
 	if (code === 0) return r;
+	// FEX (GE-Proton11-20's) does not raise the divide error: FEX-Emu/FEX issue 6097
+	if (p.name === "seh" && cell.flavour === "proton-arm64" && cell.arch !== "aarch64") {
+		const bad = lines.filter((l) => /^seh: .* FAIL$/.test(l));
+		if (bad.length === 1 && /divide by zero/.test(bad[0])) return { ...r, status: "known", errors: bad };
+	}
 	const m = /check: ([\d.]+)% of pixels differ/.exec(text);
 	if (m) r.differ = Number(m[1]);
 	r.status = known ? "known" : crash ? "CRASH" : code === 124 ? "HANG" : m || p.winetest || p.suite === "sanity" ? "FAIL" : "START";
@@ -347,9 +363,9 @@ wineserver -w; wineserver -p900; wine cmd /c ver`;
 
 const short = (r) => {
 	if (!r) return "";
-	const bad = r.failed ? Object.keys(r.failed) : [];
+	const bad = r.failed ? Object.keys(r.failed) : [], limits = r.limits?.length ?? 0;
 	if (r.status === "pass") return r.fps ? `ok ${Math.round(r.fps)}` : r.passed ? `ok ${r.passed}` : "ok";
-	if (r.status === "known") return bad.length ? `ok ${r.passed}, ${bad.length} known` : "known";
+	if (r.status === "known") return bad.length ? `ok ${r.passed}, ${[bad.length - limits && `${bad.length - limits} known`, limits && `${limits} no stage`].filter(Boolean).join(", ")}` : "known";
 	return `**${r.status}**${bad.length && r.passed ? ` ${bad.length} of ${bad.length + r.passed}` : r.differ ? ` ${r.differ}%` : r.failures ? ` ${r.failures}` : ""}`;
 };
 function table() {

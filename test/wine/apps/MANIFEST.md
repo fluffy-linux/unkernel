@@ -50,6 +50,7 @@ modes, i686 and x86_64.
 | `threads.exe` | threads, critical sections, events, TLS, interlocked operations |
 | `files.exe` | file I/O, directories, mappings |
 | `seh.exe` | SEH and C++ exceptions, guard pages (large: static libc++) |
+| `sound.exe` | WASAPI, waveOut and DirectSound at once, positions against the clock; skips without a sound device (guest only, not run on the host) |
 | `gdi.exe --frames 5` | window, message loop, GDI drawing, read back. No `--frames`: stays open |
 
 ## One cube per API (`d3d/ARCH/`)
