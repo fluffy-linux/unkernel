@@ -1611,7 +1611,9 @@ class Program {
 			return then(this.#call(R_POLL_WALL, req), (r) => {
 				if (r.err) return r.err;
 				const due = this.#u32(r) !== 0;
-				ready(r.data.subarray(4));
+				// The moment may have come as another program set the clock, which its owner may not have told yet.
+				if (due) this.wallSet(new DataView(r.data.buffer, r.data.byteOffset, 12).getBigInt64(4, true));
+				ready(r.data.subarray(12));
 				if (!events.length) for (const s of subs) if (s.tag === 0 && (s.until === undefined ? !due && s.timeout <= rest : due && s.until === until)) events.push({ sub: s, flags: 0, error: 0 });
 				return finish();
 			});

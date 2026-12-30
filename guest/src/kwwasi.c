@@ -542,7 +542,7 @@ enum {
 	R_TIMER_OVERRUN = 117, /* u32 timer -> u32 */
 	R_CPU = 118,      /* u64 what the program computed so far (ns), u64 this thread of it, u32 1: what was done here for them is in both -> u64, u64 the same with what was done here for them; sends the signals of the timers by those clocks */
 	R_CLOCK_SET = 119, /* u64 ns -> i64 how far the wall clock is ahead of the monotonic one */
-	R_POLL_WALL = 120, /* i64 timeout ns (-1: none), i64 ns until a moment of the wall clock, u32 n, n x (u32 fd, u32 events) -> u32 1: that moment has come, n x u32 revents */
+	R_POLL_WALL = 120, /* i64 timeout ns (-1: none), i64 ns until a moment of the wall clock, u32 n, n x (u32 fd, u32 events) -> u32 1: that moment has come, i64 as R_CLOCK_SET, n x u32 revents */
 	R_SIGHEARD = 121, /* -> u32 1: a caught signal is noted that this thread was to hear of (EV_SIGNAL) */
 	/* From here on, numbers by section of posix.h: 64 to 79 threads, 80 to 95 ipc, 96 to 111 sockets, 112 to 127 processes, 128 to 143 descriptors. */
 	R_IPC_LIMIT = 80,  /* u32 PI_LIMIT_* -> u64 */
@@ -4184,6 +4184,12 @@ static void do_cpu(uint64_t cpu[2], int all)
 	let_go(old);
 }
 
+/* How far the wall clock is ahead of the monotonic one. */
+static uint64_t wall_ahead(void)
+{
+	return clock_ns(CLOCK_REALTIME) - clock_ns(CLOCK_MONOTONIC);
+}
+
 /* R_CLOCK_SET. */
 static int set_clock(uint64_t ns, uint64_t *ahead)
 {
@@ -4191,7 +4197,7 @@ static int set_clock(uint64_t ns, uint64_t *ahead)
 
 	if (clock_settime(CLOCK_REALTIME, &ts) < 0)
 		return errno;
-	*ahead = clock_ns(CLOCK_REALTIME) - clock_ns(CLOCK_MONOTONIC);
+	*ahead = wall_ahead();
 	return 0;
 }
 
@@ -6388,6 +6394,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		if (k < 0)
 			e = -k;
 		bu32(out, due);
+		/* The clock may have been set to it just now, by a program whose host has not told the others yet. */
+		bu64(out, wall_ahead());
 		for (uint32_t i = 0; i < n; i++)
 			bu32(out, p[i].revents);
 		free(p);
