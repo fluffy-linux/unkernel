@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The launcher's Windows folder (web/src/apps/windows/, .agents/wine.md) in
-// headless Chromium: starts the page's Vite dev server (web/), with
-// guest/wine/programs.sh's programs, opens the page (Debian, an empty
+// headless Chromium: starts the page's Vite dev server (web/), which
+// builds guest/wine/programs.sh's programs, opens the page (Debian, an empty
 // data disk) and clicks the folder's tiles, each installing what it misses
 // (apt over the page's network, and for the first one Wine from the upstream
 // releases: this needs the internet). For each:
@@ -21,7 +21,8 @@
 //
 //   node test/wine/page-check.mjs [--gpu] [--port N] [--dport N] [--tiles A,B]
 //        [--defaults] [--cpus N] [--mem MB] [--distro NAME]
-//        [--timedemo ENV,...] [--interrupt] [--again] [--dimmed A,B] [--icd FILE] [--shots DIR] [--timeout S] [--verbose]
+//        [--timedemo ENV,...] [--interrupt] [--again] [--dimmed A,B] [--built]
+//        [--icd FILE] [--shots DIR] [--timeout S] [--verbose]
 //
 // --gpu (or KW_GPU=1): the host's GPU, else SwiftShader (slow). --port: the
 // dev server's, --dport: DevTools' (default --port + 1). --tiles: only
@@ -34,7 +35,8 @@
 // which must leave nothing in the guest, then done again. --again: the first
 // tile is started a second time, for the time that takes. --dimmed: these
 // tiles must be dimmed for want of the programs (KW_WINE_PROGRAMS=0 in the
-// environment). --icd: an aarch64 libvulkan_kw.so put over the image's. --shots: a PNG per tile. Exit 0 all passed, 1 a check failed, 2 it did not run.
+// environment). --built: the built page (web/.output, `pnpm build:web` first), not the
+// dev server. --icd: an aarch64 libvulkan_kw.so put over the image's. --shots: a PNG per tile. Exit 0 all passed, 1 a check failed, 2 it did not run.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -115,8 +117,8 @@ function colours(img) {
 }
 
 if (shots) mkdirSync(shots, { recursive: true });
-say(`dev server on localhost:${port}, DevTools on ${dport}, ${realGpu ? "the host's GPU" : "SwiftShader"}`);
-const server = await startServer({ port, host: "127.0.0.1", dev: true }).catch((e) => { console.error(`the dev server did not start: ${e.message}`); process.exit(2); });
+say(`${flag("--built") ? "the built page" : "dev server"} on localhost:${port}, DevTools on ${dport}, ${realGpu ? "the host's GPU" : "SwiftShader"}`);
+const server = await startServer({ port, host: "127.0.0.1", dev: !flag("--built") }).catch((e) => { console.error(`the page's server did not start: ${e.message}`); process.exit(2); });
 const profile = mkdtempSync(join(tmpdir(), "kw-winepage-"));
 const chrome = spawn(process.env.CHROME || playwrightChromium(), [...webgpuFlags(realGpu), "--hide-scrollbars", "--window-size=1400,900", `--remote-debugging-port=${dport}`, `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", verbose ? "inherit" : "ignore"] });
 const cleanup = async () => { chrome.kill("SIGKILL"); await server.kill(); await sleep(300); rmSync(profile, { recursive: true, force: true, maxRetries: 5 }); };

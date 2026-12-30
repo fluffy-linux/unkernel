@@ -119,15 +119,14 @@ and is copied to `~/.kw-wine/proton-arm64` (6.6 MB, 0.3 s).
   `kw-wine-env` or `kw-dxvk`, or the page keeps the old ones
   (`web/test/picked.test.ts` tells for the scripts, not for the rest).
 - **Our programs** (the sanity programs and cubes for three architectures,
-  Dear ImGui's Direct3D 11 example for x86-64) are not in git nor in the
-  recipe: `guest/wine/programs.sh` builds them from source into
-  `vendor/build/wine/wine-programs.bin` (1.4 MB; 18 s with an empty
-  `vendor/`, an 87 MB download included), the page's build takes them from
-  there or from the release (web.md), and the page unpacks them into the tree
-  as `/opt/wine/apps`. A page without them has Wine and Doom, and the eight
-  other apps are dimmed and name the script. The build is reproducible: the
-  same bytes from another directory at another time (no link timestamps, no
-  paths).
+  Dear ImGui's Direct3D 11 example for x86-64) are not in git, a release or
+  the recipe: the page's build makes them from source with
+  `guest/wine/programs.sh` (1.4 MB; when, where and what it needs: web.md,
+  The page's kernel and distro images) and serves them itself, and the page
+  unpacks them into the tree as `/opt/wine/apps`. A page without them has
+  Wine and Doom, and the eight other apps are dimmed. The programs come out
+  the same, byte for byte, from another directory, host or time (no link
+  timestamps, no paths).
 
 | 2026-12-30, 4 CPUs, 2 GiB, host load 0.5 to 4, a fast line | |
 | --- | --- |
@@ -144,12 +143,12 @@ downloads while it unpacks, so on a slower line the download is what counts
 keeps the ranges (128 MiB more of its storage).
 
 ```sh
-guest/wine/programs.sh
 vk/build.sh && kernel/build.sh base && kernel/build.sh distro debian   # the page's Vulkan drivers
 node test/wine/page-check.mjs --gpu --port N --shots DIR   # the real page, every tile
 node test/wine/page-check.mjs --gpu --defaults             # with the CPUs and memory a visitor gets
 node test/wine/page-check.mjs --gpu --defaults --interrupt --again   # and a cancelled install, a second start
 KW_WINE_PROGRAMS=0 node test/wine/page-check.mjs --gpu --defaults --tiles wine,windoom --dimmed winarch,d3d11cube   # without our programs
+pnpm build:web && node test/wine/page-check.mjs --built --gpu --defaults       # the built page
 ```
 
 - **X is the default** (`winex11.drv`; the relay's Xwayland, `DISPLAY=:1`):
