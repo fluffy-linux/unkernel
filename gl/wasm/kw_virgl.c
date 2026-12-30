@@ -42,6 +42,7 @@
 #include <sys/uio.h>
 
 #include <emscripten/emscripten.h>
+#include <emscripten/eventloop.h>
 #include <emscripten/html5_webgl.h>
 
 #include "virglrenderer.h"
@@ -423,6 +424,28 @@ static int busy_wait(int id, struct kw_client *c, uint32_t handle)
 
 // Run the client's complete commands until it runs out of bytes, parks or
 // fails; sets and returns its state.
+// glGetError waits for the GPU process, so the renderer puts most checks off
+// (VIRGL_RENDERER_COARSE_GL_ERRORS) and this makes them, at most every
+// ERROR_CHECK_MS, also when the guest has gone idle.
+#define ERROR_CHECK_MS 100
+
+static bool error_check_armed;
+
+static void error_check(void *arg)
+{
+	(void)arg;
+	error_check_armed = false;
+	virgl_renderer_check_gl_errors();
+}
+
+static void arm_error_check(void)
+{
+	if (error_check_armed || !virgl_renderer_gl_errors_unchecked())
+		return;
+	error_check_armed = true;
+	emscripten_set_timeout(error_check, ERROR_CHECK_MS, NULL);
+}
+
 static int client_run(int id, struct kw_client *c)
 {
 	while (c->state == KW_VIRGL_OK) {
@@ -468,6 +491,7 @@ static int client_run(int id, struct kw_client *c)
 		current = c;
 		ret = run_command(id, c, hdr, (uint32_t)size);
 		current = NULL;
+		arm_error_check();
 		switch (cmd) {
 		case VCMD_SUBMIT_CMD:
 			stat_time(KW_VIRGL_STAT_SUBMITS, KW_VIRGL_STAT_SUBMIT_MS, t);
@@ -524,7 +548,8 @@ EMSCRIPTEN_KEEPALIVE int kw_virgl_init(int webgl_context)
 	// client shares the one WebGL2 context, so the renderer must switch GL
 	// state between them: VIRGL_RENDERER_SINGLE_GL_CONTEXT. It ignores the
 	// VIRGL_RENDERER_THREAD_SYNC that vtest_init_renderer asks for.
-	// glGetError is a round trip in WebGL: VIRGL_RENDERER_COARSE_GL_ERRORS.
+	// glGetError is a round trip in WebGL: VIRGL_RENDERER_COARSE_GL_ERRORS
+	// (arm_error_check).
 	if (vtest_init_renderer(false, VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_SINGLE_GL_CONTEXT |
 				VIRGL_RENDERER_COARSE_GL_ERRORS, NULL))
 		return -EIO;
@@ -693,6 +718,7 @@ _Static_assert(sizeof(struct virgl_caps_v1) == KW_VGPU_CAPSET_VIRGL_SIZE, "struc
 _Static_assert(sizeof(struct virgl_caps_v2) == KW_VGPU_CAPSET_VIRGL2_SIZE, "struct virgl_caps_v2 changed: update KW_VGPU_CAPSET_VIRGL2_SIZE and VIRGL_CAPSETS (js/core/gl-gpu.ts)");
 
 void vrend_renderer_single_enter_blitter(void);
+void vrend_renderer_note_host_gl(void);
 uint32_t vrend_renderer_host_gl_errors(void);
 
 #define KW_VGPU_CTX_BASE 0x40000000u
@@ -849,10 +875,12 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8
 			kind = KW_VIRGL_STAT_WRITES;
 			ret = virgl_renderer_transfer_write_iov(res, ctx, rd32(a + 36), rd32(a + 40), rd32(a + 44),
 								&box, rd64(a + 24), &iov, 1);
+			arm_error_check();
 		} else {
 			kind = KW_VIRGL_STAT_READS;
 			ret = virgl_renderer_transfer_read_iov(res, ctx, rd32(a + 36), rd32(a + 40), rd32(a + 44),
 							       &box, rd64(a + 24), &iov, 1);
+			arm_error_check();
 		}
 		ret = vgpu_error(hdr.type == VGPU_TRANSFER_TO_HOST_3D ? "transfer to host of resource"
 						: "transfer from host of resource", res, ret, VGPU_ERR_UNSPEC);
@@ -876,6 +904,7 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8
 			memcpy(buf, a + 8, size);
 			ret = virgl_renderer_submit_cmd(buf, (int)ctx, (int)(size / 4));
 			free(buf);
+			arm_error_check();
 		}
 		ret = vgpu_error("submit in context", hdr.ctx_id, ret, VGPU_ERR_UNSPEC);
 		break;
@@ -983,19 +1012,6 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_info(uint32_t res, uint32_t *out)
 // vrend clear, and the colour mask is left at the default the blitter
 // found. 0, -ENOENT for a resource without a texture, -EINVAL for a
 // rectangle outside it.
-// Clear the GL errors pending after a call of the host's own (not a
-// guest's command buffer), logging them: else the decoder's next error check
-// (once per command buffer, patch 10) charges them to whichever context
-// submits next.
-static void host_gl_errors(const char *what, uint32_t a)
-{
-	GLenum e;
-	int n = 0;
-
-	while ((e = glGetError()) != GL_NO_ERROR && n++ < 8)
-		fprintf(stderr, "kw_virgl: %s %u: GL error 0x%x (cleared, not charged to a client)\n", what, a, e);
-}
-
 EMSCRIPTEN_KEEPALIVE int kw_vgpu_blit(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t flags)
 {
 	static GLuint fbo;
@@ -1052,11 +1068,9 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_blit(uint32_t res, uint32_t x, uint32_t y, uint
 		glClear(GL_COLOR_BUFFER_BIT);
 		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	}
-	// An error of this blit (or one a transfer left, which vrend does not
-	// check) would be charged to the next command buffer of whichever
-	// context comes next, as that context's: take it here and say so.
-	// One glGetError (a round trip in WebGL) per present or image.
-	host_gl_errors("blit of resource", res);
+	// An error of this blit is no context's.
+	vrend_renderer_note_host_gl();
+	arm_error_check();
 	return 0;
 }
 

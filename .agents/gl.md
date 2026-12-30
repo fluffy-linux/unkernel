@@ -104,9 +104,8 @@ In order, each with its reason in the commit message:
 9. sampler view swizzles applied in the shaders on a host without
    `GL_TEXTURE_SWIZZLE_*` (WebGL2), probed at init; the GL blitter takes the
    source format's swizzle into its shader;
-10. `VIRGL_RENDERER_COARSE_GL_ERRORS`: GL errors checked once per command
-    buffer instead of after each command (glGetError is a round trip in
-    WebGL; every command of a buffer is one context's).
+10. `VIRGL_RENDERER_COARSE_GL_ERRORS`: GL errors not checked after each
+    command (glGetError is a round trip in WebGL). Patch 28 says when.
 11. caps filled on context 0 and the current context forgotten when one is
     created (Measured, the two upstream bugs);
 12. a query's state marked pending (`VIRGL_QUERY_STATE_WAIT_HOST`) in its
@@ -298,6 +297,14 @@ In order, each with its reason in the commit message:
     ending the context (timestamps under a GL version override); a
     multisample array of one layer is a renderbuffer (wined3d makes one with
     every device).
+28. fewer round trips on WebGL. Errors (patch 10) are checked at the end of a
+    command buffer or transfer only if it allocated storage, so that an
+    out of memory error is that context's; else when the embedder calls
+    `virgl_renderer_check_gl_errors()`, which `kw_virgl.c` does within 100 ms.
+    An error found then is charged to the context if only one ran since the
+    last check, and else logged without a name (`GL error 0x502 in one of
+    several contexts`). `glCheckFramebufferStatus` is asked once for each set
+    of attachments that was complete (the last 256, by hash).
 
 ## Single GL context
 
@@ -839,12 +846,9 @@ gives the DRM nodes udev's groups and modes (kernel/guest.md).
   resized to each image and back by the next present; nothing is lost, as
   each present blits the whole scanout and its frame is already an
   ImageBitmap (about 1.4 ms per resize on SwiftShader, below). A module
-  without `blit` keeps `alpha: false`, and `image()` gives null. Each blit
-  ends by clearing pending GL errors (logged as `kw_virgl: blit of
-  resource N: GL error ...`): with errors checked once per command buffer
-  (patch 10) one left there, or by a transfer, which vrend does not check,
-  was charged to the next client's command buffer (counted and logged as
-  that context's, patch 19).
+  without `blit` keeps `alpha: false`, and `image()` gives null. An error
+  in a blit counts as one of several contexts' at the next check (patch 28),
+  not as the next client's.
 - **Snapshots**: refused while any 3D resource exists or a context has
   submitted commands (its objects, shaders, states, sub contexts, live
   only in the renderer), before the guest parks; the page says a program
