@@ -16,8 +16,9 @@
 #                          new prefix is one cp (kw-wine-env)
 #   dxvk-1/                DXVK 1.10.3 (kw-dxvk)
 #   bin/                   kw-wine, kw-wine-env, kw-dxvk (test/wine/)
-#   apps/ARCH/             the test programs of test/wine/apps/ (sanity and
-#                          d3d; vendor/wine-tests/, made by its build.sh)
+#   apps/{arm64,x64,x86}/  the test programs of test/wine/apps/ (sanity, d3d and
+#                          Dear ImGui's; vendor/wine-tests/, made by its
+#                          build.sh and build-apps.sh)
 # Needs mkfs.erofs (guest/tools/erofs-utils.sh builds the pinned one).
 set -euo pipefail
 . "$(dirname "$0")/../../kernel/tools/env.sh"
@@ -138,6 +139,7 @@ for t in kw-wine kw-wine-env kw-dxvk; do install -m 755 "$root/test/wine/$t" "$t
 for a in aarch64:arm64 x86_64:x64 i686:x86; do
 	mkdir -p "$tree/apps/${a#*:}"
 	for g in sanity d3d; do cp "$vendor/wine-tests/$g/${a%:*}"/*.exe "$tree/apps/${a#*:}/"; done
+	for d in 9 11 12; do cp "$vendor/wine-tests/apps/imgui/${a%:*}/imgui-dx$d.exe" "$tree/apps/${a#*:}/"; done
 done
 chmod -R u+w,go+rX "$tree"
 du -sm --apparent-size "$tree"/*
