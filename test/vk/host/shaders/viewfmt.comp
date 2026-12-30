@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// src: an r32ui image seen through an r32f view; dst: an r32f image through an
+// r32ui view; none: a float view where the shader has an integer texture.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform texture2D src;
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2D dst;
+layout(set = 0, binding = 2) uniform utexture2D none;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	imageStore(dst, p, uvec4(floatBitsToUint(texelFetch(src, p, 0).x * 2.0) + texelFetch(none, p, 0).x));
+}

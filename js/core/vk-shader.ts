@@ -123,7 +123,8 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 			for (const [id, v] of Object.entries(opts.spec ?? {})) text += `spec.${id}=${typeof v === "boolean" ? (v ? 1 : 0) : v}\n`;
 			for (const [sb, a] of Object.entries(opts.arrays ?? {})) text += `array.${sb}=${a.base},${a.count}\n`;
 			for (const [sb, f] of Object.entries(opts.storageFormats ?? {})) {
-				const n = SPIRV_FORMATS.indexOf(f);
+				// SPIR-V has no BGRA8: translated as rgba8unorm, renamed below
+				const n = SPIRV_FORMATS.indexOf(f === "bgra8unorm" ? "rgba8unorm" : f);
 				if (n > 0) text += `format.${sb}=${n}\n`;
 			}
 			const l = opts.limits;
@@ -151,6 +152,12 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 			}
 			const r = JSON.parse(json) as VkShaderResult & { error?: string };
 			if (r.error !== undefined) throw new Error(r.error);
+			for (const b of r.bindings) {
+				if (b.kind !== "storage-texture" || b.format !== "rgba8unorm" || opts.storageFormats?.[`${b.set}.${b.binding}`] !== "bgra8unorm") continue;
+				if (b.access !== "write-only") throw new Error(`the storage image at set ${b.set} binding ${b.binding} is read and a bgra8unorm view is bound: WebGPU's storage textures of that format are write-only`);
+				r.wgsl = r.wgsl.replace(new RegExp(`(@group\\(${b.group}\\)\\s*@binding\\(${b.wgslBinding}\\)\\s*var\\s+\\w+\\s*:\\s*texture_storage_\\w+<)rgba8unorm`), "$1bgra8unorm");
+				b.format = "bgra8unorm";
+			}
 			return r;
 		},
 	};

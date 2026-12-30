@@ -1195,6 +1195,7 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	if (label === "spirv") await framebufferFetch(renderer, label, shaderBytes);
 	if (label === "spirv") await layered(renderer, label, shaderBytes);
 	if (label === "spirv") await storageAcrossStages(renderer, label, shaderBytes);
+	if (label === "spirv") await viewFormats(renderer, label, shaderBytes);
 	if (label === "spirv") await attachmentless(renderer, label, shaderBytes);
 	if (label === "spirv") await indirectWritable(renderer, label, shaderBytes);
 	if (label === "spirv") await linearImages(renderer, label);
@@ -2401,6 +2402,84 @@ async function framebufferFetch(renderer, label, shaderBytes) {
 		check(`${label} framebuffer fetch of a D24S8 depth attachment the subpass writes: read from a copy per draw`, near(px.split(",").map(Number), [0, 0, 0, 255]) && copies === 2 && !cl.lost, `${px}; ${copies} copies; lost ${cl.lost}`);
 		cl.conn.close();
 	}
+}
+
+// --- views of another format than their image's (vk-host.ts aliasTexture),
+// which WebGPU has not: read and written by a dispatch, rendered to, copied to
+// between two uses; a float view where the shader has an integer texture
+// (zeros); a BGRA8 view where the shader declares an rgba8 storage image
+async function viewFormats(renderer, label, shaderBytes) {
+	const W = 4, H = 2;
+	const cl = new Client(renderer);
+	cl.chunky = false;
+	const hello = (await cl.req({ op: "hello", version: 1, subgroupSize: 0 })).json;
+	const image = (id, format, usage) => cl.post({ op: "vkCreateImage", id, imageType: 1, format, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, usage });
+	const view = (id, img, format) => cl.post({ op: "vkCreateImageView", id, image: img, viewType: 1, format, subresourceRange: { aspectMask: 1, levelCount: 1, layerCount: 1 } });
+	const region = { bufferOffset: 0, bufferRowLength: 0, imageSubresource: { aspectMask: 1, layerCount: 1 }, imageOffset: { x: 0, y: 0, z: 0 }, imageExtent: { width: W, height: H, depth: 1 } };
+	const read = async () => new Float32Array((await cl.req({ op: "readBuffer", buffer: 31, offset: 0, size: W * H * 4 })).bin.slice().buffer);
+	image(10, 98, 0x7 | 0x8); // R32_UINT
+	view(11, 10, 100);
+	image(12, 100, 0x7 | 0x8 | 0x10); // R32_SFLOAT
+	view(13, 12, 98);
+	cl.post({ op: "vkCreateBuffer", id: 30, size: W * H * 4, usage: 0x3 });
+	cl.post({ op: "vkCreateBuffer", id: 31, size: W * H * 4, usage: 0x3 });
+	cl.post({ op: "vkCreateShaderModule", id: 1 }, shaderBytes("viewfmt.comp"));
+	cl.post({ op: "vkCreateDescriptorSetLayout", id: 2, bindings: [2, 3, 2].map((descriptorType, binding) => ({ binding, descriptorType, descriptorCount: 1, stageFlags: 0x20 })) });
+	cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [2] });
+	cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 4, layout: 2 }] });
+	cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [[11, 2], [13, 3], [11, 2]].map(([imageView, descriptorType], dstBinding) => ({ dstSet: 4, dstBinding, descriptorType, imageInfo: [{ sampler: 0, imageView, imageLayout: 1 }] })) });
+	const got = [];
+	try {
+		await cl.req({ op: "vkCreateComputePipelines", id: 5, layout: 3, stage: { stage: 0x20, module: 1, pName: "main" } });
+		const dispatch = [
+			{ c: "vkCmdCopyBufferToImage", srcBuffer: 30, dstImage: 10, regions: [region] },
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 5 },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 3, firstSet: 0, descriptorSets: [4] },
+			{ c: "vkCmdDispatch", groupCountX: W, groupCountY: H, groupCountZ: 1 },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 12, dstBuffer: 31, regions: [region] },
+		];
+		// the second round: the image changed since its other texture was made
+		for (const k of [1, 10]) {
+			const src = new Float32Array(W * H).map((_, i) => (i + 1) * k);
+			cl.post({ op: "writeBuffer", buffer: 30, offset: 0 }, u8(src));
+			cl.post({ op: "vkQueueSubmit", cmds: dispatch });
+			const f = await read();
+			got.push(f.every((v, i) => v === src[i] * 2) ? "ok" : [...f].join());
+		}
+	} catch (e) {
+		got.push(e.message);
+	}
+	check(`${label} views of another format than the image's: R32_UINT sampled as float, R32_SFLOAT written as uint, zeros where the kind is not the shader's`, got.join() === "ok,ok" && !cl.lost, `${got.join(" / ")}; lost ${cl.lost}`);
+	// rendered to through the R32_UINT view of the float image
+	cl.post({ op: "vkCreateRenderPass", id: 20, attachments: [{ format: 98, samples: 1, loadOp: 1, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0, layout: 2 }] }] });
+	cl.post({ op: "vkCreateFramebuffer", id: 21, renderPass: 20, attachments: [13], width: W, height: H, layers: 1 });
+	cl.post({ op: "vkQueueSubmit", cmds: [
+		{ c: "vkCmdBeginRenderPass", renderPass: 20, framebuffer: 21, clearValues: [{ color: { uint32: [0x40490fdb, 0, 0, 0] } }] },
+		{ c: "vkCmdEndRenderPass" },
+		{ c: "vkCmdCopyImageToBuffer", srcImage: 12, dstBuffer: 31, regions: [region] },
+	] });
+	const drawn = await read().then((f) => [...f].join(), (e) => e.message);
+	check(`${label} a view of another format than the image's as an attachment`, drawn === new Float32Array(W * H).fill(Math.PI).join() && !cl.lost, `${drawn}; lost ${cl.lost}`);
+	// the shader has no format for it: rgba8unorm is its default, as where rgba8 is declared
+	if (hello.formats["44"] & 32) {
+		image(40, 44, 0x1 | 0x8);
+		view(41, 40, 44);
+		cl.post({ op: "vkCreateShaderModule", id: 42 }, shaderBytes("store.comp"));
+		cl.post({ op: "vkCreateDescriptorSetLayout", id: 43, bindings: [{ binding: 0, descriptorType: 3, descriptorCount: 1, stageFlags: 0x20 }] });
+		cl.post({ op: "vkCreatePipelineLayout", id: 44, setLayouts: [43] });
+		cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 45, layout: 43 }] });
+		cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 45, dstBinding: 0, descriptorType: 3, imageInfo: [{ sampler: 0, imageView: 41, imageLayout: 1 }] }] });
+		cl.post({ op: "vkCreateComputePipelines", id: 46, layout: 44, stage: { stage: 0x20, module: 42, pName: "main" } });
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 46 },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 44, firstSet: 0, descriptorSets: [45] },
+			{ c: "vkCmdDispatch", groupCountX: W, groupCountY: H, groupCountZ: 1 },
+			{ c: "vkCmdCopyImageToBuffer", srcImage: 40, dstBuffer: 31, regions: [region] },
+		] });
+		const px = await cl.req({ op: "readBuffer", buffer: 31, offset: 0, size: W * H * 4 }).then((r) => [...r.bin], (e) => e.message);
+		check(`${label} a B8G8R8A8 storage image where the shader has rgba8`, Array.isArray(px) && [0, 127.5, 255, 255].every((v, i) => Math.abs(px[i + 28] - v) <= 1) && !cl.lost, `${px}; lost ${cl.lost}`);
+	}
+	cl.conn.close();
 }
 
 async function flipHint(renderer, label, shaderBytes) {
