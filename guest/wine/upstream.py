@@ -5,11 +5,9 @@
 The recipe by which the page makes /opt/wine out of the upstream archives
 (web/src/picked.ts has the reader and the format's other half).
 
-  guest/wine/upstream.py TREE OUT.json EPOCH OWN URL=FILE.tar.gz...
+  guest/wine/upstream.py TREE OUT.json EPOCH URL=FILE.tar.gz...
 
-OWN is made here, a tar.gz of what TREE/apps has: our programs, which no
-upstream has (the archive of the recipe without a URL). Not named .gz: some
-servers send such a file as one that the browser is to unpack. TREE is the tree guest/wine/build.sh makes. Each of its files comes from the
+TREE is the tree guest/wine/recipe.sh makes. Each of its files comes from the
 archive that has the same bytes, else from the member of the same place with
 edits (FEX's fixes, a registry file with less in it), else it is in OUT whole.
 A gzip has no index, so OUT has one: the byte ranges of each archive with
@@ -19,7 +17,7 @@ own end), and the bytes of the 32 KiB before it that the
 range refers back to (the others are 0). So the page asks for these ranges
 only: about 120 MB of GE-Proton's 683.
 """
-import base64, bisect, ctypes, ctypes.util, difflib, gzip, hashlib, json, os, sys, tarfile, zlib
+import base64, bisect, ctypes, ctypes.util, difflib, hashlib, json, os, sys, tarfile, zlib
 
 GAP = 128 << 10  # ranges closer than this are one: a request costs a round trip and a window
 MOST = 4 << 20  # a range ends with the file that takes it past this
@@ -120,21 +118,6 @@ def edits(old, new):
             for t, i, j, k, l in difflib.SequenceMatcher(None, a, b).get_opcodes() if t != "equal"]
 
 
-def pack(tree, out, epoch):
-    """TREE/apps as a tar.gz, the same bytes for the same files."""
-    def norm(i):
-        i.uid = i.gid = 0
-        i.uname = i.gname = ""
-        i.mtime = epoch
-        return i
-    with open(out, "wb") as f, gzip.GzipFile("", "wb", 9, f, 0) as z, tarfile.open(fileobj=z, mode="w", format=tarfile.USTAR_FORMAT) as t:
-        for d, sub, names in os.walk(os.path.join(tree, "apps")):
-            sub.sort()
-            for n in sorted(names):
-                p = os.path.join(d, n)
-                t.add(p, os.path.relpath(p, tree), filter=norm)
-
-
 def sha(b):
     return hashlib.sha256(b).digest()
 
@@ -144,9 +127,7 @@ def b64(b):
 
 
 def main():
-    tree, dest, epoch, own, *pins = sys.argv[1:]
-    pack(tree, own, int(epoch))
-    pins.append("=" + own)
+    tree, dest, epoch, *pins = sys.argv[1:]
     archives, by_sha, by_name = [], {}, {}
     for pin in pins:
         url, path = pin.rsplit("=", 1)
@@ -229,7 +210,7 @@ def main():
                 files.append([r, x, n, len(out), p - o, s, h] + ([ed] if ed else []))
             out.append([start, end - start, left, -1 if at[j][1] is None else at[j][1], base64.b64encode(c.compress(win) + c.flush()).decode() if any(used) else ""])
         made.append({"url": a["url"], "size": len(a["gz"]), "ranges": out})
-        print(f"[upstream] {os.path.basename(a['url']) or 'our programs'}: {len(out)} ranges, {sum(r[1] for r in out)} of {len(a['gz'])} bytes, windows {sum(len(r[4]) for r in out)}")
+        print(f"[upstream] {os.path.basename(a['url'])}: {len(out)} ranges, {sum(r[1] for r in out)} of {len(a['gz'])} bytes, windows {sum(len(r[4]) for r in out)}")
     recipe = {"epoch": int(epoch), "archives": made, "files": files, "inline": inline, "links": links, "dirs": dirs}
     text = json.dumps(recipe, separators=(",", ":"))
     recipe = {"id": hashlib.sha256(text.encode()).hexdigest()[:16], **recipe}

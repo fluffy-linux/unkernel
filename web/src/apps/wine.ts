@@ -5,34 +5,30 @@
 //
 // Wine is a cut-down GE-Proton for arm64, whose Wine is arm64 code and which
 // runs x86-64 and i386 programs through FEX's DLLs, with a prefix ready made,
-// DXVK 1.10.3 and the test programs of test/wine/apps/ (guest/wine/build.sh
-// makes it and lists what is in it). All the apps share one, in
-// ~/.local/share/kw-wine, which wine.sh mounts at /opt/wine. It comes in one
-// of two ways:
-// - WINE_DOWNLOADS: the Wine image, one erofs file of about 97 MiB, where the
-//   page's build has one (sdk.ts wineImage: a local build, or a release with
-//   that asset);
-// - WINE_TREE: else the same files as a directory, which the page makes
-//   (../picked.ts) out of GE-Proton's and DXVK's own releases, of which it
-//   downloads the parts it needs (127 of 660 MiB) through the release mirror,
-//   and our programs (wine/programs.bin), by wine/recipe.json
-//   (`guest/wine/build.sh recipe` makes both). About 430 MiB on the data disk.
+// DXVK 1.10.3 and the test programs of test/wine/apps/. All the apps share
+// one, a directory in ~/.local/share/kw-wine that wine.sh binds to /opt/wine.
+// WINE_TREE has the page make it (../picked.ts) out of GE-Proton's and DXVK's
+// own releases, of which it downloads the parts it needs (127 of 660 MiB)
+// through the release mirror, by wine/recipe.json (guest/wine/recipe.sh makes
+// it and lists what is in the tree), and unpack our programs into it
+// (sdk.ts winePrograms: guest/wine/programs.sh builds them). A page built
+// without those has the apps that need none of them (no
+// needs.winPrograms). About 430 MiB on the data disk.
 //
 // Windows come through X (the winex11 driver) by default: the relay's own
 // Xwayland, which has DRI3 (guest GL without a copy), or, where a relay has
 // none, xwl.sh's. WSI=wayland takes Wine's Wayland driver instead, which is
 // faster for DXVK and Vulkan but draws GDI windows too small and has no GL
 // for wined3d (2026-12-30; .agents/wine.md).
-import { wineImage } from "../sdk.ts";
-import type { AppDownload, AppFiles, AppTree } from "./types.ts";
-import programsUrl from "./wine/programs.bin?url";
-import { WINE_ID } from "./wine/id.ts";
+import { winePrograms } from "../sdk.ts";
+import type { AppFiles, AppTree } from "./types.ts";
+import { WINE_BYTES, WINE_ID } from "./wine/id.ts";
 import recipeUrl from "./wine/recipe.json?url";
 import { XWL_PACKAGES, XWL_SH } from "./xwl.ts";
 
-/** Where Wine lives in the guest, shared by the apps (relative to home): the image or the tree, named by its content. */
+/** Where Wine lives in the guest, shared by the apps (relative to home), named by its content. */
 const DIR = ".local/share/kw-wine";
-const FILE = wineImage ? `wine-${wineImage.sha256.slice(0, 16)}.erofs` : `wine-${WINE_ID}`;
+const FILE = `wine-${WINE_ID}${winePrograms ? `-${winePrograms.sha256.slice(0, 8)}` : ""}`;
 
 /** GitHub's releases with CORS and Range (.agents/web.md): MIRROR/<owner>/<repo>/releases/download/<tag>/<file>. */
 export const MIRROR = "https://mirror.unkernel.dev/github";
@@ -49,27 +45,17 @@ export const WINE_VK_PACKAGES = [...WINE_PACKAGES, "libvulkan1"];
 /** The least memory (MiB) the apps start with: at 256 Chocolate Doom is killed for want of it, at 512 all of them have 200 to spare (2026-12-30). */
 export const WINE_MIN_MIB = 512;
 
-export const WINE_DOWNLOADS: AppDownload[] = wineImage && typeof location !== "undefined" ? [{
-	url: new URL(wineImage.url, location.href).href,
-	sha256: wineImage.sha256,
-	size: wineImage.size,
-	path: `~/${DIR}/${FILE}`,
-	cors: true,
-}] : [];
-
-const own = async (url: string): Promise<Response> => {
-	const r = await fetch(url);
-	if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-	return r;
-};
-
-export const WINE_TREE: AppTree | undefined = wineImage ? undefined : {
+export const WINE_TREE: AppTree = {
 	name: "Wine",
 	path: `~/${DIR}/${FILE}`,
-	bytes: 134_674_372,
-	recipe: async () => (await own(recipeUrl)).json(),
+	bytes: WINE_BYTES + (winePrograms?.size ?? 0),
+	recipe: async () => {
+		const r = await fetch(recipeUrl);
+		if (!r.ok) throw new Error(`${recipeUrl}: HTTP ${r.status}`);
+		return r.json();
+	},
 	url: (u) => u.replace("https://github.com", MIRROR),
-	own: async () => new Uint8Array(await (await own(programsUrl)).arrayBuffer()),
+	pack: winePrograms && typeof location !== "undefined" ? { ...winePrograms, url: new URL(winePrograms.url, location.href).href, cors: true } : undefined,
 };
 
 const WINE_SH = String.raw`#!/bin/bash
@@ -90,26 +76,21 @@ const WINE_SH = String.raw`#!/bin/bash
 set -e
 die() { echo "$*" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
-img=$HOME/${DIR}/${FILE}
+tree=$HOME/${DIR}/${FILE}
 if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1; then SUDO=sudo; else SUDO=; fi
 [ -n "$WAYLAND_DISPLAY$DISPLAY" ] || die "No Wayland session: the windows need the page's desktop."
 
-# Wine (an image, or a directory), read-only at /opt/wine (again after a boot, or when the page has a newer one).
-at=$(findmnt -no LABEL,SOURCE /opt/wine 2>/dev/null || true)
-if [ -n "$at" ] && [ -e "$img" ] && [ "$(cat /run/kw-wine-image 2>/dev/null)" != "$img" ]; then
+# Wine, read-only at /opt/wine (again after a boot, or when the page has a newer one).
+if mountpoint -q /opt/wine && [ -e "$tree" ] && [ "$(cat /run/kw-wine-tree 2>/dev/null)" != "$tree" ]; then
 	$SUDO umount /opt/wine 2>/dev/null || echo "An older Wine is still in use: close its programs (wineserver -k) to change to the new one."
 fi
 if ! mountpoint -q /opt/wine; then
-	[ -e "$img" ] || die "No Wine ($img): its download failed. Start the app again from the launcher."
+	[ -e "$tree" ] || die "No Wine ($tree): its download failed. Start the app again from the launcher."
 	$SUDO mkdir -p /opt/wine
-	if [ -d "$img" ]; then
-		$SUDO mount --bind "$img" /opt/wine
-		$SUDO mount -o remount,bind,ro,nosuid,nodev /opt/wine
-	else
-		$SUDO mount -t erofs -o ro,loop,nosuid,nodev "$img" /opt/wine
-	fi
-	echo "$img" | $SUDO tee /run/kw-wine-image >/dev/null
-	for f in "$HOME/${DIR}"/wine-*; do case $f in "$img" | "$img.part") ;; *) rm -rf "$f" ;; esac; done
+	$SUDO mount --bind "$tree" /opt/wine
+	$SUDO mount -o remount,bind,ro,nosuid,nodev /opt/wine
+	echo "$tree" | $SUDO tee /run/kw-wine-tree >/dev/null
+	for f in "$HOME/${DIR}"/wine-*; do case $f in "$tree" | "$tree.part") ;; *) rm -rf "$f" ;; esac; done
 fi
 
 # Guest GL is virgl; what Wine needs told about it is in kw-wine-env.

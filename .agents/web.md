@@ -141,8 +141,8 @@ deploying the page needs no kernel toolchain.
      that base bundle and the images in that directory (`<name>.erofs`, or
      `<name>.ext4` where there is no `.erofs`; `distros.json` there gives
      image ids), the other part from the local build, whatever `KW_LOCAL`
-     says. `KW_WINE=<file>` is the Wine image (below), `KW_WINE=0` none,
-     with any source.
+     says. `KW_WINE_PROGRAMS=<file>` is the Wine apps' programs (below),
+     `KW_WINE_PROGRAMS=0` none, with any source.
   2. A local build, when one may be used: `KW_LOCAL=1` forces it,
      `KW_LOCAL=0` forbids it, and by default it is used unless `CI` or
      `VERCEL` is set (a deploy or CI build has no `vendor/` and must ship
@@ -182,16 +182,16 @@ deploying the page needs no kernel toolchain.
   then (CI, Vercel, `KW_LOCAL=0`) fails (or give `KW_KERNEL` and
   `KW_DISTROS`, `KW_LOCAL=1` or a matching `KW_KERNEL_RELEASE`). A
   release changes a deployed page only once the page is rebuilt.
-- The Wine image (the Windows folder's apps; `virtual:unkernel-kernel`'s
-  `wineImage`, `{url, size, sha256}` or null): `vendor/build/wine/wine-arm64.erofs`
-  of a local build (`guest/wine/build.sh`, about two minutes; it needs
-  `test/wine/apps/build.sh` and `build-apps.sh` before it), at
-  `/distros/wine.erofs` on the dev server and `/distros/wine-<sha256
-  prefix>.erofs` in a build; of a release, `page.json`'s `wine`, which
-  `page-assets.ts` writes when `wine-arm64.erofs` is among the assets. The
-  release workflow does not build it, and nothing needs it: with none
-  (`KW_WINE=0` to try that) the apps' `tree` (below) makes the same files out
-  of GE-Proton's and DXVK's own releases.
+- The Wine apps' programs (`virtual:unkernel-kernel`'s `winePrograms`, `{url,
+  size, sha256}` or null; Wine itself is the apps' `tree`, below):
+  `vendor/build/wine/wine-programs.bin` of a local build
+  (`guest/wine/programs.sh`, under a minute), at `/_wine/wine-programs.bin`
+  on the dev server and `/assets/wine-programs-<sha256 prefix>.bin` in a
+  build; of a release, `page.json`'s `winePrograms`, which `page-assets.ts`
+  writes when the file is among the assets (the release workflow builds
+  it). With none the dev server and the build log say so and name the
+  script, and the apps with `needs.winPrograms` (all but Wine and Doom) are
+  dimmed with that reason.
 - The kernel's URLs (`virtual:unkernel-kernel`'s `kernelUrl` and
   `kernelSmpUrl`, which `src/sdk.ts` exports): `baseSplit()` takes the
   SMP patch section off the bundle: the UP kernel is the bundle without it
@@ -308,7 +308,7 @@ deploying the page needs no kernel toolchain.
   both files emitted under fixed names into
   `/assets/virgl-<16 hex digits of their sha256>/` (virgl.mjs loads
   `./virgl.wasm` next to itself, so neither may be renamed alone); the dev
-  server answers `/_gl/virgl.mjs` and `/_gl/virgl.wasm` itself (`serveGl()` in `scripts/kernel-plugin.ts`,
+  server answers `/_gl/virgl.mjs` and `/_gl/virgl.wasm` itself (`serveFiles()` in `scripts/kernel-plugin.ts`,
   `no-cache` with an ETag, untransformed: Vite would rewrite the module).
   Either is fetched only by a load with GL on, on the guest's first GL use
   (the SDK imports the module then; Guest GL, below).
@@ -1262,7 +1262,7 @@ external buffer), else as wl_shm windows (frames read back).
   `web/scripts/kernel.ts`): `KW_VK=<dir>` (`KW_VK=0`: none), else with a
   local kernel `vendor/build/vk/kwvk-naga.wasm` (`vk/naga/build.sh`), else
   the release's `kwvk-naga.wasm.gz` on the mirror (`page.json`'s `vk`). The dev server answers
-  `/_vk/kwvk-naga.wasm` (`serveGl()`), a build emits
+  `/_vk/kwvk-naga.wasm` (`serveFiles()`), a build emits
   `/assets/kwvk-naga-<16 hex digits of its sha256>.wasm`;
   `virtual:unkernel-kernel`'s `vkShaderUrl`, which `src/sdk.ts` passes to
   `webKernel()`. The build log's `Vulkan
@@ -1310,9 +1310,8 @@ external buffer), else as wl_shm windows (frames read back).
 - The Windows folder (`apps/windows/`, Debian; `needs.wine`, `wayland`,
   `net`, and `vk` for those on guest Vulkan): Windows programs in Wine, on
   `apps/wine.ts`, which has the packages (76 on a fresh disk), Wine
-  itself, shared by the apps (`~/.local/share/kw-wine`: the Wine image as a
-  download, or without one a `tree`), and `wine.sh`, which mounts it at
-  `/opt/wine`, makes the prefix and starts the
+  itself, shared by the apps (a `tree` in `~/.local/share/kw-wine`), and
+  `wine.sh`, which binds it to `/opt/wine`, makes the prefix and starts the
   program on the relay's Xwayland (or `WSI=wayland`). Wine (a shell, Notepad
   open), one program as arm64, x86-64 and i386 at once, Chocolate Doom's
   Windows build with Freedoom (both fetched from their GitHub releases
@@ -2728,7 +2727,7 @@ each from its `mirror` (a CORS site, `fetch()`) first when it names one
 ranges of others' `.tar.gz` files, by a recipe (`src/picked.ts`): it fetches
 six ranges at once from a server with CORS and Range, inflates them with
 `DecompressionStream`, checks each file's SHA-256 and streams tars into
-`DIR.part`, renamed to `DIR` when all is there. Its failure is the
+`DIR.part` (then a `pack` of the page's own files), renamed to `DIR` when all is there. Its failure is the
 install's (Retry): the app cannot run without it. The ranges stay in the
 Cache API, so a retry fetches only what is missing. The release mirror
 serves any GitHub repository's releases so, but only to the

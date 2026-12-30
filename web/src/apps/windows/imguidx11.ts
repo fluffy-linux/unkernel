@@ -3,7 +3,7 @@
 // Dear ImGui's Direct3D 11 example (Wine): x86-64, its HLSL compiled at the
 // start by Wine's d3dcompiler_47 (../wine.ts, .agents/wine.md).
 import type { TerminalApp } from "../types.ts";
-import { WINE_DOWNLOADS, WINE_FILES, WINE_VK_PACKAGES, WINE_TREE } from "../wine.ts";
+import { WINE_FILES, WINE_TREE, WINE_VK_PACKAGES } from "../wine.ts";
 
 export default {
 	id: "imguidx11",
@@ -12,7 +12,7 @@ export default {
 	// A panel with sliders (crafted).
 	icon: { svg: '<path fill-rule="evenodd" d="M3 3.5h18v17H3Zm2 4.5v10.5h14V8Z"/><path d="M7 10h6v2H7Zm0 4h10v2H7Z"/>' },
 	colors: ["#0284c7", "#581c87"],
-	needs: { net: true, wayland: true, wine: true },
+	needs: { net: true, wayland: true, wine: true, winPrograms: true },
 	packages: { debian: WINE_VK_PACKAGES },
 	waylandIds: ["imguidx11.exe"],
 	files: {
@@ -22,7 +22,6 @@ export default {
 			"Direct3D into the guest's OpenGL, this browser's WebGL2 (guest GL, Options).\n" +
 			"DXVK=1 ./wine.sh bin/imguidx11.exe draws it on guest Vulkan instead.\n",
 	},
-	downloads: WINE_DOWNLOADS,
 	tree: WINE_TREE,
 	commands: ["cat README", "./wine.sh -a x64/imgui-dx11 imguidx11"],
 } satisfies TerminalApp;

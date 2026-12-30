@@ -11,7 +11,7 @@
 //   kernelSmpUrl  its SMP kernel the same way, or null (no SMP patch, or `smp: false`)
 //   glUrl         the guest GL renderer (virgl.mjs), or null (none, or `gl: false`)
 //   vkShaderUrl   the guest Vulkan translator (kwvk-naga.wasm), or null (none, or `vk: false`)
-//   wineImage     the launcher's Wine image { url, size, sha256 }, or null (none)
+//   winePrograms  the Wine apps' Windows programs { url, size, sha256 }, or null (none)
 //   distros       the images: { name, url, size, imageId? }
 //   kernelFrom    why this kernel (pageSource()'s `why`)
 //
@@ -19,14 +19,16 @@
 // - /distros/<name>.erofs (serveDistros()): with Range support and as they
 //   are (erofs compresses inside), revalidated (a local image is rebuilt in
 //   place); the list is read again on the next load after an image changes.
-// - /_gl/virgl.mjs and virgl.wasm, /_vk/kwvk-naga.wasm (serveGl()): as they
-//   are on disk (Vite's transform would rewrite the module), revalidated.
+// - /_gl/virgl.mjs and virgl.wasm, /_vk/kwvk-naga.wasm,
+//   /_wine/wine-programs.bin (serveFiles()): as they are on disk (Vite's
+//   transform would rewrite the module), revalidated.
 // - A new base bundle (kernel/build.sh base) is split again (splitBase()).
 // A build emits the kernels as hashed assets, virgl.mjs and virgl.wasm into
 // /assets/virgl-<sha256 prefix>/ (virgl.mjs finds virgl.wasm next to
-// itself), kwvk-naga.wasm as /assets/kwvk-naga-<sha256 prefix>.wasm, and
-// lists the images by their served names (servedName()), which the app
-// copies into its output itself (the page: unkernel:distro-images in its
+// itself), kwvk-naga.wasm as /assets/kwvk-naga-<sha256 prefix>.wasm,
+// wine-programs.bin as /assets/wine-programs-<sha256 prefix>.bin, and lists
+// the images by their served names (servedName()), which the app copies into
+// its output itself (the page: unkernel:distro-images in its
 // vite.config.ts); `buildImages: false` lists none. A release's files are
 // the mirror's URLs in both, and nothing is emitted.
 import { createReadStream } from "node:fs";
@@ -34,7 +36,7 @@ import { readFile, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Plugin } from "vite";
 import { distroReply } from "../server/range.ts";
-import { GL_FILES, VK_FILE, baseSplit, pageSource, rescanImages, splitBase, type PageImage } from "./kernel.ts";
+import { GL_FILES, VK_FILE, WINE_PROGRAMS_FILE, baseSplit, pageSource, programsFile, rescanImages, splitBase, type PageImage } from "./kernel.ts";
 
 export interface KernelPluginOptions {
 	/** The virtual module's id (default "virtual:unkernel-kernel"). */
@@ -61,11 +63,11 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
 		name: "unkernel:kernel",
 		configureServer(server) {
 			server.middlewares.use(serveDistros);
-			if (wantGl || wantVk) server.middlewares.use(serveGl);
+			server.middlewares.use(serveFiles);
 			// A new base bundle: split it again. A rebuilt image: the list is read again on the next page load.
 			void pageSource(true).then((s) => {
 				if (s.remote) return; // the mirror's files: nothing to watch
-				const images = [...s.distros, ...(s.wine ? [s.wine] : [])].map((d) => d.file).filter(Boolean);
+				const images = [...s.distros, ...(s.winePrograms ? [s.winePrograms] : [])].map((d) => d.file).filter(Boolean);
 				server.watcher.add([s.base, ...images]);
 				const invalidate = () => {
 					const mod = server.environments.client.moduleGraph.getModuleById(resolved);
@@ -128,14 +130,19 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
 			}
 			const images = dev ? await (devImages ??= rescanImages(s)) : buildImages || s.remote ? s.distros : [];
 			const distros = images.map(({ name, url, size, imageId }) => ({ name, url, size, ...(imageId ? { imageId } : {}) }));
-			// Hashed again in dev: the image may have been rebuilt in place.
-			const wine = dev && s.wine?.file ? (await rescanImages({ ...s, distros: [s.wine] }))[0]! : s.wine;
+			// Hashed again in dev: it may have been rebuilt in place.
+			const wp = dev && s.winePrograms?.file ? await programsFile(s.winePrograms.file) : s.winePrograms;
+			let wpUrl = JSON.stringify(wp?.url);
+			if (wp?.file && !dev) {
+				const ref = this.emitFile({ type: "asset", fileName: `assets/wine-programs-${wp.sha256.slice(0, 16)}.bin`, source: await readFile(wp.file) });
+				wpUrl = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url).href`;
+			}
 			return [
 				`export const kernelUrl = ${up};`,
 				`export const kernelSmpUrl = ${smp};`,
 				`export const glUrl = ${gl};`,
 				`export const vkShaderUrl = ${vk};`,
-				`export const wineImage = ${JSON.stringify(wine && { url: wine.url, size: wine.size, sha256: wine.sha256 })};`,
+				`export const winePrograms = ${wp ? `{ url: ${wpUrl}, size: ${wp.size}, sha256: ${JSON.stringify(wp.sha256)} }` : "null"};`,
 				`export const distros = ${JSON.stringify(distros)};`,
 				`export const kernelFrom = ${JSON.stringify(s.why)};`,
 			].join("\n");
@@ -148,24 +155,26 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
  * renderer files (kernel.ts), as they are on disk (gl/wasm/build.sh
  * rewrites them in place, so revalidated: no-cache), with the isolation
  * headers. 404 without a GL renderer. Likewise /_vk/kwvk-naga.wasm, the
- * Vulkan renderer's translator (vk/naga/build.sh).
+ * Vulkan renderer's translator (vk/naga/build.sh), and
+ * /_wine/wine-programs.bin, the Wine apps' programs (guest/wine/programs.sh).
  */
-function serveGl(req: IncomingMessage, res: ServerResponse, next: () => void): void {
+function serveFiles(req: IncomingMessage, res: ServerResponse, next: () => void): void {
 	const url = (req.url ?? "").split("?")[0]!;
 	const vk = url.startsWith("/_vk/");
-	if (!vk && !url.startsWith("/_gl/")) return next();
-	const name = url.slice("/_gl/".length);
+	const wine = url.startsWith("/_wine/");
+	if (!vk && !wine && !url.startsWith("/_gl/")) return next();
+	const name = url.slice(url.indexOf("/", 1) + 1);
 	void pageSource(true).then(async (s) => {
-		const file = vk ? (s.vk && name === VK_FILE ? s.vk.wasm : null)
+		const file = wine ? (name === WINE_PROGRAMS_FILE && s.winePrograms?.file) || null : vk ? (s.vk && name === VK_FILE ? s.vk.wasm : null)
 			: !s.gl ? null : name === GL_FILES[0] ? s.gl.mjs : name === GL_FILES[1] ? s.gl.wasm : null;
 		const isolation = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "cross-origin-resource-policy": "same-origin" };
 		if (!file) {
 			res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...isolation });
-			return void res.end(`no ${name} on this dev server (${vk ? s.vkWhy : s.glWhy})\n`);
+			return void res.end(`no ${name} on this dev server (${wine ? s.wineProgramsWhy : vk ? s.vkWhy : s.glWhy})\n`);
 		}
 		const st = await stat(file);
 		const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
-		const headers = { "content-type": file.endsWith(".wasm") ? "application/wasm" : "text/javascript; charset=utf-8", "cache-control": "no-cache", etag, ...isolation };
+		const headers = { "content-type": file.endsWith(".wasm") ? "application/wasm" : wine ? "application/octet-stream" : "text/javascript; charset=utf-8", "cache-control": "no-cache", etag, ...isolation };
 		if (req.headers["if-none-match"] === etag) {
 			res.writeHead(304, headers);
 			return void res.end();
@@ -183,7 +192,7 @@ function serveGl(req: IncomingMessage, res: ServerResponse, next: () => void): v
 
 /**
  * The dev server's /distros/<name>.erofs: the image of that name in the
- * page's list (or its Wine image), answered by server/range.ts's distroReply() (one range per
+ * page's list, answered by server/range.ts's distroReply() (one range per
  * request, uncompressed, revalidated with a strong ETag from size and
  * mtime, the isolation headers). Anything else under /distros/ is a 404.
  */
@@ -193,7 +202,7 @@ function serveDistros(req: IncomingMessage, res: ServerResponse, next: () => voi
 	let name = url.slice("/distros/".length);
 	try { name = decodeURIComponent(name); } catch {}
 	void pageSource(true).then((s) => {
-		const file = [...s.distros, ...(s.wine ? [s.wine] : [])].find((d) => d.url === url)?.file || null;
+		const file = s.distros.find((d) => d.url === url)?.file || null;
 		const r = distroReply(file, name, req.method ?? "GET", (h) => {
 			const v = req.headers[h];
 			return Array.isArray(v) ? v.join(", ") : v;

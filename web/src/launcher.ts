@@ -90,7 +90,7 @@ import { keyFor, PREFIX } from "./keys.ts";
 import { KW } from "./kw.ts";
 import { isHeld, isRunning, ui$ } from "./store.ts";
 import { selectTerminal } from "./terminals.ts";
-import { webBluetoothBlocker, webSerialBlocker, wineImage, type KernelHandle } from "./sdk.ts";
+import { webBluetoothBlocker, webSerialBlocker, winePrograms, type KernelHandle } from "./sdk.ts";
 import { SUDO_SH } from "./sudo.ts";
 import { termWindow } from "./termtabs.ts";
 import { startTransfer } from "./transfers.ts";
@@ -151,7 +151,8 @@ export function unavailable(d: AppDef): string | null {
 	if (d.needs?.camera && !KW.config.cam) return "needs the camera (off with ?cam=0)";
 	if (d.needs?.cpus && KW.config.cpus < d.needs.cpus) return `needs ${d.needs.cpus} or more CPUs (Settings, Machine, CPUs; this boot has ${KW.config.cpus})`;
 	if (d.needs?.vk && !KW.config.vk) return `needs guest Vulkan (${KW.config.vkWhy ?? "off in Settings, Display and sound"})`;
-	if (d.needs?.wine && !wineImage && typeof DecompressionStream === "undefined") return "needs a newer browser (DecompressionStream)";
+	if (d.needs?.winPrograms && !winePrograms) return "needs unkernel's Windows programs, which this build of the page does not have (guest/wine/programs.sh)";
+	if (d.needs?.wine && typeof DecompressionStream === "undefined") return "needs a newer browser (DecompressionStream)";
 	const mib = KW.memActualMiB || KW.config.memMiB;
 	if (d.needs?.wine && mib < WINE_MIN_MIB) return `needs ${WINE_MIN_MIB} MiB of memory (Settings, Machine, Memory; this boot has ${mib})`;
 	if (d.needs?.wayland && KW.vm && !ui$().get().wayland.available) return "needs the Wayland desktop: this boot has no kwshm (?shm=0, or a session resumed from before the desktop)";
@@ -448,13 +449,14 @@ async function fetchTree(vm: KernelHandle, d: TerminalApp, ctl: InstallCtl): Pro
 	const recipe = await t.recipe();
 	const total = recipeBytes(recipe);
 	for (const a of recipe.archives) {
-		if (a.url) ctl.log(`[installer] ${t.name}: ${fmtMiB(a.ranges.reduce((n, r) => n + r[1], 0))} of the ${fmtMiB(a.size)} of ${t.url(a.url)}`);
+		ctl.log(`[installer] ${t.name}: ${fmtMiB(a.ranges.reduce((n, r) => n + r[1], 0))} of the ${fmtMiB(a.size)} of ${t.url(a.url)}`);
 	}
 	const rec = startTransfer({ kind: "download", name: t.name, total, path: t.path, app: d.id, cancel: () => cancelInstall(d.id) });
 	let fetched = 0;
 	try {
 		const p = await makeTree(vm, t.path, recipe, {
-			url: t.url, own: t.own, signal,
+			url: t.url, signal,
+			pack: t.pack && (async () => (await getFile(t.pack!, { signal })).bytes),
 			onWait: () => { ctl.log(`[installer] another app installs ${t.name} already: waiting for it`); ctl.step(`Waiting for ${t.name}…`); },
 			onProgress: (p) => {
 				rec.progress(p.got);

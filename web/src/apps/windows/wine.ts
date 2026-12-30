@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Wine: a shell with Wine ready and Notepad open, for trying Windows programs
 // (../wine.ts, .agents/wine.md).
+import { winePrograms } from "../../sdk.ts";
 import type { TerminalApp } from "../types.ts";
-import { WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES, WINE_TREE } from "../wine.ts";
+import { WINE_FILES, WINE_PACKAGES, WINE_TREE } from "../wine.ts";
 
 export default {
 	id: "wine",
@@ -28,14 +29,12 @@ In this shell:
   wine cmd                         the Windows command prompt (exit leaves it)
   wine regedit; wine explorer; wine taskmgr
   wine ~/Downloads/program.exe     a program dropped on the page
-  wine /opt/wine/apps/x86/gdi.exe  one of the test programs there (arm64, x64, x86)
-  wineserver -k                    stop everything
+${winePrograms ? "  wine /opt/wine/apps/x86/gdi.exe  one of the test programs there (arm64, x64, x86)\n" : ""}  wineserver -k                    stop everything
 Direct3D 8 to 11 is Wine's wined3d on guest GL, Direct3D 12 its vkd3d on guest
 Vulkan (Options); DXVK=1 ./wine.sh program.exe takes DXVK on guest Vulkan. No
 sound, browser engine (Gecko), .NET (Mono) or 16-bit programs here.
 `,
 	},
-	downloads: WINE_DOWNLOADS,
 	tree: WINE_TREE,
 	commands: ["cat README", "./wine.sh -s notepad"],
 } satisfies TerminalApp;

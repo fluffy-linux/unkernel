@@ -21,14 +21,14 @@ declare const __KW_WISP__: readonly string[];
  * pageSource()): the base bundle's UP kernel and its SMP one (null without
  * an SMP patch), the guest GL renderer's virgl.mjs (null without one; fetched
  * only with the GL option), the guest Vulkan renderer's kwvk-naga.wasm (null
- * without it; fetched only with the Vulkan option), the launcher's Wine image
- * (null without it), and the images, debian first.
+ * without it; fetched only with the Vulkan option), the Windows programs
+ * of the launcher's Wine apps (null without them), and the images, debian first.
  */
 declare module "virtual:unkernel-kernel" {
 	export const kernelUrl: URL;
 	export const kernelSmpUrl: URL | null;
 	export const glUrl: URL | null;
 	export const vkShaderUrl: URL | null;
-	export const wineImage: { url: string; size: number; sha256: string } | null;
+	export const winePrograms: { url: string; size: number; sha256: string } | null;
 	export const distros: { name: string; url: string; size: number; imageId?: string }[];
 }

@@ -29,7 +29,7 @@ export interface Recipe {
 	id: string;
 	/** Every file's time (seconds). */
 	epoch: number;
-	/** The archives; ranges: [start, length, bits of the first byte that are the range's (0: all), bits of the last one that are not (-1: the archive's own end), window (deflated, base64; empty: zeros)]. url "": the caller's own. */
+	/** The archives; ranges: [start, length, bits of the first byte that are the range's (0: all), bits of the last one that are not (-1: the archive's own end), window (deflated, base64; empty: zeros)]. */
 	archives: { url: string; size: number; ranges: [number, number, number, number, string][] }[];
 	/** [path, executable, archive, range, offset in what the range makes, size there, SHA-256 (base64), edits: [position, bytes dropped, bytes put there (base64)]] */
 	files: [string, 0 | 1, number, number, number, number, string, [number, number, string][]?][];
@@ -260,12 +260,10 @@ export interface TreeProgress {
 
 /**
  * The files of a recipe, checked, in batches for `write` (one at a time).
- * `url`: where an archive of the recipe is fetched from; `own`: the one
- * without a URL.
+ * `url`: where an archive of the recipe is fetched from.
  */
 export async function readRecipe(recipe: Recipe, opts: {
 	url: (url: string) => string;
-	own: () => Promise<Uint8Array>;
 	signal: AbortSignal;
 	write: (entries: TarEntry[]) => Promise<void>;
 	onProgress?: (p: TreeProgress) => void;
@@ -286,17 +284,10 @@ export async function readRecipe(recipe: Recipe, opts: {
 		held = size = 0;
 		return (writing = writing.then(async () => { signal.throwIfAborted(); await opts.write(b); p.written += n; tell(); }));
 	};
-	let own: Promise<Uint8Array> | null = null;
 	const one = async ({ a, range: [start, length, left, over, window], files }: (typeof jobs)[number]) => {
 		for (let t = 0; ; t++) {
-			let bytes: Uint8Array, cached = false;
-			if (a.url) {
-				({ bytes, cached } = await getRange(opts.url(a.url), start, length, signal, (n) => { p.got += n; tell(); }));
-				if (cached) p.cached += length;
-			} else {
-				bytes = (await (own ??= opts.own())).subarray(start, start + length);
-				p.got += length;
-			}
+			const { bytes, cached } = await getRange(opts.url(a.url), start, length, signal, (n) => { p.got += n; tell(); });
+			if (cached) p.cached += length;
 			try {
 				const made = await readRange(bytes, left, over, window, Math.max(...files.map((f) => f[4] + f[5])));
 				const entries: TarEntry[] = [];
@@ -311,8 +302,7 @@ export async function readRecipe(recipe: Recipe, opts: {
 				size += files.reduce((n, f) => n + f[5], 0);
 				break;
 			} catch (err) {
-				const e = new Error(`${a.url ? opts.url(a.url) : "the page's own programs"}, ${length} bytes from ${start}: ${(err as Error)?.message ?? err}`);
-				if (!a.url) throw e;
+				const e = new Error(`${opts.url(a.url)}, ${length} bytes from ${start}: ${(err as Error)?.message ?? err}`);
 				// A bad copy: once more, from the server.
 				await dropRange(opts.url(a.url), start, length);
 				if (t) throw e;
@@ -344,6 +334,7 @@ export async function readRecipe(recipe: Recipe, opts: {
 // $1: the tree's directory (relative to ~, or absolute).
 const BEGIN_SH = `cd ~ && rm -rf "$1.part" && mkdir -p "$1.part"`;
 const WRITE_SH = `cd ~ && cd "$1.part" && tar -xof -`;
+const PACK_SH = `cd ~ && cd "$1.part" && tar -xzof -`;
 // On the disk before it has its name, or a page closed now could leave empty files under it.
 const END_SH = `cd ~ && sync -f "$1.part" && rm -rf "$1" && mv "$1.part" "$1" && sync -f "$1"`;
 const FAIL_SH = `cd ~ && rm -rf "$1.part"`;
@@ -354,11 +345,12 @@ const making = new Map<string, Promise<unknown>>();
 /** Make the recipe's tree at `dir` in the guest (relative to ~, or absolute); see the top of this file. */
 export async function makeTree(vm: KernelHandle, dir: string, recipe: Recipe, opts: {
 	url: (url: string) => string;
-	own: () => Promise<Uint8Array>;
 	signal: AbortSignal;
 	onProgress?: (p: TreeProgress) => void;
 	/** Another app makes it already; this one waits. */
 	onWait?: () => void;
+	/** A tar.gz of more files for the tree. */
+	pack?: () => Promise<Uint8Array>;
 }): Promise<TreeProgress | null> {
 	const at = dir.replace(/^~\//, "");
 	const other = making.get(at);
@@ -376,9 +368,11 @@ export async function makeTree(vm: KernelHandle, dir: string, recipe: Recipe, op
 		if (r.exitCode !== 0) throw new Error(`writing ${dir} failed: ${(r.stderr || r.stdout).trim() || `exit ${r.exitCode}`}`);
 	};
 	const work = (async () => {
+		const pack = await opts.pack?.(); // first: without it the rest is for nothing
 		await sh(BEGIN_SH, undefined, opts.signal);
 		try {
 			const p = await readRecipe(recipe, { ...opts, write: (entries) => sh(WRITE_SH, gnuTar(entries, recipe.epoch), opts.signal) });
+			if (pack) await sh(PACK_SH, pack, opts.signal);
 			await sh(END_SH);
 			return p;
 		} catch (e) {

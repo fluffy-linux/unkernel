@@ -6,7 +6,7 @@
 // with Direct3D 9, Wine's wined3d on guest GL (../wine.ts, .agents/wine.md):
 // its Direct3D 11 renderer crashes in wined3d.dll (2026-12-30). No sound.
 import type { TerminalApp } from "../types.ts";
-import { MIRROR, WINE_DOWNLOADS, WINE_FILES, WINE_PACKAGES, WINE_TREE } from "../wine.ts";
+import { MIRROR, WINE_FILES, WINE_PACKAGES, WINE_TREE } from "../wine.ts";
 
 export default {
 	id: "windoom",
@@ -33,7 +33,6 @@ opengl or software there. Doom's own Linux version is in the Games folder.
 `,
 	},
 	downloads: [
-		...WINE_DOWNLOADS,
 		{
 			url: `${MIRROR}/chocolate-doom/chocolate-doom/releases/download/chocolate-doom-3.1.1/chocolate-doom-3.1.1-win64.zip`,
 			sha256: "58c34c61ae954493fce5ff01fd553898240a0de25658aa97b43ac9510c49581f", size: 9798661, cors: true,

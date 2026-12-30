@@ -110,8 +110,8 @@ export interface AppTree {
 	recipe: () => Promise<Recipe>;
 	/** Where an archive of the recipe is fetched from: a server that allows other origins and Range. */
 	url: (url: string) => string;
-	/** The recipe's archive without a URL: the page's own. */
-	own: () => Promise<Uint8Array>;
+	/** A tar.gz with more files for it, the page's own. */
+	pack?: FileSpec;
 }
 
 /** The distro images an app can name packages for. */
@@ -132,8 +132,8 @@ interface AppBase {
 	icon?: string | AppIcon;
 	/** The tile's gradient, top left to bottom right (CSS colours). */
 	colors?: [string, string];
-	/** wayland: the Wayland desktop (wayland.ts: a kernel with vsock and kwshm); vk: guest Vulkan (the Vulkan option); serial: Web Serial, for the guest's serial ports (serial.ts); bluetooth: Web Bluetooth, for the guest's adapter (bluetooth.ts); camera: the guest's /dev/video0 (kwcam, ?cam); cpus: at least this many CPUs (the SMP kernel, the CPUs option); wine: the memory that Wine takes (apps/wine.ts). */
-	needs?: { display?: boolean; net?: boolean; sound?: boolean; wayland?: boolean; vk?: boolean; serial?: boolean; bluetooth?: boolean; camera?: boolean; cpus?: number; wine?: boolean };
+	/** wayland: the Wayland desktop (wayland.ts: a kernel with vsock and kwshm); vk: guest Vulkan (the Vulkan option); serial: Web Serial, for the guest's serial ports (serial.ts); bluetooth: Web Bluetooth, for the guest's adapter (bluetooth.ts); camera: the guest's /dev/video0 (kwcam, ?cam); cpus: at least this many CPUs (the SMP kernel, the CPUs option); wine: Wine (its memory, a browser that can make its tree: apps/wine.ts); winPrograms: our Windows programs, which the page's build may lack. */
+	needs?: { display?: boolean; net?: boolean; sound?: boolean; wayland?: boolean; vk?: boolean; serial?: boolean; bluetooth?: boolean; camera?: boolean; cpus?: number; wine?: boolean; winPrograms?: boolean };
 }
 
 /** An app run in a new terminal tab named after it (launcher.ts). */
