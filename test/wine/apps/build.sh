@@ -29,6 +29,7 @@ for arch in "${@:-i686 x86_64 aarch64}"; do for arch in $arch; do
     cc sanity/threads sanity/threads.c -lsynchronization
     cc sanity/files sanity/files.c
     cc sanity/x87 sanity/x87.c
+    cc sanity/exit sanity/exit.c
     cc sanity/seh sanity/seh.cpp -fms-extensions
     cc sanity/gdi sanity/gdi.c -lgdi32 -luser32
     cc sanity/sound sanity/sound.c -lwinmm -ldsound -lole32 -luuid
