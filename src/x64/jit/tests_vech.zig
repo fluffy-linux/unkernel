@@ -445,3 +445,58 @@ test "x64 jit vech: string and CRC loops stay compiled" {
         }
     }
 }
+
+test "x64 jit lane: PEXTR and EXTRACTPS to memory, PINSR from memory" {
+    // loop: OP xmm1, [rbx + 5], imm; dec ebp; jnz loop; int3, at the start
+    // of a page, across its end and before an unmapped one
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |vex| for ([_]u8{ 0x14, 0x15, 0x16, 0x17, 0x20, 0x22 }) |op| for ([_]bool{ false, true }) |wide| {
+        if (wide and (compat or (op != 0x16 and op != 0x22))) continue;
+        for ([_]u8{ 0, 3, 5, 14, 0xff }) |imm| for ([_]u64{ 0x20000, 0x20ffa, 0x22ffa }) |addr| {
+            var code: [16]u8 = undefined;
+            var n: usize = 0;
+            if (vex) {
+                // vvvv: xmm2 for PINSR
+                const vvvv: u8 = if (op >= 0x20) 0x68 else 0x78;
+                code[0..6].* = .{ 0xc4, 0xe3, @as(u8, if (wide) 0x80 else 0) | vvvv | 1, op, 0x4b, 5 };
+                n = 6;
+            } else {
+                code[0] = 0x66;
+                n = 1;
+                if (wide) {
+                    code[n] = 0x48;
+                    n += 1;
+                }
+                code[n..][0..5].* = .{ 0x0f, 0x3a, op, 0x4b, 5 };
+                n += 5;
+            }
+            code[n..][0..6].* = .{ imm, 0x83, 0xed, 0x01, 0x75, 0 };
+            n += 6;
+            code[n - 1] = @bitCast(-@as(i8, @intCast(n)));
+            code[n] = 0xcc;
+            n += 1;
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(0x10000, code[0..n]);
+                for ([_]u64{ 0x20000, 0x21000, 0x22000 }) |va| {
+                    for (m.mapPage(va, PTE_R | PTE_W), 0..) |*x, i| x.* = @truncate(i *% 37 +% (va >> 12));
+                }
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RBX] = addr;
+                m.regs.gpr[state.RBP] = 20;
+                for (0..4) |i| m.regs.ymm[i] = .{ 0x1122_3344_5566_7788 +% i, 0x99aa_bbcc_ddee_ff01, 0x1234 +% i, 0x5678 };
+            }
+            const a = run(&ms[0], 1000);
+            const b = runRef(&ms[1], 1000);
+            expectSame(&ms[0], &ms[1], a, b) catch |err| {
+                std.debug.print("lane compat={} vex={} op={x} wide={} imm={x} addr={x}\n", .{ compat, vex, op, wide, imm, addr });
+                return err;
+            };
+            if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
+            if (jc.enabled and addr == 0x20000 and ms[0].cpu.priv.jit.handbacks > 3) {
+                std.debug.print("lane compat={} vex={} op={x} wide={}: {} hand-backs\n", .{ compat, vex, op, wide, ms[0].cpu.priv.jit.handbacks });
+                return error.TestUnexpectedResult;
+            }
+        };
+    };
+}

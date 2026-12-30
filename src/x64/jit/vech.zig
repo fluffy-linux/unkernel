@@ -358,6 +358,15 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     }
     // No function table on this host: the decoded tier runs the op.
     if (!e.table) return e.handBack(at.k, at.pc);
+    const inlined = f.k == .gather and inlineGather(e, o);
+    if (inlined) {
+        e.open(W.block, W.void_t); // done
+        e.open(W.block, W.void_t); // the call
+        gather32(e, o);
+        e.op(W.br);
+        e.uleb(1);
+        e.close();
+    }
     const u = usage(o);
     // The call works on the registers in memory.
     for (0..16) |n| {
@@ -412,4 +421,70 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         e.set(cm.l_rflags);
     }
     if (oh.isFp(f.k)) jit.vec.invalidateMxcsr(e);
+    if (inlined) e.close();
+}
+
+/// 32-bit elements at 32-bit indices, 64-bit code, no FS or GS: what LLVM
+/// (llvmpipe) uses to sample textures.
+fn inlineGather(e: *Emit, o: Op) bool {
+    return e.simd and !e.x.is_compat and !oh.wBit(o) and oh.imm8(o) & 1 == 0 and o.e >> 7 == 0 and o.aux & (ops.mem_fs | ops.mem_gs) == 0;
+}
+
+/// Gather `o` (`inlineGather`) with every element's mask set and every
+/// element in a page of the data TLB; else leaves for the innermost block,
+/// nothing changed.
+fn gather32(e: *Emit, o: Op) void {
+    const f = oh.F.of(o);
+    const halves: u32 = if (o.sz & 0x40 != 0) 2 else 1;
+    const base = cm.l_t;
+    const index = [2]u32{ cm.vloLoc(oh.vidx(o)), cm.vhiLoc(oh.vidx(o)) };
+    const mask = [2]u32{ cm.vloLoc(f.vvvv), cm.vhiLoc(f.vvvv) };
+    for (0..halves) |h| {
+        e.get(mask[h]);
+        e.vop(cm.S.i32x4_bitmask);
+        if (h != 0) e.op(W.i32_and);
+    }
+    e.k32(15);
+    e.op(W.i32_ne);
+    e.op(W.br_if);
+    e.uleb(0);
+    e.k64(@bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(o.imm)))))));
+    if (o.e & 0x1f < 16) {
+        e.get(cm.localGpr(o.e & 0x1f));
+        e.op(W.i64_add);
+    }
+    e.set(base);
+    for (0..halves) |h| for (0..4) |lane| {
+        e.get(index[h]);
+        e.vlane(cm.S.i32x4_extract_lane, @intCast(lane));
+        e.op(W.i64_ext_s);
+        e.k64((o.e >> 5) & 3);
+        e.op(W.i64_shl);
+        e.get(base);
+        e.op(W.i64_add);
+        e.set(cm.l_va);
+        e.tlbProbe(jc.tlb_r_off, 4);
+        e.op(W.br_if);
+        e.uleb(0);
+        if (e.mem32) e.get(cm.l_e32) else e.get(cm.l_e);
+        e.mem(W.i64_load, 3, e.tlbAt(jc.tlb_r_off) + 8);
+        e.get(cm.l_va);
+        e.op(W.i64_add);
+        e.addr();
+        const out = cm.l_q + @as(u32, @intCast(h));
+        if (lane != 0) e.get(out);
+        e.vop(if (lane == 0) cm.S.v128_load32_zero else cm.S.v128_load32_lane);
+        e.uleb(0);
+        e.uleb(0);
+        if (lane != 0) e.op(@intCast(lane));
+        e.set(out);
+    };
+    for ([_]u32{ cm.vloLoc(f.d), cm.vhiLoc(f.d) }, 0..) |l, h| {
+        if (h < halves) e.get(cm.l_q + @as(u32, @intCast(h))) else cm.k128(e, 0, 0);
+        e.set(l);
+    }
+    for (mask) |l| {
+        cm.k128(e, 0, 0);
+        e.set(l);
+    }
 }

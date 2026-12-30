@@ -157,27 +157,25 @@ RX 9070 XT (RADV): virgl on WebGL2, kwvk on WebGPU. `-`: not run.
 | | debian-arm64 | wow64 | amd64 | i386 | proton-x86_64 | proton-arm64 |
 | --- | --- | --- | --- | --- | --- | --- |
 | installs | ok | ok | ok | ok | ok | ok |
-| wineboot | ok | ok (1 failure, gap 3) | ok | ok | ok | ok |
-| console PE 64-bit | ok (arm64) | ok | ok (gap 3) | n/a | ok | ok |
-| console PE 32-bit | n/a | ok | ok (gap 3) | ok | ok | ok |
-| window, notepad (Node) | ok | ok | ok | ok | ok (1) | ok |
-| wined3d, llvmpipe (Node): gl, d3d9, d3d11 | ok | ok | gap 3 | ok | ok | ok |
+| wineboot | ok | ok (gap 3) | ok | ok | ok | ok |
+| console PE 64-bit | ok (arm64) | ok | ok | n/a | ok | ok |
+| console PE 32-bit | n/a | ok | ok | ok | ok | ok |
+| window, notepad (Node) | ok | ok | ok | ok | ok | ok |
+| wined3d, llvmpipe (Node): gl, d3d9, d3d11 | ok | ok | ok | ok | ok | ok |
 | GL on virgl | ok | ok | ok | ok | ok | ok, 32-bit ok |
 | wined3d on virgl, d3d11 (FL 10_0) | ok | ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | wined3d on virgl, d3d9 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 | gap 4 |
 | wined3d Vulkan renderer | - | d3d9 ok, d3d11 gap 9 | - | - | - | - |
 | Vulkan (kwvk) | ok | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok | ok, 32-bit ok |
 | d3d12, the Wine's own vkd3d | ok | ok | ok | ok | ok | ok, 32-bit ok |
-| DXVK 1.10.3 d3d9 | n/a (2) | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok (3) | ok, 32-bit ok |
-| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (2) | ok, 32-bit ok | - | ok | ok, 32-bit ok | ok, 32-bit ok |
-| DXVK 2.7.1 (3.2.1 on `wow64` only) | n/a (2) | gap 7 | - | gap 7 | - | gap 7 |
-| vkd3d-proton 3.2 | n/a (2) | gap 7 | - | - | - | - |
+| DXVK 1.10.3 d3d9 | n/a (1) | ok, 32-bit ok | ok, 32-bit ok | ok | ok, 32-bit ok (2) | ok, 32-bit ok |
+| DXVK 1.10.3 d3d10, d3d11 (FL 11_0) | n/a (1) | ok, 32-bit ok | - | ok | ok, 32-bit ok | ok, 32-bit ok |
+| DXVK 2.7.1 (3.2.1 on `wow64` only) | n/a (1) | gap 7 | - | gap 7 | - | gap 7 |
+| vkd3d-proton 3.2 | n/a (1) | gap 7 | - | - | - | - |
 
-(1) In one of three runs no notepad window appeared within 70 s; cause not
-looked into.
-(2) DXVK and vkd3d-proton releases have x86 DLLs only; an arm64 Wine without
+(1) DXVK and vkd3d-proton releases have x86 DLLs only; an arm64 Wine without
 FEX cannot load them (`no Direct3DCreate9`).
-(3) It took 52 s, where that time goes was not measured; a 45 s limit cut it
+(2) It took 52 s, where that time goes was not measured; a 45 s limit cut it
 off once.
 
 The d3d12 probe clears and reads back; it does not draw. A `-` under DXVK is
@@ -190,7 +188,7 @@ rough:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | debian-arm64 | 25 | 5.4 | 0.33 | n/a | n/a | 3.3 | 17.3 | 7.8 |
 | wow64 | 29 | 6.1 | 0.35 | 1.7 | 0.3 | n/a | 18.6 | 13.0 |
-| amd64 | 19 | 6.7 | 0.65 | 2.7 | 0.1 | n/a | - | - |
+| amd64 | 19 | 6.7 | 0.65 | 2.7 | 0.1 | n/a | 18 | 12 |
 | i386 | 15 | 5.3 | 0.28 | n/a | 1.3 | n/a | 13.6 | 6.6 |
 | proton-x86_64 | 3.7 + 6.1 copy | 2.7 | 0.39 | 1.7 | 2.2 | n/a | 10.9 | 8.3 |
 | proton-arm64 | 2.1 + 6.6 copy | 1.6 | 0.18 | 1.1 | 2.3 | 1.7 | 10.8 | 7.3 |
@@ -266,27 +264,14 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
    11_1 needs `logicOp`, `variableMultisampleRate` and
    `vertexPipelineStoresAndAtomics`, which are not reported.
 
-3. **Random crashes of x86-64 Wine, so far only with the JIT.** Each run a
-   new VM, `node test/wine/smoke.mjs --flavour amd64 --steps
-   prefix,cmd,pe64,pe32,gl`: 9 of 26 runs failed with the JIT, 0 of 8 with
-   `--no-jit`, and 0 of 18 on `wow64` with it. The message is `wineserver
-   crashed, please enable coredumps`, then `wine client error:0: recvmsg:
-   Connection reset by peer`; once `Unhandled page fault on execute access to
-   00000000FF8FDA95` in the program, and the later steps hung. Separately 1
-   of about 14 early `wow64` prefixes failed: in a 32-bit rundll32,
-   `register_fake_dll failed to register tapi32.dll: 800703e6`, then every
-   copy with error 998. A loop of 200 kwhello runs in one session with the
-   JIT did not fail. `amd64` differs from `wow64` by running i386 processes
-   next to the x86-64 wineserver, so compiled code or state shared between
-   the two modes is the first suspect (inferred). Look in `src/x64` and
-   `src/emu`. Size unknown; blocks `amd64`, use `wow64` or `proton-arm64`.
-   Two more forms (2026-12-30): `proton-x86_64`'s wineserver crashed in the
-   32-bit `probe11` on wined3d, and in `wow64` a 32-bit Chocolate Doom hung,
-   after which every `wine` of that VM died at once, all at the same address
-   (`wine[2608]: segfault at f5c4f804 ip f5c4f804`), so the bad code outlives
-   its process. Blocks of the two modes in one JIT region explain both: with
-   a kernel that keeps them apart (branch `wined3d-jit`) the same 32-bit
-   programs ran, Doom, Irrlicht and kkrieger, in one VM (one run).
+3. **One prefix creation failure, not seen again.** 1 of about 14 early
+   `wow64` prefixes failed: in a 32-bit rundll32, `register_fake_dll failed
+   to register tapi32.dll: 800703e6`, then every copy with error 998
+   (ERROR_NOACCESS). A JIT region could then mix 32-bit and 64-bit code,
+   which truncated RIP and crashed wineserver on `amd64`; the new WoW64 runs
+   both modes in one process, so this was probably the same bug (inferred).
+   With it fixed (kwemu.md, ISA identity), 52 of 52 fresh `wow64` prefixes
+   worked on 2026-12-30.
 4. **wined3d d3d9 colours are sRGB encoded on virgl.** `W wow64 --probes
    d3d9`: `clear: 124 170 231 (want 51 102 204)`, the encoded value. WebGL2
    always encodes on writes to an sRGB target; desktop GL does only with
@@ -379,6 +364,14 @@ above 4 GiB it refuses with `VK_ERROR_OUT_OF_HOST_MEMORY`.
     | wow64 | 63, 76 | 60, 109 | 62, 110 |
     | i386 | 26, 56 | 41, 46 | 33, 83 |
     | proton-arm64 | 13, 34 | 25, 32 | 26, 35 |
+
+    `cube11 --frames 2400` on wined3d and virgl draws 119 and 134 frames/s
+    in `wow64`, 137 and 145 in `proton-arm64` (2026-12-30, load average
+    about 20). Of the host's time 25 to 30% is GL calls that wait
+    for the GPU process (`getError`, `readPixels`,
+    `checkFramebufferStatus`, from virglrenderer), and the guest walks page
+    tables 500,000 times a second, since a switch between processes
+    flushes the TLB.
 
 18. **Games on DXVK are slow under Xvfb**, `proton-arm64` more than `wow64`
     (rough, by load). Each frame is read back from the GPU there (FTEQW: 3.3

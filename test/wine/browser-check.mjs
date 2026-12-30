@@ -76,7 +76,7 @@ cp arm64/libvulkan_kw.so /usr/lib/kw/libvulkan_kw.so
 for a in x86_64 i386; do [ ! -d $a ] || { mkdir -p /usr/lib/kw/$a; cp $a/* /usr/lib/kw/$a/; }; done
 mkdir -p /opt/wine; mountpoint -q /opt/wine || mount -o ro "$(blkid -L kwwine)" /opt/wine
 mkdir -p /tmp/.X11-unix; chmod 1777 /tmp/.X11-unix
-setsid runuser -u user -- Xvfb :9 -screen 0 1024x768x24 -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
+setsid runuser -u user -- Xvfb :9 -noreset -screen 0 1024x768x24 -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
 for i in $(seq 100); do [ -S /tmp/.X11-unix/X9 ] && break; sleep 0.1; done
 ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
 // Xvfb has no DRI3: Mesa renders on the vtest link (gl.md)
