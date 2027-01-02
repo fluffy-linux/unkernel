@@ -86,3 +86,4 @@ fs-9p-reads-and-writes-without-the-page-cache-are-co.patch
 9p-remotefifo-the-server-reads-and-writes-FIFOs.patch
 9p-without-a-cache-O_APPEND-and-SEEK_END-ask-the-ser.patch
 xfs-tell-places-in-the-code-apart-without-addresses-.patch
+fs-ntfs3-copy-the-frames-of-compressed-files-with-a-.patch

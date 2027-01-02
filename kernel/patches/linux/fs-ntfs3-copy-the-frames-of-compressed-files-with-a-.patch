@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toushun <toushun@hare.here>
+Date: Fri, 1 Jan 2027 20:26:55 -0500
+Subject: [PATCH] fs/ntfs3: copy the frames of compressed files with a flat
+ vmalloc
+
+A compressed file is read and written a frame of up to 16 pages at a
+time, which ntfs3 maps with vmap().  VMALLOC_FLAT cannot map scattered
+pages, so these files could not be read: ENOMEM.  With VMALLOC_FLAT, a
+frame is a contiguous buffer, copied from the pages before it is
+compressed and to them after it was decompressed.
+---
+ fs/ntfs3/frecord.c | 44 ++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/fs/ntfs3/frecord.c b/fs/ntfs3/frecord.c
+--- a/fs/ntfs3/frecord.c
++++ b/fs/ntfs3/frecord.c
+@@ -2271,6 +2271,42 @@ out2:
+ }
+ #endif
+ 
++/*
++ * ntfs_map_frame - Get the pages of a frame as one piece of memory.
++ *
++ * A flat vmalloc cannot map scattered pages: there it is a copy of them
++ * (if @read), which ntfs_unmap_frame() copies back (if @write).
++ */
++static void *ntfs_map_frame(struct page **pages, u32 nr, bool read)
++{
++	char *mem;
++	u32 i;
++
++	if (!IS_ENABLED(CONFIG_VMALLOC_FLAT))
++		return vmap(pages, nr, VM_MAP,
++			    read ? PAGE_KERNEL_RO : PAGE_KERNEL);
++
++	mem = kvmalloc((size_t)nr << PAGE_SHIFT, GFP_KERNEL);
++	for (i = 0; mem && read && i < nr; i++)
++		memcpy_from_page(mem + (i << PAGE_SHIFT), pages[i], 0,
++				 PAGE_SIZE);
++	return mem;
++}
++
++static void ntfs_unmap_frame(char *mem, struct page **pages, u32 nr, bool write)
++{
++	u32 i;
++
++	if (!IS_ENABLED(CONFIG_VMALLOC_FLAT)) {
++		vunmap(mem);
++		return;
++	}
++
++	for (i = 0; write && i < nr; i++)
++		memcpy_to_page(pages[i], 0, mem + (i << PAGE_SHIFT), PAGE_SIZE);
++	kvfree(mem);
++}
++
+ /*
+  * ni_read_frame
+  *
+@@ -2299,7 +2335,7 @@ int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
+ 	 * and target pages.
+ 	 */
+ 	frame_size = pages_per_frame << PAGE_SHIFT;
+-	frame_mem = vmap(pages, pages_per_frame, VM_MAP, PAGE_KERNEL);
++	frame_mem = ntfs_map_frame(pages, pages_per_frame, false);
+ 	if (!frame_mem) {
+ 		err = -ENOMEM;
+ 		goto out;
+@@ -2519,7 +2555,7 @@ out1:
+ 		up_read(&ni->file.run_lock);
+ 	}
+ #endif
+-	vunmap(frame_mem);
++	ntfs_unmap_frame(frame_mem, pages, pages_per_frame, !err);
+ out:
+ 	if (!err) {
+ 		for (i = 0; i < pages_per_frame; i++) {
+@@ -2592,7 +2628,7 @@ int ni_write_frame(struct ntfs_inode *ni, struct page **pages,
+ 	}
+ 
+ 	/* Map in-memory frame for read-only. */
+-	frame_mem = vmap(pages, pages_per_frame, VM_MAP, PAGE_KERNEL_RO);
++	frame_mem = ntfs_map_frame(pages, pages_per_frame, true);
+ 	if (!frame_mem) {
+ 		err = -ENOMEM;
+ 		goto out1;
+@@ -2655,7 +2691,7 @@ int ni_write_frame(struct ntfs_inode *ni, struct page **pages,
+ 	up_read(&ni->file.run_lock);
+ 
+ out2:
+-	vunmap(frame_mem);
++	ntfs_unmap_frame(frame_mem, pages, pages_per_frame, false);
+ out1:
+ 	kvfree(frame_ondisk);
+ out:
