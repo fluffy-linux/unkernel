@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Toushun <toushun@hare.here>
+Date: Fri, 1 Jan 2027 20:26:55 -0500
+Subject: [PATCH] xfs: tell places in the code apart without addresses of
+ labels
+
+__this_address takes the address of a label, for which the compiler has
+no WebAssembly ("WebAssembly hasn't implemented computed gotos").  On
+arch/wasm it is the address of a byte of its own in each place instead,
+as _CODE_LOCATION_ is where _THIS_IP_ is broken.  Not _THIS_IP_, which is
+0 here: XFS's verifiers return the address of what failed, and NULL says
+that nothing did.
+---
+ fs/xfs/xfs_platform.h | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/fs/xfs/xfs_platform.h b/fs/xfs/xfs_platform.h
+--- a/fs/xfs/xfs_platform.h
++++ b/fs/xfs/xfs_platform.h
+@@ -138,7 +138,12 @@ typedef __u32			xfs_nlink_t;
+  * won't reorder code to refactor the error jumpouts into a single
+  * return, which throws off the reported address.
+  */
++#ifdef CONFIG_WASM
++/* Labels have no addresses there: a byte for each place has, and never 0. */
++#define __this_address	({ static const char __here; (void *)&__here; })
++#else
+ #define __this_address	({ __label__ __here; __here: barrier(); &&__here; })
++#endif
+ 
+ #define howmany(x, y)	(((x)+((y)-1))/(y))
+ 
